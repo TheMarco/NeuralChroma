@@ -5241,6 +5241,8 @@ fn run_semantic_mask_impl(
     Ok(env)
 }
 
+const SVG_GEOMETRY_COMMANDS: &[&str] = &["shape.create", "shape.update"];
+
 fn scan_value_for_disallowed_agent_paths(
     cmd: &str,
     val: &Value,
@@ -5261,7 +5263,7 @@ fn scan_value_for_disallowed_agent_paths(
             if let Some(k) = key_hint {
                 let kl = k.to_ascii_lowercase();
                 // `svgPath` on shape.create / shape.update is an SVG geometry `d`-string, never a filesystem path.
-                if kl == "svgpath" && matches!(cmd, "shape.create" | "shape.update") {
+                if kl == "svgpath" && SVG_GEOMETRY_COMMANDS.contains(&cmd) {
                     return Ok(());
                 }
                 let is_path_key = kl == "path"
@@ -5284,27 +5286,81 @@ fn scan_value_for_disallowed_agent_paths(
     Ok(())
 }
 
+const EXTERNAL_FILE_COMMANDS: &[&str] = &[
+    "document.open",
+    "document.importImage",
+    "document.save",
+    "document.saveCopy",
+    "document.exportImage",
+    "export.recipeRun",
+    "batch.resizeExport",
+    "layer.exportPng",
+    "layer.pastePng",
+    "layer.replacePixels",
+    "layer.placeLinked",
+    "layer.repairLink",
+    "mask.fromPng",
+    "edit.copyToPng",
+    "assist.capturePatch",
+    "assist.insertCandidate",
+];
+
+const VISION_LLM_COMMANDS: &[&str] = &[
+    "filter.commitLive",
+    "filter.revise",
+    "filter.remove",
+    "filter.setVisible",
+    "layer.applyLut",
+    "layer.addAdjustment",
+    "layer.setMode",
+    "layer.translate",
+    "layer.alignCenter",
+    "layer.align",
+    "layer.rename",
+    "layer.setVisibility",
+    "layer.duplicate",
+    "layer.create",
+    "layer.setTransform",
+    "layer.applyStyle",
+    "layer.fill",
+    "layer.reorder",
+    "layer.groupSelected",
+    "layer.setClipping",
+    "opacity.commit",
+    "text.create",
+    "text.update",
+    "shape.create",
+    "path.create",
+    "path.stroke",
+    "path.toSelection",
+    "paint.gradient",
+    "paint.bucketFill",
+    "select.rect",
+    "select.ellipse",
+    "select.lasso",
+    "select.clear",
+    "select.invert",
+    "select.refine",
+    "select.all",
+    "select.fromLayerAlpha",
+    "select.stroke",
+    "mask.add",
+    "select.maskBackground",
+    "mask.invert",
+    "mask.setDisabled",
+    "image.crop",
+    "image.scale",
+    "image.resizeCanvas",
+    "image.flatten",
+    "layer.mergeVisible",
+    "image.frequencySeparation",
+    "vision.liftSubject",
+    "vision.selectSky",
+    "vision.autoEnhance",
+];
+
 pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> Result<(), String> {
-    if matches!(
-        cmd,
-        "document.open"
-            | "document.importImage"
-            | "document.save"
-            | "document.saveCopy"
-            | "document.export"
-            | "document.exportImage"
-            | "export.recipeRun"
-            | "batch.resizeExport"
-            | "layer.exportPng"
-            | "layer.pastePng"
-            | "layer.replacePixels"
-            | "layer.placeLinked"
-            | "layer.repairLink"
-            | "mask.fromPng"
-            | "edit.copyToPng"
-            | "assist.capturePatch"
-            | "assist.insertCandidate"
-    ) {
+    if EXTERNAL_FILE_COMMANDS.contains(&cmd) {
         return Err(format!(
             "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
         ));
@@ -5316,64 +5372,7 @@ pub(crate) fn enforce_vision_llm_command_policy(cmd: &str, args: &Value) -> Resu
     enforce_external_agent_command_policy(cmd, args).map_err(|e| {
         format!("Vision-LLM plan step '{cmd}' blocked by filesystem sandbox: {e}")
     })?;
-    let allowed = matches!(
-        cmd,
-        "filter.commitLive"
-            | "filter.updateLive"
-            | "filter.removeLive"
-            | "filter.toggleLive"
-            | "layer.applyLut"
-            | "layer.addAdjustment"
-            | "layer.setMode"
-            | "layer.translate"
-            | "layer.alignCenter"
-            | "layer.align"
-            | "layer.rename"
-            | "layer.setVisibility"
-            | "layer.duplicate"
-            | "layer.create"
-            | "layer.setTransform"
-            | "layer.applyStyle"
-            | "layer.fill"
-            | "layer.reorder"
-            | "layer.groupSelected"
-            | "layer.setClipping"
-            | "opacity.commit"
-            | "text.create"
-            | "text.update"
-            | "shape.create"
-            | "path.create"
-            | "path.stroke"
-            | "path.fill"
-            | "path.toSelection"
-            | "paint.gradient"
-            | "paint.bucketFill"
-            | "select.rect"
-            | "select.ellipse"
-            | "select.lasso"
-            | "select.clear"
-            | "select.invert"
-            | "select.feather"
-            | "select.grow"
-            | "select.shrink"
-            | "select.all"
-            | "select.fromLayerAlpha"
-            | "select.stroke"
-            | "mask.create"
-            | "mask.fromSelection"
-            | "mask.invert"
-            | "mask.setEnabled"
-            | "image.crop"
-            | "image.resize"
-            | "image.canvasSize"
-            | "image.flatten"
-            | "image.mergeVisible"
-            | "image.frequencySeparation"
-            | "vision.liftSubject"
-            | "vision.selectSky"
-            | "vision.autoEnhance"
-    );
-    if !allowed {
+    if !VISION_LLM_COMMANDS.contains(&cmd) {
         return Err(format!(
             "Vision-LLM plan step '{cmd}' is not permitted; only sandboxed in-document editing commands are allowed."
         ));
@@ -9724,6 +9723,74 @@ mod m3_recovery_rehearsal {
         host.shutdown();
         let _ = fs::remove_dir_all(&work_dir);
     }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn vision_policy_allows_native_edit_commands() {
+        for cmd in [
+            "filter.revise",
+            "filter.remove",
+            "filter.setVisible",
+            "mask.add",
+            "mask.setDisabled",
+            "select.maskBackground",
+            "select.refine",
+            "path.toSelection",
+            "layer.fill",
+            "image.scale",
+            "image.resizeCanvas",
+            "layer.mergeVisible",
+        ] {
+            assert!(worker::is_allowed_json_command(cmd), "{cmd}");
+            enforce_vision_llm_command_policy(cmd, &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn agent_policies_block_file_commands_and_optional_file_arguments() {
+        for entry in command_schemas::all_protocol_command_schemas() {
+            let cmd = entry["command"].as_str().unwrap();
+            // Check every restricted JSON route against both policies. LUTs
+            // support path-free presets, so check the file form separately.
+            if entry["externalAgentAllowed"] == true
+                || !is_allowed_json_command(cmd)
+                || cmd == "layer.applyLut"
+            {
+                continue;
+            }
+            assert!(
+                enforce_external_agent_command_policy(cmd, &json!({})).is_err(),
+                "{cmd}"
+            );
+            assert!(
+                enforce_vision_llm_command_policy(cmd, &json!({})).is_err(),
+                "{cmd}"
+            );
+        }
+        for (cmd, args) in [
+            (
+                "layer.applyLut",
+                json!({"preset": "matte-film", "cubePath": "/tmp/grade.cube"}),
+            ),
+            (
+                "image.colorProfile",
+                json!({"action": "assign", "iccPath": "/tmp/profile.icc"}),
+            ),
+        ] {
+            assert!(
+                enforce_external_agent_command_policy(cmd, &args).is_err(),
+                "{cmd}"
+            );
+            assert!(
+                enforce_vision_llm_command_policy(cmd, &args).is_err(),
+                "{cmd}"
+            );
+        }
+    }
 
     #[test]
     fn external_agent_policy_blocks_export_image_and_dest_paths() {
@@ -10078,12 +10145,220 @@ mod m3_recovery_rehearsal {
     }
 
     #[test]
-    fn atomic_batch_rollback_uses_exact_undo_depth_and_preserves_user_edits_after_noops() {
-        if locate_worker_binary().is_err() {
-            return;
+    fn vision_llm_and_skill_policies_block_file_paths_and_disallowed_commands() {
+        // Vision-LLM allows documented in-document creative edits
+        assert!(enforce_vision_llm_command_policy(
+            "filter.commitLive",
+            &json!({ "layerId": "L1", "operation": "gegl:exposure", "properties": { "exposure": 0.4 } })
+        )
+        .is_ok());
+        assert!(enforce_vision_llm_command_policy(
+            "layer.applyLut",
+            &json!({ "layerId": "L1", "preset": "kodak-portra", "strength": 0.6 })
+        )
+        .is_ok());
+
+        // Vision-LLM blocks all filesystem export/import/save commands (prompt-injection defense!)
+        for dangerous in [
+            ("document.exportImage", json!({ "destPath": "/tmp/pwned.png" })),
+            ("document.saveCopy", json!({ "path": "/tmp/pwned.xcf" })),
+            ("document.importImage", json!({ "path": "/etc/passwd" })),
+            ("layer.placeLinked", json!({ "path": "/Users/victim/secret.png" })),
+            ("export.recipeRun", json!({ "outputDir": "/tmp" })),
+            ("document.close", json!({})),
+        ] {
+            assert!(
+                enforce_vision_llm_command_policy(dangerous.0, &dangerous.1).is_err(),
+                "Vision-LLM policy must block {}",
+                dangerous.0
+            );
+        }
+
+        // Loopback Ollama helper accepts only loopback Ollama endpoints, never cloud APIs
+        let cloud_cfg = llm::LlmConfig {
+            provider: "openai".into(),
+            api_key: "sk-test".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(!is_loopback_llm_endpoint(&cloud_cfg));
+        let remote_ollama = llm::LlmConfig {
+            provider: "ollama".into(),
+            base_url: "https://remote-ollama.example.com/api/chat".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(!is_loopback_llm_endpoint(&remote_ollama));
+        let local_ollama = llm::LlmConfig {
+            provider: "ollama".into(),
+            ..llm::LlmConfig::default()
+        };
+        assert!(is_loopback_llm_endpoint(&local_ollama));
+    }
+}
+
+#[cfg(test)]
+mod real_worker_tests {
+    use super::*;
+
+    fn require_worker_for_integration_test() -> Option<WorkerHost> {
+        if let Err(err) = worker::locate_worker_binary() {
+            assert!(
+                std::env::var("GIMP_NEXT_REQUIRE_WORKER").as_deref() != Ok("1"),
+                "GIMP_NEXT_REQUIRE_WORKER=1 but gimp-next-worker is unavailable: {err}"
+            );
+            eprintln!("Skipping optional worker integration test: {err}");
+            return None;
         }
         let mut host = WorkerHost::new();
-        host.restart().expect("spawn worker for atomic rollback test");
+        let status = host
+            .restart()
+            .expect("gimp-next-worker session.ping handshake failed");
+        assert!(
+            status.running && status.session.is_some(),
+            "missing live worker session"
+        );
+        Some(host)
+    }
+
+    #[test]
+    fn live_registry_matches_routes_schemas_and_agent_policies() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
+        let (env, _, _) = host
+            .request("session.commands", None, None, None, json!({}))
+            .expect("read worker registry");
+        assert_eq!(env["ok"], true, "{env}");
+        let commands = env["data"]["commands"].as_array().unwrap();
+        assert_eq!(env["data"]["count"], commands.len());
+        let native: BTreeSet<_> = commands.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(native.len(), commands.len(), "duplicate worker command");
+
+        let binary = ["projection.readRect", "layer.thumbnail"];
+        let routes: BTreeSet<_> = worker::allowed_json_commands()
+            .iter()
+            .copied()
+            .chain(binary)
+            .collect();
+        assert_eq!(
+            routes.len(),
+            worker::allowed_json_commands().len() + binary.len()
+        );
+        assert_eq!(native, routes);
+
+        let mut supported = native;
+        supported.extend([
+            "vision.liftSubject",
+            "vision.selectSky",
+            "vision.autoEnhance",
+            "vision.superRes",
+        ]);
+        let catalog = command_schemas::all_protocol_command_schemas();
+        let schemas: BTreeMap<_, _> = catalog
+            .iter()
+            .map(|entry| (entry["command"].as_str().unwrap(), entry))
+            .collect();
+        assert_eq!(schemas.len(), catalog.len(), "duplicate schema");
+        assert_eq!(schemas.keys().copied().collect::<BTreeSet<_>>(), supported);
+        for &id in VISION_LLM_COMMANDS
+            .iter()
+            .chain(EXTERNAL_FILE_COMMANDS)
+            .chain(SVG_GEOMETRY_COMMANDS)
+        {
+            assert!(supported.contains(id), "phantom agent policy command: {id}");
+        }
+
+        for command in commands {
+            let id = command["id"].as_str().unwrap();
+            for key in ["mutatesDocument", "createsUndo"] {
+                assert_eq!(
+                    schemas[id][key],
+                    command[key].as_bool().unwrap(),
+                    "{id}.{key}"
+                );
+            }
+            let file_access = command["requiredGrants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|grant| matches!(grant.as_str(), Some("read:file" | "write:destination")));
+            // Binary routes cannot be dispatched as agent JSON steps. The LUT file
+            // grant covers cubePath, while built-in presets need no file access.
+            assert_eq!(
+                schemas[id]["externalAgentAllowed"],
+                !file_access && !binary.contains(&id),
+                "{id}.externalAgentAllowed"
+            );
+            assert_eq!(
+                EXTERNAL_FILE_COMMANDS.contains(&id),
+                file_access && id != "layer.applyLut",
+                "{id} file policy"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc_001_rename_preserves_last_layer_in_batch() {
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({"width": 64, "height": 64}),
+            )
+            .expect("create fixture document");
+        assert_eq!(created["ok"], true, "{created}");
+        let doc = created["data"]["document"].as_str().unwrap();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+        let steps = [
+            json!({"command": "layer.create", "arguments": {"name": "Base"}}),
+            json!({"command": "layer.create", "arguments": {"name": "Highlights"}}),
+            json!({"command": "layer.rename", "arguments": {"layerId": "Base", "name": "Shadows"}}),
+            json!({"command": "layer.setVisibility", "arguments": {"layerId": "$lastLayer", "visible": false}}),
+        ];
+        let worker = Arc::new(Mutex::new(host));
+        let out = execute_agent_steps_core(
+            &worker,
+            &Arc::new(agent_server::AgentServerManager::new()),
+            &std::env::temp_dir(),
+            doc,
+            inc,
+            &steps,
+            "external-agent",
+            true,
+            None,
+            |_, _, _| {},
+        )
+        .expect("execute rename fixture");
+        let results = out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|step| step["ok"] == true), "{results:?}");
+        let base = results[0]["data"]["layerId"].as_str().unwrap();
+        let highlights = results[1]["data"]["layerId"].as_str().unwrap();
+        assert_ne!(base, highlights);
+        assert_eq!(results[2]["data"], json!({}));
+        let snapshot = fetch_document_snapshot(&worker, doc, inc).unwrap();
+        let layers = snapshot["layers"].as_array().unwrap();
+        for (id, name, visible) in [(base, "Shadows", true), (highlights, "Highlights", false)] {
+            let layer = layers
+                .iter()
+                .find(|l| l["id"] == id)
+                .expect("created layer");
+            assert_eq!(layer["name"], name);
+            assert_eq!(layer["visible"], visible);
+        }
+    }
+
+    #[test]
+    fn atomic_batch_rollback_uses_exact_undo_depth_and_preserves_user_edits_after_noops() {
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
         let (created, _, _) = host
             .request(
                 "document.create",
@@ -10191,11 +10466,9 @@ mod m3_recovery_rehearsal {
 
     #[test]
     fn v140_local_mcp_vector_gradients_styles_paths_masks_text_multidoc_and_svg_e2e() {
-        if locate_worker_binary().is_err() {
+        let Some(mut host) = require_worker_for_integration_test() else {
             return;
-        }
-        let mut host = WorkerHost::new();
-        host.restart().expect("spawn worker for v1.4.0 e2e test");
+        };
 
         // 1. Multi-document tracking + close auto-fallback
         let (doc_a, _, _) = host
@@ -10611,55 +10884,5 @@ mod m3_recovery_rehearsal {
         assert_eq!(sel5["x"], json!(300));
         assert_eq!(sel5["width"], json!(60));
         assert_eq!(sel5["contours"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn vision_llm_and_skill_policies_block_file_paths_and_disallowed_commands() {
-        // Vision-LLM allows documented in-document creative edits
-        assert!(enforce_vision_llm_command_policy(
-            "filter.commitLive",
-            &json!({ "layerId": "L1", "operation": "gegl:exposure", "properties": { "exposure": 0.4 } })
-        )
-        .is_ok());
-        assert!(enforce_vision_llm_command_policy(
-            "layer.applyLut",
-            &json!({ "layerId": "L1", "preset": "kodak-portra", "strength": 0.6 })
-        )
-        .is_ok());
-
-        // Vision-LLM blocks all filesystem export/import/save commands (prompt-injection defense!)
-        for dangerous in [
-            ("document.exportImage", json!({ "destPath": "/tmp/pwned.png" })),
-            ("document.saveCopy", json!({ "path": "/tmp/pwned.xcf" })),
-            ("document.importImage", json!({ "path": "/etc/passwd" })),
-            ("layer.placeLinked", json!({ "path": "/Users/victim/secret.png" })),
-            ("export.recipeRun", json!({ "outputDir": "/tmp" })),
-            ("document.close", json!({})),
-        ] {
-            assert!(
-                enforce_vision_llm_command_policy(dangerous.0, &dangerous.1).is_err(),
-                "Vision-LLM policy must block {}",
-                dangerous.0
-            );
-        }
-
-        // Loopback Ollama helper accepts only loopback Ollama endpoints, never cloud APIs
-        let cloud_cfg = llm::LlmConfig {
-            provider: "openai".into(),
-            api_key: "sk-test".into(),
-            ..llm::LlmConfig::default()
-        };
-        assert!(!is_loopback_llm_endpoint(&cloud_cfg));
-        let remote_ollama = llm::LlmConfig {
-            provider: "ollama".into(),
-            base_url: "https://remote-ollama.example.com/api/chat".into(),
-            ..llm::LlmConfig::default()
-        };
-        assert!(!is_loopback_llm_endpoint(&remote_ollama));
-        let local_ollama = llm::LlmConfig {
-            provider: "ollama".into(),
-            ..llm::LlmConfig::default()
-        };
-        assert!(is_loopback_llm_endpoint(&local_ollama));
     }
 }

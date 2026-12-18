@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Complete ground-truth Protocol v1 command schema catalog for NeuralChroma's
-// 120 native GNU GIMP 3.2.8 C worker commands + 4 local Vision host commands.
-// Kept in 100% parity with `worker::allowed_json_commands()` (verified by unit tests).
+// Protocol v1 worker commands and local Vision shortcuts. Returns describe
+// successful data before strip_snapshot_from_step_data trims batch results.
+// The live registry test checks routes, effect flags and filesystem grants.
 
 use serde_json::{json, Value};
 
@@ -34,30 +34,30 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         // ================= SESSION (4) =================
         cmd_entry(
             "session.ping", "session", false, false, true,
-            "Health probe returning active session ID and GIMP engine version.",
+            "Check worker health and protocol version. The response envelope carries the session ID.",
             json!({}),
-            "{ session, gimpVersion }",
+            "{ pong, protocol, gimpVersion }",
             json!({}),
         ),
         cmd_entry(
             "session.inventory", "session", false, false, true,
-            "Lists installed GEGL operations, file loaders/exporters, and engine capabilities.",
+            "Report engine versions, the GEGL operation count, codec support and available live filters.",
             json!({}),
-            "{ operations, formats, capabilities }",
+            "{ gimpVersion, geglVersion, bablVersion, gtkLinked, totalGeglOperations, codecs: [{ format, loaderOp, saverOp, required, canImport, canExport }], liveFilters: [{ operation, label, available }] }",
             json!({}),
         ),
         cmd_entry(
             "session.commands", "session", false, false, true,
             "Returns the live Protocol v1 command registry reported by the C worker.",
             json!({}),
-            "{ protocol, count, commands: [{ id, category, mutatesDocument, createsUndo, requiredGrants }] }",
+            "{ protocol, count, commands: [{ id, category, version, mutatesDocument, createsUndo, previewSupported, requiredGrants }] }",
             json!({}),
         ),
         cmd_entry(
             "session.documents", "session", false, false, true,
             "Lists all currently open documents in the worker session (document ID, incarnation, name, dimensions, revision, layerCount).",
             json!({}),
-            "{ count, documents: [{ document, incarnation, name, path?, width, height, revision, layerCount }] }",
+            "{ count, documents: [{ document, incarnation, name, path, width, height, revision, layerCount }] }",
             json!({}),
         ),
 
@@ -71,24 +71,24 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "height": "int (1..32768, required)",
                 "background": "'transparent'|'white'|'black'|'#rrggbb' (default 'transparent')",
                 "precision": "'u8-non-linear'|'u16-non-linear'|'u16-linear'|'half-linear'|'float-linear' (default 'u8-non-linear')",
-                "resolutionX": "number? (DPI, default 300)",
-                "resolutionY": "number? (DPI, default 300)"
+                "resolutionX": "number? (1..2400 DPI, default 300)",
+                "resolutionY": "number? (1..2400 DPI, default 300)"
             }),
-            "{ document, incarnation, snapshot }",
+            "{ document, incarnation, revision, snapshot }",
             json!({ "name": "Technical Diagram", "width": 1600, "height": 1000, "background": "#0f172a" }),
         ),
         cmd_entry(
             "document.open", "document", false, false, false,
-            "Open an XCF/PSD/image file from disk (interactive desktop only; blocked for sandboxed external MCP agents).",
+            "Open an XCF file from disk (interactive desktop only).",
             json!({ "path": "string (absolute file path)" }),
-            "{ document, incarnation, snapshot }",
+            "{ document, incarnation, revision, snapshot }",
             json!({ "path": "/path/to/artwork.xcf" }),
         ),
         cmd_entry(
             "document.importImage", "document", false, false, false,
             "Import a raster image file as a new document (interactive desktop only; external agents use neuralchroma_add_image_layer).",
             json!({ "path": "string (absolute file path)" }),
-            "{ document, incarnation, snapshot }",
+            "{ document, incarnation, revision, snapshot }",
             json!({ "path": "/path/to/photo.png" }),
         ),
         cmd_entry(
@@ -100,36 +100,36 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "document.save", "document", true, false, false,
-            "Save document to its current path or destPath (interactive desktop only; blocked for external agents).",
+            "Save the current XCF, supplying destPath for new, imported or protected documents. expectedRevision must match the current revision if supplied.",
             json!({ "destPath": "string? (absolute path)", "expectedRevision": "int?" }),
-            "{ saved, path, revision }",
+            "{ destPath, savedRevision, snapshot }",
             json!({ "destPath": "/path/to/artwork.xcf" }),
         ),
         cmd_entry(
             "document.saveCopy", "document", false, false, false,
             "Save a copy of the document to destPath without changing active path (interactive desktop only).",
             json!({ "destPath": "string (absolute path)" }),
-            "{ path }",
+            "{ destPath, snapshot }",
             json!({ "destPath": "/path/to/copy.xcf" }),
         ),
         cmd_entry(
             "document.exportImage", "document", false, false, false,
-            "Export flattened image (PNG/JPEG/WebP/TIFF) to destPath (interactive desktop only; external agents use neuralchroma_export_preview).",
+            "Export the flattened image to disk. External agents can use neuralchroma_export_preview.",
             json!({
                 "destPath": "string (absolute path)",
-                "format": "'png'|'jpeg'|'webp'|'tiff'?",
+                "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (required)",
                 "quality": "int? (1..100)",
-                "bitDepth": "int? (8|16|32)",
+                "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
                 "matteHex": "'#rrggbb'?"
             }),
-            "{ path, bytes, width, height }",
+            "{ destPath, format, width, height, bytes, resolutionX, resolutionY, hasAlpha }",
             json!({ "destPath": "/path/to/output.png", "format": "png" }),
         ),
         cmd_entry(
             "document.close", "document", false, false, true,
             "Close the active document in the worker session. Local MCP automatically falls back to another open document if available.",
             json!({}),
-            "{ closed: true }",
+            "{ closed: true, dirtyRegions }",
             json!({}),
         ),
 
@@ -140,31 +140,36 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "inputPath": "string (absolute path)",
                 "destPath": "string (absolute path)",
-                "maxLongEdge": "int (16..16384)",
-                "format": "'png'|'jpeg'|'webp'|'tiff'",
+                "maxLongEdge": "int? (16..16384, default 1600)",
+                "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'jpeg')",
                 "quality": "int? (1..100)",
                 "matteHex": "'#rrggbb'?",
-                "dryRun": "bool?"
+                "dryRun": "bool? (omit file write and bytes when true)",
+                "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)"
             }),
-            "{ origWidth, origHeight, outWidth, outHeight, resized, bytes, warnings }",
+            "{ inputPath, destPath, dryRun, format, origWidth, origHeight, outWidth, outHeight, resized, upscaled, matteApplied, bytes?, warnings, sourcePrecision, sourceProfile, hadAlpha }",
             json!({ "inputPath": "/in/a.png", "destPath": "/out/a.jpg", "maxLongEdge": 1920, "format": "jpeg", "quality": 90 }),
         ),
         cmd_entry(
             "export.recipeRun", "export", false, false, false,
             "Run a multi-output export recipe to disk (interactive desktop only).",
             json!({
-                "outputs": "array (1..16) of { destPath, format, scale?, quality?, source?: 'merged'|'layer', layerId?, trim?: bool }"
+                "source": "{ kind: 'document'|'layer'|'group', layerId?: string } (required, layerId required for layer/group)",
+                "bounds": "{ mode: 'document'|'layer'|'fixed', x?, y?, width?, height? } (default document, layer requires a layer/group source, fixed requires all four integers)",
+                "sampling": "'nearest'|'linear'|'cubic' (default 'cubic')",
+                "trim": "bool? (default false)",
+                "outputs": "1..16 objects { destPath: absolute path, scale: 0.05..16, format?: 'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'png'), quality?: 1..100, matteHex?: '#rrggbb', bitDepth?: 8|16 (PNG/TIFF)|32 (TIFF/HDR) }"
             }),
-            "{ outputs: [{ destPath, bytes, width, height }] }",
-            json!({ "outputs": [{ "destPath": "/out/hero@2x.png", "format": "png", "scale": 2.0 }] }),
+            "{ revision, outputs: [{ destPath, format, width, height, bytes, scale }] }",
+            json!({ "source": { "kind": "document" }, "outputs": [{ "destPath": "/out/hero@2x.png", "scale": 2.0 }] }),
         ),
         cmd_entry(
             "export.estimateSize", "export", false, false, true,
-            "Estimate encoded byte size for exporting the active document at a given format and quality without writing to disk.",
+            "Estimate export size by encoding a temporary file at the requested format and quality.",
             json!({
-                "format": "'png'|'jpeg'|'webp'|'tiff' (default 'png')",
+                "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'jpeg')",
                 "quality": "int? (1..100, default 90)",
-                "bitDepth": "int? (8|16|32)",
+                "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
                 "matteHex": "'#rrggbb'?"
             }),
             "{ format, bytes, width, height }",
@@ -173,76 +178,88 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "edit.copyToPng", "edit", true, true, false,
             "Copy or cut selection/layer to a PNG file on disk (interactive desktop only).",
-            json!({ "path": "string (absolute path)", "layerId": "string?", "merged": "bool?", "cut": "bool?" }),
-            "{ width, height, x, y }",
+            json!({ "path": "string (absolute path)", "layerId": "string?", "merged": "bool?", "cut": "bool? (requires an unlocked raster layer and merged=false)" }),
+            "{ x, y, width, height, path, dirtyRegions, snapshot }",
             json!({ "path": "/tmp/clipboard.png", "merged": true }),
         ),
         cmd_entry(
             "assist.capturePatch", "assist", false, false, false,
             "Capture a padded selection crop and mask PNG for generative inpainting (internal desktop host use).",
-            json!({ "cropPath": "string", "maskPath": "string", "layerId": "string?", "padding": "int?" }),
-            "{ x, y, width, height }",
+            json!({
+                "scope": "'merged'|'layer' (default 'merged')",
+                "layerId": "string (required for layer scope)",
+                "cropPath": "string (absolute path)",
+                "maskPath": "string (absolute path)",
+                "padding": "int? (0..256, default 32)"
+            }),
+            "{ revision, incarnation, scope, layerId, bounds, selectionBounds, cropPath, maskPath, patchSha256, sourcePrecision, convertedTo8BitSrgb }",
             json!({ "cropPath": "/tmp/crop.png", "maskPath": "/tmp/mask.png", "padding": 32 }),
         ),
         cmd_entry(
             "assist.insertCandidate", "assist", true, true, false,
             "Insert an inpainted candidate PNG with soft mask at exact coordinates (internal desktop host use).",
-            json!({ "candidatePath": "string", "maskPath": "string", "x": "int", "y": "int", "width": "int", "height": "int", "sourceLayerId": "string?", "expectedRevision": "int?", "allowStalePlacement": "bool?" }),
-            "{ layerId }",
+            json!({
+                "candidatePath": "string (absolute path)", "maskPath": "string (absolute path)",
+                "x": "int (-32768..32768)", "y": "int (-32768..32768)",
+                "width": "positive int", "height": "positive int",
+                "sourceLayerId": "string?", "expectedRevision": "int?", "allowStalePlacement": "bool?",
+                "name": "string? (default 'Repair Candidate')"
+            }),
+            "{ layerId, maskId, placedAboveDeletedSource, dirtyRegions, snapshot }",
             json!({ "candidatePath": "/tmp/cand.png", "maskPath": "/tmp/mask.png", "x": 0, "y": 0, "width": 512, "height": 512 }),
         ),
         cmd_entry(
             "projection.readRect", "query", false, false, false,
-            "Binary tile query reading RGBA pixels of a document rectangle (used internally by desktop viewport renderer; external agents use neuralchroma_export_preview).",
-            json!({ "x": "int", "y": "int", "width": "int (1..2048)", "height": "int (1..2048)", "scale": "number (0.05..1.0)", "bitDepth": "int? (8|16)" }),
-            "binary RGBA frame + { width, height, stride }",
+            "Read a clipped rectangle in scaled output coordinates. Binary payload is limited to 32 MiB.",
+            json!({ "x": "int", "y": "int", "width": "positive int", "height": "positive int", "scale": "number? (>0.05 and <=1, default 1)", "bitDepth": "int? (8|16)" }),
+            "{ x, y, width, height, stride, scale, format, revision } + binary RGBA8 or RGBA16",
             json!({ "x": 0, "y": 0, "width": 512, "height": 512, "scale": 1.0 }),
         ),
         cmd_entry(
             "color.sample", "query", false, false, true,
-            "Sample averaged pixel color (r, g, b, a, hex) at canvas coordinate (x, y).",
+            "Sample document RGBA and sRGB at a canvas coordinate, optionally averaging nearby pixels.",
             json!({
                 "x": "int (required)",
                 "y": "int (required)",
-                "radius": "int? (0..64, default 1)",
+                "radius": "int? (0..10, default 0)",
                 "scope": "'merged'|'layer' (default 'merged')",
                 "layerId": "string? (required when scope='layer')"
             }),
-            "{ r, g, b, a, hex, x, y }",
+            "{ x, y, scope, radius, documentRgba, srgb8, srgbHex, outOfGamut, profile, precision }",
             json!({ "x": 320, "y": 240, "radius": 3, "scope": "merged" }),
         ),
 
         // ================= IMAGE (12) =================
         cmd_entry(
             "image.histogram", "query", false, false, true,
-            "Compute RGB + luminance Value histogram of the merged canvas or a single layer.",
+            "Compute RGB and value histogram of the merged canvas or a single layer.",
             json!({
                 "scope": "'merged'|'layer' (default 'merged')",
                 "layerId": "string? (when scope='layer')",
                 "bins": "int? (16..256, default 64)"
             }),
-            "{ bins, red, green, blue, value, mean, median }",
+            "{ precision, scope, bins, pixelCount, red, green, blue, value }",
             json!({ "scope": "merged", "bins": 64 }),
         ),
         cmd_entry(
             "image.setResolution", "image", true, true, true,
             "Set document print resolution in PPI/DPI.",
-            json!({ "resolutionX": "number (1..65536)", "resolutionY": "number (1..65536)" }),
-            "{ resolutionX, resolutionY }",
+            json!({ "resolutionX": "number (1..2400)", "resolutionY": "number (1..2400)" }),
+            "{ snapshot }",
             json!({ "resolutionX": 300, "resolutionY": 300 }),
         ),
         cmd_entry(
             "image.convertMode", "image", true, true, true,
-            "Convert image color mode between RGB, Grayscale, or Indexed palette.",
-            json!({ "mode": "'rgb'|'grayscale'|'indexed' (required)", "maxColors": "int? (2..256 for indexed)" }),
-            "{ baseType }",
+            "Convert to RGB, grayscale or indexed mode, or enable CMYK soft proofing.",
+            json!({ "mode": "'rgb'|'grayscale'|'indexed'|'cmyk-proof' (required)", "maxColors": "int? (2..256 for indexed)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "mode": "rgb" }),
         ),
         cmd_entry(
             "image.convertPrecision", "image", true, true, true,
             "Convert document channel precision / bit depth (8-bit, 16-bit, 16f HDR, 32f linear).",
-            json!({ "precision": "'u8-non-linear'|'u8-linear'|'u16-non-linear'|'u16-linear'|'half-linear'|'float-linear' (required)" }),
-            "{ precision }",
+            json!({ "precision": "'u8'|'u16'|'u16-linear'|'f16'|'u32'|'f32'|'f32-non-linear' (required)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "precision": "u16-linear" }),
         ),
         cmd_entry(
@@ -250,11 +267,12 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Inspect, assign, convert, or soft-proof ICC color profiles (sRGB, Display P3, Adobe RGB, ProPhoto, CMYK).",
             json!({
                 "action": "'info'|'assign'|'convert'|'softProof' (default 'info')",
-                "preset": "'srgb'|'display-p3'|'adobe-rgb'|'prophoto'|'cmyk'|'none'?",
-                "intent": "'perceptual'|'relative'|'saturation'|'absolute'?",
-                "bpc": "bool? (black point compensation)"
+                "preset": "'srgb' (default)|'linear-srgb'|'adobe-rgb'|'gray-srgb'|'display-p3'|'dci-p3'|'prophoto-rgb'|'rec2020'|'acescg'|'cmyk' or 'none' to disable soft proofing. Some presets require installed profiles.",
+                "iccPath": "string? (local ICC file overrides the preset, blocked for external agents)",
+                "intent": "'perceptual'|'relative'|'saturation'|'absolute' (default 'relative')",
+                "bpc": "bool? (black point compensation, default true)"
             }),
-            "{ profileLabel, profileSummary, isLinear, simulationLabel? }",
+            "{ profileLabel, profileSummary, isLinear, simulationLabel, dirtyRegions, snapshot }",
             json!({ "action": "convert", "preset": "display-p3", "intent": "perceptual", "bpc": true }),
         ),
         cmd_entry(
@@ -266,7 +284,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "offsetX": "int? (default centered)",
                 "offsetY": "int? (default centered)"
             }),
-            "{ width, height }",
+            "{ dirtyRegions, snapshot }",
             json!({ "width": 2048, "height": 2048 }),
         ),
         cmd_entry(
@@ -277,33 +295,33 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "height": "int (1..32768, required)",
                 "interpolation": "'none'|'linear'|'cubic'|'nohalo'|'lohalo' (default 'cubic')"
             }),
-            "{ width, height }",
+            "{ dirtyRegions, snapshot }",
             json!({ "width": 1280, "height": 720, "interpolation": "nohalo" }),
         ),
         cmd_entry(
             "image.flip", "image", true, true, true,
             "Flip the entire image horizontally or vertically.",
-            json!({ "direction": "'horizontal'|'vertical' (required)" }),
-            "{ flipped: true }",
+            json!({ "direction": "'horizontal'|'vertical' (default 'horizontal')" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "direction": "horizontal" }),
         ),
         cmd_entry(
             "image.rotate90", "image", true, true, true,
             "Rotate the entire image by 90° CW, 90° CCW, or 180°.",
-            json!({ "direction": "'cw'|'ccw'|'180' (required)" }),
-            "{ width, height }",
+            json!({ "direction": "'cw'|'ccw'|'180' (default 'cw')" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "direction": "cw" }),
         ),
         cmd_entry(
             "image.flatten", "image", true, true, true,
             "Flatten all visible layers into a single opaque Background layer.",
             json!({}),
-            "{ flattened: true }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "image.crop", "image", true, true, true,
-            "Crop the entire canvas to a pixel rectangle.",
+            "Crop to a positive rectangle within the canvas. Optionally delete pixels outside the crop.",
             json!({
                 "x": "int (required)",
                 "y": "int (required)",
@@ -311,14 +329,14 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "height": "int (required)",
                 "deletePixels": "bool? (default false — preserves cropped layer pixels when false)"
             }),
-            "{ width, height }",
+            "{ dirtyRegions, snapshot }",
             json!({ "x": 0, "y": 0, "width": 1080, "height": 1080, "deletePixels": false }),
         ),
         cmd_entry(
             "image.frequencySeparation", "image", true, true, true,
-            "Split a layer into High Frequency (texture, Linear Light) and Low Frequency (tone/color) retouching layers inside a group.",
-            json!({ "layerId": "string (layer name, ID, or 'active')", "radius": "number? (0.5..50, default 4.0)" }),
-            "{ groupId, lowLayerId, highLayerId }",
+            "Separate texture (Grain Merge) and tone into two layers inside a group.",
+            json!({ "layerId": "string? (defaults to the merged projection)", "radius": "number? (0.5..60, default 4.0)" }),
+            "{ groupId, lowLayerId, highLayerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "radius": 4.5 }),
         ),
 
@@ -326,8 +344,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "layer.thumbnail", "query", false, false, false,
             "Binary query reading a downscaled layer or mask thumbnail (desktop Layers panel use).",
-            json!({ "layerId": "string", "component": "'layer'|'mask'", "maxSize": "int (8..128)" }),
-            "binary RGBA thumbnail",
+            json!({ "layerId": "string", "component": "'layer'|'mask'", "maxSize": "int? (8..128, default 56)" }),
+            "{ layerId, component, width, height, stride, format, revision } + binary RGBA8",
             json!({ "layerId": "$activeLayer", "component": "layer", "maxSize": 64 }),
         ),
         cmd_entry(
@@ -335,106 +353,106 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Create a new empty raster layer or layer group at an optional parent group and stack position.",
             json!({
                 "kind": "'layer'|'group' (default 'layer')",
-                "name": "string?",
-                "fill": "'transparent'|'white'|'black'|'#rrggbb' (default 'transparent', raster layers only)",
+                "name": "string? (1..256 UTF-8 bytes)",
+                "fill": "'transparent'|'white'|'black' (default 'transparent', raster layers only)",
                 "parentId": "string|null? (parent group layer ID or name)",
                 "position": "int? (0 = top of parent)"
             }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "kind": "group", "name": "Engine Assembly" }),
         ),
         cmd_entry(
             "layer.duplicate", "layer", true, true, true,
             "Duplicate a layer or group (including masks, filters, and parasites).",
-            json!({ "layerId": "string (layer name, ID, or 'active')" }),
-            "{ layerId }",
+            json!({ "layerId": "string", "dx": "int? (-32768..32768)", "dy": "int? (-32768..32768)" }),
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.viaCopy", "layer", true, true, true,
-            "Photoshop Layer via Copy (Cmd+J) or Layer via Cut (Shift+Cmd+J) of the active selection.",
-            json!({ "layerId": "string", "cut": "bool? (default false)" }),
-            "{ layerId }",
+            "Copy or cut selected pixels to a new layer. Without a selection, copy duplicates the entire layer and cut fails.",
+            json!({ "layerId": "string", "cut": "bool? (default false)", "dx": "int? (duplicate only)", "dy": "int? (duplicate only)" }),
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "cut": false }),
         ),
         cmd_entry(
             "layer.delete", "layer", true, true, true,
             "Delete a layer or layer group (undoable).",
             json!({ "layerId": "string" }),
-            "{ deleted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.mergeDown", "layer", true, true, true,
-            "Merge a layer down into the visible layer directly beneath it.",
+            "Merge a layer down into the next visible layer, or merge a group into one layer.",
             json!({ "layerId": "string" }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.mergeSelected", "layer", true, true, true,
             "Merge multiple specified layers into a single raster layer.",
-            json!({ "layerIds": "string[] (2+ layer IDs or names)" }),
-            "{ layerId }",
+            json!({ "layerIds": "string[] (1+ layer IDs or names, one distinct layer invokes mergeDown)" }),
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerIds": ["layer-2", "layer-3"] }),
         ),
         cmd_entry(
             "layer.mergeVisible", "layer", true, true, true,
             "Merge all visible layers into one layer (optionally discarding hidden layers).",
             json!({ "discardInvisible": "bool? (default false)" }),
-            "{ layerId }",
+            "{ layerId?, dirtyRegions, snapshot }",
             json!({ "discardInvisible": false }),
         ),
         cmd_entry(
             "layer.stampVisible", "layer", true, true, true,
             "Create a new top layer containing a merged copy of all visible layers (Photoshop Shift+Opt+Cmd+E).",
             json!({ "name": "string?" }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "name": "Stamped Composite" }),
         ),
         cmd_entry(
             "layer.groupSelected", "layer", true, true, true,
             "Group multiple layers together inside a new named Layer Group (Photoshop Cmd+G).",
             json!({
-                "layerIds": "string[] (1+ layer IDs or layer names, required)",
+                "layerIds": "string[] (1..128 layer IDs or layer names, required)",
                 "name": "string? (default 'Group')"
             }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerIds": ["Piston", "Connecting Rod"], "name": "Reciprocating Assembly" }),
         ),
         cmd_entry(
             "layer.ungroup", "layer", true, true, true,
-            "Promote all children of a Layer Group up one level and remove the empty group.",
+            "Promote the children and remove the group. Returns the first promoted layerId if any.",
             json!({ "layerId": "string (group layer ID or name)" }),
-            "{ ungrouped: true }",
+            "{ layerId?, dirtyRegions, snapshot }",
             json!({ "layerId": "Group" }),
         ),
         cmd_entry(
             "layer.rasterize", "layer", true, true, true,
             "Rasterize a live text or parametric shape layer into an editable raster pixel layer.",
             json!({ "layerId": "string" }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.flip", "layer", true, true, true,
             "Flip a single layer horizontally or vertically in place.",
             json!({ "layerId": "string", "direction": "'horizontal'|'vertical' (default 'horizontal')" }),
-            "{ flipped: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "direction": "horizontal" }),
         ),
         cmd_entry(
             "layer.rotate90", "layer", true, true, true,
             "Rotate a single layer by 90° CW, 90° CCW, or 180°.",
             json!({ "layerId": "string", "direction": "'cw'|'ccw'|'180' (default 'cw')" }),
-            "{ rotated: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "direction": "cw" }),
         ),
         cmd_entry(
             "layer.rotate", "layer", true, true, true,
             "Rotate a layer by an arbitrary angle in degrees (-360..360) around its center.",
             json!({ "layerId": "string", "angleDeg": "number (-360..360, required)" }),
-            "{ rotated: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "angleDeg": 21.0 }),
         ),
         cmd_entry(
@@ -444,23 +462,25 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "layerId": "string",
                 "scaleX": "number (0.05..10.0)",
                 "scaleY": "number (0.05..10.0)",
-                "allowResample": "bool? (default true for raster layers)"
+                "allowResample": "bool? (default false, must be true for raster layers)",
+                "offsetX": "int? (-32768..32768)",
+                "offsetY": "int? (-32768..32768)"
             }),
-            "{ width, height }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "scaleX": 1.25, "scaleY": 1.25, "allowResample": true }),
         ),
         cmd_entry(
             "layer.fill", "layer", true, true, true,
             "Fill a raster layer (respecting active selection if any) with a solid hex color and opacity.",
-            json!({ "layerId": "string", "colorHex": "'#rrggbb' (default '#000000')", "opacity": "number? (0.0..1.0, default 1.0)" }),
-            "{ filled: true }",
+            json!({ "layerId": "string", "colorHex": "'#rrggbb' (default '#000000')", "opacity": "number? (0.0..1.0, default 1.0)", "component": "'layer'|'mask' (default 'layer')" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "colorHex": "#1e293b", "opacity": 1.0 }),
         ),
         cmd_entry(
             "layer.rename", "layer", true, true, true,
-            "Rename a layer or layer group.",
-            json!({ "layerId": "string", "name": "string (required)" }),
-            "{ layerId, name }",
+            "Rename a layer or group. An exact match leaves revision and undo depth unchanged. Read the final name in the snapshot after trimming trailing whitespace and resolving duplicates.",
+            json!({ "layerId": "string", "name": "string (required, 1..256 UTF-8 bytes)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "name": "Hero Subject" }),
         ),
         cmd_entry(
@@ -471,7 +491,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "parentId": "string|null? (target group ID/name, or null for root level)",
                 "position": "int (0 = top of parent stack)"
             }),
-            "{ reordered: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "Headline", "parentId": "Callouts", "position": 0 }),
         ),
         cmd_entry(
@@ -479,44 +499,46 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Set a layer's blend mode.",
             json!({
                 "layerId": "string",
-                "mode": "'normal'|'multiply'|'screen'|'overlay'|'softlight'|'hardlight'|'addition'|'subtract'|'difference'|'darken-only'|'lighten-only'|'dodge'|'burn'|'vivid-light'|'linear-light'|'hsl-color'|'lch-hue'|'lch-chroma'|'lch-lightness'|'luminance'"
+                "mode": "GIMP layer mode nick valid for the target, e.g. 'normal', 'multiply', 'screen', 'overlay' or 'pass-through' (groups only)",
+                "preview": "bool? (default false)",
+                "baselineMode": "string? (original mode when committing a preview)"
             }),
-            "{ mode }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "mode": "multiply" }),
         ),
         cmd_entry(
             "layer.setVisibility", "layer", true, true, true,
             "Show or hide a layer or group.",
             json!({ "layerId": "string", "visible": "bool (required)" }),
-            "{ visible }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "visible": false }),
         ),
         cmd_entry(
             "layer.setLockContent", "layer", true, false, true,
             "Lock or unlock a layer's pixel content against accidental edits.",
-            json!({ "layerId": "string", "locked": "bool (required)" }),
-            "{ locked }",
-            json!({ "layerId": "$activeLayer", "locked": true }),
+            json!({ "layerId": "string", "locked": "bool (required)", "component": "'layer'|'mask' (required)" }),
+            "{ dirtyRegions, snapshot }",
+            json!({ "layerId": "$activeLayer", "component": "layer", "locked": true }),
         ),
         cmd_entry(
             "layer.setClipping", "layer", true, true, true,
             "Clip a layer to the opaque pixels of the layer directly beneath it (Photoshop Clipping Mask, Opt+Cmd+G).",
             json!({ "layerId": "string", "clipped": "bool (required)" }),
-            "{ clipped }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "clipped": true }),
         ),
         cmd_entry(
             "layer.translate", "layer", true, true, true,
             "Translate (move) a layer by (dx, dy) pixels.",
-            json!({ "layerId": "string", "dx": "int", "dy": "int" }),
-            "{ offsetX, offsetY }",
+            json!({ "layerId": "string", "dx": "int (-32768..32768)", "dy": "int (-32768..32768)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "dx": 40, "dy": -20 }),
         ),
         cmd_entry(
             "layer.alignCenter", "layer", true, true, true,
             "Center a layer horizontally and vertically inside the document canvas.",
             json!({ "layerId": "string" }),
-            "{ offsetX, offsetY }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
@@ -525,31 +547,31 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "alignment": "'left'|'centerH'|'right'|'top'|'centerV'|'bottom'|'distributeH'|'distributeV' (required)",
                 "layerId": "string? (single layer)",
-                "layerIds": "string[]? (multiple layers; required for distributeH/distributeV)",
-                "relativeTo": "string? (optional reference layer ID or name; defaults to full canvas)"
+                "layerIds": "string[]? (1..256 layers, distribution needs at least three)",
+                "relativeTo": "string? (optional reference layer ID or name; defaults to canvas for a single layer or combined bounds for multiple layers)"
             }),
-            "{ aligned: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "Label", "alignment": "centerH", "relativeTo": "Cylinder Body" }),
         ),
         cmd_entry(
             "layer.resizeToImage", "layer", true, true, true,
             "Expand or crop a layer's boundary to exactly match the full document canvas.",
             json!({ "layerId": "string" }),
-            "{ width, height }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.pickAt", "query", false, false, true,
             "Hit-test the topmost visible non-transparent layer at canvas coordinate (x, y).",
-            json!({ "x": "int (required)", "y": "int (required)" }),
-            "{ layerId|null }",
+            json!({ "x": "number (required)", "y": "number (required)" }),
+            "{ layerId: string|null }",
             json!({ "x": 500, "y": 300 }),
         ),
         cmd_entry(
             "layer.addAlpha", "layer", true, true, true,
             "Add an alpha transparency channel to a layer if it does not already have one.",
             json!({ "layerId": "string" }),
-            "{ hasAlpha: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
@@ -563,27 +585,27 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "parentId": "string? (optional parent group ID or name)",
                 "position": "int? (stack position inside parent)"
             }),
-            "{ layerId, filterId }",
+            "{ filterId, layerId, dirtyRegions, snapshot }",
             json!({ "kind": "exposure", "name": "Highlight Lift", "clipToBelow": true, "afterLayerId": "$activeLayer" }),
         ),
         cmd_entry(
             "layer.applyStyle", "style", true, true, true,
-            "Apply Photoshop-grade Layer Styles (dropShadow, innerShadow, outerGlow, innerGlow, bevel, stroke, colorOverlay, gradientOverlay) synced as a non-destructive companion FX layer.",
+            "Apply layer styles as a companion FX layer. Disabling all styles removes the companion and omits fxLayerId.",
             json!({
                 "layerId": "string (required; raster, text, or shape layer)",
                 "styles": {
                     "globalLightAngle": "number? (degrees, default 135)",
                     "dropShadow": "{ enabled: bool, color?: '#000000', opacity?: 0.55, blur?: 16, distance?: 10, angle?: number }?",
-                    "innerShadow": "{ enabled: bool, color?: '#000000', opacity?: 0.5, blur?: 10, distance?: 6, angle?: number }?",
+                    "innerShadow": "{ enabled: bool, color?: '#000000', opacity?: 0.55, blur?: 10, distance?: 6, angle?: number }?",
                     "outerGlow": "{ enabled: bool, color?: '#5EA3FF', opacity?: 0.75, radius?: 16 }?",
-                    "innerGlow": "{ enabled: bool, color?: '#FFFFFF', opacity?: 0.6, radius?: 10 }?",
+                    "innerGlow": "{ enabled: bool, color?: '#FFFFFF', opacity?: 0.65, radius?: 12 }?",
                     "bevel": "{ enabled: bool, size?: 6, opacity?: 0.55, angle?: number }?",
                     "stroke": "{ enabled: bool, color?: '#FFFFFF', size?: 4, opacity?: 1.0, position?: 'outside'|'inside'|'center' }?",
                     "colorOverlay": "{ enabled: bool, color?: '#3B82F6', opacity?: 0.5 }?",
                     "gradientOverlay": "{ enabled: bool, startColor?: '#3B82F6', endColor?: '#A855F7', opacity?: 0.65, angle?: 90 }?"
                 }
             }),
-            "{ fxLayerId }",
+            "{ fxLayerId?, dirtyRegions, snapshot }",
             json!({
                 "layerId": "$activeLayer",
                 "styles": {
@@ -595,51 +617,60 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.applyLut", "filter", true, true, false,
-            "Apply a .cube 3D LUT file to a layer (interactive desktop only).",
-            json!({ "layerId": "string", "path": "string (.cube path)", "strength": "number? (0..1)", "asNewLayer": "bool?" }),
-            "{ layerId }",
-            json!({ "layerId": "$activeLayer", "path": "/path/to/film.cube", "strength": 0.8 }),
+            "Grade a layer using a built-in preset or a local .cube file. External agents may use presets only.",
+            json!({
+                "layerId": "string",
+                "preset": "'teal-orange'|'kodak-portra'|'fuji-velvia'|'matte-film'|'noir-bw'|'bleach-bypass' (required without cubePath)",
+                "cubePath": "string? (absolute .cube file path, overrides preset, desktop only)",
+                "strength": "number? (0..1, default 1)",
+                "asNewLayer": "bool? (default true, false updates pixels in place)"
+            }),
+            "{ layerId, dirtyRegions, snapshot }",
+            json!({ "layerId": "$activeLayer", "preset": "kodak-portra", "strength": 0.8 }),
         ),
         cmd_entry(
             "layer.setAiRecipe", "layer", true, true, true,
             "Attach reproducible non-destructive AI generation recipe metadata (provider, model, prompt, seed) onto a layer.",
-            json!({ "layerId": "string", "recipe": "object (JSON metadata)" }),
-            "{ saved: true }",
+            json!({ "layerId": "string", "recipe": "object|null (JSON metadata, null removes the recipe)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "recipe": { "provider": "fal", "prompt": "studio lighting" } }),
         ),
         cmd_entry(
             "layer.pastePng", "layer", true, true, false,
             "Import a PNG file from disk as a new layer (desktop only; external agents use neuralchroma_add_image_layer).",
             json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?", "parentId": "string?", "position": "int?" }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "path": "/tmp/img.png", "name": "Overlay" }),
         ),
         cmd_entry(
             "layer.exportPng", "layer", false, false, false,
-            "Export a single layer or its mask to a PNG file on disk (desktop only).",
-            json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "bitDepth": "int?" }),
-            "{ width, height }",
+            "Write a layer or mask to PNG or raw pixels. Mask exports include disabled and bitDepth. Raw 16-bit layer exports also include bitDepth.",
+            json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "bitDepth": "int? (8 or 16, default 8, use raw for 16-bit layer output)" }),
+            "{ x, y, width, height, path, disabled?, bitDepth? }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/layer.png" }),
         ),
         cmd_entry(
             "layer.replacePixels", "layer", true, true, false,
-            "Replace a layer's pixels from a PNG file on disk (desktop only).",
-            json!({ "layerId": "string", "path": "string" }),
-            "{ layerId }",
+            "Replace layer pixels from a PNG or raw RGBA8 file on disk (desktop only).",
+            json!({
+                "layerId": "string", "path": "string (absolute path)", "raw": "bool? (default false)",
+                "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)"
+            }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/updated.png" }),
         ),
         cmd_entry(
             "layer.placeLinked", "layer", true, true, false,
             "Place an external file as a smart/linked layer (desktop only).",
-            json!({ "path": "string (absolute path)", "name": "string?" }),
-            "{ layerId }",
+            json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?" }),
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "path": "/path/to/logo.png" }),
         ),
         cmd_entry(
             "layer.repairLink", "layer", true, true, false,
             "Relink a missing smart/linked layer to a new file path (desktop only).",
             json!({ "layerId": "string", "path": "string (absolute path)" }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "path": "/path/to/logo.png" }),
         ),
 
@@ -651,39 +682,39 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "kind": "'rect'|'rounded-rect'|'ellipse'|'line'|'arrow'|'polygon'|'polyline'|'path' (required)",
                 "x": "number? (required for rect/rounded-rect/ellipse; optional for line/arrow if x1/y1/x2/y2 given)",
                 "y": "number?",
-                "width": "number?",
-                "height": "number?",
+                "width": "number (>=2, required for rect/rounded-rect/ellipse)",
+                "height": "number (>=2, required for rect/rounded-rect/ellipse)",
                 "x1": "number? (explicit start X for line/arrow)",
                 "y1": "number? (explicit start Y for line/arrow)",
                 "x2": "number? (explicit end X for line/arrow)",
                 "y2": "number? (explicit end Y for line/arrow)",
-                "points": "array? of [x,y] or {x,y} (required for polygon/polyline)",
+                "points": "array? of 2..4096 points [x,y] or {x,y} (required for polygon/polyline)",
                 "closed": "bool? (default true for polygon, false for polyline)",
-                "svgPath": "string? (full SVG 1.1 path d-string M/L/H/V/C/S/Q/T/A/Z; required for kind='path')",
+                "svgPath": "string? (SVG path data up to 65536 bytes M/L/H/V/C/S/Q/T/A/Z; required for kind='path')",
                 "fillRule": "'nonzero'|'evenodd' (default 'nonzero')",
-                "rotation": "number? (degrees clockwise, -360..360)",
-                "pivotX": "number? (rotation pivot X; defaults to shape center)",
-                "pivotY": "number? (rotation pivot Y; defaults to shape center)",
+                "rotation": "number? (degrees clockwise, -3600..3600)",
+                "pivotX": "number? (rotation pivot X, supply with pivotY)",
+                "pivotY": "number? (rotation pivot Y, supply with pivotX)",
                 "fillHex": "'#rrggbb' (default '#5ea3ff')",
                 "fillOpacity": "number? (0.0..1.0, default 1.0)",
                 "fillEnabled": "bool? (default true except line/arrow/polyline)",
                 "fillGradient": "{ type: 'linear'|'radial', angle?: number, x1?, y1?, x2?, y2?, cx?, cy?, r?, fx?, fy?, units?: 'objectBoundingBox'|'userSpaceOnUse', stops: [{ offset: 0..1, color: '#rrggbb', opacity?: 0..1 }] }?",
-                "fillPattern": "{ kind: 'hatch'|'crosshatch'|'dots'|'grid', color?: '#rrggbb', backgroundHex?: '#rrggbb', spacing?: 10, lineWidth?: 1.5, angle?: 45, opacity?: 0.8 }?",
+                "fillPattern": "{ kind: 'hatch'|'crosshatch'|'dots'|'grid', color?: '#rrggbb', backgroundHex?: '#rrggbb', spacing?: 10, lineWidth?: 1.5, angle?: 45, opacity?: 1.0 }?",
                 "strokeHex": "'#rrggbb' (default '#ffffff')",
                 "strokeOpacity": "number? (0.0..1.0, default 1.0)",
-                "strokeEnabled": "bool?",
-                "strokeWidth": "number? (0.5..200, default 4)",
-                "dashArray": "number[]? (e.g. [12, 6, 3, 6] for centerlines)",
+                "strokeEnabled": "bool? (default true for line/arrow/polyline, false otherwise)",
+                "strokeWidth": "number? (0.25..200, default 4)",
+                "dashArray": "number[]? (up to 32 entries in 0..2000, e.g. [12, 6, 3, 6])",
                 "dashOffset": "number?",
-                "lineCap": "'butt'|'round'|'square' (default 'round')",
+                "lineCap": "'butt'|'round'|'square' (default 'round' for open shapes, 'butt' otherwise)",
                 "lineJoin": "'miter'|'round'|'bevel' (default 'round')",
-                "miterLimit": "number? (default 10)",
-                "cornerRadius": "number? (for rounded-rect)",
+                "miterLimit": "number? (1..100, default 10)",
+                "cornerRadius": "number? (0..2000, default 18 for rounded-rect)",
                 "name": "string?",
                 "parentId": "string? (parent group ID or name)",
                 "position": "int? (stack position)"
             }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({
                 "kind": "path",
                 "name": "Cam Lobe",
@@ -695,7 +726,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "shape.update", "shape", true, true, true,
-            "Non-destructively update any property (geometry, points, svgPath, rotation, gradient, pattern, stroke, dashes) of an existing parametric shape layer.",
+            "Update geometry, fill or stroke properties on an existing parametric shape layer.",
             json!({
                 "layerId": "string (required — existing shape layer ID or name)",
                 "kind": "'rect'|'rounded-rect'|'ellipse'|'line'|'arrow'|'polygon'|'polyline'|'path'?",
@@ -706,9 +737,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "fillHex": "string?", "fillOpacity": "number?", "fillEnabled": "bool?",
                 "fillGradient": "object|null?", "fillPattern": "object|null?",
                 "strokeHex": "string?", "strokeOpacity": "number?", "strokeEnabled": "bool?", "strokeWidth": "number?",
-                "dashArray": "number[]|null?", "dashOffset": "number?", "lineCap": "string?", "lineJoin": "string?", "cornerRadius": "number?"
+                "dashArray": "number[]|null?", "lineCap": "string?", "lineJoin": "string?", "cornerRadius": "number?"
             }),
-            "{ layerId }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "Cam Lobe", "rotation": -15, "strokeWidth": 3.0 }),
         ),
 
@@ -719,9 +750,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "name": "string? (default 'Path')",
                 "closed": "bool? (default false)",
-                "points": "array (required, >=2 items) of { x: number, y: number, handleInX?: number, handleInY?: number, handleOutX?: number, handleOutY?: number }"
+                "points": "array (required, 2..500 items) of { x: number, y: number, handleInX?: number, handleInY?: number, handleOutX?: number, handleOutY?: number }"
             }),
-            "{ pathId }",
+            "{ pathId, dirtyRegions, snapshot }",
             json!({
                 "name": "Intake Runner",
                 "closed": false,
@@ -735,17 +766,17 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "path.delete", "path", true, true, true,
             "Delete a native vector path by pathId.",
             json!({ "pathId": "string (e.g. 'path-1' or '$lastPath')" }),
-            "{ deleted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "pathId": "$lastPath" }),
         ),
         cmd_entry(
             "path.toSelection", "path", true, true, true,
-            "Convert a native vector path into a crisp antialiased canvas selection.",
+            "Convert a native path into a selection. Follow with layer.fill to fill the selected area.",
             json!({
                 "pathId": "string (e.g. 'path-1' or '$lastPath')",
                 "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
             }),
-            "{ converted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "pathId": "$lastPath", "mode": "replace" }),
         ),
         cmd_entry(
@@ -757,7 +788,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "colorHex": "'#rrggbb' (default '#ffffff')",
                 "lineWidth": "number? (0.5..200, default 2.0)"
             }),
-            "{ stroked: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "pathId": "$lastPath", "layerId": "$activeLayer", "colorHex": "#38bdf8", "lineWidth": 3.0 }),
         ),
 
@@ -773,7 +804,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "text.create", "text", true, true, true,
             "Create a live editable GIMP text layer with full typography controls (font, size, letterSpacing, lineSpacing, boxWidth wrapping, anchor alignment, rotation, and parent group).",
             json!({
-                "content": "string (required)",
+                "content": "string (1..8192 UTF-8 bytes)",
                 "name": "string?",
                 "font": "string? (use text.listFonts to discover exact installed family names)",
                 "fontSize": "number? (4..1000, default 48)",
@@ -783,8 +814,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "anchorX": "'left'|'center'|'right' (default 'left' — aligns text layer relative to x)",
                 "anchorY": "'top'|'middle'|'bottom'|'baseline' (default 'top' — aligns text layer relative to y)",
                 "justify": "'left'|'center'|'right'|'fill' (default 'left')",
-                "letterSpacing": "number? (tracking in px)",
-                "lineSpacing": "number? (leading adjustment in px)",
+                "letterSpacing": "number? (-200..500 px)",
+                "lineSpacing": "number? (-500..500 px)",
                 "boxMode": "'dynamic'|'fixed' (auto-set to 'fixed' when boxWidth > 0)",
                 "boxWidth": "number? (fixed wrapping width in px)",
                 "boxHeight": "number? (fixed box height in px)",
@@ -792,7 +823,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "parentId": "string? (parent group ID or name)",
                 "position": "int? (stack position)"
             }),
-            "{ layerId }",
+            "{ layerId, dirtyRegions, snapshot }",
             json!({
                 "content": "TDC · 0°",
                 "x": 800, "y": 90,
@@ -805,11 +836,11 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Edit text content, font, size, color, tracking, leading, alignment, or box size of an existing live text layer.",
             json!({
                 "layerId": "string (required)",
-                "content": "string?", "font": "string?", "fontSize": "number?", "colorHex": "'#rrggbb'?",
-                "justify": "'left'|'center'|'right'|'fill'?", "letterSpacing": "number?", "lineSpacing": "number?",
-                "boxMode": "'dynamic'|'fixed'?", "boxWidth": "number?", "boxHeight": "number?", "clearMarkup": "bool?"
+                "content": "string? (1..8192 UTF-8 bytes)", "font": "string?", "fontSize": "number? (4..1000)", "colorHex": "'#rrggbb'?",
+                "justify": "'left'|'center'|'right'|'fill'?", "letterSpacing": "number? (-200..500 px)", "lineSpacing": "number? (-500..500 px)",
+                "boxMode": "'dynamic'|'fixed'?", "boxWidth": "number?", "boxHeight": "number?", "clearMarkup": "bool? (default true)"
             }),
-            "{ layerId }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "content": "Updated Callout", "colorHex": "#38bdf8" }),
         ),
 
@@ -818,46 +849,54 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "select.all", "selection", true, true, true,
             "Select the entire canvas.",
             json!({}),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "select.clear", "selection", true, true, true,
             "Deselect / clear the active selection.",
             json!({}),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "select.invert", "selection", true, true, true,
             "Invert the active selection.",
             json!({}),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "select.rect", "selection", true, true, true,
             "Create or combine a rectangular selection with optional feather radius.",
-            json!({ "x": "number", "y": "number", "width": "number", "height": "number", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" }),
-            "{ selection }",
+            json!({
+                "x": "int", "y": "int", "width": "positive int", "height": "positive int",
+                "feather": "number? (0..500, default 0)",
+                "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
+            }),
+            "{ dirtyRegions, snapshot }",
             json!({ "x": 100, "y": 100, "width": 500, "height": 300, "feather": 4, "mode": "replace" }),
         ),
         cmd_entry(
             "select.ellipse", "selection", true, true, true,
             "Create or combine an elliptical selection with optional feather radius.",
-            json!({ "x": "number", "y": "number", "width": "number", "height": "number", "feather": "number?", "mode": "'replace'|'add'|'subtract'|'intersect'" }),
-            "{ selection }",
+            json!({
+                "x": "int", "y": "int", "width": "positive int", "height": "positive int",
+                "feather": "number? (0..500, default 0)",
+                "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
+            }),
+            "{ dirtyRegions, snapshot }",
             json!({ "x": 200, "y": 150, "width": 400, "height": 400, "mode": "replace" }),
         ),
         cmd_entry(
             "select.lasso", "selection", true, true, true,
             "Create a polygonal/freehand lasso selection from an array of canvas points.",
             json!({
-                "points": "array (3+ items) of { x: number, y: number } or [x, y]",
-                "feather": "number? (default 0)",
+                "points": "array (3..4096 items) of { x: number, y: number }",
+                "feather": "number? (0..500, default 0)",
                 "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
             }),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({ "points": [{ "x": 120, "y": 100 }, { "x": 360, "y": 140 }, { "x": 280, "y": 320 }], "feather": 2 }),
         ),
         cmd_entry(
@@ -868,7 +907,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')",
                 "fromMask": "bool? (default false — when true, loads the layer's mask channel instead of alpha)"
             }),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "mode": "replace" }),
         ),
         cmd_entry(
@@ -880,46 +919,53 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "sampleMerged": "bool? (default false)",
                 "antialias": "bool? (default true)",
                 "layerId": "string? (when sampleMerged=false)",
-                "mode": "'replace'|'add'|'subtract'|'intersect'"
+                "mode": "'replace'|'add'|'subtract'|'intersect' (default 'replace')"
             }),
-            "{ selection }",
+            "{ dirtyRegions, snapshot }",
             json!({ "x": 50, "y": 50, "threshold": 24, "sampleMerged": true }),
         ),
         cmd_entry(
             "select.byRange", "selection", true, true, true,
-            "Luminosity or tonal range selection (select shadows, midtones, or highlights within min..max 0..1).",
+            "Generate a selection or layer mask from a tonal or color range.",
             json!({
-                "layerId": "string? (optional; defaults to merged canvas)",
-                "min": "number (0.0..1.0, default 0.5)",
-                "max": "number (0.0..1.0, default 1.0)",
-                "feather": "number? (default 0)",
+                "mode": "'highlights'|'shadows'|'midtones'|'luminosity'|'skin'|'sky'|'hue' (default 'highlights')",
+                "target": "'selection'|'mask' (default 'selection')",
+                "layerId": "string? (required for mask, selection samples the merged canvas)",
+                "min": "number? (luminosity or hue, default 0.5)",
+                "max": "number? (luminosity or hue, default 1.0)",
+                "feather": "number? (0..0.5, default 0.12)",
                 "invert": "bool? (default false)"
             }),
-            "{ selection }",
-            json!({ "min": 0.7, "max": 1.0, "feather": 6 }),
+            "{ dirtyRegions, snapshot }",
+            json!({ "mode": "luminosity", "min": 0.7, "max": 1.0, "feather": 0.1 }),
         ),
         cmd_entry(
             "select.refine", "selection", true, true, true,
             "Grow, shrink, or feather the active selection boundary.",
             json!({
-                "operation": "'feather'|'grow'|'shrink' (or pass feather/grow/shrink radius directly)",
-                "radius": "number (px, >0)"
+                "mode": "'feather'|'grow'|'shrink' (required)",
+                "radius": "number (1..200 px, required)"
             }),
-            "{ selection }",
-            json!({ "operation": "feather", "radius": 8 }),
+            "{ dirtyRegions, snapshot }",
+            json!({ "mode": "feather", "radius": 8 }),
         ),
         cmd_entry(
             "select.clearPixels", "selection", true, true, true,
             "Clear/erase pixels inside the active selection on the target raster layer (Delete key).",
             json!({ "layerId": "string" }),
-            "{ cleared: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "select.moveContent", "selection", true, true, true,
             "Move either the selected pixels (detach/float & anchor) or just the selection outline by (dx, dy).",
-            json!({ "dx": "int", "dy": "int", "layerId": "string?", "detach": "bool?", "translateOutlineOnly": "bool?" }),
-            "{ selection }",
+            json!({
+                "dx": "int (-32768..32768)", "dy": "int (-32768..32768)",
+                "layerId": "string (required to move pixels)",
+                "detach": "bool? (create a new layer and return its layerId)",
+                "translateOutlineOnly": "bool? (move the selection outline without moving pixels)"
+            }),
+            "{ layerId?, dirtyRegions, snapshot }",
             json!({ "dx": 24, "dy": 0, "translateOutlineOnly": true }),
         ),
         cmd_entry(
@@ -928,16 +974,16 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "layerId": "string (target raster layer)",
                 "colorHex": "'#rrggbb' (default '#ffffff')",
-                "lineWidth": "number? (0.5..200, default 2.0)"
+                "lineWidth": "number? (0.5..200, default 3.0)"
             }),
-            "{ stroked: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "colorHex": "#facc15", "lineWidth": 3.0 }),
         ),
         cmd_entry(
             "select.maskBackground", "selection", true, true, true,
-            "Convert the current selection into a layer mask on the target layer, hiding unselected background.",
+            "Hide the selected background with an inverted selection mask and clear the selection. Requires a layer without a mask.",
             json!({ "layerId": "string" }),
-            "{ maskId }",
+            "{ maskId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
 
@@ -948,44 +994,44 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "layerId": "string (required)",
                 "init": "'white'|'black'|'alpha'|'selection'|'selection-inverted' (default 'white')",
-                "replace": "bool? (default false — if true, replaces any existing mask on the layer)"
+                "replace": "bool? (default false, set true only when replacing an existing mask)"
             }),
-            "{ maskId }",
-            json!({ "layerId": "$activeLayer", "init": "selection", "replace": true }),
+            "{ maskId, dirtyRegions, snapshot }",
+            json!({ "layerId": "$activeLayer", "init": "selection" }),
         ),
         cmd_entry(
             "mask.delete", "mask", true, true, true,
             "Delete a layer's mask, optionally applying (baking) it permanently into the layer's alpha channel.",
             json!({ "layerId": "string", "apply": "bool? (default false)" }),
-            "{ deleted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "apply": false }),
         ),
         cmd_entry(
             "mask.setShow", "mask", false, false, true,
             "Toggle solo visualization of a layer's grayscale mask channel in the viewport.",
             json!({ "layerId": "string", "show": "bool" }),
-            "{ show }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "show": true }),
         ),
         cmd_entry(
             "mask.setDisabled", "mask", true, true, true,
             "Temporarily disable or re-enable a layer mask without deleting it (Shift+Click mask).",
             json!({ "layerId": "string", "disabled": "bool" }),
-            "{ disabled }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "disabled": false }),
         ),
         cmd_entry(
             "mask.invert", "mask", true, true, true,
             "Invert a layer's mask values (black <-> white).",
             json!({ "layerId": "string" }),
-            "{ inverted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "mask.fromPng", "mask", true, true, false,
-            "Load a grayscale/alpha PNG file from disk as a layer's mask (desktop host only).",
+            "Load a local image as a layer mask, optionally inverting it (desktop only).",
             json!({ "layerId": "string", "path": "string", "invert": "bool?" }),
-            "{ maskId }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/matte.png", "invert": false }),
         ),
 
@@ -994,49 +1040,50 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "opacity.begin", "opacity", false, false, true,
             "Start an interactive live opacity drag gesture on a layer.",
             json!({ "layerId": "string" }),
-            "{ gestureId, baseline }",
+            "{ gestureId, baseline, dirtyRegions }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "opacity.update", "opacity", false, false, true,
             "Preview a new opacity value (0.0..1.0) during an active opacity gesture.",
             json!({ "gestureId": "string", "opacity": "number (0.0..1.0)" }),
-            "{ opacity }",
+            "{ gestureId, opacity, dirtyRegions }",
             json!({ "gestureId": "gesture-1", "opacity": 0.65 }),
         ),
         cmd_entry(
             "opacity.cancel", "opacity", false, false, true,
             "Cancel an active opacity gesture and restore the baseline opacity.",
             json!({ "gestureId": "string" }),
-            "{ canceled: true }",
+            "{ gestureId, canceled: true, dirtyRegions, snapshot }",
             json!({ "gestureId": "gesture-1" }),
         ),
         cmd_entry(
             "opacity.commit", "opacity", true, true, true,
             "Commit layer opacity. In neuralchroma_batch_execute, pass { layerId, opacity } directly for one-step atomic opacity update (or { gestureId } to finish a live gesture).",
             json!({ "layerId": "string? (single-step mode)", "opacity": "number? (0.0..1.0, single-step mode)", "gestureId": "string? (gesture mode)" }),
-            "{ committed: true }",
+            "{ gestureId, committed: bool, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "opacity": 0.75 }),
         ),
 
         // ================= PAINT / GRADIENTS / BUCKET FILL (6) =================
         cmd_entry(
             "paint.gradient", "paint", true, true, true,
-            "Render a smooth 2-color or multi-stop gradient (linear, radial, bilinear, conical) directly onto a raster layer OR onto a layer's mask (`target: 'mask'`). Respects active selection and clipping!",
+            "Render a two-color or multi-stop gradient on a raster layer or its mask.",
             json!({
                 "layerId": "string (required — raster layer ID or name)",
                 "startX": "number (required)", "startY": "number (required)",
                 "endX": "number (required)", "endY": "number (required)",
                 "shape": "'linear'|'radial'|'bilinear'|'conical' (default 'linear')",
                 "mode": "'fg-bg'|'fg-transparent' (default 'fg-bg'; ignored when stops[] is supplied)",
-                "fgHex": "'#rrggbb' (default '#ffffff')",
-                "bgHex": "'#rrggbb' (default '#000000')",
-                "stops": "array? of { offset: 0.0..1.0, color: '#rrggbb', opacity?: 0.0..1.0 } (2+ stops for rich multi-stop metallic/studio gradients)",
+                "fgHex": "'#rrggbb' (default '#000000')",
+                "bgHex": "'#rrggbb' (default '#ffffff')",
+                "stops": "array? of { offset: 0.0..1.0, color: '#rrggbb', opacity?: 0.0..1.0 } (2..64 stops)",
                 "target": "'layer'|'mask' (default 'layer'; 'mask' paints directly onto the layer mask, creating a white mask automatically if absent)",
                 "opacity": "number? (0.0..1.0, default 1.0)",
-                "reverse": "bool? (default false)"
+                "reverse": "bool? (default false)",
+                "component": "'layer'|'mask' (alias used when target is omitted)"
             }),
-            "{ painted: true }",
+            "{ dirtyRegions, snapshot }",
             json!({
                 "layerId": "$activeLayer",
                 "startX": 100, "startY": 0, "endX": 100, "endY": 600,
@@ -1054,13 +1101,14 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "layerId": "string (required)",
                 "x": "number (required)", "y": "number (required)",
-                "colorHex": "'#rrggbb' (default '#ffffff')",
-                "threshold": "number? (0..255, default 15)",
+                "colorHex": "'#rrggbb' (default '#000000')",
+                "threshold": "number? (0..255, default 24)",
                 "opacity": "number? (0.0..1.0, default 1.0)",
                 "sampleMerged": "bool? (default false)",
-                "fillTransparent": "bool? (default true)"
+                "fillTransparent": "bool? (default true)",
+                "component": "'layer'|'mask' (default 'layer')"
             }),
-            "{ filled: true }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "x": 200, "y": 200, "colorHex": "#3b82f6", "threshold": 20 }),
         ),
         cmd_entry(
@@ -1069,38 +1117,48 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "layerId": "string (required)",
                 "tool": "'brush'|'pencil'|'eraser'|'clone'|'heal'|'smudge'|'dodge'|'burn' (default 'brush')",
-                "component": "'layer'|'mask' (default 'layer')",
-                "colorHex": "'#rrggbb' (default '#ffffff')",
-                "brushSize": "number (1..1000, default 24)",
-                "hardness": "number? (0.0..1.0, default 0.8)",
+                "component": "'layer'|'mask' (required)",
+                "colorHex": "'#rrggbb' (default '#ff00ff')",
+                "brushSize": "number (1..10000, required)",
+                "hardness": "number (0..1, required)",
                 "opacity": "number? (0.0..1.0, default 1.0)",
-                "pressureToOpacity": "bool?",
-                "sourceX": "number? (for clone/heal)", "sourceY": "number? (for clone/heal)",
+                "pressureToOpacity": "bool (required)",
+                "sourceX": "number? (required for clone/heal)", "sourceY": "number? (required for clone/heal)",
                 "sourceLayerId": "string?", "aligned": "bool?", "sampleMerged": "bool?",
-                "coords": "array of { x: number, y: number, pressure?: 0..1 }"
+                "coords": "{ x: number, y: number, pressure: 0..1, xtilt?: -1..1, ytilt?: -1..1 }",
+                "dodgeRange": "'shadows'|'midtones'|'highlights'?",
+                "exposure": "number? (1..100)",
+                "rate": "number? (0..100)"
             }),
-            "{ strokeId }",
-            json!({ "layerId": "$activeLayer", "tool": "brush", "colorHex": "#f43f5e", "brushSize": 18, "hardness": 0.5, "coords": [{ "x": 100, "y": 100, "pressure": 1.0 }] }),
+            "{ strokeId, dirtyRegions }",
+            json!({
+                "layerId": "$activeLayer", "component": "layer", "tool": "brush", "colorHex": "#f43f5e",
+                "brushSize": 18, "hardness": 0.5, "pressureToOpacity": true,
+                "coords": { "x": 100, "y": 100, "pressure": 1.0 }
+            }),
         ),
         cmd_entry(
             "paint.append", "paint", false, false, true,
             "Append additional dab coordinates to an active paint stroke started by paint.begin.",
-            json!({ "strokeId": "string (required)", "coords": "array of { x: number, y: number, pressure?: 0..1 }" }),
-            "{ appended: true }",
-            json!({ "strokeId": "stroke-1", "coords": [{ "x": 160, "y": 130 }, { "x": 240, "y": 160 }] }),
+            json!({
+                "strokeId": "string (required)",
+                "points": "array of { x: number, y: number, pressure: 0..1, timeMs: uint32, xtilt?: -1..1, ytilt?: -1..1 }"
+            }),
+            "{ strokeId, dirtyRegions }",
+            json!({ "strokeId": "stroke-1", "points": [{ "x": 160, "y": 130, "pressure": 1.0, "timeMs": 8 }] }),
         ),
         cmd_entry(
             "paint.cancel", "paint", false, false, true,
             "Cancel an active paint stroke and discard preview dabs.",
             json!({ "strokeId": "string (required)" }),
-            "{ canceled: true }",
+            "{ strokeId, canceled: true, dirtyRegions, snapshot }",
             json!({ "strokeId": "stroke-1" }),
         ),
         cmd_entry(
             "paint.commit", "paint", true, true, true,
             "Commit an active paint stroke onto the layer/mask as a single undo entry.",
-            json!({ "strokeId": "string (required)" }),
-            "{ committed: true }",
+            json!({ "strokeId": "string (required)", "replicas": "array? of symmetry strokes, each an array of paint.append points" }),
+            "{ strokeId, committed: true, dirtyRegions, snapshot }",
             json!({ "strokeId": "stroke-1" }),
         ),
 
@@ -1110,25 +1168,25 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Begin a live non-destructive GEGL/GIMP filter preview on a layer.",
             json!({
                 "layerId": "string (required)",
-                "operation": "'gegl:gaussian-blur'|'gegl:exposure'|'gegl:levels'|'gegl:hue-chroma'|'gegl:unsharp-mask'|'gegl:dropshadow'|'gegl:vignette'|'gegl:brightness-contrast'|'gegl:saturation'|'gegl:mono-mixer'|'gegl:invert-gamma'|'gegl:color-temperature'|'gimp:color-balance'|'gimp:curves'",
+                "operation": "string (required, see session.inventory.liveFilters for availability, e.g. gegl:gaussian-blur, gegl:exposure, gegl:levels, gegl:shadows-highlights, gimp:curves, gimp:color-balance)",
                 "name": "string?",
-                "properties": "object (operation-specific parameters)"
+                "properties": "operation-specific parameters using protocol names such as stdDevX and stdDevY"
             }),
-            "{ previewId }",
-            json!({ "layerId": "$activeLayer", "operation": "gegl:gaussian-blur", "properties": { "std-dev-x": 8.0, "std-dev-y": 8.0 } }),
+            "{ previewId, dirtyRegions }",
+            json!({ "layerId": "$activeLayer", "operation": "gegl:gaussian-blur", "properties": { "stdDevX": 8.0, "stdDevY": 8.0 } }),
         ),
         cmd_entry(
             "filter.previewUpdate", "filter", false, false, true,
             "Update parameters of an active filter preview.",
             json!({ "previewId": "string (required)", "properties": "object (required)" }),
-            "{ updated: true }",
-            json!({ "previewId": "preview-1", "properties": { "std-dev-x": 12.0, "std-dev-y": 12.0 } }),
+            "{ previewId, dirtyRegions }",
+            json!({ "previewId": "preview-1", "properties": { "stdDevX": 12.0, "stdDevY": 12.0 } }),
         ),
         cmd_entry(
             "filter.previewAbort", "filter", false, false, true,
             "Abort and discard an active filter preview.",
             json!({ "previewId": "string (required)" }),
-            "{ aborted: true }",
+            "{ previewId, aborted: true, dirtyRegions, snapshot }",
             json!({ "previewId": "preview-1" }),
         ),
         cmd_entry(
@@ -1141,28 +1199,28 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "properties": "object?",
                 "previewId": "string? (preview commit mode)"
             }),
-            "{ filterId }",
-            json!({ "layerId": "$activeLayer", "operation": "gegl:exposure", "name": "Exposure Lift", "properties": { "exposure": 0.45, "black-level": 0.0 } }),
+            "{ previewId, filterId, dirtyRegions, snapshot }",
+            json!({ "layerId": "$activeLayer", "operation": "gegl:exposure", "name": "Exposure Lift", "properties": { "exposure": 0.45, "blackLevel": 0.0 } }),
         ),
         cmd_entry(
             "filter.revise", "filter", true, true, true,
             "Edit parameters of an already-attached non-destructive live filter on a layer (including Adjustment Layers).",
             json!({ "layerId": "string (required)", "filterId": "string (required, e.g. 'filter-3')", "properties": "object (required)" }),
-            "{ filterId }",
+            "{ filterId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "filterId": "filter-1", "properties": { "exposure": 0.7 } }),
         ),
         cmd_entry(
             "filter.setVisible", "filter", true, false, true,
             "Toggle visibility (bypass/enable) of a live filter attached to a layer.",
             json!({ "layerId": "string (required)", "filterId": "string (required)", "visible": "bool (required)" }),
-            "{ filterId }",
+            "{ filterId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "filterId": "filter-1", "visible": false }),
         ),
         cmd_entry(
             "filter.remove", "filter", true, true, true,
             "Remove a non-destructive live filter from a layer (undoable).",
             json!({ "layerId": "string (required)", "filterId": "string (required)" }),
-            "{ filterId }",
+            "{ filterId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "filterId": "filter-1" }),
         ),
 
@@ -1171,58 +1229,58 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "history.undo", "history", true, false, true,
             "Undo the most recent undoable operation on the active document.",
             json!({}),
-            "{ history }",
+            "{ dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "history.redo", "history", true, false, true,
             "Redo the most recently undone operation on the active document.",
             json!({}),
-            "{ history }",
+            "{ dirtyRegions, snapshot }",
             json!({}),
         ),
         cmd_entry(
             "history.list", "history", false, false, true,
-            "Return the named undo/redo history stack entries for the active document.",
+            "List up to 64 entries per stack. Pass an entry’s steps and the stack direction to history.jump.",
             json!({}),
-            "{ undoDepth, redoDepth, entries: [{ index, label, kind }] }",
+            "{ undo: [{ steps, label }], redo: [{ steps, label }] }",
             json!({}),
         ),
         cmd_entry(
             "history.jump", "history", true, false, true,
             "Jump multiple steps backward or forward in the undo/redo history stack.",
-            json!({ "direction": "'undo'|'redo' (required)", "steps": "int (1..100, required)" }),
-            "{ history }",
+            json!({ "direction": "'undo'|'redo' (required)", "steps": "int (1..128, required)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "direction": "undo", "steps": 3 }),
         ),
 
         // ================= LOCAL VISION HOST SHORTCUTS (4) =================
         cmd_entry(
             "vision.liftSubject", "vision", true, true, true,
-            "Run local Apple Neural Engine / fallback salient subject matting and attach as a non-destructive layer mask.",
-            json!({ "layerId": "string (required)", "invertMask": "bool? (default false)" }),
-            "{ ok, layerId }",
+            "Use the macOS Vision helper to create a subject mask on the layer via mask.fromPng.",
+            json!({ "layerId": "string (required)", "invertMask": "bool? (invert the mask, default false)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "invertMask": false }),
         ),
         cmd_entry(
             "vision.selectSky", "vision", true, true, true,
-            "Run local sky segmentation and attach as a non-destructive layer mask.",
-            json!({ "layerId": "string (required)", "invertMask": "bool? (default false)" }),
-            "{ ok, layerId }",
+            "Use the macOS Vision helper to create a sky mask on the layer via mask.fromPng.",
+            json!({ "layerId": "string (required)", "invertMask": "bool? (invert the mask, default false)" }),
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "vision.autoEnhance", "vision", true, true, true,
-            "Run local CoreImage / auto-levels tonal enhancement onto a layer.",
+            "Enhance the layer with the macOS helper and update its pixels via layer.replacePixels.",
             json!({ "layerId": "string (required)" }),
-            "{ ok, layerId }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
             "vision.superRes", "vision", true, true, true,
-            "Run local 2x/4x Metal/Lanczos super-resolution upscaling on a layer.",
+            "Upscale the layer with the macOS helper and update its pixels via layer.replacePixels.",
             json!({ "layerId": "string (required)", "scale": "number? (default 2.0)" }),
-            "{ ok, layerId }",
+            "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "scale": 2.0 }),
         ),
     ]
@@ -1265,7 +1323,7 @@ pub fn describe_protocol_commands(query: Option<&str>) -> Value {
         "query": q_raw,
         "totalDocumented": total_documented,
         "matchCount": matches.len(),
-        "tip": "In neuralchroma_batch_execute you can pass layer names, 'active', '$activeLayer', '$lastLayer', '$lastPath', 'top', or 'bottom' in layerId / parentId / relativeTo / layerIds fields — and every step now returns its native `data` payload!",
+        "tip": "Returns describe successful data before batch trimming. In neuralchroma_batch_execute, step data omits snapshot and dirtyRegions. Use layer names, active, $activeLayer, top or bottom as layer references. $lastLayer and $lastPath refer to the most recent layerId and pathId returned in this batch.",
         "commands": matches
     })
 }

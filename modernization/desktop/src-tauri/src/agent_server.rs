@@ -859,9 +859,9 @@ pub fn mcp_server_instructions() -> &'static str {
         - Native SVG-to-layers import (`neuralchroma_import_svg_as_layers`: converts `<g>` -> Layer Groups, `<path>/<rect>/<circle>` -> native vector shapes with gradients, `<text>` -> live editable text layers in one shot!)\n\
         - Non-destructive gradients, styles, paths, masks & adjustments (`neuralchroma_fill_gradient`, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_apply_filter`, `neuralchroma_select_and_mask`)\n\
         - Hierarchy & typography (`neuralchroma_group_layers`, `neuralchroma_adjust_layer` with reorder/align/relativeTo/rotate/scale, `neuralchroma_add_text` with anchorX/anchorY/letterSpacing/lineSpacing/boxWidth/rotation, `neuralchroma_list_fonts`).\n\
-     3. Every layer tool accepts `layer` / `parentGroup` / `relativeTo` as an exact layerId, a case-insensitive layer name (e.g. \"Background\"), \"active\", \"$activeLayer\", \"$lastLayer\", \"top\", or \"bottom\".\n\
+     3. For layer targets use an exact layerId, a case-insensitive layer name, \"active\", \"$activeLayer\", \"top\", or \"bottom\". Only inside `neuralchroma_batch_execute`, use `$lastLayer` for the most recent layerId returned by a successful step in that batch.\n\
      4. Pass `\"returnPreview\": true` on any editing tool to receive the updated scene graph AND an inline PNG preview in the same turn.\n\
-     5. Call `neuralchroma_describe_command` to inspect exact schemas for all 120 native GIMP commands, then use `neuralchroma_batch_execute` with `\"atomic\": true` (every step returns its native `data` payload, e.g. fonts, layerId, pathId, documents).\n\
+     5. Call `neuralchroma_describe_command` for native command schemas and Vision shortcuts. In `neuralchroma_batch_execute`, step data omits `snapshot` and `dirtyRegions`. Use `\"atomic\": true` to roll back undoable edits on failure.\n\
      6. Security sandbox: direct host filesystem paths are blocked for external agents; transfer images cleanly via base64 (`neuralchroma_add_image_layer` / `neuralchroma_export_preview`)."
 }
 
@@ -1563,7 +1563,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_batch_execute",
-            "description": "Executes an ordered array of native NeuralChroma/GIMP protocol v1 commands live against the open document, returning each step's native `data` payload (fonts, layerId, pathId, color, histogram, etc.), syncing the GUI immediately, and preserving full undo. Supports layer names/'active'/'$lastLayer'/'$lastPath', atomic rollback, and optional single-turn preview.",
+            "description": "Executes ordered commands on the open document. Step data omits snapshot and dirtyRegions. Use $lastLayer and $lastPath for the most recent layerId and pathId returned in this batch. Supports layer names, active, atomic rollback of undoable edits, and optional preview.",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -1596,7 +1596,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_list_commands",
-            "description": "Returns the complete schema inventory of all 120 native GIMP 3.2.8 C worker commands supported by neuralchroma_batch_execute.",
+            "description": "Lists the live worker registry, effects and required grants. Use neuralchroma_describe_command for arguments, return fields and external agent restrictions.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -2432,6 +2432,8 @@ mod tests {
         assert_eq!(resolve_target_layer_id(&snap, None, Some("layer-21")).unwrap(), "layer-21");
         assert_eq!(resolve_target_layer_id(&snap, Some("active"), Some("layer-21")).unwrap(), "layer-21");
         assert_eq!(resolve_target_layer_id(&snap, Some("$activeLayer"), Some("layer-21")).unwrap(), "layer-21");
+        assert!(resolve_target_layer_id(&snap, Some("$lastLayer"), Some("layer-21")).is_err());
+        assert!(mcp_server_instructions().contains("Only inside `neuralchroma_batch_execute`, use `$lastLayer`"));
         assert_eq!(resolve_target_layer_id(&snap, Some("top"), None).unwrap(), "layer-10");
         assert_eq!(resolve_target_layer_id(&snap, Some("bottom"), None).unwrap(), "layer-30");
         assert_eq!(resolve_target_layer_id(&snap, Some("headline text"), None).unwrap(), "layer-10");

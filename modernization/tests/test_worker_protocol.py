@@ -53,7 +53,9 @@ class Client:
         assert 0 < size <= 4 * 1024**2 and length <= 32 * 1024**2, (size, length)
         response = json.loads(read_exact(stdout, size).decode("utf-8"))
         payload = read_exact(stdout, length)
-        for key in ("protocol", "requestId", "session"):
+        # Invalid frames are rejected before the worker reads the request ID.
+        assert response["requestId"] == ("" if error == "INVALID_JSON" else request["requestId"])
+        for key in ("protocol", "session"):
             assert response[key] == request[key], (command, response)
         assert response["workerMs"] >= 0
         assert response["ok"] is (error is None), (command, response)
@@ -171,8 +173,11 @@ def check_paint(client, background):
     points = [dict(x=x, y=80, pressure=1, xtilt=0.1, ytilt=0, timeMs=i * 8)
               for i, x in enumerate(range(90, 151, 10), 1)]
     assert call("paint.append", strokeId=stroke, points=points)["dirtyRegions"]
+    call("layer.rename", layerId=background, name="Busy", error="BUSY_INTERACTION")
     result = call("paint.commit", strokeId=stroke)
     assert result["committed"] and result["snapshot"]["revision"] == start["revision"] + 1
+    assert result["snapshot"]["history"]["undoDepth"] == start["history"]["undoDepth"] + 1
+    assert layer(result["snapshot"], "Background")["id"] == background
     assert call("projection.readRect", **sample)[1] == b"\x00\xff\x00\xff"
 
 
@@ -285,6 +290,37 @@ def check_document_create(client, directory):
         call("document.create", error="INVALID_ARGUMENT", **args)
 
 
+def check_nested_rename(client, copy):
+    def rename(name, expected):
+        data = edit(client, "layer.rename", layerId=copy, name=name)
+        assert set(data) == {"dirtyRegions", "snapshot"}, data.keys()
+        child = layer(data["snapshot"], "Group")["children"][0]
+        assert (child["id"], child["name"]) == (copy, expected), child
+
+    rename("Café", "Café")
+    # edit() exercised undo/redo, so take the current revision for the no-op.
+    before = client.snapshot()
+    noop = client.call("layer.rename", layerId=copy, name="Café", base=before["revision"])
+    assert set(noop) == {"dirtyRegions", "snapshot"}
+    assert noop["snapshot"]["revision"] == before["revision"]
+    assert noop["snapshot"]["history"]["undoDepth"] == before["history"]["undoDepth"]
+    assert noop["snapshot"] == before
+
+    rename("é" * 128, "é" * 128)
+    before = client.snapshot()
+    call = client.call
+    for name in ("", "é" * 129):
+        call("layer.rename", layerId=copy, name=name, error="INVALID_ARGUMENT")
+    call("layer.rename", layerId=copy, name="Bad\u0000Suffix", error="INVALID_JSON")
+    call("layer.rename", layerId=copy, name="", base=before["revision"] - 1, error="STALE_REVISION")
+    call("layer.rename", name="", error="INVALID_TARGET")
+    call("layer.rename", layerId="layer-999999", name="", error="INVALID_TARGET")
+    assert client.snapshot() == before
+
+    rename("Paper", "Paper #1")
+    rename("Café \t\n", "Café")
+
+
 def check_layer_edits(client):
     call = client.call
     call("document.create", width=96, height=64)
@@ -298,8 +334,7 @@ def check_layer_edits(client):
     copy = duplicate["layerId"]
     children = layer(duplicate["snapshot"], "Group")["children"]
     assert copy != original and [kid["id"] for kid in children] == [copy, original]
-    renamed = edit(client, "layer.rename", layerId=copy, name="Café")
-    assert layer(renamed["snapshot"], "Group")["children"][0]["name"] == "Café"
+    check_nested_rename(client, copy)
     moved = edit(client, "layer.reorder", layerId=copy, parentId=None, position=1)
     assert moved["snapshot"]["layers"][1]["id"] == copy
     mode = edit(client, "layer.setMode", layerId=copy, mode="multiply")
@@ -319,8 +354,6 @@ def check_layer_edits(client):
     call("layer.create", parentId=copy, error="INVALID_TARGET")
     call("layer.create", fill="red", error="INVALID_ARGUMENT")
     call("layer.reorder", layerId=copy, position=-1, error="INVALID_ARGUMENT")
-    for name in ("", "é" * 129):
-        call("layer.rename", layerId=copy, name=name, error="INVALID_ARGUMENT")
     for mode in ("pass-through", "unknown", "behind"):
         call("layer.setMode", layerId=copy, mode=mode, error="INVALID_ARGUMENT")
     call("layer.translate", layerId=copy, dx=1, dy=32769, error="INVALID_ARGUMENT")

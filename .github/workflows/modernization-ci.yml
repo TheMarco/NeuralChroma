@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   frontend-and-rust-check:
@@ -65,6 +64,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install GIMP 3.2 build dependencies via Homebrew
         run: |
           brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
@@ -98,6 +100,12 @@ jobs:
 
       - name: Run full M1–M8 modernization Meson test suite
         run: meson test -C _build-ci --suite modernization --print-errorlogs
+
+      - name: Run Rust host tests against the built worker
+        run: |
+          export GIMP_NEXT_WORKER_BIN="$PWD/_build-ci/modernization/adapter/gimp-next-worker"
+          export GIMP_NEXT_REQUIRE_WORKER=1
+          (cd modernization/desktop/src-tauri && cargo test --lib)
 
       - name: Run upstream GIMP XCF suite
         run: meson test -C _build-ci --suite app xcf --print-errorlogs
