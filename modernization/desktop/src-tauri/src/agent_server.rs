@@ -65,34 +65,63 @@ const KEYCHAIN_AGENT_TOKEN_ACCOUNT: &str = "local-mcp-bearer-token";
 const CONNECTION_META_FILE: &str = "agent-mcp-connection.json";
 const FALLBACK_TOKEN_FILE: &str = "agent-mcp-token.txt";
 
-pub fn generate_mcp_bearer_token() -> String {
+pub fn generate_mcp_bearer_token() -> Result<String, String> {
+    generate_mcp_bearer_token_with(getrandom::getrandom)
+}
+
+fn generate_mcp_bearer_token_with<F>(fill: F) -> Result<String, String>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+{
     let mut raw = [0u8; 32];
-    if getrandom::getrandom(&mut raw).is_err() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in raw.iter_mut().enumerate() {
-            *b = ((ts >> ((i % 16) * 8)) as u8)
-                ^ (std::process::id() as u8).wrapping_mul((i as u8).wrapping_add(17));
-        }
-    }
+    fill(&mut raw).map_err(|_| "Secure randomness unavailable for MCP authentication".to_string())?;
     let mut hex = String::with_capacity(64);
     for b in raw {
         hex.push_str(&format!("{b:02x}"));
     }
-    format!("nc_{hex}")
+    Ok(format!("nc_{hex}"))
 }
 
-fn persist_token_to_storage(config_dir: &Path, token: &str) -> bool {
+fn persist_token_to_storage(config_dir: &Path, token: &str, previous: Option<&str>) -> bool {
     if crate::mcp::os_keychain_write(KEYCHAIN_AGENT_TOKEN_ACCOUNT, token) {
         let _ = std::fs::remove_file(config_dir.join(FALLBACK_TOKEN_FILE));
         return true;
     }
-    let _ = std::fs::create_dir_all(config_dir);
+    // A failed Keychain update must not leave an older token shadowing a new file.
+    match crate::mcp::os_keychain_read(KEYCHAIN_AGENT_TOKEN_ACCOUNT) {
+        crate::mcp::KeychainRead::Found(_) => return false,
+        crate::mcp::KeychainRead::Unavailable(_) => {
+            // If the active credential was in a now-locked Keychain, a file
+            // write would appear to rotate it only until the next unlock.
+            if previous.is_some() && load_fallback_token(config_dir).as_deref() != previous {
+                return false;
+            }
+        }
+        crate::mcp::KeychainRead::NotFound => {}
+    }
+    if std::fs::create_dir_all(config_dir).is_err() {
+        return false;
+    }
     let path = config_dir.join(FALLBACK_TOKEN_FILE);
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(&temp) else {
+        return false;
+    };
     let protected = crate::mcp::protect_fallback_secret(token);
-    crate::mcp::write_restricted_file(&path, protected.as_bytes()).is_ok()
+    let written = file.write_all(protected.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if written.is_err() || std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::remove_file(temp);
+        return false;
+    }
+    true
 }
 
 pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
@@ -104,6 +133,10 @@ pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
             return Some(t);
         }
     }
+    load_fallback_token(config_dir)
+}
+
+fn load_fallback_token(config_dir: &Path) -> Option<String> {
     if let Ok(raw) = std::fs::read_to_string(config_dir.join(FALLBACK_TOKEN_FILE)) {
         let unprotected = crate::mcp::unprotect_fallback_secret(raw.trim());
         let t = unprotected.trim().to_string();
@@ -142,8 +175,7 @@ pub fn resolve_default_config_dir_no_tauri() -> PathBuf {
 pub struct AgentServerManager {
     pub config_dir: Mutex<PathBuf>,
     pub port: Mutex<u16>,
-    pub token: Arc<Mutex<String>>,
-    pub token_loaded: AtomicBool,
+    pub token: Arc<Mutex<Option<String>>>,
     pub token_persisted: AtomicBool,
     pub running: Arc<AtomicBool>,
     pub request_count: Arc<Mutex<u64>>,
@@ -154,12 +186,10 @@ pub struct AgentServerManager {
 
 impl AgentServerManager {
     pub fn new() -> Self {
-        let tok = generate_mcp_bearer_token();
         Self {
             config_dir: Mutex::new(std::env::temp_dir().join("neuralchroma-agent")),
             port: Mutex::new(47321),
-            token: Arc::new(Mutex::new(tok)),
-            token_loaded: AtomicBool::new(false),
+            token: Arc::new(Mutex::new(None)),
             token_persisted: AtomicBool::new(false),
             running: Arc::new(AtomicBool::new(false)),
             request_count: Arc::new(Mutex::new(0)),
@@ -170,37 +200,61 @@ impl AgentServerManager {
     }
 
     pub fn auth_token(&self) -> String {
-        self.token.lock().map(|g| g.clone()).unwrap_or_default()
+        self.token.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn ensure_persistent_token(&self, config_dir: &Path) -> String {
-        if self.token_loaded.load(Ordering::SeqCst) {
-            return self.auth_token();
+    pub fn ensure_persistent_token(&self, config_dir: &Path) -> Result<String, String> {
+        self.ensure_token_with(
+            || load_persisted_token(config_dir),
+            generate_mcp_bearer_token,
+            |token| persist_token_to_storage(config_dir, token, None),
+        )
+    }
+
+    fn ensure_token_with(
+        &self,
+        load: impl FnOnce() -> Option<String>,
+        generate: impl FnOnce() -> Result<String, String>,
+        persist: impl FnOnce(&str) -> bool,
+    ) -> Result<String, String> {
+        let mut current = self.token.lock().map_err(|_| "MCP token lock poisoned")?;
+        if let Some(token) = current.as_ref() {
+            return Ok(token.clone());
         }
-        if let Some(existing) = load_persisted_token(config_dir) {
-            if let Ok(mut g) = self.token.lock() {
-                *g = existing.clone();
+        let token = if let Some(existing) = load() {
+            existing
+        } else {
+            let fresh = generate()?;
+            if !persist(&fresh) {
+                return Err("Failed to store MCP authentication token".into());
             }
-            self.token_persisted.store(true, Ordering::SeqCst);
-            self.token_loaded.store(true, Ordering::SeqCst);
-            return existing;
-        }
-        let current = self.auth_token();
-        let saved = persist_token_to_storage(config_dir, &current);
-        self.token_persisted.store(saved, Ordering::SeqCst);
-        self.token_loaded.store(true, Ordering::SeqCst);
-        current
+            fresh
+        };
+        *current = Some(token.clone());
+        self.token_persisted.store(true, Ordering::SeqCst);
+        Ok(token)
     }
 
-    pub fn rotate_token(&self, config_dir: &Path) -> String {
-        let fresh = generate_mcp_bearer_token();
-        if let Ok(mut g) = self.token.lock() {
-            *g = fresh.clone();
+    pub fn rotate_token(&self, config_dir: &Path) -> Result<String, String> {
+        self.rotate_token_with(generate_mcp_bearer_token, |token, previous| {
+            persist_token_to_storage(config_dir, token, previous)
+        })
+    }
+
+    fn rotate_token_with(
+        &self,
+        generate: impl FnOnce() -> Result<String, String>,
+        persist: impl FnOnce(&str, Option<&str>) -> bool,
+    ) -> Result<String, String> {
+        let fresh = generate()?;
+        // Serialize persistence and publication with startup and live authentication.
+        let mut current = self.token.lock().map_err(|_| "MCP token lock poisoned")?;
+        if !persist(&fresh, current.as_deref()) {
+            return Err("Failed to store rotated MCP authentication token".into());
         }
-        let saved = persist_token_to_storage(config_dir, &fresh);
-        self.token_persisted.store(saved, Ordering::SeqCst);
-        self.token_loaded.store(true, Ordering::SeqCst);
-        fresh
+        *current = Some(fresh.clone());
+        self.token_persisted.store(true, Ordering::SeqCst);
+        Ok(fresh)
     }
 
     pub fn write_connection_meta(&self, config_dir: &Path, port: u16, running: bool) {
@@ -221,9 +275,8 @@ impl AgentServerManager {
 
     pub fn set_config_dir(&self, dir: PathBuf) {
         if let Ok(mut g) = self.config_dir.lock() {
-            *g = dir.clone();
+            *g = dir;
         }
-        let _ = self.ensure_persistent_token(&dir);
     }
 
     pub fn set_active_doc(
@@ -323,7 +376,7 @@ impl AgentServerManager {
 
     pub fn status(&self) -> AgentServerStatus {
         let port = self.port.lock().map(|g| *g).unwrap_or(47321);
-        let token = self.token.lock().map(|g| g.clone()).unwrap_or_default();
+        let token = self.auth_token();
         let count = self.request_count.lock().map(|g| *g).unwrap_or(0);
         let doc = self
             .active_doc
@@ -1731,12 +1784,17 @@ pub fn validate_external_agent_path(path: &str) -> Result<PathBuf, String> {
 pub fn spawn_mcp_http_server<F>(
     port: u16,
     running: Arc<AtomicBool>,
-    expected_token: Arc<Mutex<String>>,
+    expected_token: Arc<Mutex<Option<String>>>,
     handler: Arc<F>,
 ) -> Result<(), String>
 where
     F: Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
 {
+    if expected_token.lock().map_err(|_| "MCP token lock poisoned")?
+        .as_deref().unwrap_or_default().is_empty()
+    {
+        return Err("MCP authentication token unavailable".into());
+    }
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("Failed binding NeuralChroma MCP Server on 127.0.0.1:{port}: {e}"))?;
     listener
@@ -1751,8 +1809,7 @@ where
                     let h = Arc::clone(&handler);
                     let tok = Arc::clone(&expected_token);
                     std::thread::spawn(move || {
-                        let current_tok = tok.lock().map(|g| g.clone()).unwrap_or_default();
-                        let _ = handle_http_conn(stream, &current_tok, &*h);
+                        let _ = handle_http_conn(stream, &tok, &*h);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1765,7 +1822,11 @@ where
     Ok(())
 }
 
-fn handle_http_conn<F>(mut stream: TcpStream, expected_token: &str, handler: &F) -> std::io::Result<()>
+fn handle_http_conn<F>(
+    mut stream: TcpStream,
+    expected_token: &Mutex<Option<String>>,
+    handler: &F,
+) -> std::io::Result<()>
 where
     F: Fn(&str, &str, &str) -> (u16, String, String),
 {
@@ -1873,9 +1934,14 @@ where
             }
         })
         .unwrap_or("");
-    if expected_token.is_empty()
-        || !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes())
-    {
+    // Read the live credential at verification, even for connections accepted
+    // before rotation. Never hold the token lock while doing network I/O.
+    let authorized = expected_token.lock().is_ok_and(|current| {
+        current.as_deref().is_some_and(|token| {
+            !token.is_empty() && constant_time_eq(provided_token.as_bytes(), token.as_bytes())
+        })
+    });
+    if !authorized {
         return write_resp(
             &mut stream,
             401,
@@ -2334,7 +2400,7 @@ mod tests {
         spawn_mcp_http_server(
             port,
             Arc::clone(&running),
-            Arc::new(Mutex::new(expected_token.clone())),
+            Arc::new(Mutex::new(Some(expected_token.clone()))),
             handler,
         )
         .expect("spawn mcp server");
@@ -2399,17 +2465,18 @@ mod tests {
         assert!(ok_resp.contains("neuralchroma_batch_execute"));
         assert!(ok_resp.contains("neuralchroma_visual_diff"));
 
-        // 6. Verify AgentServerManager generates high-entropy 256-bit tokens
-        let mgr1 = AgentServerManager::new();
-        let mgr2 = AgentServerManager::new();
-        assert!(mgr1.auth_token().starts_with("nc_"));
-        assert_eq!(mgr1.auth_token().len(), 67);
-        assert_ne!(mgr1.auth_token(), mgr2.auth_token());
-
-        // 7. Verify external path validation blocks traversal and sensitive dotfiles
+        // Verify external path validation blocks traversal and sensitive dotfiles.
         assert!(validate_external_agent_path("/Users/test/.ssh/authorized_keys").is_err());
         assert!(validate_external_agent_path("/tmp/../../etc/passwd").is_err());
         assert!(validate_external_agent_path("/tmp/render.png").is_ok());
+    }
+
+    #[test]
+    fn mcp_token_generation_returns_distinct_256_bit_secrets() {
+        let token = generate_mcp_bearer_token().unwrap();
+        assert!(token.starts_with("nc_"));
+        assert_eq!(token.len(), 67);
+        assert!(token != generate_mcp_bearer_token().unwrap());
     }
 
     #[test]
@@ -2488,6 +2555,38 @@ mod tests {
         assert!(desc["matchCount"].as_u64().unwrap() >= 2);
     }
 
+    fn failed_rng() -> Result<String, String> {
+        generate_mcp_bearer_token_with(|_| Err(getrandom::Error::UNSUPPORTED))
+    }
+
+    #[test]
+    fn mcp_token_cold_start_refuses_http_without_randomness() {
+        let mgr = AgentServerManager::new();
+        assert!(mgr.token.lock().unwrap().is_none());
+        assert!(mgr.ensure_token_with(|| None, failed_rng, |_| unreachable!()).is_err());
+        let result = spawn_mcp_http_server(
+            0,
+            mgr.running.clone(),
+            mgr.token.clone(),
+            Arc::new(|_: &str, _: &str, _: &str| unreachable!()),
+        );
+        assert!(result.unwrap_err().contains("token unavailable"));
+        assert!(!mgr.running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mcp_token_rotation_failure_preserves_live_credential() {
+        let mgr = AgentServerManager::new();
+        let original = mgr
+            .ensure_token_with(|| Some("nc_existing_test_credential".into()), failed_rng, |_| unreachable!())
+            .unwrap();
+        assert!(mgr.rotate_token_with(failed_rng, |_, _| unreachable!()).is_err());
+        assert!(mgr.auth_token() == original);
+        assert!(mgr.rotate_token_with(|| Ok("nc_new_test_credential".into()), |_, _| false).is_err());
+        assert!(mgr.auth_token() == original);
+        assert!(mgr.token_persisted.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn persistent_token_rotation_and_mcp_client_config_installer_preserve_existing_servers() {
         let tmp = std::env::temp_dir().join(format!(
@@ -2498,26 +2597,26 @@ mod tests {
 
         let mgr = AgentServerManager::new();
         mgr.set_config_dir(tmp.clone());
-        let first_tok = mgr.auth_token();
+        let first_tok = mgr.ensure_persistent_token(&tmp).unwrap();
         assert!(first_tok.starts_with("nc_"));
 
         // Second manager pointing to same config/keychain loads the EXACT persisted token!
         let mgr2 = AgentServerManager::new();
         mgr2.set_config_dir(tmp.clone());
-        assert_eq!(mgr2.auth_token(), first_tok);
+        assert!(mgr2.ensure_persistent_token(&tmp).unwrap() == first_tok);
 
         // Rotate token updates live and persists new token
-        let rotated = mgr.rotate_token(&tmp);
-        assert_ne!(rotated, first_tok);
+        let rotated = mgr.rotate_token(&tmp).unwrap();
+        assert!(rotated != first_tok);
         assert!(rotated.starts_with("nc_"));
         let mgr3 = AgentServerManager::new();
         mgr3.set_config_dir(tmp.clone());
-        assert_eq!(mgr3.auth_token(), rotated);
+        assert!(mgr3.ensure_persistent_token(&tmp).unwrap() == rotated);
 
         // Live HTTP server respects token rotation without restart
         let running = Arc::new(AtomicBool::new(false));
         let port = 47493u16;
-        let tok_arc = Arc::new(Mutex::new(first_tok.clone()));
+        let tok_arc = Arc::new(Mutex::new(Some(first_tok.clone())));
         let handler = Arc::new(|_m: &str, _p: &str, _b: &str| {
             (200, "application/json".into(), r#"{"ok":true}"#.into())
         });
@@ -2536,7 +2635,7 @@ mod tests {
             resp
         };
         assert!(probe(&first_tok).starts_with("HTTP/1.1 200"));
-        *tok_arc.lock().unwrap() = rotated.clone();
+        *tok_arc.lock().unwrap() = Some(rotated.clone());
         assert!(probe(&first_tok).starts_with("HTTP/1.1 401"));
         assert!(probe(&rotated).starts_with("HTTP/1.1 200"));
         running.store(false, Ordering::SeqCst);

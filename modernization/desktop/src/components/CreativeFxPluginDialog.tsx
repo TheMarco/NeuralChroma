@@ -492,7 +492,7 @@ interface CreativeFxPluginDialogProps {
   busy: boolean;
   onClose: () => void;
   onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
-  onRunPipelineSteps?: (name: string, steps: RecordedSkillStep[], permissions: string[]) => Promise<void>;
+  onRunPipelineSteps?: (name: string, steps: RecordedSkillStep[], permissions: string[], pluginId: string | null) => Promise<void>;
 }
 
 export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
@@ -516,6 +516,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 
   // Modern Plugin SDK 2.0 state
   const [plugins, setPlugins] = useState<UserPluginSpec[]>([]);
+  const [installedPluginId, setInstalledPluginId] = useState<string | null>(null);
   const [pluginName, setPluginName] = useState(SDK_TEMPLATES[0].name);
   const [pluginDesc, setPluginDesc] = useState(SDK_TEMPLATES[0].description);
   const [pluginAuthor, setPluginAuthor] = useState("Local Studio");
@@ -541,7 +542,8 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   const [newParamLabel, setNewParamLabel] = useState("Amount");
   const [newParamType, setNewParamType] = useState<PluginParamType>("slider");
 
-  const loadPluginIntoEditor = (pl: UserPluginSpec) => {
+  const loadPluginIntoEditor = (pl: UserPluginSpec, installedId: string | null) => {
+    setInstalledPluginId(installedId);
     const kind: PluginKind = (pl.kind as PluginKind) || (pl.steps && pl.steps.length > 0 && !pl.kernelJs ? "action-pipeline" : "pixel-kernel");
     const params = pl.params ?? [];
     setPluginName(pl.name);
@@ -752,6 +754,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     if (!spec) return;
     try {
       const updated = await pluginsSave(spec);
+      setInstalledPluginId(spec.id);
       setPlugins(updated);
       setPluginErr(null);
       setPluginNotice(`Saved "${spec.name}" (.ncplugin.json)`);
@@ -826,7 +829,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }));
     const activePerms = pluginPermissions.filter((p) => p !== "pixel:read" && p !== "pixel:write");
     try {
-      await onRunPipelineSteps(pluginName.trim() || "Plugin Pipeline", boundSteps, activePerms);
+      await onRunPipelineSteps(pluginName.trim() || "Plugin Pipeline", boundSteps, activePerms, installedPluginId);
       setPluginErr(null);
       onClose();
     } catch (err) {
@@ -968,7 +971,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                       type="button"
                       className="btn-ghost"
                       style={{ fontSize: 10.5, minHeight: 24, padding: "0 7px" }}
-                      onClick={() => loadPluginIntoEditor(tpl)}
+                      onClick={() => loadPluginIntoEditor(tpl, null)}
                     >
                       {tpl.kind === "action-pipeline" ? <Lightning size={11} aria-hidden="true" /> : <Sparkle size={11} aria-hidden="true" />}
                       {tpl.name.replace(" (SDK 2.0)", "")}
@@ -987,7 +990,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                           type="button"
                           className="btn-ghost"
                           style={{ fontSize: 10.5, minHeight: 24, padding: "0 7px" }}
-                          onClick={() => loadPluginIntoEditor(pl)}
+                          onClick={() => loadPluginIntoEditor(pl, pl.id)}
                         >
                           {pl.name}
                         </button>
@@ -995,7 +998,12 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                           type="button"
                           className="icon-btn"
                           aria-label={`Delete plugin ${pl.name}`}
-                          onClick={() => void pluginsDelete(pl.id).then(setPlugins)}
+                          onClick={() =>
+                            void pluginsDelete(pl.id).then((updated) => {
+                              setPlugins(updated);
+                              if (installedPluginId === pl.id) setInstalledPluginId(null);
+                            })
+                          }
                         >
                           <Trash size={10} aria-hidden="true" />
                         </button>

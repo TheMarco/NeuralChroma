@@ -2718,6 +2718,7 @@ change_mask (Request   *r,
     {
       const gchar    *init = optional_string (r->args, "init", "white");
       gboolean        replace = FALSE;
+      gboolean        replacing;
       gboolean        invert_selection = FALSE;
       GimpAddMaskType type;
       GError         *error = NULL;
@@ -2747,9 +2748,11 @@ change_mask (Request   *r,
           gimp_channel_is_empty (gimp_image_get_mask (r->doc->image)))
         return fail (r, "INVALID_TARGET", "No active selection to convert into a mask", "init");
 
-      if (mask && replace)
+      replacing = mask && replace;
+      if (replacing)
         {
-          gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_MASK, "Replace layer mask");
+          if (! gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_MASK, "Replace layer mask"))
+            return fail (r, "FAILED", "Cannot protect the existing layer mask", "layerId");
           gimp_layer_apply_mask (layer, GIMP_MASK_DISCARD, TRUE);
         }
       mask = gimp_layer_create_mask (layer, type, NULL);
@@ -2758,11 +2761,19 @@ change_mask (Request   *r,
       if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, TRUE, &error))
         {
           g_clear_object (&mask);
-          if (replace)
-            gimp_image_undo_group_end (r->doc->image);
+          if (replacing)
+            {
+              gimp_image_undo_group_end (r->doc->image);
+              if (! gimp_image_undo (r->doc->image))
+                {
+                  g_clear_error (&error);
+                  r->doc->revision++;
+                  return fail (r, "FAILED", "Could not restore the previous layer mask", "layerId");
+                }
+            }
           return native_error (r, error, "layerId");
         }
-      if (replace)
+      if (replacing)
         gimp_image_undo_group_end (r->doc->image);
       set_id (r->data, "maskId", "mask", gimp_item_get_id (GIMP_ITEM (mask)));
     }
@@ -2866,7 +2877,11 @@ history_jump (Request *r)
         if (! gimp_undo_stack_peek (stack))
           break;
         if (! (redo ? gimp_image_redo (image) : gimp_image_undo (image)))
-          return fail (r, "FAILED", "Cannot jump through history", "steps");
+          {
+            if (moved)
+              doc->revision++;
+            return fail (r, "FAILED", "Cannot jump through history", "steps");
+          }
         moved = TRUE;
       }
     if (moved)
@@ -6642,6 +6657,7 @@ export_layer_png_cmd (Request   *r,
       (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16)))
     return invalid (r, "bitDepth");
 
+  json_object_set_int_member (r->data, "revision", r->doc->revision);
   if (want_mask)
     {
       GimpLayerMask *mask = gimp_layer_get_mask (layer);
@@ -9748,7 +9764,7 @@ static const CommandSpec commands[] =
   { "image.setResolution",    RUN_IDLE,    set_resolution,      UNDOABLE, { "edit:document" } },
   { "image.convertMode",      RUN_EDIT,    convert_mode_cmd,    UNDOABLE, { "edit:document" } },
   { "image.convertPrecision", RUN_EDIT,    convert_precision_cmd, UNDOABLE, { "edit:document" } },
-  { "image.colorProfile",     RUN_EDIT,    color_profile_cmd,   UNDOABLE, { "edit:document" } },
+  { "image.colorProfile",     RUN_EDIT,    color_profile_cmd,   UNDOABLE, { "edit:document", "read:file" } },
   { "image.resizeCanvas",     RUN_EDIT,    resize_canvas,       UNDOABLE, { "edit:document" } },
   { "image.scale",            RUN_EDIT,    scale_image,         UNDOABLE, { "edit:document" } },
   { "image.flip",             RUN_EDIT,    flip_image,          UNDOABLE, { "edit:document" } },
@@ -9886,6 +9902,7 @@ dispatch (Request    *r,
   const gchar       *session = get_string (envelope, "session");
   JsonNode          *args = json_object_get_member (envelope, "arguments");
   gint64             protocol, incarnation, revision = -1;
+  guint64            before_revision;
   const CommandSpec *spec = NULL;
   guint              i;
   GArray            *damage;
@@ -9936,9 +9953,12 @@ dispatch (Request    *r,
   if (spec->mode == RUN_IDLE)
     return spec->run (r);
 
+  before_revision = r->doc->revision;
   damage = gimp_next_damage_start (r->doc->image);
   ok = spec->run (r);
-  if (ok && spec->run != close_document && r->doc && r->doc->image)
+  /* A failed history jump can still have moved through part of the stack. */
+  if (spec->run != close_document && r->doc && r->doc->image &&
+      (ok || r->doc->revision != before_revision))
     sync_clipping_masks (r->doc->image);
   finish_damage (r, damage);
   if (! ok)

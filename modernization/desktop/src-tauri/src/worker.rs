@@ -283,6 +283,9 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
             validate_abs_path(arguments.get("inputPath"), "inputPath")?;
             validate_abs_path(arguments.get("destPath"), "destPath")
         }
+        "image.colorProfile" if arguments.get("iccPath").is_some() => {
+            validate_abs_path(arguments.get("iccPath"), "iccPath")
+        }
         "document.save" => {
             if let Some(dest) = arguments.get("destPath") {
                 if !dest.is_null() {
@@ -763,6 +766,10 @@ impl WorkerHost {
         Ok(())
     }
 
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     pub fn request(
         &mut self,
         command: &str,
@@ -771,8 +778,31 @@ impl WorkerHost {
         base_revision: Option<i64>,
         arguments: Value,
     ) -> Result<(Value, Vec<u8>, f64), HostError> {
+        let (response, bytes, elapsed) = self.request_bound(
+            command, None, document, incarnation, base_revision, arguments,
+        )?;
+        // Preserve fractional host timings for existing tile callers.
+        let host_ms = response.get("hostMs").and_then(Value::as_f64).unwrap_or(elapsed as f64);
+        Ok((response, bytes, host_ms))
+    }
+
+    pub fn request_bound(
+        &mut self,
+        command: &str,
+        expected_session: Option<&str>,
+        document: Option<&str>,
+        incarnation: Option<u64>,
+        base_revision: Option<i64>,
+        arguments: Value,
+    ) -> Result<(Value, Vec<u8>, u64), HostError> {
         self.ensure_started()?;
+        if let Some(expected) = expected_session {
+            if self.session_id.as_deref() != Some(expected) {
+                return Err(HostError::new("STALE_SESSION", "Worker session has changed"));
+            }
+        }
         self.send_raw(command, document, incarnation, base_revision, arguments)
+            .map(|(response, bytes, ms)| (response, bytes, ms.round() as u64))
     }
 
     fn send_raw(
@@ -835,6 +865,13 @@ impl WorkerHost {
 
         if let Some(obj) = resp_val.as_object_mut() {
             obj.insert("hostMs".to_string(), json!(round_ms(host_ms)));
+        }
+        // Keep the originating session attached when the UI stores a snapshot
+        // separately from its envelope (notably for deferred recovery saves).
+        if let Some(session) = resp_val.get("session").cloned() {
+            if let Some(snapshot) = resp_val.pointer_mut("/data/snapshot").and_then(Value::as_object_mut) {
+                snapshot.insert("session".into(), session);
+            }
         }
 
         Ok((resp_val, resp_bin_bytes, host_ms))

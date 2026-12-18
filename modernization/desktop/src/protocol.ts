@@ -465,6 +465,7 @@ export interface ColorProfileSummary {
 }
 
 export interface DocumentSnapshot {
+  session?: string;
   document: string;
   incarnation: number;
   revision: number;
@@ -506,12 +507,14 @@ export interface RecoveryEntry {
 }
 
 export interface ProtocolError {
+  uncertainOutcome?: boolean;
   code: string;
   message: string;
   target?: string;
 }
 
 export interface Envelope<T = Record<string, unknown>> {
+  uncertainOutcome?: boolean;
   protocol: number;
   requestId: string;
   ok: boolean;
@@ -805,6 +808,7 @@ export async function discardRecovery(docKey: string): Promise<void> {
 }
 
 export async function saveRecoveryCheckpoint(params: {
+  expectedSession?: string;
   document: string;
   incarnation: number;
   docKey: string;
@@ -928,6 +932,7 @@ export async function docCommand<T = Record<string, unknown>>(
   opts: {
     document?: string;
     incarnation?: number;
+    expectedSession?: string;
     baseRevision?: number;
     arguments?: Record<string, unknown>;
   } = {}
@@ -938,6 +943,7 @@ export async function docCommand<T = Record<string, unknown>>(
   }
   const env = await invoke<Envelope<T>>("doc_command", {
     command,
+    expectedSession: opts.expectedSession ?? null,
     document: opts.document ?? null,
     incarnation: opts.incarnation ?? null,
     baseRevision: opts.baseRevision ?? null,
@@ -2088,6 +2094,7 @@ export async function pluginsDelete(id: string): Promise<UserPluginSpec[]> {
 }
 
 export async function pluginsRunPipeline(params: {
+  pluginId: string | null;
   document: string;
   incarnation: number;
   name: string;

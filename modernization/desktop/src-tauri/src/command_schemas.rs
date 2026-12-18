@@ -263,12 +263,12 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({ "precision": "u16-linear" }),
         ),
         cmd_entry(
-            "image.colorProfile", "image", true, true, true,
-            "Inspect, assign, convert, or soft-proof ICC color profiles (sRGB, Display P3, Adobe RGB, ProPhoto, CMYK).",
+            "image.colorProfile", "image", true, true, false,
+            "Inspect, assign, convert, or soft-proof ICC color profiles (sRGB, Display P3, Adobe RGB, ProPhoto, CMYK). External agents may use presets only.",
             json!({
                 "action": "'info'|'assign'|'convert'|'softProof' (default 'info')",
                 "preset": "'srgb' (default)|'linear-srgb'|'adobe-rgb'|'gray-srgb'|'display-p3'|'dci-p3'|'prophoto-rgb'|'rec2020'|'acescg'|'cmyk' or 'none' to disable soft proofing. Some presets require installed profiles.",
-                "iccPath": "string? (local ICC file overrides the preset, blocked for external agents)",
+                "iccPath": "string? (absolute local ICC path overrides the preset, blocked for external agents)",
                 "intent": "'perceptual'|'relative'|'saturation'|'absolute' (default 'relative')",
                 "bpc": "bool? (black point compensation, default true)"
             }),
@@ -646,7 +646,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "layer.exportPng", "layer", false, false, false,
             "Write a layer or mask to PNG or raw pixels. Mask exports include disabled and bitDepth. Raw 16-bit layer exports also include bitDepth.",
             json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "bitDepth": "int? (8 or 16, default 8, use raw for 16-bit layer output)" }),
-            "{ x, y, width, height, path, disabled?, bitDepth? }",
+            "{ x, y, width, height, path, revision, disabled?, bitDepth? }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/layer.png" }),
         ),
         cmd_entry(

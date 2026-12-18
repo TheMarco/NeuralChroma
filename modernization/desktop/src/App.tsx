@@ -1001,6 +1001,15 @@ export const App: React.FC = () => {
       const code = env.error?.code ?? "FAILED";
       const message = env.error?.message ?? `${command} failed`;
 
+      if (env.uncertainOutcome) {
+        setBanner({
+          severity: "warning",
+          code,
+          message: `${message}. The edit may have been applied. Check the document before retrying.`,
+        });
+        return;
+      }
+
       if (code === "ENGINE_EXITED") {
         void refreshWorkerStatus();
         setBanner({
@@ -3070,6 +3079,7 @@ export const App: React.FC = () => {
         const docKey = tab.recoveryKey || makeRecoveryKey(s);
         checkpointedRevRef.current[s.document] = s.revision;
         void saveRecoveryCheckpoint({
+          expectedSession: s.session,
           document: s.document,
           incarnation: s.incarnation,
           docKey,
@@ -5490,6 +5500,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.rename", {
+        expectedSession: doc.session,
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
@@ -7283,7 +7294,7 @@ export const App: React.FC = () => {
           if (renameMatch && curLayerId) {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "layer.rename",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, name: renameMatch[1] } }
+              { expectedSession: curSnap.session, document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, name: renameMatch[1] } }
             );
             if (env.ok && env.data?.snapshot) {
               curSnap = env.data.snapshot;
@@ -15750,6 +15761,7 @@ export const App: React.FC = () => {
             ),
           }));
           const out = await pluginsRunPipeline({
+            pluginId: null,
             document: doc.document,
             incarnation: doc.incarnation,
             name: skill.name,
@@ -15950,7 +15962,7 @@ export const App: React.FC = () => {
           onCommit={(rgba, w, h, asNewLayerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName)
           }
-          onRunPipelineSteps={async (name, steps, permissions) => {
+          onRunPipelineSteps={async (name, steps, permissions, pluginId) => {
             if (!doc || !activeLayer) return;
             const boundSteps = steps.map((st) => ({
               ...st,
@@ -15962,6 +15974,7 @@ export const App: React.FC = () => {
               ),
             }));
             const out = await pluginsRunPipeline({
+              pluginId,
               document: doc.document,
               incarnation: doc.incarnation,
               name,
