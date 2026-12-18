@@ -452,6 +452,8 @@ export interface HistorySummary {
   redoLabel: string | null;
   undoDepth: number;
   redoDepth: number;
+  undoTopId?: number;
+  undoCount?: number;
 }
 
 export interface ColorProfileSummary {
@@ -896,7 +898,21 @@ export async function cancelBatchExport(): Promise<void> {
 }
 
 let skillRecorderHook: ((step: RecordedSkillStep) => void) | null = null;
-let lastPreviewFilterArgs: Record<string, unknown> | null = null;
+// Keyed by `${session}::${document}::${incarnation}::${previewId}` so
+// overlapping live previews across tabs never corrupt each other (M1).
+const activePreviewFilterArgs = new Map<string, Record<string, unknown>>();
+
+function makePreviewKey(
+  opts: { expectedSession?: string; document?: string; incarnation?: number },
+  previewId: string
+): string {
+  return `${opts.expectedSession ?? ""}::${opts.document ?? ""}::${opts.incarnation ?? ""}::${previewId}`;
+}
+
+function stripPreviewId(args: Record<string, unknown>): Record<string, unknown> {
+  const { previewId: _ignored, ...clean } = args;
+  return clean;
+}
 
 export function setSkillRecorderHook(cb: ((step: RecordedSkillStep) => void) | null): void {
   skillRecorderHook = cb;
@@ -931,7 +947,7 @@ const QUIET_RECORD_COMMANDS = new Set([
 ]);
 
 export function resetSkillRecorderPreviewState(): void {
-  lastPreviewFilterArgs = null;
+  activePreviewFilterArgs.clear();
 }
 
 export async function docCommand<T = Record<string, unknown>>(
@@ -949,26 +965,13 @@ export async function docCommand<T = Record<string, unknown>>(
   // recording mid-flight never drops an in-flight recorded command or spuriously
   // records an unrelated pre-existing command.
   const recorderAtDispatch = skillRecorderHook;
-  if (command === "filter.previewBegin") {
-    lastPreviewFilterArgs = { ...args };
-  } else if (command === "filter.previewUpdate" && lastPreviewFilterArgs) {
-    const prevProps =
-      lastPreviewFilterArgs.properties &&
-      typeof lastPreviewFilterArgs.properties === "object"
-        ? (lastPreviewFilterArgs.properties as Record<string, unknown>)
-        : {};
-    const nextProps =
-      args.properties && typeof args.properties === "object"
-        ? (args.properties as Record<string, unknown>)
-        : null;
-    lastPreviewFilterArgs = {
-      ...lastPreviewFilterArgs,
-      ...args,
-      ...(nextProps ? { properties: { ...prevProps, ...nextProps } } : {}),
-    };
-  } else if (command === "filter.previewAbort") {
-    lastPreviewFilterArgs = null;
-  }
+  const dispatchPreviewId =
+    typeof args.previewId === "string" ? args.previewId : null;
+  const commitPreviewSnapshot =
+    command === "filter.commitLive" && dispatchPreviewId
+      ? activePreviewFilterArgs.get(makePreviewKey(opts, dispatchPreviewId)) ?? null
+      : null;
+
   const env = await invoke<Envelope<T>>("doc_command", {
     command,
     expectedSession: opts.expectedSession ?? null,
@@ -977,24 +980,63 @@ export async function docCommand<T = Record<string, unknown>>(
     baseRevision: opts.baseRevision ?? null,
     arguments: args,
   });
+
+  if (env.ok) {
+    if (command === "filter.previewBegin") {
+      const pid =
+        env.data &&
+        typeof env.data === "object" &&
+        typeof (env.data as Record<string, unknown>).previewId === "string"
+          ? ((env.data as Record<string, unknown>).previewId as string)
+          : null;
+      if (pid) {
+        activePreviewFilterArgs.set(makePreviewKey(opts, pid), stripPreviewId(args));
+      }
+    } else if (command === "filter.previewUpdate" && dispatchPreviewId) {
+      const key = makePreviewKey(opts, dispatchPreviewId);
+      const existing = activePreviewFilterArgs.get(key);
+      if (existing) {
+        const prevProps =
+          existing.properties && typeof existing.properties === "object"
+            ? (existing.properties as Record<string, unknown>)
+            : {};
+        const nextProps =
+          args.properties && typeof args.properties === "object"
+            ? (args.properties as Record<string, unknown>)
+            : null;
+        activePreviewFilterArgs.set(key, {
+          ...existing,
+          ...stripPreviewId(args),
+          ...(nextProps ? { properties: { ...prevProps, ...nextProps } } : {}),
+        });
+      }
+    } else if (command === "filter.previewAbort" && dispatchPreviewId) {
+      activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
+    } else if (command === "filter.commitLive" && dispatchPreviewId) {
+      activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
+    }
+  }
+
   if (
     env.ok &&
     recorderAtDispatch &&
     !QUIET_RECORD_COMMANDS.has(command) &&
     command !== "filter.previewBegin"
   ) {
-    if (command === "filter.commitLive" && lastPreviewFilterArgs) {
+    if (command === "filter.commitLive" && commitPreviewSnapshot) {
+      const cleanArgs = stripPreviewId(commitPreviewSnapshot);
       recorderAtDispatch({
         command: "filter.commitLive",
-        arguments: { ...lastPreviewFilterArgs },
-        label: String(lastPreviewFilterArgs.name ?? lastPreviewFilterArgs.operation ?? "Live Filter"),
+        arguments: cleanArgs,
+        label: String(cleanArgs.name ?? cleanArgs.operation ?? "Live Filter"),
       });
-      lastPreviewFilterArgs = null;
     } else {
+      const cleanArgs =
+        command === "filter.commitLive" ? stripPreviewId(args) : { ...args };
       recorderAtDispatch({
         command,
-        arguments: { ...args },
-        label: String(args.name ?? args.preset ?? args.operation ?? command),
+        arguments: cleanArgs,
+        label: String(cleanArgs.name ?? cleanArgs.preset ?? cleanArgs.operation ?? command),
       });
     }
   }
@@ -1286,6 +1328,7 @@ export interface McpRunJob {
   durationMs?: number | null;
   documentId?: string | null;
   incarnation?: number | null;
+  session?: string | null;
   capturedRegion?: McpCapturedRegion | null;
   assets: McpOutputAsset[];
   textOutput: string;
@@ -1594,6 +1637,7 @@ export async function localVisionResolveConflict(params: {
 }): Promise<{
   ok: boolean;
   discarded?: boolean;
+  cleanupWarning?: string | null;
   envelope?: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
 }> {
   return invoke("local_vision_resolve_conflict", {
@@ -2185,11 +2229,24 @@ export async function pluginsRunPipeline(params: {
   pluginId: string | null;
   document: string;
   incarnation: number;
+  expectedSession?: string;
   name: string;
-  permissions: string[];
-  steps: RecordedSkillStep[];
-}): Promise<{ executed: number; snapshot?: DocumentSnapshot; results?: unknown[] }> {
-  return invoke("plugins_run_pipeline", params);
+  permissions?: string[];
+  steps?: RecordedSkillStep[];
+  paramValues?: Record<string, unknown>;
+  targetLayerId?: string;
+}): Promise<{ executed: number; atomic?: boolean; snapshot?: DocumentSnapshot; results?: unknown[] }> {
+  return invoke("plugins_run_pipeline", {
+    pluginId: params.pluginId,
+    document: params.document,
+    incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
+    name: params.name,
+    permissions: params.permissions ?? null,
+    steps: params.steps ?? null,
+    paramValues: params.paramValues ?? null,
+    targetLayerId: params.targetLayerId ?? null,
+  });
 }
 
 // --- v1.3.0 Adobe Ecosystem & Migration Parsers (.aco/.ase/.gpl/.xmp/.abr/.grd/.pat/.asl/.atn) ---

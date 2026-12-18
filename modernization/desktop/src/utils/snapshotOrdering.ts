@@ -107,31 +107,46 @@ export type DirtyInvalidationPlan =
 export function computeDirtyInvalidationPlan(params: {
   activeDocId: string | null;
   activeIncarnation: number | null;
+  activeSession?: string | null;
   prevSnapshot: DocumentSnapshot | null;
   incomingSnapshot: DocumentSnapshot;
-  dirtyRegions?: DirtyRect[];
+  dirtyRegions?: DirtyRect[] | null;
   decision: SnapshotOrderDecision;
 }): DirtyInvalidationPlan {
   const {
     activeDocId,
     activeIncarnation,
+    activeSession,
     prevSnapshot,
     incomingSnapshot,
     dirtyRegions,
     decision,
   } = params;
 
-  if (!decision.accept) {
+  const sameActiveDoc =
+    Boolean(activeDocId) &&
+    incomingSnapshot.document === activeDocId &&
+    (activeIncarnation === null ||
+      incomingSnapshot.incarnation === activeIncarnation ||
+      decision.sessionChanged);
+
+  if (!sameActiveDoc) {
     return { kind: "none" };
   }
 
-  if (
-    !activeDocId ||
-    incomingSnapshot.document !== activeDocId ||
-    (activeIncarnation !== null &&
-      incomingSnapshot.incarnation !== activeIncarnation &&
-      !decision.sessionChanged)
-  ) {
+  // H4: Track pixel damage independently from snapshot acceptance!
+  // If a delayed pixel-mutating response (carrying non-empty dirtyRegions)
+  // arrives AFTER a newer same-session query/metadata snapshot with `[]`,
+  // do NOT discard its dirty rectangles or the active canvas will stay stuck
+  // showing pre-edit pixels even though React state advanced.
+  if (!decision.accept) {
+    const sameSession =
+      !activeSession ||
+      !incomingSnapshot.session ||
+      activeSession === incomingSnapshot.session;
+    if (sameSession && Array.isArray(dirtyRegions) && dirtyRegions.length > 0) {
+      return { kind: "regions", regions: dirtyRegions };
+    }
     return { kind: "none" };
   }
 
@@ -141,7 +156,7 @@ export function computeDirtyInvalidationPlan(params: {
     return { kind: "all" };
   }
 
-  if (dirtyRegions === undefined) {
+  if (dirtyRegions == null) {
     const revChanged =
       !prevSnapshot || incomingSnapshot.revision !== prevSnapshot.revision;
     return revChanged ? { kind: "all" } : { kind: "none" };

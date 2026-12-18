@@ -492,7 +492,13 @@ interface CreativeFxPluginDialogProps {
   busy: boolean;
   onClose: () => void;
   onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
-  onRunPipelineSteps?: (name: string, steps: RecordedSkillStep[], permissions: string[], pluginId: string | null) => Promise<void>;
+  onRunPipelineSteps?: (
+    name: string,
+    steps: RecordedSkillStep[],
+    permissions: string[],
+    pluginId: string | null,
+    paramValues?: Record<string, unknown>
+  ) => Promise<void>;
 }
 
 export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
@@ -829,7 +835,13 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }));
     const activePerms = pluginPermissions.filter((p) => p !== "pixel:read" && p !== "pixel:write");
     try {
-      await onRunPipelineSteps(pluginName.trim() || "Plugin Pipeline", boundSteps, activePerms, installedPluginId);
+      await onRunPipelineSteps(
+        pluginName.trim() || "Plugin Pipeline",
+        boundSteps,
+        activePerms,
+        installedPluginId,
+        paramValues
+      );
       setPluginErr(null);
       onClose();
     } catch (err) {
@@ -1001,7 +1013,9 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                           onClick={() =>
                             void pluginsDelete(pl.id).then((updated) => {
                               setPlugins(updated);
-                              if (installedPluginId === pl.id) setInstalledPluginId(null);
+                              if (installedPluginId === pl.id) {
+                                loadPluginIntoEditor(SDK_TEMPLATES[0], null);
+                              }
                             })
                           }
                         >

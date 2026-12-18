@@ -390,6 +390,39 @@ function linkProgram(
   return prog;
 }
 
+export function formatTileKey(
+  incarnation: number,
+  scale: number,
+  tx: number,
+  ty: number
+): string {
+  // 4 decimal places is exact for every power-of-two tier (1, 0.5, 0.25, 0.125, 0.0625).
+  return `${incarnation}:${scale.toFixed(4)}:${tx}:${ty}`;
+}
+
+export function tileIntersectsDirtyRegions(
+  scale: number,
+  tx: number,
+  ty: number,
+  regions: DirtyRect[]
+): boolean {
+  const tileDocX0 = (tx * TILE_SIZE) / scale;
+  const tileDocY0 = (ty * TILE_SIZE) / scale;
+  const tileDocX1 = ((tx + 1) * TILE_SIZE) / scale;
+  const tileDocY1 = ((ty + 1) * TILE_SIZE) / scale;
+  for (const r of regions) {
+    if (
+      r.x < tileDocX1 &&
+      r.x + r.width > tileDocX0 &&
+      r.y < tileDocY1 &&
+      r.y + r.height > tileDocY0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function chooseScaleTier(zoom: number): number {
   if (zoom >= 0.65) return 1.0;
   if (zoom >= 0.35) return 0.5;
@@ -624,7 +657,10 @@ export class TileCanvasController {
   private cursorDocY: number | null = null;
 
   private tiles = new Map<string, CachedTile>();
-  private inFlight = new Set<string>();
+  private inFlightJobs = new Map<
+    string,
+    { generation: number; incarnation: number; scale: number; tx: number; ty: number }
+  >();
   private pendingQueue: Array<{
     key: string;
     incarnation: number;
@@ -636,7 +672,6 @@ export class TileCanvasController {
   }> = [];
   private docGeneration = 0;
   private staleInFlightKeys = new Set<string>();
-  private inFlightGenerations = new Map<string, number>();
   private totalTilesFetched = 0;
   private lruTick = 0;
 
@@ -1872,41 +1907,22 @@ export class TileCanvasController {
     const doc = this.doc!;
     this.docGeneration += 1;
 
-    const tileIntersectsRegions = (scale: number, tx: number, ty: number): boolean => {
-      const tileDocX0 = (tx * TILE_SIZE) / scale;
-      const tileDocY0 = (ty * TILE_SIZE) / scale;
-      const tileDocX1 = ((tx + 1) * TILE_SIZE) / scale;
-      const tileDocY1 = ((ty + 1) * TILE_SIZE) / scale;
-      for (const r of regions) {
-        if (
-          r.x < tileDocX1 &&
-          r.x + r.width > tileDocX0 &&
-          r.y < tileDocY1 &&
-          r.y + r.height > tileDocY0
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-
     let invalidated = 0;
     for (const tile of this.tiles.values()) {
       if (tile.incarnation !== doc.incarnation) continue;
-      if (tileIntersectsRegions(tile.scale, tile.tx, tile.ty)) {
+      if (tileIntersectsDirtyRegions(tile.scale, tile.tx, tile.ty, regions)) {
         tile.dirty = true;
         invalidated += 1;
       }
     }
-    for (const key of this.inFlight) {
-      const parts = key.split(":");
-      if (parts.length === 4 && Number(parts[0]) === doc.incarnation) {
-        const sc = Number(parts[1]);
-        const tx = Number(parts[2]);
-        const ty = Number(parts[3]);
-        if (Number.isFinite(sc) && Number.isFinite(tx) && Number.isFinite(ty) && tileIntersectsRegions(sc, tx, ty)) {
-          this.staleInFlightKeys.add(key);
-        }
+    // Use exact numeric scale & coordinates from inFlightJobs rather than
+    // parsing rounded string keys (prevents missed strips at 0.125 / 0.0625).
+    for (const [key, job] of this.inFlightJobs.entries()) {
+      if (
+        job.incarnation === doc.incarnation &&
+        tileIntersectsDirtyRegions(job.scale, job.tx, job.ty, regions)
+      ) {
+        this.staleInFlightKeys.add(key);
       }
     }
 
@@ -1926,7 +1942,7 @@ export class TileCanvasController {
         count += 1;
       }
     }
-    for (const key of this.inFlight) {
+    for (const key of this.inFlightJobs.keys()) {
       this.staleInFlightKeys.add(key);
     }
     this.callbacks.onInvalidated(0, count);
@@ -4444,7 +4460,7 @@ export class TileCanvasController {
     tx: number,
     ty: number
   ): string {
-    return `${incarnation}:${scale.toFixed(2)}:${tx}:${ty}`;
+    return formatTileKey(incarnation, scale, tx, ty);
   }
 
   private requestVisibleTiles(): void {
@@ -4495,7 +4511,7 @@ export class TileCanvasController {
           cached.lastUsed = ++this.lruTick;
           continue;
         }
-        if (this.inFlight.has(key)) continue;
+        if (this.inFlightJobs.has(key)) continue;
         const dx = tx + 0.5 - centerTx;
         const dy = ty + 0.5 - centerTy;
         needed.push({
@@ -4518,12 +4534,12 @@ export class TileCanvasController {
   private pumpTileQueue(): void {
     if (this.destroyed || !this.doc) return;
     while (
-      this.inFlight.size < MAX_IN_FLIGHT &&
+      this.inFlightJobs.size < MAX_IN_FLIGHT &&
       this.pendingQueue.length > 0
     ) {
       const next = this.pendingQueue.shift();
       if (!next) break;
-      if (this.inFlight.has(next.key)) continue;
+      if (this.inFlightJobs.has(next.key)) continue;
       if (next.incarnation !== this.doc.incarnation) continue;
       void this.fetchTile(next);
     }
@@ -4539,8 +4555,13 @@ export class TileCanvasController {
   }): Promise<void> {
     if (!this.doc || this.destroyed) return;
     const doc = this.doc;
-    this.inFlight.add(job.key);
-    this.inFlightGenerations.set(job.key, job.generation);
+    this.inFlightJobs.set(job.key, {
+      generation: job.generation,
+      incarnation: job.incarnation,
+      scale: job.scale,
+      tx: job.tx,
+      ty: job.ty,
+    });
 
     const scaledW = Math.max(1, Math.ceil(doc.width * job.scale));
     const scaledH = Math.max(1, Math.ceil(doc.height * job.scale));
@@ -4550,9 +4571,8 @@ export class TileCanvasController {
     const height = Math.min(TILE_SIZE, scaledH - y);
 
     if (width <= 0 || height <= 0) {
-      if (this.inFlightGenerations.get(job.key) === job.generation) {
-        this.inFlight.delete(job.key);
-        this.inFlightGenerations.delete(job.key);
+      if (this.inFlightJobs.get(job.key)?.generation === job.generation) {
+        this.inFlightJobs.delete(job.key);
       }
       return;
     }
@@ -4578,7 +4598,7 @@ export class TileCanvasController {
       // Drop late responses from superseded generations or already-stale keys
       // without uploading old pixels or disturbing newer in-flight fetches.
       if (
-        this.inFlightGenerations.get(job.key) !== job.generation ||
+        this.inFlightJobs.get(job.key)?.generation !== job.generation ||
         this.staleInFlightKeys.has(job.key)
       ) {
         return;
@@ -4604,10 +4624,9 @@ export class TileCanvasController {
       // Errors (stale incarnation or worker exit) are handled by doc commands
     } finally {
       const ownsInFlight =
-        this.inFlightGenerations.get(job.key) === job.generation;
+        this.inFlightJobs.get(job.key)?.generation === job.generation;
       if (ownsInFlight) {
-        this.inFlight.delete(job.key);
-        this.inFlightGenerations.delete(job.key);
+        this.inFlightJobs.delete(job.key);
         const becameStale = this.staleInFlightKeys.delete(job.key);
         if (
           this.doc &&
@@ -4707,8 +4726,7 @@ export class TileCanvasController {
     this.clearBeforeTiles();
     this.splitCompareActive = false;
     this.pendingQueue = [];
-    this.inFlight.clear();
-    this.inFlightGenerations.clear();
+    this.inFlightJobs.clear();
     this.staleInFlightKeys.clear();
   }
 

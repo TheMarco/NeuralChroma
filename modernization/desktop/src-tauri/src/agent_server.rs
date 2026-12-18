@@ -93,7 +93,7 @@ fn persist_token_to_storage(config_dir: &Path, token: &str, previous: Option<&st
         crate::mcp::KeychainRead::Unavailable(_) => {
             // If the active credential was in a now-locked Keychain, a file
             // write would appear to rotate it only until the next unlock.
-            if previous.is_some() && load_fallback_token(config_dir).as_deref() != previous {
+            if previous.is_none() || load_fallback_token(config_dir).as_deref() != previous {
                 return false;
             }
         }
@@ -124,16 +124,27 @@ fn persist_token_to_storage(config_dir: &Path, token: &str, previous: Option<&st
     true
 }
 
-pub fn load_persisted_token(config_dir: &Path) -> Option<String> {
-    if let crate::mcp::KeychainRead::Found(tok) =
-        crate::mcp::os_keychain_read(KEYCHAIN_AGENT_TOKEN_ACCOUNT)
-    {
-        let t = tok.trim().to_string();
-        if t.starts_with("nc_") && t.len() >= 16 {
-            return Some(t);
+pub fn load_persisted_token(config_dir: &Path) -> Result<Option<String>, String> {
+    load_token_with(config_dir, crate::mcp::os_keychain_read(KEYCHAIN_AGENT_TOKEN_ACCOUNT))
+}
+
+fn load_token_with(config_dir: &Path, read: crate::mcp::KeychainRead) -> Result<Option<String>, String> {
+    use crate::mcp::KeychainRead;
+    match read {
+        KeychainRead::Found(tok) => {
+            let t = tok.trim();
+            if t.starts_with("nc_") && t.len() >= 16 {
+                return Ok(Some(t.to_owned()));
+            }
+        }
+        KeychainRead::NotFound => {}
+        KeychainRead::Unavailable(_) => {
+            return load_fallback_token(config_dir).map(Some).ok_or_else(||
+                "System keychain is locked or unavailable; unlock Keychain before starting the local MCP server".into()
+            );
         }
     }
-    load_fallback_token(config_dir)
+    Ok(load_fallback_token(config_dir))
 }
 
 fn load_fallback_token(config_dir: &Path) -> Option<String> {
@@ -213,7 +224,7 @@ impl AgentServerManager {
 
     fn ensure_token_with(
         &self,
-        load: impl FnOnce() -> Option<String>,
+        load: impl FnOnce() -> Result<Option<String>, String>,
         generate: impl FnOnce() -> Result<String, String>,
         persist: impl FnOnce(&str) -> bool,
     ) -> Result<String, String> {
@@ -221,7 +232,7 @@ impl AgentServerManager {
         if let Some(token) = current.as_ref() {
             return Ok(token.clone());
         }
-        let token = if let Some(existing) = load() {
+        let token = if let Some(existing) = load()? {
             existing
         } else {
             let fresh = generate()?;
@@ -2140,23 +2151,26 @@ pub fn run_stdio_mcp_bridge() {
         let has_id = req_val.get("id").is_some();
         let req_id = req_val.get("id").cloned().unwrap_or(Value::Null);
         let endpoint = discover_local_mcp_endpoint(&config_dir);
-        let token = load_persisted_token(&config_dir).unwrap_or_default();
+        let token = load_persisted_token(&config_dir);
 
-        if token.is_empty() {
+        let Ok(Some(token)) = token else {
+            let message = token.err().unwrap_or_else(||
+                "NeuralChroma Local MCP token not found. Open NeuralChroma → Agent Hub → Start Local MCP Server once to initialize credentials.".into()
+            );
             if has_id {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {
                         "code": -32000,
-                        "message": "NeuralChroma Local MCP token not found. Open NeuralChroma → Agent Hub → Start Local MCP Server once to initialize credentials."
+                        "message": message
                     }
                 });
                 let _ = writeln!(out, "{err_resp}");
                 let _ = out.flush();
             }
             continue;
-        }
+        };
 
         if !has_id {
             // JSON-RPC 2.0 notifications must NOT emit a response frame on stdout
@@ -2563,7 +2577,7 @@ mod tests {
     fn mcp_token_cold_start_refuses_http_without_randomness() {
         let mgr = AgentServerManager::new();
         assert!(mgr.token.lock().unwrap().is_none());
-        assert!(mgr.ensure_token_with(|| None, failed_rng, |_| unreachable!()).is_err());
+        assert!(mgr.ensure_token_with(|| Ok(None), failed_rng, |_| unreachable!()).is_err());
         let result = spawn_mcp_http_server(
             0,
             mgr.running.clone(),
@@ -2578,13 +2592,33 @@ mod tests {
     fn mcp_token_rotation_failure_preserves_live_credential() {
         let mgr = AgentServerManager::new();
         let original = mgr
-            .ensure_token_with(|| Some("nc_existing_test_credential".into()), failed_rng, |_| unreachable!())
+            .ensure_token_with(|| Ok(Some("nc_existing_test_credential".into())), failed_rng, |_| unreachable!())
             .unwrap();
         assert!(mgr.rotate_token_with(failed_rng, |_, _| unreachable!()).is_err());
         assert!(mgr.auth_token() == original);
         assert!(mgr.rotate_token_with(|| Ok("nc_new_test_credential".into()), |_, _| false).is_err());
         assert!(mgr.auth_token() == original);
         assert!(mgr.token_persisted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mcp_token_locked_keychain_requires_existing_fallback() {
+        use crate::mcp::KeychainRead;
+        let dir = std::env::temp_dir().join(format!("nc-keychain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = AgentServerManager::new();
+        let ensure = || mgr.ensure_token_with(
+            || load_token_with(&dir, KeychainRead::Unavailable("locked".into())),
+            || unreachable!("must not mint a shadow credential"),
+            |_| unreachable!(),
+        );
+        assert_eq!(load_token_with(&dir, KeychainRead::NotFound).unwrap(), None);
+        assert!(ensure().unwrap_err().contains("unlock Keychain"));
+        assert!(mgr.auth_token().is_empty());
+        let existing = "nc_existing_fallback_test_token";
+        std::fs::write(dir.join(FALLBACK_TOKEN_FILE), crate::mcp::protect_fallback_secret(existing)).unwrap();
+        assert_eq!(ensure().unwrap(), existing);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

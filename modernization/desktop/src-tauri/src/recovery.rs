@@ -2,9 +2,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_GENERATIONS: usize = 2;
+static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
+static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +122,7 @@ pub fn next_checkpoint_path_avoiding(
     generation: u64,
     avoid_paths: &[&str],
 ) -> Result<PathBuf, String> {
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
     let safe = sanitize_key(doc_key);
@@ -153,13 +158,18 @@ fn load_manifest_raw(root: &Path) -> RecoveryManifest {
 
 fn save_manifest_atomic(root: &Path, manifest: &RecoveryManifest) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
-    let tmp = root.join("manifest.json.tmp");
+    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("manifest.json.tmp-{}-{seq}", std::process::id()));
     let dst = manifest_path(root);
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("Cannot serialize recovery manifest: {e}"))?;
-    fs::write(&tmp, bytes).map_err(|e| format!("Cannot write recovery manifest: {e}"))?;
-    fs::rename(&tmp, &dst).map_err(|e| format!("Cannot commit recovery manifest: {e}"))?;
-    Ok(())
+    let result = fs::write(&tmp, bytes)
+        .map_err(|e| format!("Cannot write recovery manifest: {e}"))
+        .and_then(|_| fs::rename(&tmp, &dst).map_err(|e| format!("Cannot commit recovery manifest: {e}")));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn verify_xcf_checksum(path: &Path, expected_sha256: &str) -> bool {
@@ -230,6 +240,7 @@ fn refresh_source_status(entry: &mut RecoveryEntry) {
 
 /// Validates stored checkpoints, quarantines incomplete/corrupted files, inspects W5 source status, and returns valid entries newest-first.
 pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     if !root.exists() {
         return Vec::new();
@@ -270,6 +281,7 @@ pub fn record_checkpoint(
     height: u32,
     checkpoint_path: &Path,
 ) -> Result<RecoveryEntry, String> {
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     let bytes = fs::read(checkpoint_path)
         .map_err(|e| format!("Cannot read checkpoint file for verification: {e}"))?;
@@ -320,6 +332,7 @@ pub fn record_checkpoint(
 }
 
 pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     if !root.exists() {
         return Ok(());
@@ -390,6 +403,26 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn concurrent_checkpoint_writes_preserve_all_documents() {
+        let dir = std::env::temp_dir().join(format!("nc-recovery-concurrent-{}", generate_recovery_uuid()));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    let key = format!("doc-{i}");
+                    let path = next_checkpoint_path(dir, &key, 0).unwrap();
+                    fs::write(&path, b"gimp xcf v014 test").unwrap();
+                    barrier.wait();
+                    record_checkpoint(dir, key.clone(), key, String::new(), 1, 32, 32, &path).unwrap();
+                });
+            }
+        });
+        assert_eq!(list_recoverable(&dir).len(), 8);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -376,6 +376,8 @@ pub fn default_fixtures() -> DefaultFixtures {
 }
 
 pub struct WorkerHost {
+    #[cfg(test)]
+    pub(crate) max_undo_levels: Option<u32>,
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout: Option<BufReader<ChildStdout>>,
@@ -394,6 +396,8 @@ impl WorkerHost {
     pub fn new() -> Self {
         let worker_path = locate_worker_binary().ok();
         Self {
+            #[cfg(test)]
+            max_undo_levels: None,
             child: None,
             stdin: None,
             stdout: None,
@@ -503,6 +507,10 @@ impl WorkerHost {
         }
 
         let mut cmd = Command::new(&bin_path);
+        #[cfg(test)]
+        if let Some(limit) = self.max_undo_levels {
+            cmd.env("GIMP_NEXT_TEST_MAX_UNDO_LEVELS", limit.to_string());
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

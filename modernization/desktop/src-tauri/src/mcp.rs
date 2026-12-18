@@ -231,6 +231,8 @@ pub struct McpRunJob {
     pub finished_at_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub document_id: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
     pub incarnation: Option<u64>,
     pub captured_region: Option<McpCapturedRegion>,
     pub assets: Vec<McpOutputAsset>,
@@ -326,6 +328,7 @@ impl McpManager {
         arguments: Value,
         deferred_uploads: Vec<McpDeferredUpload>,
         document_id: Option<String>,
+        session: Option<String>,
         incarnation: Option<u64>,
         captured_region: Option<McpCapturedRegion>,
     ) -> Result<McpRunJob, String> {
@@ -356,6 +359,7 @@ impl McpManager {
             finished_at_ms: None,
             duration_ms: None,
             document_id,
+            session,
             incarnation,
             captured_region,
             assets: Vec::new(),

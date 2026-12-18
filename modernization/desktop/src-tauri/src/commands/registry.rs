@@ -23,6 +23,7 @@ pub(crate) enum AtomicPolicy {
 pub(crate) enum AliasEffect {
     None,
     SetsLastLayer,
+    SetsLastLayerIfNewLayer,
     SetsLastPath,
 }
 
@@ -39,6 +40,14 @@ pub(crate) struct CommandMeta {
 }
 
 impl CommandMeta {
+    pub fn sets_last_layer(&self, args: &Value) -> bool {
+        match self.alias_effect {
+            AliasEffect::SetsLastLayer => true,
+            AliasEffect::SetsLastLayerIfNewLayer => args["asNewLayer"].as_bool().unwrap_or(true),
+            _ => false,
+        }
+    }
+
     pub fn allows_atomic(&self, args: &Value) -> bool {
         match self.atomic_policy {
             AtomicPolicy::Allowed => true,
@@ -48,6 +57,9 @@ impl CommandMeta {
                 // This mode also changes simulation settings without pushing undo.
                 "image.convertMode" => args["mode"] != "cmyk-proof",
                 "filter.commitLive" => args.get("previewId").is_none(),
+                "layer.setMode" => {
+                    args["preview"].as_bool() != Some(true) && args.get("baselineMode").is_none()
+                }
                 "opacity.commit" => {
                     args.get("gestureId").is_none()
                         && args.get("layerId").or_else(|| args.get("layer")).is_some()
@@ -142,7 +154,7 @@ commands! {
     "layer.exportPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "layer.setClipping" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.addAdjustment" => Filter, Allowed, SetsLastLayer, json_allowed, vision_llm_allowed;
-    "layer.applyLut" => Filter, Allowed, None, json_allowed, vision_llm_allowed;
+    "layer.applyLut" => Filter, Allowed, SetsLastLayerIfNewLayer, json_allowed, vision_llm_allowed;
     "layer.applyStyle" => Filter, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.replacePixels" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "layer.setAiRecipe" => LayerWrite, Allowed, None, json_allowed;
@@ -155,7 +167,7 @@ commands! {
 
     "layer.rename" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.reorder" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
-    "layer.setMode" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
+    "layer.setMode" => LayerWrite, Conditional, None, json_allowed, vision_llm_allowed;
     "layer.translate" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.alignCenter" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.align" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;

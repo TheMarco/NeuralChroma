@@ -17,6 +17,7 @@
 #include "libgimpcolor/gimpcolor.h"
 #include "libgimpmath/gimpmath.h"
 #include "libgimpconfig/gimpconfig.h"
+#include "config/gimpcoreconfig.h"
 #include "operations/operations-types.h"
 #include "operations/gimpcurvesconfig.h"
 #include "operations/gimpcolorbalanceconfig.h"
@@ -946,6 +947,29 @@ snapshot_layers (GimpContainer *layers)
   return result;
 }
 
+/* The dispatch thread owns all undo objects. Keep the identity on the
+ * object across undo/redo, independent of depth and allocator reuse.
+ */
+static guint64
+undo_entry_id (GimpUndo *undo)
+{
+  static guint64 next_id = 1;
+  guint64       *id;
+
+  if (! undo)
+    return 0;
+
+  id = g_object_get_data (G_OBJECT (undo), "nc-undo-id");
+  if (! id)
+    {
+      id = g_new (guint64, 1);
+      *id = next_id++;
+      g_object_set_data_full (G_OBJECT (undo), "nc-undo-id", id, g_free);
+    }
+
+  return *id;
+}
+
 static void
 snapshot_stack (JsonObject    *history,
                 GimpUndoStack *stack,
@@ -957,6 +981,11 @@ snapshot_stack (JsonObject    *history,
   json_object_set_boolean_member (history, redo ? "canRedo" : "canUndo", top != NULL);
   json_object_set_int_member (history, redo ? "redoDepth" : "undoDepth",
                               gimp_undo_stack_get_depth (stack));
+  if (! redo)
+    {
+      json_object_set_int_member (history, "undoCount", gimp_undo_stack_get_depth (stack));
+      json_object_set_int_member (history, "undoTopId", undo_entry_id (top));
+    }
   if (top && gimp_object_get_name (top))
     json_object_set_string_member (history, label, gimp_object_get_name (top));
   else
@@ -10235,6 +10264,19 @@ main (int    argc,
   worker.session = gimp_next_session_new (dir, &error);
   if (worker.session)
     {
+      const gchar *limit = g_getenv ("GIMP_NEXT_TEST_MAX_UNDO_LEVELS");
+
+      if (limit && *limit)
+        {
+          Gimp *gimp = gimp_next_session_get_gimp (worker.session);
+
+          /* GIMP retains at least this many entries even with no memory
+           * budget. Test workers can thus force deterministic eviction.
+           */
+          gimp->config->levels_of_undo = CLAMP (g_ascii_strtoll (limit, NULL, 10), 2, 1024);
+          gimp->config->undo_size = 0;
+        }
+
       worker.documents = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, free_document);
       result = serve (&worker, output) ? 0 : 1;
       g_hash_table_unref (worker.documents);

@@ -5,6 +5,19 @@
 
 use serde_json::{json, Value};
 
+pub(crate) fn mutates_document(command: &str) -> bool {
+    // Only an explicitly read-only command can safely omit its damage report.
+    static READ_ONLY: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let read_only = READ_ONLY.get_or_init(|| {
+        all_protocol_command_schemas()
+            .into_iter()
+            .filter(|entry| entry["mutatesDocument"] == false)
+            .filter_map(|entry| entry["command"].as_str().map(str::to_owned))
+            .collect()
+    });
+    !read_only.contains(command)
+}
+
 fn cmd_entry(
     command: &str,
     category: &str,
@@ -93,7 +106,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "document.snapshot", "document", false, false, true,
-            "Fetch full live document state including layer tree, masks, filters, paths, selection, precision, color profile, and history.",
+            "Fetch full live document state including layer tree, masks, filters, paths, selection, precision, color profile, and history (undoDepth, undoCount, undoTopId, redoDepth). undoTopId is process-local and zero for an empty stack.",
             json!({}),
             "{ snapshot }",
             json!({}),
@@ -1323,7 +1336,7 @@ pub fn describe_protocol_commands(query: Option<&str>) -> Value {
         "query": q_raw,
         "totalDocumented": total_documented,
         "matchCount": matches.len(),
-        "tip": "Returns describe successful data before batch trimming. In neuralchroma_batch_execute, step data omits snapshot and dirtyRegions. Use layer names, active, $activeLayer, top or bottom as layer references. $lastLayer and $lastPath refer to the most recent layerId and pathId returned in this batch.",
+        "tip": "Returns describe successful data before batch trimming. In neuralchroma_batch_execute, step data omits snapshot and dirtyRegions. Use layer names, active, $activeLayer, top or bottom as layer references. $lastLayer and $lastPath refer to the most recently created layer and path in this batch.",
         "commands": matches
     })
 }

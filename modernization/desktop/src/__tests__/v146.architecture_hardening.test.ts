@@ -5,9 +5,11 @@ import {
   formatCommittedRenameAnnouncement,
   shouldAcceptSnapshot,
 } from "../utils/snapshotOrdering";
+import {
+  formatTileKey,
+  tileIntersectsDirtyRegions,
+} from "../canvas/TileCanvasController";
 import type { DocumentSnapshot, RecordedSkillStep } from "../protocol";
-import appSrc from "../App.tsx?raw";
-import tileCanvasSrc from "../canvas/TileCanvasController.ts?raw";
 
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -16,6 +18,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import {
   docCommand,
+  localContentAwareFill,
+  localOcrDerasterizeText,
+  localVisionResolveConflict,
+  pluginsRunPipeline,
   resetSkillRecorderPreviewState,
   setSkillRecorderHook,
 } from "../protocol";
@@ -68,12 +74,13 @@ function makeSnapshot(
       canRedo: false,
       undoLabel: "Edit",
       redoLabel: null,
+      undoTopId: 1,
     },
     ...overrides,
   };
 }
 
-describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation & Skill Recorder", () => {
+describe("PR 2 & PR 3 Behavioral Regression Suite — Ordering, Fractional Zoom, Skill Recorder & IPC Contracts", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     setSkillRecorderHook(null);
@@ -93,7 +100,6 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
     expect(d11.accept).toBe(false);
     expect(d11.reason).toBe("stale-exchange-seq");
 
-    // Even if exchangeSeq were omitted, lower revision is still rejected
     const d11NoSeq = shouldAcceptSnapshot(
       makeSnapshot({ revision: 12, exchangeSeq: undefined }),
       makeSnapshot({ revision: 11, exchangeSeq: undefined })
@@ -131,16 +137,74 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
     expect(dropOld.reason).toBe("stale-exchange-seq");
   });
 
-  it("rejects stale cross-session replies after worker restart while accepting newer session", () => {
-    const sess2 = makeSnapshot({ session: "sess-2", revision: 1, exchangeSeq: 30 });
-    const staleSess1 = makeSnapshot({ session: "sess-1", revision: 99, exchangeSeq: 25 });
-    const sess3 = makeSnapshot({ session: "sess-3", revision: 1, exchangeSeq: 35 });
+  it("H4: preserves delayed pixel-edit dirtyRegions even after a newer exchangeSeq with empty dirtyRegions arrived first", () => {
+    const current = makeSnapshot({ revision: 10, exchangeSeq: 10 });
+    const laterQuery = makeSnapshot({ revision: 11, exchangeSeq: 12 });
+    const delayedPixelEdit = makeSnapshot({ revision: 11, exchangeSeq: 11 });
+    const editedRect = [{ x: 120, y: 140, width: 80, height: 80 }];
 
-    expect(shouldAcceptSnapshot(sess2, staleSess1).accept).toBe(false);
-    const newer = shouldAcceptSnapshot(sess2, sess3);
-    expect(newer.accept).toBe(true);
-    expect(newer.sessionChanged).toBe(true);
-    expect(newer.revisionGap).toBe(true);
+    // 1. Newer seq 12 arrives first with [] (accepted, no invalidation yet)
+    const d1 = shouldAcceptSnapshot(current, laterQuery);
+    expect(d1.accept).toBe(true);
+    expect(
+      computeDirtyInvalidationPlan({
+        activeDocId: "doc-1",
+        activeIncarnation: 1,
+        activeSession: "sess-1",
+        prevSnapshot: current,
+        incomingSnapshot: laterQuery,
+        dirtyRegions: [],
+        decision: d1,
+      })
+    ).toEqual({ kind: "none" });
+
+    // 2. Delayed pixel edit seq 11 arrives second: snapshot state stays at seq 12,
+    //    but its non-empty dirtyRegions MUST still be flushed onto the active canvas!
+    const d2 = shouldAcceptSnapshot(laterQuery, delayedPixelEdit);
+    expect(d2.accept).toBe(false);
+    expect(
+      computeDirtyInvalidationPlan({
+        activeDocId: "doc-1",
+        activeIncarnation: 1,
+        activeSession: "sess-1",
+        prevSnapshot: laterQuery,
+        incomingSnapshot: delayedPixelEdit,
+        dirtyRegions: editedRect,
+        decision: d2,
+      })
+    ).toEqual({ kind: "regions", regions: editedRect });
+
+    // 3. Delayed pixel edit from a DIFFERENT session (pre-restart) is NOT flushed
+    const staleRestartEdit = makeSnapshot({
+      session: "sess-0",
+      revision: 11,
+      exchangeSeq: 5,
+    });
+    expect(
+      computeDirtyInvalidationPlan({
+        activeDocId: "doc-1",
+        activeIncarnation: 1,
+        activeSession: "sess-1",
+        prevSnapshot: laterQuery,
+        incomingSnapshot: staleRestartEdit,
+        dirtyRegions: editedRect,
+        decision: shouldAcceptSnapshot(laterQuery, staleRestartEdit),
+      })
+    ).toEqual({ kind: "none" });
+
+    // 4. Unknown damage (dirtyRegions: null from Rust agent-doc-updated) invalidates all on active tab
+    const nextRev = makeSnapshot({ revision: 12, exchangeSeq: 13 });
+    expect(
+      computeDirtyInvalidationPlan({
+        activeDocId: "doc-1",
+        activeIncarnation: 1,
+        activeSession: "sess-1",
+        prevSnapshot: laterQuery,
+        incomingSnapshot: nextRev,
+        dirtyRegions: null,
+        decision: shouldAcceptSnapshot(laterQuery, nextRev),
+      })
+    ).toEqual({ kind: "all" });
   });
 
   it("treats layer.rename (dirtyRegions: []) as zero tile fetches and blocks background-tab invalidation", () => {
@@ -148,11 +212,11 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
     const renamed = makeSnapshot({ document: "doc-1", incarnation: 1, revision: 11, exchangeSeq: 11 });
     const decision = shouldAcceptSnapshot(prev, renamed);
 
-    // Active tab metadata rename: dirtyRegions: [] -> zero tile invalidation!
     expect(
       computeDirtyInvalidationPlan({
         activeDocId: "doc-1",
         activeIncarnation: 1,
+        activeSession: "sess-1",
         prevSnapshot: prev,
         incomingSnapshot: renamed,
         dirtyRegions: [],
@@ -160,45 +224,42 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
       })
     ).toEqual({ kind: "none" });
 
-    // Background tab pixel edit MUST NOT invalidate the active tab's tiles!
+    // Background tab pixel edit MUST NOT invalidate active tab's tiles
     const bgPrev = makeSnapshot({ document: "doc-2", incarnation: 2, revision: 1, exchangeSeq: 12 });
     const bgNext = makeSnapshot({ document: "doc-2", incarnation: 2, revision: 2, exchangeSeq: 13 });
     expect(
       computeDirtyInvalidationPlan({
         activeDocId: "doc-1",
         activeIncarnation: 1,
+        activeSession: "sess-1",
         prevSnapshot: bgPrev,
         incomingSnapshot: bgNext,
         dirtyRegions: [{ x: 0, y: 0, width: 512, height: 512 }],
         decision: shouldAcceptSnapshot(bgPrev, bgNext),
       })
     ).toEqual({ kind: "none" });
+  });
 
-    // Active tab revision jump (e.g. atomic rollback or skipped edits) -> full invalidation
-    const jumped = makeSnapshot({ document: "doc-1", incarnation: 1, revision: 14, exchangeSeq: 15 });
+  it("H5: fractional zoom tiers (0.125 and 0.0625) keep lossless keys and catch edge-strip dirty regions", () => {
+    // At 0.125 scale, tile (0,0) of 256px covers [0, 2048) doc px.
+    // Rounding 0.125 -> 0.13 previously shrunk bounds to ~1969px and missed x=2010!
+    expect(formatTileKey(1, 0.125, 0, 0)).toBe("1:0.1250:0:0");
     expect(
-      computeDirtyInvalidationPlan({
-        activeDocId: "doc-1",
-        activeIncarnation: 1,
-        prevSnapshot: prev,
-        incomingSnapshot: jumped,
-        dirtyRegions: [],
-        decision: shouldAcceptSnapshot(prev, jumped),
-      })
-    ).toEqual({ kind: "all" });
+      tileIntersectsDirtyRegions(0.125, 0, 0, [{ x: 2010, y: 10, width: 20, height: 20 }])
+    ).toBe(true);
 
-    // Active tab contiguous pixel edit -> scoped dirty rects only
-    const dirty = [{ x: 10, y: 20, width: 64, height: 64 }];
+    // At 0.0625 scale, tile (0,0) covers [0, 4096) and tile (1,0) covers [4096, 8192).
+    // Rounding 0.0625 -> 0.06 previously shifted tile (1,0) to start at ~4266.67 and missed x=4120!
+    expect(formatTileKey(1, 0.0625, 1, 0)).toBe("1:0.0625:1:0");
     expect(
-      computeDirtyInvalidationPlan({
-        activeDocId: "doc-1",
-        activeIncarnation: 1,
-        prevSnapshot: prev,
-        incomingSnapshot: renamed,
-        dirtyRegions: dirty,
-        decision,
-      })
-    ).toEqual({ kind: "regions", regions: dirty });
+      tileIntersectsDirtyRegions(0.0625, 1, 0, [{ x: 4120, y: 10, width: 20, height: 20 }])
+    ).toBe(true);
+
+    // Control check at 0.25 scale: tile (0,0) covers [0, 1024)
+    expect(formatTileKey(1, 0.25, 0, 0)).toBe("1:0.2500:0:0");
+    expect(
+      tileIntersectsDirtyRegions(0.25, 0, 0, [{ x: 1005, y: 10, width: 10, height: 10 }])
+    ).toBe(true);
   });
 
   it("announces the worker-committed layer name (reflecting uniquefication like Café #1)", () => {
@@ -216,11 +277,11 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
     );
   });
 
-  it("docCommand captures skill recorder at dispatch, suppresses paint.commit, merges filter.previewUpdate, and clears on previewAbort", async () => {
+  it("M1: isolates overlapping multi-document filter previews, ignores failed updates, strips previewId, and suppresses paint.commit", async () => {
     const recorded: RecordedSkillStep[] = [];
     setSkillRecorderHook((step) => recorded.push(step));
 
-    // 1. Capture recorder BEFORE await: turning off recording mid-flight still records the dispatched edit
+    // 1. Capture recorder BEFORE await (stopping recording mid-flight still records dispatched step)
     let resolveRename!: (v: unknown) => void;
     invokeMock.mockImplementationOnce(
       () =>
@@ -229,6 +290,7 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
         })
     );
     const renamePromise = docCommand("layer.rename", {
+      expectedSession: "sess-1",
       document: "doc-1",
       incarnation: 1,
       arguments: { layerId: "layer-1", name: "Hero" },
@@ -239,76 +301,201 @@ describe("PR 2 Architecture Hardening — Snapshot Ordering, Tile Invalidation &
     expect(recorded).toHaveLength(1);
     expect(recorded[0].command).toBe("layer.rename");
 
-    // 2. Re-enable recording: paint.commit MUST be suppressed as a quiet command
+    // 2. Re-enable recording: paint.commit is suppressed
     setSkillRecorderHook((step) => recorded.push(step));
-    invokeMock.mockResolvedValue({ ok: true, protocol: 1, requestId: "req-2", workerMs: 1, hostMs: 1, data: {} });
+    invokeMock.mockResolvedValueOnce({ ok: true, protocol: 1, requestId: "req-2", workerMs: 1, hostMs: 1, data: {} });
     await docCommand("paint.commit", {
+      expectedSession: "sess-1",
       document: "doc-1",
       incarnation: 1,
       arguments: { strokeId: "stroke-99" },
     });
     expect(recorded).toHaveLength(1);
 
-    // 3. filter.previewBegin -> filter.previewUpdate -> filter.commitLive records updated properties!
+    // 3. Overlapping previews on doc-A (Blur) and doc-B (Vignette)
+    invokeMock.mockResolvedValueOnce({
+      ok: true, protocol: 1, requestId: "req-3", workerMs: 1, hostMs: 1,
+      data: { previewId: "prev-A" },
+    });
     await docCommand("filter.previewBegin", {
-      document: "doc-1",
+      expectedSession: "sess-1",
+      document: "doc-A",
       incarnation: 1,
-      arguments: { layerId: "layer-1", operation: "gegl:exposure", properties: { exposure: 0.2 } },
+      arguments: { layerId: "layer-a", operation: "gegl:gaussian-blur", properties: { stdDevX: 2 } },
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      ok: true, protocol: 1, requestId: "req-4", workerMs: 1, hostMs: 1,
+      data: { previewId: "prev-B" },
+    });
+    await docCommand("filter.previewBegin", {
+      expectedSession: "sess-1",
+      document: "doc-B",
+      incarnation: 2,
+      arguments: { layerId: "layer-b", operation: "gegl:vignette", properties: { radius: 0.7 } },
+    });
+
+    // Successful update on doc-A; FAILED update on doc-B must NOT mutate doc-B's preview state
+    invokeMock.mockResolvedValueOnce({ ok: true, protocol: 1, requestId: "req-5", workerMs: 1, hostMs: 1, data: {} });
+    await docCommand("filter.previewUpdate", {
+      expectedSession: "sess-1",
+      document: "doc-A",
+      incarnation: 1,
+      arguments: { previewId: "prev-A", properties: { stdDevX: 9.5 } },
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      ok: false, protocol: 1, requestId: "req-6", workerMs: 1, hostMs: 1,
+      error: { code: "INVALID_ARGUMENT", message: "bad radius" },
     });
     await docCommand("filter.previewUpdate", {
-      document: "doc-1",
-      incarnation: 1,
-      arguments: { previewId: "prev-1", properties: { exposure: 1.5, blackLevel: 0.05 } },
-    });
-    await docCommand("filter.commitLive", {
-      document: "doc-1",
-      incarnation: 1,
-      arguments: { previewId: "prev-1" },
-    });
-    expect(recorded).toHaveLength(2);
-    expect(recorded[1].command).toBe("filter.commitLive");
-    expect((recorded[1].arguments as { properties?: Record<string, unknown> }).properties).toEqual({
-      exposure: 1.5,
-      blackLevel: 0.05,
+      expectedSession: "sess-1",
+      document: "doc-B",
+      incarnation: 2,
+      arguments: { previewId: "prev-B", properties: { radius: 999 } },
     });
 
-    // 4. filter.previewBegin -> filter.previewAbort clears preview args so a later bare commit doesn't reuse stale args
-    await docCommand("filter.previewBegin", {
-      document: "doc-1",
+    // Commit doc-A and doc-B in interleaved order using deferred promises
+    let resolveCommitA!: (v: unknown) => void;
+    invokeMock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCommitA = resolve; })
+    );
+    const commitA = docCommand("filter.commitLive", {
+      expectedSession: "sess-1",
+      document: "doc-A",
       incarnation: 1,
-      arguments: { layerId: "layer-1", operation: "gegl:gaussian-blur", properties: { stdDevX: 9 } },
+      arguments: { previewId: "prev-A" },
     });
-    await docCommand("filter.previewAbort", {
-      document: "doc-1",
-      incarnation: 1,
-      arguments: { previewId: "prev-2" },
-    });
+
+    invokeMock.mockResolvedValueOnce({ ok: true, protocol: 1, requestId: "req-8", workerMs: 1, hostMs: 1, data: {} });
     await docCommand("filter.commitLive", {
-      document: "doc-1",
-      incarnation: 1,
-      arguments: { layerId: "layer-1", operation: "gegl:vignette" },
+      expectedSession: "sess-1",
+      document: "doc-B",
+      incarnation: 2,
+      arguments: { previewId: "prev-B" },
     });
+
+    resolveCommitA({ ok: true, protocol: 1, requestId: "req-7", workerMs: 1, hostMs: 1, data: {} });
+    await commitA;
+
     expect(recorded).toHaveLength(3);
-    expect(recorded[2].arguments).toEqual({ layerId: "layer-1", operation: "gegl:vignette" });
+    // doc-B resolved first, doc-A second — each MUST retain its own operation & clean args without previewId!
+    expect(recorded[1].arguments).toEqual({
+      layerId: "layer-b",
+      operation: "gegl:vignette",
+      properties: { radius: 0.7 },
+    });
+    expect(recorded[1].arguments).not.toHaveProperty("previewId");
+
+    expect(recorded[2].arguments).toEqual({
+      layerId: "layer-a",
+      operation: "gegl:gaussian-blur",
+      properties: { stdDevX: 9.5 },
+    });
+    expect(recorded[2].arguments).not.toHaveProperty("previewId");
   });
 
-  it("TileCanvasController guards in-flight generation, clears staleInFlightKeys, and keeps empty dirtyRegions a no-op", () => {
-    expect(tileCanvasSrc).toContain("private inFlightGenerations = new Map<string, number>();");
-    expect(tileCanvasSrc).toContain("if (!regions || regions.length === 0) {");
-    expect(tileCanvasSrc).toContain("this.inFlightGenerations.get(job.key) !== job.generation");
-    expect(tileCanvasSrc).toContain("this.staleInFlightKeys.clear();");
-    expect(tileCanvasSrc).toContain("public syncDocumentSnapshot(");
-  });
+  it("B2/H1/H8/M5/L1: IPC helpers forward exact session, revision, plugin, fill, OCR and conflict contracts", async () => {
+    invokeMock.mockResolvedValue({ ok: true });
 
-  it("App wires STALE_REVISION auto-resync, conflict banners, non-disruptive agent-doc-opened, and safe MCP placement", () => {
-    expect(appSrc).toContain('if (code === "STALE_REVISION")');
-    expect(appSrc).toContain("Place as New Layer");
-    expect(appSrc).toContain("Re-run on Latest");
-    expect(appSrc).toContain("Place on Latest Anyway");
-    expect(appSrc).toContain("allowStalePlacement: forceStalePlacement");
-    expect(appSrc).not.toContain("allowStalePlacement: true");
-    expect(appSrc).toContain("if (userInteracting)");
-    expect(appSrc).toContain('role="region"');
-    expect(appSrc).toContain('aria-label="Notifications"');
+    // H8: Installed plugin sends pluginId + paramValues + targetLayerId + expectedSession (no forged steps/permissions)
+    await pluginsRunPipeline({
+      pluginId: "film-grade",
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      name: "Film Grade",
+      paramValues: { strength: 0.6 },
+      targetLayerId: "layer-2",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("plugins_run_pipeline", {
+      pluginId: "film-grade",
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      name: "Film Grade",
+      permissions: null,
+      steps: null,
+      paramValues: { strength: 0.6 },
+      targetLayerId: "layer-2",
+    });
+
+    // M5: Content-Aware Fill sends x/y/width/height + expectedSession
+    await localContentAwareFill({
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 80,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("local_content_aware_fill", {
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 80,
+    });
+
+    // M5: OCR sends inpaintBackground + expectedSession
+    await localOcrDerasterizeText({
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      inpaintBackground: false,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("local_ocr_derasterize_text", {
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      inpaintBackground: false,
+    });
+
+    // L1: Vision conflict resolver forwards exact parameters
+    await localVisionResolveConflict({
+      resolution: "place-as-layer",
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      action: "auto-enhance",
+      candidatePath: "/tmp/conflicts/c1.png",
+      invertMask: false,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("local_vision_resolve_conflict", {
+      resolution: "place-as-layer",
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      layerId: "layer-1",
+      action: "auto-enhance",
+      candidatePath: "/tmp/conflicts/c1.png",
+      invertMask: false,
+    });
+
+    // B2 + H1: document.close forwards expectedSession + baseRevision; assist.insertCandidate preserves STALE_ALIGNMENT error code
+    invokeMock.mockResolvedValueOnce({
+      ok: false,
+      protocol: 1,
+      requestId: "req-stale",
+      workerMs: 1,
+      hostMs: 1,
+      error: { code: "STALE_ALIGNMENT", message: "Document changed during generation" },
+    });
+    const staleInsert = await docCommand("assist.insertCandidate", {
+      expectedSession: "sess-7",
+      document: "doc-1",
+      incarnation: 1,
+      arguments: { expectedRevision: 4, allowStalePlacement: false },
+    });
+    expect(staleInsert.ok).toBe(false);
+    expect(staleInsert.error?.code).toBe("STALE_ALIGNMENT");
   });
 });
