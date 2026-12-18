@@ -23,6 +23,7 @@ import {
   localVisionResolveConflict,
   pluginsRunPipeline,
   resetSkillRecorderPreviewState,
+  runInteractiveActionPipeline,
   setSkillRecorderHook,
 } from "../protocol";
 
@@ -173,6 +174,20 @@ describe("PR 2 & PR 3 Behavioral Regression Suite — Ordering, Fractional Zoom,
         decision: d2,
       })
     ).toEqual({ kind: "regions", regions: editedRect });
+
+    // 2b. Delayed unknown-damage edit (dirtyRegions: null/undefined, e.g. delayed vision op)
+    //     on same session MUST trigger full active-canvas invalidation!
+    expect(
+      computeDirtyInvalidationPlan({
+        activeDocId: "doc-1",
+        activeIncarnation: 1,
+        activeSession: "sess-1",
+        prevSnapshot: laterQuery,
+        incomingSnapshot: delayedPixelEdit,
+        dirtyRegions: null,
+        decision: d2,
+      })
+    ).toEqual({ kind: "all" });
 
     // 3. Delayed pixel edit from a DIFFERENT session (pre-restart) is NOT flushed
     const staleRestartEdit = makeSnapshot({
@@ -398,7 +413,7 @@ describe("PR 2 & PR 3 Behavioral Regression Suite — Ordering, Fractional Zoom,
   it("B2/H1/H8/M5/L1: IPC helpers forward exact session, revision, plugin, fill, OCR and conflict contracts", async () => {
     invokeMock.mockResolvedValue({ ok: true });
 
-    // H8: Installed plugin sends pluginId + paramValues + targetLayerId + expectedSession (no forged steps/permissions)
+    // H8: Installed plugin calls plugins_run_pipeline (requires pluginId, NEVER accepts caller steps/permissions)
     await pluginsRunPipeline({
       pluginId: "film-grade",
       document: "doc-1",
@@ -414,10 +429,26 @@ describe("PR 2 & PR 3 Behavioral Regression Suite — Ordering, Fractional Zoom,
       incarnation: 1,
       expectedSession: "sess-7",
       name: "Film Grade",
-      permissions: null,
-      steps: null,
       paramValues: { strength: 0.6 },
       targetLayerId: "layer-2",
+    });
+
+    // H8: Interactive unsaved pipeline uses dedicated run_interactive_action_pipeline IPC command
+    await runInteractiveActionPipeline({
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      name: "Scratch Action",
+      permissions: ["document:filter"],
+      steps: [{ command: "filter.commitLive", arguments: {}, label: "Filter" }],
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("run_interactive_action_pipeline", {
+      document: "doc-1",
+      incarnation: 1,
+      expectedSession: "sess-7",
+      name: "Scratch Action",
+      permissions: ["document:filter"],
+      steps: [{ command: "filter.commitLive", arguments: {}, label: "Filter" }],
     });
 
     // M5: Content-Aware Fill sends x/y/width/height + expectedSession

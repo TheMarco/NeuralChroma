@@ -119,6 +119,7 @@ import {
   WorkspacePrefs,
   WorkspacePreset,
   pluginsRunPipeline,
+  runInteractiveActionPipeline,
   agentServerStart,
   agentSetActiveDoc,
   captureMacosLayeredWindows,
@@ -1018,9 +1019,11 @@ export const App: React.FC = () => {
         incarnation: snap.incarnation,
       };
       if (!decision.accept) {
-        // H4: Even when a delayed pixel edit loses the snapshot race, still
-        // flush its non-empty dirty rectangles onto the active canvas!
-        if (invalidation.kind === "regions") {
+        // H4: Even when a delayed edit loses the snapshot race, still flush
+        // its dirty rectangles or full refresh onto the active canvas!
+        if (invalidation.kind === "all") {
+          controllerRef.current?.invalidateAll(targetDoc);
+        } else if (invalidation.kind === "regions") {
           controllerRef.current?.invalidateDirtyRegions(
             invalidation.regions,
             targetDoc
@@ -1064,7 +1067,9 @@ export const App: React.FC = () => {
               : snap,
             target: nextTarget,
             selectedIds: nextSelected,
-            uncertainDirty: false,
+            // H10: Keep uncertainDirty active across unrelated responses until
+            // explicitly cleared by save or explicit reconciliation.
+            uncertainDirty: tab.uncertainDirty,
           };
         })
       );
@@ -5162,10 +5167,31 @@ export const App: React.FC = () => {
     async (
       recipe: AiLayerRecipe,
       assetPath: string,
-      nextRecipe: AiLayerRecipe
+      nextRecipe: AiLayerRecipe,
+      originTarget?: { document: string; incarnation: number; session?: string }
     ): Promise<boolean> => {
-      if (!doc || !activeTab) return false;
-      const targetLayer = findLayerById(doc.layers, recipe.layerId);
+      const targetTab = originTarget
+        ? tabsRef.current.find(
+            (t) =>
+              t.snapshot.document === originTarget.document &&
+              t.snapshot.incarnation === originTarget.incarnation &&
+              (!originTarget.session ||
+                !t.snapshot.session ||
+                t.snapshot.session === originTarget.session)
+          ) ?? null
+        : activeTab;
+      const targetDoc = targetTab?.snapshot ?? null;
+      if (!targetDoc || !targetTab) {
+        setBanner({
+          severity: "warning",
+          code: "STALE_SESSION",
+          message:
+            "The original document is no longer open or the engine restarted. Open the regenerated asset as a new document instead.",
+        });
+        return false;
+      }
+      const expectedSession = originTarget?.session ?? targetDoc.session;
+      const targetLayer = findLayerById(targetDoc.layers, recipe.layerId);
       setBusyCmd(true);
       try {
         // True in-place replacement: preserves exact layerId, z-order, opacity, blend mode,
@@ -5175,8 +5201,9 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("layer.repairLink", {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            expectedSession,
+            document: targetDoc.document,
+            incarnation: targetDoc.incarnation,
             arguments: { layerId: recipe.layerId, path: assetPath },
           });
           if (!env.ok || !env.data?.snapshot) {
@@ -5188,8 +5215,8 @@ export const App: React.FC = () => {
             component: "layer",
           });
         } else {
-          const targetW = Math.max(1, targetLayer?.width ?? recipe.bounds?.width ?? doc.width);
-          const targetH = Math.max(1, targetLayer?.height ?? recipe.bounds?.height ?? doc.height);
+          const targetW = Math.max(1, targetLayer?.width ?? recipe.bounds?.width ?? targetDoc.width);
+          const targetH = Math.max(1, targetLayer?.height ?? recipe.bounds?.height ?? targetDoc.height);
           const fitted = await fitMcpCandidate({
             assetPath,
             width: targetW,
@@ -5199,8 +5226,9 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("layer.replacePixels", {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            expectedSession,
+            document: targetDoc.document,
+            incarnation: targetDoc.incarnation,
             arguments: { layerId: recipe.layerId, path: fitted },
           });
           if (!env.ok || !env.data?.snapshot) {
@@ -5216,7 +5244,7 @@ export const App: React.FC = () => {
         // Persist updated recipe ONLY after the pixel/link replacement actually succeeded!
         const normalizedRecipe: AiLayerRecipe = {
           ...nextRecipe,
-          documentId: activeTab.recoveryKey ?? doc.document,
+          documentId: targetTab.recoveryKey ?? targetDoc.document,
         };
         saveAiLayerRecipe(normalizedRecipe);
         setAiRecipesRev((n) => n + 1);
@@ -5224,8 +5252,9 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.setAiRecipe", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          expectedSession,
+          document: targetDoc.document,
+          incarnation: targetDoc.incarnation,
           arguments: { layerId: recipe.layerId, recipe: normalizedRecipe },
         });
         if (pEnv.ok && pEnv.data?.snapshot) {
@@ -5253,6 +5282,11 @@ export const App: React.FC = () => {
       asNewVariation: boolean;
     }) => {
       if (!doc || !activeTab) return;
+      const originTarget = {
+        document: doc.document,
+        incarnation: doc.incarnation,
+        session: doc.session,
+      };
       const srv = mcpServers.find((s) => s.id === opts.recipe.serverId);
       const tool = srv?.cachedTools.find((t) => t.name === opts.recipe.toolName);
       if (!srv || !tool) {
@@ -5338,7 +5372,12 @@ export const App: React.FC = () => {
         activeVariationId: varId,
         variations: [...baseRecipe.variations, newVar].slice(-8),
       };
-      const swapped = await swapAiLayerAssetInPlace(baseRecipe, asset.path, candidateRecipe);
+      const swapped = await swapAiLayerAssetInPlace(
+        baseRecipe,
+        asset.path,
+        candidateRecipe,
+        originTarget
+      );
       if (swapped) {
         announce(`Updated AI layer (${opts.asNewVariation ? "new variation" : "regenerated"})`);
       }
@@ -5401,23 +5440,29 @@ export const App: React.FC = () => {
   const handleCloseDoc = useCallback(
     async (
       targetDocId: string,
-      guard?: { expectedSession?: string; baseRevision?: number }
+      guard?: {
+        expectedSession?: string;
+        baseRevision?: number;
+        forceDiscard?: boolean;
+      }
     ): Promise<boolean> => {
       const targetTab = tabsRef.current.find((t) => t.snapshot.document === targetDocId);
       if (!targetTab) return true;
       const closingActive = activeDocIdRef.current === targetDocId;
       const expectedSession = guard?.expectedSession ?? targetTab.snapshot.session;
+      // B2: Always enforce baseRevision unless user explicitly chose "Close Without Saving".
+      const baseRevision = guard?.forceDiscard
+        ? undefined
+        : (guard?.baseRevision ?? targetTab.snapshot.revision);
       const env = await docCommand("document.close", {
         expectedSession,
         document: targetTab.snapshot.document,
         incarnation: targetTab.snapshot.incarnation,
-        ...(typeof guard?.baseRevision === "number"
-          ? { baseRevision: guard.baseRevision }
-          : {}),
+        ...(typeof baseRevision === "number" ? { baseRevision } : {}),
       });
       recordCommandTiming("document.close", env);
-      // B2: Only remove the tab after worker close succeeds (or doc already vanished).
-      // If a post-save edit bumped revision (STALE_REVISION), refresh & abort close!
+      // B2: Only remove the tab after worker close succeeds (or doc vanished on worker).
+      // If a post-save or intervening edit bumped revision (STALE_REVISION), refresh & abort close!
       if (!env.ok) {
         const code = env.error?.code;
         if (code === "STALE_REVISION") {
@@ -5436,12 +5481,18 @@ export const App: React.FC = () => {
           setBanner({
             severity: "warning",
             code,
-            message: `New edits arrived on "${targetTab.snapshot.name}" after saving. Review and save again before closing.`,
+            message: `New edits arrived on "${targetTab.snapshot.name}" before closing. Review and save before closing.`,
           });
-          announce("Document changed after saving; close cancelled.");
+          announce("Document changed before closing; close cancelled.");
           return false;
         }
-        if (code !== "UNKNOWN_DOCUMENT" && code !== "STALE_SESSION") {
+        if (code === "STALE_SESSION" && !guard?.forceDiscard) {
+          pendingAppExitRef.current = false;
+          void refreshWorkerStatus();
+          handleProtocolFailure("document.close", env);
+          return false;
+        }
+        if (code !== "UNKNOWN_DOCUMENT" && !(code === "STALE_SESSION" && guard?.forceDiscard)) {
           handleProtocolFailure("document.close", env);
           return false;
         }
@@ -5475,7 +5526,7 @@ export const App: React.FC = () => {
       announce(`Closed ${targetTab.snapshot.name}`);
       return true;
     },
-    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming]
+    [announce, applySnapshot, handleProtocolFailure, recordCommandTiming, refreshWorkerStatus]
   );
 
   const handleRequestCloseDoc = useCallback(
@@ -7563,6 +7614,7 @@ export const App: React.FC = () => {
     let unlistenUpdate: (() => void) | null = null;
     let unlistenOpened: (() => void) | null = null;
     let unlistenClosed: (() => void) | null = null;
+    let unlistenUncertain: (() => void) | null = null;
     void listen<{
       document: string;
       incarnation: number;
@@ -7672,25 +7724,63 @@ export const App: React.FC = () => {
       if (disposed) return;
       const p = event.payload;
       if (!p?.document) return;
-      const closingActive = activeDocIdRef.current === p.document;
+      const matchesClosed = (t: OpenTab) =>
+        t.snapshot.document === p.document &&
+        (typeof p.incarnation !== "number" ||
+          t.snapshot.incarnation === p.incarnation) &&
+        (!p.session || !t.snapshot.session || t.snapshot.session === p.session);
+      const matchedTab = tabsRef.current.find(matchesClosed);
+      if (!matchedTab) return;
+      const closingActive = activeDocIdRef.current === matchedTab.snapshot.document;
       setTabs((prev) => {
-        const next = prev.filter((t) => t.snapshot.document !== p.document);
+        const next = prev.filter((t) => !matchesClosed(t));
         if (closingActive) {
           setActiveDocId(next[0]?.snapshot.document ?? null);
         }
         return next;
       });
       latestSnapshotByDocRef.current.delete(p.document);
-      announce(`Agent (${p.actor ?? "mcp"}) closed document ${p.document}`);
+      announce(`Agent (${p.actor ?? "mcp"}) closed document ${matchedTab.snapshot.name}`);
     }).then((fn) => {
       if (disposed) fn();
       else unlistenClosed = fn;
+    });
+    void listen<{
+      document: string;
+      incarnation?: number;
+      session?: string;
+      actor?: string;
+      code?: string;
+      message?: string;
+    }>("agent-doc-uncertain", (event) => {
+      if (disposed) return;
+      const p = event.payload;
+      if (!p?.document) return;
+      const matchesTab = (t: OpenTab) =>
+        t.snapshot.document === p.document &&
+        (typeof p.incarnation !== "number" ||
+          t.snapshot.incarnation === p.incarnation) &&
+        (!p.session || !t.snapshot.session || t.snapshot.session === p.session);
+      setTabs((prev) =>
+        prev.map((t) => (matchesTab(t) ? { ...t, uncertainDirty: true } : t))
+      );
+      setBanner({
+        severity: "warning",
+        code: p.code ?? "UNCERTAIN_OUTCOME",
+        message:
+          p.message ||
+          `An edit from ${p.actor ?? "agent"} returned an uncertain outcome. Inspect the document before closing.`,
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenUncertain = fn;
     });
     return () => {
       disposed = true;
       if (unlistenUpdate) unlistenUpdate();
       if (unlistenOpened) unlistenOpened();
       if (unlistenClosed) unlistenClosed();
+      if (unlistenUncertain) unlistenUncertain();
     };
   }, [announce, applySnapshot, switchActiveTab]);
 
@@ -15989,7 +16079,7 @@ export const App: React.FC = () => {
           const targetId = pendingCloseDocId;
           setPendingCloseDocId(null);
           if (!targetId) return;
-          void handleCloseDoc(targetId).then((closedOk) => {
+          void handleCloseDoc(targetId, { forceDiscard: true }).then((closedOk) => {
             if (!closedOk) {
               pendingAppExitRef.current = false;
               return;
@@ -16422,8 +16512,7 @@ export const App: React.FC = () => {
               ])
             ),
           }));
-          const out = await pluginsRunPipeline({
-            pluginId: null,
+          const out = await runInteractiveActionPipeline({
             document: doc.document,
             incarnation: doc.incarnation,
             expectedSession: doc.session,
@@ -16638,29 +16727,26 @@ export const App: React.FC = () => {
                 ])
               ),
             }));
-            // H8: For installed plugins, omit caller steps/permissions so Rust
-            // enforces the disk manifest's own steps and grants exclusively.
-            const out = await pluginsRunPipeline(
-              pluginId
-                ? {
-                    pluginId,
-                    document: doc.document,
-                    incarnation: doc.incarnation,
-                    expectedSession: doc.session,
-                    name,
-                    paramValues,
-                    targetLayerId: activeLayer.id,
-                  }
-                : {
-                    pluginId: null,
-                    document: doc.document,
-                    incarnation: doc.incarnation,
-                    expectedSession: doc.session,
-                    name,
-                    permissions,
-                    steps: boundSteps,
-                  }
-            );
+            // H8: Installed plugins call plugins_run_pipeline (strictly disk manifest);
+            // unsaved interactive tests call the separate run_interactive_action_pipeline.
+            const out = pluginId
+              ? await pluginsRunPipeline({
+                  pluginId,
+                  document: doc.document,
+                  incarnation: doc.incarnation,
+                  expectedSession: doc.session,
+                  name,
+                  paramValues,
+                  targetLayerId: activeLayer.id,
+                })
+              : await runInteractiveActionPipeline({
+                  document: doc.document,
+                  incarnation: doc.incarnation,
+                  expectedSession: doc.session,
+                  name,
+                  permissions,
+                  steps: boundSteps,
+                });
             if (out?.snapshot) applySnapshot(out.snapshot);
             const stepMode = out?.atomic === false ? "steps" : "atomic steps";
             announce(`Executed Sandboxed Plugin Pipeline "${name}" (${out?.executed ?? boundSteps.length} ${stepMode})`);

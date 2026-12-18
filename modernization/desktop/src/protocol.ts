@@ -2226,13 +2226,11 @@ export async function pluginsDelete(id: string): Promise<UserPluginSpec[]> {
 }
 
 export async function pluginsRunPipeline(params: {
-  pluginId: string | null;
+  pluginId: string;
   document: string;
   incarnation: number;
   expectedSession?: string;
   name: string;
-  permissions?: string[];
-  steps?: RecordedSkillStep[];
   paramValues?: Record<string, unknown>;
   targetLayerId?: string;
 }): Promise<{ executed: number; atomic?: boolean; snapshot?: DocumentSnapshot; results?: unknown[] }> {
@@ -2242,10 +2240,26 @@ export async function pluginsRunPipeline(params: {
     incarnation: params.incarnation,
     expectedSession: params.expectedSession ?? null,
     name: params.name,
-    permissions: params.permissions ?? null,
-    steps: params.steps ?? null,
     paramValues: params.paramValues ?? null,
     targetLayerId: params.targetLayerId ?? null,
+  });
+}
+
+export async function runInteractiveActionPipeline(params: {
+  document: string;
+  incarnation: number;
+  expectedSession?: string;
+  name: string;
+  permissions: string[];
+  steps: RecordedSkillStep[];
+}): Promise<{ executed: number; atomic?: boolean; snapshot?: DocumentSnapshot; results?: unknown[] }> {
+  return invoke("run_interactive_action_pipeline", {
+    document: params.document,
+    incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
+    name: params.name,
+    permissions: params.permissions,
+    steps: params.steps,
   });
 }
 

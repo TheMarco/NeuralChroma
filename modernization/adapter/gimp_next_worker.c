@@ -9653,6 +9653,12 @@ session_documents (Request *r)
 static gboolean
 close_document (Request *r)
 {
+  gboolean reject_if_busy = FALSE;
+  if (json_object_has_member (r->args, "rejectIfBusy") &&
+      ! get_bool (r->args, "rejectIfBusy", &reject_if_busy))
+    return invalid (r, "rejectIfBusy");
+  if (reject_if_busy && r->doc->interaction)
+    return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", NULL);
   cancel_interaction (r->doc);
   json_object_set_boolean_member (r->data, "closed", TRUE);
   return TRUE;

@@ -135,16 +135,21 @@ export function computeDirtyInvalidationPlan(params: {
   }
 
   // H4: Track pixel damage independently from snapshot acceptance!
-  // If a delayed pixel-mutating response (carrying non-empty dirtyRegions)
-  // arrives AFTER a newer same-session query/metadata snapshot with `[]`,
-  // do NOT discard its dirty rectangles or the active canvas will stay stuck
-  // showing pre-edit pixels even though React state advanced.
+  // If a delayed pixel-mutating or unknown-damage (dirtyRegions == null)
+  // response arrives AFTER a newer same-session query/metadata snapshot,
+  // still flush its damage onto the active canvas so pixels never stay stale.
   if (!decision.accept) {
     const sameSession =
       !activeSession ||
       !incomingSnapshot.session ||
       activeSession === incomingSnapshot.session;
-    if (sameSession && Array.isArray(dirtyRegions) && dirtyRegions.length > 0) {
+    if (!sameSession) {
+      return { kind: "none" };
+    }
+    if (dirtyRegions == null) {
+      return { kind: "all" };
+    }
+    if (dirtyRegions.length > 0) {
       return { kind: "regions", regions: dirtyRegions };
     }
     return { kind: "none" };

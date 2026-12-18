@@ -1,14 +1,41 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_GENERATIONS: usize = 2;
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn in_flight_checkpoints() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII lease reserving a unique checkpoint path while the worker writes its XCF,
+/// preventing concurrent checkpoint writers from colliding and preventing
+/// `list_recoverable` from quarantining an in-flight write.
+pub struct CheckpointWriteLease {
+    path: PathBuf,
+}
+
+impl CheckpointWriteLease {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CheckpointWriteLease {
+    fn drop(&mut self) {
+        if let Ok(mut set) = in_flight_checkpoints().lock() {
+            set.remove(&self.path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +133,61 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+/// Atomically allocates a unique, non-colliding checkpoint destination under
+/// `MANIFEST_LOCK`, avoiding open source paths, currently registered manifest
+/// paths, and any concurrent in-flight checkpoint writes.
+pub fn begin_checkpoint_write(
+    config_dir: &Path,
+    doc_key: &str,
+    avoid_paths: &[&str],
+) -> Result<CheckpointWriteLease, String> {
+    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = recovery_root(config_dir);
+    fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
+    let manifest = load_manifest_raw(&root);
+    let prev_gen = manifest
+        .entries
+        .iter()
+        .find(|e| e.doc_key == doc_key)
+        .map(|e| e.generation)
+        .unwrap_or(0);
+    let safe = sanitize_key(doc_key);
+    let mut in_flight = in_flight_checkpoints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut avoid: Vec<PathBuf> = avoid_paths
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    for entry in &manifest.entries {
+        avoid.push(PathBuf::from(&entry.checkpoint_path));
+    }
+    for active in in_flight.iter() {
+        avoid.push(active.clone());
+    }
+    let max_slots = (MAX_GENERATIONS as u64).max(2) + 2;
+    let mut chosen = None;
+    for offset in 0..max_slots {
+        let slot = ((prev_gen + offset) % max_slots) + 1;
+        let candidate = root.join(format!("{safe}-gen{slot}.xcf"));
+        if !avoid.iter().any(|p| same_file_path(&candidate, p)) {
+            chosen = Some(candidate);
+            break;
+        }
+    }
+    let path = chosen.unwrap_or_else(|| {
+        let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        root.join(format!(
+            "{safe}-gen{}-{}-{seq}.xcf",
+            prev_gen + max_slots + 1,
+            std::process::id()
+        ))
+    });
+    in_flight.insert(path.clone());
+    Ok(CheckpointWriteLease { path })
 }
 
 #[allow(dead_code)]
@@ -249,8 +331,19 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     let mut valid = Vec::new();
     let mut changed = false;
 
+    let in_flight_snapshot: HashSet<PathBuf> = in_flight_checkpoints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
     for mut entry in manifest.entries.drain(..) {
         let cp = PathBuf::from(&entry.checkpoint_path);
+        if in_flight_snapshot.iter().any(|p| same_file_path(&cp, p)) {
+            // Never quarantine a checkpoint path currently being written concurrently.
+            refresh_source_status(&mut entry);
+            valid.push(entry);
+            continue;
+        }
         if verify_xcf_checksum(&cp, &entry.sha256) {
             refresh_source_status(&mut entry);
             valid.push(entry);

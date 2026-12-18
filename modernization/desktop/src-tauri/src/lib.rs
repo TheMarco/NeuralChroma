@@ -46,7 +46,7 @@ use prefs::{
 };
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
-    discard_doc, list_recoverable, next_checkpoint_path_avoiding, record_checkpoint, RecoveryEntry,
+    begin_checkpoint_write, discard_doc, list_recoverable, record_checkpoint, RecoveryEntry,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -649,7 +649,7 @@ fn local_generative_expand_sync(
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("Failed writing expanded PNG: {e}"))?;
 
     // Resize and align the expanded layer at the canvas origin.
-    let final_env = export.begin_batch()?.transaction(|batch| {
+    let final_env = export.begin_batch()?.transaction_emitting(&app, "local-vision", |batch| {
         batch.commit("image.resizeCanvas", json!({
             "width": width, "height": height, "offsetX": off_x, "offsetY": off_y, "fill": "transparent",
         }))?;
@@ -999,21 +999,13 @@ fn substitute_plugin_args(
     Ok(())
 }
 
-fn resolve_pipeline(
+fn resolve_installed_pipeline(
     dir: &Path,
-    plugin_id: Option<&str>,
-    steps: Option<Vec<Value>>,
-    permissions: Option<Vec<String>>,
+    plugin_id: &str,
     param_values: Option<serde_json::Map<String, Value>>,
     target_layer_id: Option<String>,
 ) -> Result<ResolvedPipeline, String> {
-    // Only interactive runs (including compiled ATN) use caller steps and grants.
-    let Some(id) = plugin_id else {
-        let steps =
-            steps.filter(|s| !s.is_empty()).ok_or("Plugin pipeline must include at least one step")?;
-        return Ok(ResolvedPipeline { steps, permissions: permissions.unwrap_or_default() });
-    };
-    let mut matches = installed_plugins(dir).into_iter().filter(|p| p.id == id);
+    let mut matches = installed_plugins(dir).into_iter().filter(|p| p.id == plugin_id);
     let plugin = matches.next().ok_or("Installed plugin is missing or invalid")?;
     if matches.next().is_some() || plugin.kind != "action-pipeline" {
         return Err("Expected a unique installed action pipeline".into());
@@ -1055,6 +1047,59 @@ fn resolve_pipeline(
     Ok(ResolvedPipeline { steps: resolved, permissions: plugin.permissions })
 }
 
+fn run_resolved_pipeline(
+    app: &AppHandle,
+    state: &AsyncHandles,
+    document: &str,
+    incarnation: u64,
+    name: String,
+    expected_session: Option<&str>,
+    resolved: ResolvedPipeline,
+    actor: &str,
+) -> Result<Value, String> {
+    let cfg_dir = resolve_config_dir(app);
+    state.agent.set_config_dir(cfg_dir.clone());
+    let ResolvedPipeline { steps, permissions: effective_permissions } = resolved;
+    if steps.is_empty() {
+        return Err("Pipeline must include at least one step".into());
+    }
+    // Pipelines with local vision helpers cannot hold the worker lock
+    // across external ML inference; preflight-validate all steps first and
+    // run non-atomically, while keeping pure native pipelines atomic.
+    let has_vision_step = steps.iter().any(|s| {
+        s.get("command")
+            .and_then(Value::as_str)
+            .and_then(registry::lookup)
+            .is_some_and(|meta| meta.vision_action.is_some())
+    });
+    if has_vision_step {
+        for (idx, step) in steps.iter().enumerate() {
+            validate_agent_step(step, "plugin-pipeline", Some(&effective_permissions), false)
+                .map_err(|err| format!("Pipeline preflight step {}: {err}", idx + 1))?;
+        }
+    }
+    let mut out = execute_agent_steps_core(
+        &state.worker,
+        &state.agent,
+        &cfg_dir.join("agent-work"),
+        document,
+        incarnation,
+        &steps,
+        "plugin-pipeline",
+        !has_vision_step,
+        Some(&effective_permissions),
+        expected_session,
+        |event| emit_agent_event(app, actor, event),
+    )?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("atomic".into(), Value::Bool(!has_vision_step));
+        obj.insert("pipelineName".to_string(), Value::String(name));
+    }
+    Ok(out)
+}
+
+/// Strictly executes an installed `.ncplugin.json` action-pipeline loaded and
+/// re-validated from disk. Caller-supplied steps and permissions are never accepted.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn plugins_run_pipeline(
@@ -1063,9 +1108,7 @@ async fn plugins_run_pipeline(
     document: String,
     incarnation: u64,
     name: String,
-    plugin_id: Option<String>,
-    permissions: Option<Vec<String>>,
-    steps: Option<Vec<Value>>,
+    plugin_id: String,
     expected_session: Option<String>,
     param_values: Option<serde_json::Map<String, Value>>,
     target_layer_id: Option<String>,
@@ -1073,51 +1116,59 @@ async fn plugins_run_pipeline(
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let cfg_dir = resolve_config_dir(&app);
-        state.agent.set_config_dir(cfg_dir.clone());
-        let ResolvedPipeline { steps, permissions: effective_permissions } = resolve_pipeline(
+        let resolved = resolve_installed_pipeline(
             &cfg_dir.join("plugins"),
-            plugin_id.as_deref(),
-            steps,
-            permissions,
+            &plugin_id,
             param_values,
             target_layer_id,
         )?;
-        // Pipelines with local vision helpers cannot hold the worker lock
-        // across external ML inference; preflight-validate all steps first and
-        // run non-atomically, while keeping pure native pipelines atomic.
-        let has_vision_step = steps.iter().any(|s| {
-            s.get("command")
-                .and_then(Value::as_str)
-                .and_then(registry::lookup)
-                .is_some_and(|meta| meta.vision_action.is_some())
-        });
-        if has_vision_step {
-            for (idx, step) in steps.iter().enumerate() {
-                validate_agent_step(step, "plugin-pipeline", Some(&effective_permissions), false)
-                    .map_err(|err| format!("Pipeline preflight step {}: {err}", idx + 1))?;
-            }
-        }
-        let mut out = execute_agent_steps_core(
-            &state.worker,
-            &state.agent,
-            &cfg_dir.join("agent-work"),
+        run_resolved_pipeline(
+            &app,
+            &state,
             &document,
             incarnation,
-            &steps,
-            "plugin-pipeline",
-            !has_vision_step,
-            Some(&effective_permissions),
+            name,
             expected_session.as_deref(),
-            |event| emit_agent_event(&app, "plugin-pipeline", event),
-        )?;
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("atomic".into(), Value::Bool(!has_vision_step));
-            obj.insert("pipelineName".to_string(), Value::String(name));
-        }
-        Ok(out)
+            resolved,
+            "plugin-pipeline",
+        )
     })
     .await
     .map_err(|e| format!("Plugin pipeline task failed: {e}"))?
+}
+
+/// Executes an explicit interactive unsaved pipeline or compiled Photoshop `.atn`
+/// action sequence, strictly separated from installed plugin execution.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_interactive_action_pipeline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    name: String,
+    permissions: Vec<String>,
+    steps: Vec<Value>,
+    expected_session: Option<String>,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        if steps.is_empty() {
+            return Err("Interactive pipeline must include at least one step".into());
+        }
+        run_resolved_pipeline(
+            &app,
+            &state,
+            &document,
+            incarnation,
+            name,
+            expected_session.as_deref(),
+            ResolvedPipeline { steps, permissions },
+            "interactive-pipeline",
+        )
+    })
+    .await
+    .map_err(|e| format!("Interactive pipeline task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2685,18 +2736,13 @@ async fn recovery_checkpoint(
     let config_dir = resolve_config_dir(&app);
     let worker = Arc::clone(&state.worker);
     tauri::async_runtime::spawn_blocking(move || {
-        let existing = list_recoverable(&config_dir);
-        let next_gen = existing
-            .iter()
-            .find(|e| e.doc_key == doc_key)
-            .map(|e| e.generation)
-            .unwrap_or(0);
         let cur_p = current_path.unwrap_or_default();
         let avoid: Vec<&str> = [cur_p.as_str(), source_path.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let cp_path = next_checkpoint_path_avoiding(&config_dir, &doc_key, next_gen, &avoid)?;
+        let lease = begin_checkpoint_write(&config_dir, &doc_key, &avoid)?;
+        let cp_path = lease.path().to_path_buf();
 
         let mut host = worker
             .lock()
@@ -2723,7 +2769,7 @@ async fn recovery_checkpoint(
         }
 
         let (revision, width, height) = checkpoint_metadata(&resp, &session, revision, width, height)?;
-        record_checkpoint(
+        let entry = record_checkpoint(
             &config_dir,
             doc_key,
             display_name,
@@ -2732,7 +2778,9 @@ async fn recovery_checkpoint(
             width,
             height,
             &cp_path,
-        )
+        )?;
+        drop(lease);
+        Ok(entry)
     })
     .await
     .map_err(|e| format!("Recovery checkpoint task failed: {e}"))?
@@ -4186,7 +4234,7 @@ async fn local_ocr_derasterize_text(
         }
 
         let mut blocks_meta = Vec::with_capacity(layers.len());
-        let latest_snap = export.begin_batch()?.transaction(|batch| {
+        let latest_snap = export.begin_batch()?.transaction_emitting(&app, "local-ocr", |batch| {
             if inpaint {
                 batch.commit("layer.replacePixels", json!({
                     "layerId": layer_id, "path": out_raw, "raw": true, "width": w, "height": h,
@@ -4312,7 +4360,7 @@ async fn local_explode_to_layers(
 
         let mut created_layers = Vec::new();
         let mut latest_snap = None;
-        export.begin_batch()?.transaction(|batch| {
+        export.begin_batch()?.transaction_emitting(&app, "local-explode", |batch| {
             for (name, path, matte) in layers {
                 let mut env = batch.commit(
                     "layer.pastePng",
@@ -4589,7 +4637,7 @@ async fn local_refine_mask(
         if decontaminate > 0.01 {
             std::fs::write(&decon_raw, &src_rgba).map_err(|e| format!("write decon failed: {e}"))?;
         }
-        export.begin_batch()?.transaction(|batch| {
+        export.begin_batch()?.transaction_emitting(&app, "local-refine-mask", |batch| {
             if decontaminate > 0.01 {
                 batch.commit(
                     "layer.replacePixels",
@@ -5699,6 +5747,65 @@ impl<'a> ProtectedBatch<'a> {
         })
     }
 
+    fn transaction_emitting<T>(
+        mut self,
+        app: &AppHandle,
+        actor: &str,
+        run: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match run(&mut self) {
+            Ok(val) => Ok(val),
+            Err(error) => {
+                let doc = self.document.to_string();
+                let inc = self.incarnation;
+                let sess = self.session.clone();
+                let rollback_res = self.rollback();
+                let fallback_snap = if rollback_res.is_err() { self.snapshot().ok() } else { None };
+                drop(self);
+                match rollback_res {
+                    Ok((count, snapshot)) => {
+                        emit_agent_event(
+                            app,
+                            actor,
+                            AgentDocumentEvent::Updated {
+                                snapshot: &snapshot,
+                                dirty: None,
+                                count: 0,
+                            },
+                        );
+                        Err(format!("{error} (rolled back {count} undo entries)"))
+                    }
+                    Err(reason) => {
+                        let msg = incomplete_rollback(&error, &reason);
+                        if let Some(snapshot) = fallback_snap.as_ref() {
+                            emit_agent_event(
+                                app,
+                                actor,
+                                AgentDocumentEvent::Updated {
+                                    snapshot,
+                                    dirty: None,
+                                    count: 0,
+                                },
+                            );
+                        }
+                        emit_agent_event(
+                            app,
+                            actor,
+                            AgentDocumentEvent::Uncertain {
+                                document: &doc,
+                                incarnation: inc,
+                                session: &sess,
+                                code: "INCOMPLETE_ROLLBACK",
+                                message: &msg,
+                            },
+                        );
+                        Err(msg)
+                    }
+                }
+            }
+        }
+    }
+
     fn rollback(&mut self) -> Result<(u64, Value), String> {
         let mut snapshot = self.snapshot()?;
         let mut current_top_id = snapshot_undo_top_id(&snapshot)?;
@@ -6023,6 +6130,7 @@ fn dispatch_native_step(
 pub(crate) enum AgentDocumentEvent<'a> {
     Updated { snapshot: &'a Value, dirty: Option<&'a [Value]>, count: usize },
     Closed { document: &'a str, incarnation: u64, session: &'a str },
+    Uncertain { document: &'a str, incarnation: u64, session: &'a str, code: &'a str, message: &'a str },
 }
 
 fn emit_agent_event(app: &AppHandle, actor: &str, event: AgentDocumentEvent<'_>) {
@@ -6038,6 +6146,15 @@ fn emit_agent_event(app: &AppHandle, actor: &str, event: AgentDocumentEvent<'_>)
                 "agent-doc-closed",
                 json!({
                     "document": document, "incarnation": incarnation, "session": session, "actor": actor,
+                }),
+            );
+        }
+        AgentDocumentEvent::Uncertain { document, incarnation, session, code, message } => {
+            let _ = app.emit(
+                "agent-doc-uncertain",
+                json!({
+                    "document": document, "incarnation": incarnation, "session": session,
+                    "actor": actor, "code": code, "message": message,
                 }),
             );
         }
@@ -6192,13 +6309,19 @@ where
                 )?
             } else {
                 let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+                let mut effective_args = args.clone();
                 if cmd == "document.close" && actor != "interactive-ui" {
                     let snap = fetch_snapshot_locked(&mut host, Some(&session), document, incarnation)?;
-                    if snap["dirty"] != false {
-                        return Err("UNSAVED_DOCUMENT: External agents cannot close a document with unsaved changes. Ask the user to save or close it manually.".into());
+                    let undo_depth = snap.pointer("/history/undoDepth").and_then(Value::as_u64).unwrap_or(0);
+                    let redo_depth = snap.pointer("/history/redoDepth").and_then(Value::as_u64).unwrap_or(0);
+                    if snap["dirty"] != false || undo_depth > 0 || redo_depth > 0 {
+                        return Err("UNSAVED_DOCUMENT: External agents cannot close a document that has unsaved changes or undo/redo history. Ask the user to save or close it manually.".into());
+                    }
+                    if let Some(obj) = effective_args.as_object_mut() {
+                        obj.insert("rejectIfBusy".into(), Value::Bool(true));
                     }
                 }
-                dispatch_native_step(&mut host, document, incarnation, Some(&session), None, cmd, &args)?
+                dispatch_native_step(&mut host, document, incarnation, Some(&session), None, cmd, &effective_args)?
             };
             // Keep snapshot failures on the same fail-fast path as worker
             // rejections, including the notification for earlier successes.
@@ -6238,6 +6361,14 @@ where
                     }
                 }
                 if uncertain {
+                    drop(protected);
+                    emit_event(AgentDocumentEvent::Uncertain {
+                        document,
+                        incarnation,
+                        session: &session,
+                        code: "FRAME_TOO_LARGE",
+                        message: &error,
+                    });
                     // The edit may have committed. Never guess which entry to undo.
                     return Err(json!({
                         "code": "FRAME_TOO_LARGE", "uncertainOutcome": true,
@@ -6247,16 +6378,30 @@ where
                     .to_string());
                 }
                 let Some(mut batch) = protected.take() else { return Err(error) };
-                let (latest, error) = match batch.rollback() {
+                let (latest, error, rollback_uncertain) = match batch.rollback() {
                     Ok((count, snapshot)) => (
                         Some(snapshot),
                         format!("{error} (atomic rollback undid {count} undo entry/entries)"),
+                        false,
                     ),
-                    Err(reason) => (batch.snapshot().ok(), incomplete_rollback(&error, &reason)),
+                    Err(reason) => (
+                        batch.snapshot().ok(),
+                        incomplete_rollback(&error, &reason),
+                        true,
+                    ),
                 };
                 drop(batch);
                 if let Some(snapshot) = latest.as_ref() {
                     emit_event(AgentDocumentEvent::Updated { snapshot, dirty: None, count: 0 });
+                }
+                if rollback_uncertain {
+                    emit_event(AgentDocumentEvent::Uncertain {
+                        document,
+                        incarnation,
+                        session: &session,
+                        code: "INCOMPLETE_ROLLBACK",
+                        message: &error,
+                    });
                 }
                 return Err(error);
             }
@@ -8836,6 +8981,7 @@ pub fn run() {
             plugins_export_file,
             plugins_delete,
             plugins_run_pipeline,
+            run_interactive_action_pipeline,
             get_workspace_prefs,
             save_workspace_prefs,
             recipes_list,
@@ -10538,14 +10684,7 @@ mod unit_tests {
         });
         std::fs::write(&file, manifest.to_string()).unwrap();
         let resolve = |id| {
-            resolve_pipeline(
-                &dir,
-                Some(id),
-                Some(vec![json!({"command": "layer.rename", "arguments": {"name": "Forged"}})]),
-                Some(vec!["layer:write".into()]),
-                None,
-                None,
-            )
+            resolve_installed_pipeline(&dir, id, None, None)
         };
         let effective = resolve("filter-only").unwrap();
         assert_eq!(effective.steps.len(), 1);
@@ -10579,11 +10718,9 @@ mod unit_tests {
         });
         std::fs::write(dir.join("grade.json"), manifest.to_string()).unwrap();
         let resolve = |params: Value| {
-            resolve_pipeline(
+            resolve_installed_pipeline(
                 &dir,
-                Some("grade"),
-                None,
-                None,
+                "grade",
                 params.as_object().cloned(),
                 Some("layer-3".into()),
             )
@@ -11252,9 +11389,42 @@ mod real_worker_tests {
         assert_eq!(current["revision"], snap["revision"]);
         let clean = protected_test_request(&worker, &snap, "history.undo", json!({}));
         assert_eq!(clean["snapshot"]["dirty"], false);
-        assert_eq!(close().unwrap()["snapshot"], Value::Null);
-        assert_eq!(closed, [(doc.to_owned(), inc, snap["session"].as_str().unwrap().to_owned())]);
-        assert!(list_worker_documents(&worker).unwrap().is_empty());
+        assert_eq!(clean["snapshot"]["history"]["redoDepth"], 1);
+        // Even after undoing back to dirty=false, redo history must still block external close!
+        let redo_err = close().unwrap_err();
+        assert!(redo_err.contains("UNSAVED_DOCUMENT:"), "{redo_err}");
+        // A brand-new untouched scratch document (dirty=false, undoDepth=0, redoDepth=0) may close cleanly.
+        let (scratch_env, _, _) = worker
+            .lock()
+            .unwrap()
+            .request("document.create", None, None, None, json!({"width": 32, "height": 32}))
+            .unwrap();
+        let scratch = &scratch_env["data"]["snapshot"];
+        let s_doc = scratch["document"].as_str().unwrap();
+        let s_inc = scratch["incarnation"].as_u64().unwrap();
+        let out = execute_agent_steps_core(
+            &worker,
+            &agent,
+            &std::env::temp_dir(),
+            s_doc,
+            s_inc,
+            &[json!({"command":"document.close"})],
+            "external-agent",
+            false,
+            None,
+            None,
+            |event| {
+                assert!(worker.try_lock().is_ok());
+                let AgentDocumentEvent::Closed { document, incarnation, session } = event else {
+                    panic!("unexpected update after close");
+                };
+                closed.push((document.to_owned(), incarnation, session.to_owned()));
+            },
+        )
+        .unwrap();
+        assert_eq!(out["snapshot"], Value::Null);
+        assert_eq!(closed, [(s_doc.to_owned(), s_inc, scratch["session"].as_str().unwrap().to_owned())]);
+        assert_eq!(list_worker_documents(&worker).unwrap().len(), 1);
     }
 
     #[test]
