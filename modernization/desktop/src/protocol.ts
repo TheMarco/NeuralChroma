@@ -466,6 +466,7 @@ export interface ColorProfileSummary {
 
 export interface DocumentSnapshot {
   session?: string;
+  exchangeSeq?: number;
   document: string;
   incarnation: number;
   revision: number;
@@ -515,6 +516,7 @@ export interface ProtocolError {
 
 export interface Envelope<T = Record<string, unknown>> {
   uncertainOutcome?: boolean;
+  exchangeSeq?: number;
   protocol: number;
   requestId: string;
   ok: boolean;
@@ -920,12 +922,17 @@ const QUIET_RECORD_COMMANDS = new Set([
   "paint.begin",
   "paint.append",
   "paint.cancel",
+  "paint.commit",
   "opacity.begin",
   "opacity.update",
   "opacity.cancel",
   "filter.previewUpdate",
   "filter.previewAbort",
 ]);
+
+export function resetSkillRecorderPreviewState(): void {
+  lastPreviewFilterArgs = null;
+}
 
 export async function docCommand<T = Record<string, unknown>>(
   command: string,
@@ -938,8 +945,29 @@ export async function docCommand<T = Record<string, unknown>>(
   } = {}
 ): Promise<Envelope<T>> {
   const args = opts.arguments ?? {};
+  // Capture the active recorder before awaiting the IPC round-trip so toggling
+  // recording mid-flight never drops an in-flight recorded command or spuriously
+  // records an unrelated pre-existing command.
+  const recorderAtDispatch = skillRecorderHook;
   if (command === "filter.previewBegin") {
     lastPreviewFilterArgs = { ...args };
+  } else if (command === "filter.previewUpdate" && lastPreviewFilterArgs) {
+    const prevProps =
+      lastPreviewFilterArgs.properties &&
+      typeof lastPreviewFilterArgs.properties === "object"
+        ? (lastPreviewFilterArgs.properties as Record<string, unknown>)
+        : {};
+    const nextProps =
+      args.properties && typeof args.properties === "object"
+        ? (args.properties as Record<string, unknown>)
+        : null;
+    lastPreviewFilterArgs = {
+      ...lastPreviewFilterArgs,
+      ...args,
+      ...(nextProps ? { properties: { ...prevProps, ...nextProps } } : {}),
+    };
+  } else if (command === "filter.previewAbort") {
+    lastPreviewFilterArgs = null;
   }
   const env = await invoke<Envelope<T>>("doc_command", {
     command,
@@ -949,16 +977,21 @@ export async function docCommand<T = Record<string, unknown>>(
     baseRevision: opts.baseRevision ?? null,
     arguments: args,
   });
-  if (env.ok && skillRecorderHook && !QUIET_RECORD_COMMANDS.has(command) && command !== "filter.previewBegin") {
+  if (
+    env.ok &&
+    recorderAtDispatch &&
+    !QUIET_RECORD_COMMANDS.has(command) &&
+    command !== "filter.previewBegin"
+  ) {
     if (command === "filter.commitLive" && lastPreviewFilterArgs) {
-      skillRecorderHook({
+      recorderAtDispatch({
         command: "filter.commitLive",
         arguments: { ...lastPreviewFilterArgs },
         label: String(lastPreviewFilterArgs.name ?? lastPreviewFilterArgs.operation ?? "Live Filter"),
       });
       lastPreviewFilterArgs = null;
     } else {
-      skillRecorderHook({
+      recorderAtDispatch({
         command,
         arguments: { ...args },
         label: String(args.name ?? args.preset ?? args.operation ?? command),
@@ -1504,9 +1537,27 @@ export interface CapturedDesktopResult {
   layers: CapturedWindowLayer[];
 }
 
+export interface VisionStaleConflict {
+  code: "STALE_REVISION";
+  document: string;
+  incarnation: number;
+  session: string;
+  layerId: string;
+  action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res";
+  baseRevision?: number | null;
+  currentRevision?: number | null;
+  candidatePath: string;
+  isMask: boolean;
+  invertMask: boolean;
+  scale?: number | null;
+  denoise?: number | null;
+  message: string;
+}
+
 export async function localVisionAction(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res" | "depth-map";
   scale?: number;
@@ -1515,12 +1566,14 @@ export async function localVisionAction(params: {
 }): Promise<{
   meta: Record<string, unknown>;
   envelope?: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+  staleConflict?: VisionStaleConflict;
   depthPng?: number[];
   sourcePng?: number[];
 }> {
   return invoke("local_vision_action", {
     document: params.document,
     incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
     layerId: params.layerId,
     action: params.action,
     scale: params.scale,
@@ -1529,9 +1582,36 @@ export async function localVisionAction(params: {
   });
 }
 
+export async function localVisionResolveConflict(params: {
+  resolution: "place-as-layer" | "discard";
+  document: string;
+  incarnation: number;
+  expectedSession?: string;
+  layerId: string;
+  action: string;
+  candidatePath: string;
+  invertMask?: boolean;
+}): Promise<{
+  ok: boolean;
+  discarded?: boolean;
+  envelope?: Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>;
+}> {
+  return invoke("local_vision_resolve_conflict", {
+    resolution: params.resolution,
+    document: params.document,
+    incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
+    layerId: params.layerId,
+    action: params.action,
+    candidatePath: params.candidatePath,
+    invertMask: params.invertMask ?? false,
+  });
+}
+
 export async function localMatchColor(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   referencePath: string;
   strength: number;
@@ -1539,6 +1619,7 @@ export async function localMatchColor(params: {
   return invoke("local_match_color", {
     document: params.document,
     incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
     layerId: params.layerId,
     referencePath: params.referencePath,
     strength: params.strength,
@@ -1548,6 +1629,7 @@ export async function localMatchColor(params: {
 export async function localRefineMask(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   smooth: number;
   feather: number;
@@ -1558,6 +1640,7 @@ export async function localRefineMask(params: {
   return invoke("local_refine_mask", {
     document: params.document,
     incarnation: params.incarnation,
+    expectedSession: params.expectedSession ?? null,
     layerId: params.layerId,
     smooth: params.smooth,
     feather: params.feather,
@@ -1906,6 +1989,7 @@ export async function getStartupOpenPaths(): Promise<string[]> {
 export async function localContentAwareFill(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   x: number;
   y: number;
@@ -1921,6 +2005,7 @@ export async function localContentAwareFill(params: {
 export async function localOcrDerasterizeText(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   inpaintBackground?: boolean;
 }): Promise<{
@@ -1935,6 +2020,7 @@ export async function localOcrDerasterizeText(params: {
 export async function localExplodeToLayers(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
 }): Promise<{
   engine: string;
@@ -1947,6 +2033,7 @@ export async function localExplodeToLayers(params: {
 export async function localPortraitRetouch(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   skinSmooth: number;
   eyeBrighten: number;
@@ -1991,6 +2078,7 @@ export async function aiBatchFolderRun(params: {
 export async function localGenerativeExpand(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
   layerId: string;
   x: number;
   y: number;

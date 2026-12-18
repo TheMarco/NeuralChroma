@@ -80,13 +80,19 @@ def check_live_worker_schema_and_host_parity(worker_bin: Path, root: Path, proto
                 assert set(entry["requiredGrants"]) <= allowed_grants, entry
                 live_ids.add(entry["id"])
 
-            # Cross-layer parity: every non-binary, non-bootstrap command in worker must be in Rust ALLOWED_JSON_COMMANDS
-            worker_rs = (root / "modernization" / "desktop" / "src-tauri" / "src" / "worker.rs").read_text(
-                encoding="utf-8"
-            )
-            m = re.search(r"const ALLOWED_JSON_COMMANDS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", worker_rs, re.S)
-            assert m, "Could not locate ALLOWED_JSON_COMMANDS in worker.rs"
-            rust_cmds = set(re.findall(r'"([a-z]+\.[A-Za-z0-9]+)"', m.group(1)))
+            # Cross-layer parity: every non-binary, non-bootstrap command in worker must be declared json_allowed in Rust commands/registry.rs
+            registry_rs = (
+                root / "modernization" / "desktop" / "src-tauri" / "src" / "commands" / "registry.rs"
+            ).read_text(encoding="utf-8")
+            m = re.search(r"commands!\s*\{(.*?)\n\}", registry_rs, re.S)
+            assert m, "Could not locate commands! registry block in commands/registry.rs"
+            rust_cmds = {
+                row.group(1)
+                for line in m.group(1).splitlines()
+                if "json_allowed" in line
+                for row in [re.search(r'"([a-z]+\.[A-Za-z0-9]+)"', line)]
+                if row
+            }
             host_special = {
                 "session.hello",
                 "session.shutdown",

@@ -636,6 +636,7 @@ export class TileCanvasController {
   }> = [];
   private docGeneration = 0;
   private staleInFlightKeys = new Set<string>();
+  private inFlightGenerations = new Map<string, number>();
   private totalTilesFetched = 0;
   private lruTick = 0;
 
@@ -1829,26 +1830,47 @@ export class TileCanvasController {
     }
   }
 
-  public invalidateDirtyRegions(regions: DirtyRect[]): void {
-    if (!this.doc) return;
-    this.docGeneration += 1;
+  /**
+   * Keeps the controller's active DocumentSnapshot reference in sync (e.g.
+   * updated revision/session/layers) without clearing WebGL tiles when the
+   * document identity and canvas dimensions did not change.
+   */
+  public syncDocumentSnapshot(doc: DocumentSnapshot | null): void {
+    if (!doc) return;
+    if (
+      this.doc &&
+      this.doc.document === doc.document &&
+      this.doc.incarnation === doc.incarnation &&
+      this.doc.width === doc.width &&
+      this.doc.height === doc.height
+    ) {
+      this.doc = doc;
+    }
+  }
 
+  private matchesTargetDocument(target?: { document: string; incarnation: number }): boolean {
+    if (!this.doc) return false;
+    if (!target) return true;
+    return (
+      this.doc.document === target.document &&
+      this.doc.incarnation === target.incarnation
+    );
+  }
+
+  public invalidateDirtyRegions(
+    regions: DirtyRect[],
+    target?: { document: string; incarnation: number }
+  ): void {
+    if (!this.matchesTargetDocument(target)) return;
     if (!regions || regions.length === 0) {
-      let count = 0;
-      for (const tile of this.tiles.values()) {
-        if (tile.incarnation === this.doc.incarnation) {
-          tile.dirty = true;
-          count += 1;
-        }
-      }
-      for (const key of this.inFlight) {
-        this.staleInFlightKeys.add(key);
-      }
-      this.callbacks.onInvalidated(0, count);
-      this.requestVisibleTiles();
-      this.scheduleDraw();
+      // Metadata-only commands (such as layer.rename) return dirtyRegions: [].
+      // Treat an empty list as a strict no-op; use invalidateAll() explicitly
+      // when a full-viewport refresh is required.
       return;
     }
+
+    const doc = this.doc!;
+    this.docGeneration += 1;
 
     const tileIntersectsRegions = (scale: number, tx: number, ty: number): boolean => {
       const tileDocX0 = (tx * TILE_SIZE) / scale;
@@ -1870,7 +1892,7 @@ export class TileCanvasController {
 
     let invalidated = 0;
     for (const tile of this.tiles.values()) {
-      if (tile.incarnation !== this.doc.incarnation) continue;
+      if (tile.incarnation !== doc.incarnation) continue;
       if (tileIntersectsRegions(tile.scale, tile.tx, tile.ty)) {
         tile.dirty = true;
         invalidated += 1;
@@ -1878,7 +1900,7 @@ export class TileCanvasController {
     }
     for (const key of this.inFlight) {
       const parts = key.split(":");
-      if (parts.length === 4 && Number(parts[0]) === this.doc.incarnation) {
+      if (parts.length === 4 && Number(parts[0]) === doc.incarnation) {
         const sc = Number(parts[1]);
         const tx = Number(parts[2]);
         const ty = Number(parts[3]);
@@ -1893,8 +1915,23 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
-  public invalidateAll(): void {
-    this.invalidateDirtyRegions([]);
+  public invalidateAll(target?: { document: string; incarnation: number }): void {
+    if (!this.matchesTargetDocument(target)) return;
+    const doc = this.doc!;
+    this.docGeneration += 1;
+    let count = 0;
+    for (const tile of this.tiles.values()) {
+      if (tile.incarnation === doc.incarnation) {
+        tile.dirty = true;
+        count += 1;
+      }
+    }
+    for (const key of this.inFlight) {
+      this.staleInFlightKeys.add(key);
+    }
+    this.callbacks.onInvalidated(0, count);
+    this.requestVisibleTiles();
+    this.scheduleDraw();
   }
 
   private viewportInsets = { left: 78, right: 344, top: 68, bottom: 74 };
@@ -4503,6 +4540,7 @@ export class TileCanvasController {
     if (!this.doc || this.destroyed) return;
     const doc = this.doc;
     this.inFlight.add(job.key);
+    this.inFlightGenerations.set(job.key, job.generation);
 
     const scaledW = Math.max(1, Math.ceil(doc.width * job.scale));
     const scaledH = Math.max(1, Math.ceil(doc.height * job.scale));
@@ -4512,7 +4550,10 @@ export class TileCanvasController {
     const height = Math.min(TILE_SIZE, scaledH - y);
 
     if (width <= 0 || height <= 0) {
-      this.inFlight.delete(job.key);
+      if (this.inFlightGenerations.get(job.key) === job.generation) {
+        this.inFlight.delete(job.key);
+        this.inFlightGenerations.delete(job.key);
+      }
       return;
     }
 
@@ -4528,7 +4569,20 @@ export class TileCanvasController {
       });
 
       if (this.destroyed || !this.doc) return;
-      if (this.doc.incarnation !== job.incarnation) return;
+      if (
+        this.doc.document !== doc.document ||
+        this.doc.incarnation !== job.incarnation
+      ) {
+        return;
+      }
+      // Drop late responses from superseded generations or already-stale keys
+      // without uploading old pixels or disturbing newer in-flight fetches.
+      if (
+        this.inFlightGenerations.get(job.key) !== job.generation ||
+        this.staleInFlightKeys.has(job.key)
+      ) {
+        return;
+      }
 
       const t0 = performance.now();
       this.uploadTile(job, payload.meta.width, payload.meta.height, payload.pixels);
@@ -4549,14 +4603,24 @@ export class TileCanvasController {
     } catch {
       // Errors (stale incarnation or worker exit) are handled by doc commands
     } finally {
-      this.inFlight.delete(job.key);
-      const becameStale = this.staleInFlightKeys.delete(job.key);
-      if (this.doc && this.doc.incarnation === job.incarnation && becameStale) {
-        const existing = this.tiles.get(job.key);
-        if (existing) existing.dirty = true;
-        this.requestVisibleTiles();
-      } else {
-        this.pumpTileQueue();
+      const ownsInFlight =
+        this.inFlightGenerations.get(job.key) === job.generation;
+      if (ownsInFlight) {
+        this.inFlight.delete(job.key);
+        this.inFlightGenerations.delete(job.key);
+        const becameStale = this.staleInFlightKeys.delete(job.key);
+        if (
+          this.doc &&
+          this.doc.document === doc.document &&
+          this.doc.incarnation === job.incarnation &&
+          becameStale
+        ) {
+          const existing = this.tiles.get(job.key);
+          if (existing) existing.dirty = true;
+          this.requestVisibleTiles();
+        } else {
+          this.pumpTileQueue();
+        }
       }
     }
   }
@@ -4644,6 +4708,8 @@ export class TileCanvasController {
     this.splitCompareActive = false;
     this.pendingQueue = [];
     this.inFlight.clear();
+    this.inFlightGenerations.clear();
+    this.staleInFlightKeys.clear();
   }
 
   private scheduleDraw(): void {

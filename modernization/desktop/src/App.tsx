@@ -161,6 +161,8 @@ import {
   localPortraitRetouch,
   localRefineMask,
   localVisionAction,
+  localVisionResolveConflict,
+  VisionStaleConflict,
   markStartupHealthy,
   pickDefaultLayer,
   preparePrintPng,
@@ -192,6 +194,11 @@ import {
   resolveEffectiveSelectionOp,
   resolveEffectiveZoomMode,
 } from "./canvas/cursors";
+import {
+  computeDirtyInvalidationPlan,
+  formatCommittedRenameAnnouncement,
+  shouldAcceptSnapshot,
+} from "./utils/snapshotOrdering";
 import {
   isZoomInShortcut,
   isZoomOutShortcut,
@@ -362,6 +369,23 @@ interface ActionBanner {
   };
   addAlphaLayerId?: string;
   offerSaveCopy?: boolean;
+  openDocId?: string;
+  visionConflict?: VisionStaleConflict;
+  mcpStalePlacement?: {
+    job: McpRunJob;
+    asset: McpOutputAsset;
+    masked: boolean;
+    recipeHint?: {
+      prompt?: string;
+      modelId?: string | null;
+      seed?: number | null;
+      params?: Record<string, unknown>;
+      costLabel?: string;
+      sourceBinding?: AiLayerSourceBinding | null;
+    };
+    baseRevision?: number | null;
+    currentRevision: number;
+  };
 }
 
 interface OpacityGestureState {
@@ -533,6 +557,19 @@ export const App: React.FC = () => {
   const [fixtures, setFixtures] = useState<DefaultFixtures | null>(null);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeDocIdRef = useRef(activeDocId);
+  activeDocIdRef.current = activeDocId;
+  const latestSnapshotByDocRef = useRef<Map<string, DocumentSnapshot>>(new Map());
+  useEffect(() => {
+    const openIds = new Set(tabs.map((t) => t.snapshot.document));
+    for (const id of latestSnapshotByDocRef.current.keys()) {
+      if (!openIds.has(id)) {
+        latestSnapshotByDocRef.current.delete(id);
+      }
+    }
+  }, [tabs]);
 
   const [tool, setTool] = useState<ActiveTool>("move");
   const [moveTargetMode, setMoveTargetMode] = useState<MoveTargetMode>("auto");
@@ -952,9 +989,35 @@ export const App: React.FC = () => {
       dirtyRegions?: DirtyRect[],
       explicitTarget?: ActiveTarget | null
     ) => {
+      const existingTab =
+        tabsRef.current.find((t) => t.snapshot.document === snap.document) ??
+        null;
+      const latestHeld =
+        latestSnapshotByDocRef.current.get(snap.document) ??
+        existingTab?.snapshot ??
+        null;
+      const decision = shouldAcceptSnapshot(latestHeld, snap);
+      if (!decision.accept) {
+        return;
+      }
+      latestSnapshotByDocRef.current.set(snap.document, snap);
+
+      const activeTabNow =
+        tabsRef.current.find((t) => t.snapshot.document === activeDocIdRef.current) ??
+        null;
+      const invalidation = computeDirtyInvalidationPlan({
+        activeDocId: activeDocIdRef.current,
+        activeIncarnation: activeTabNow?.snapshot.incarnation ?? null,
+        prevSnapshot: latestHeld,
+        incomingSnapshot: snap,
+        dirtyRegions,
+        decision,
+      });
+
       setTabs((prev) =>
         prev.map((tab) => {
           if (tab.snapshot.document !== snap.document) return tab;
+          if (!shouldAcceptSnapshot(tab.snapshot, snap).accept) return tab;
           let nextTarget =
             explicitTarget !== undefined ? explicitTarget : tab.target;
           if (!nextTarget || !findLayerById(snap.layers, nextTarget.layerId)) {
@@ -989,8 +1052,21 @@ export const App: React.FC = () => {
         })
       );
 
-      if (dirtyRegions) {
-        controllerRef.current?.invalidateDirtyRegions(dirtyRegions);
+      if (activeDocIdRef.current === snap.document) {
+        controllerRef.current?.syncDocumentSnapshot(snap);
+      }
+
+      const targetDoc = {
+        document: snap.document,
+        incarnation: snap.incarnation,
+      };
+      if (invalidation.kind === "all") {
+        controllerRef.current?.invalidateAll(targetDoc);
+      } else if (invalidation.kind === "regions") {
+        controllerRef.current?.invalidateDirtyRegions(
+          invalidation.regions,
+          targetDoc
+        );
       }
     },
     []
@@ -1007,6 +1083,28 @@ export const App: React.FC = () => {
           code,
           message: `${message}. The edit may have been applied. Check the document before retrying.`,
         });
+        return;
+      }
+
+      if (code === "STALE_REVISION") {
+        const cur = stateRef.current.doc;
+        if (cur) {
+          void docCommand<{ snapshot?: DocumentSnapshot }>("document.snapshot", {
+            expectedSession: cur.session,
+            document: cur.document,
+            incarnation: cur.incarnation,
+          }).then((snapEnv) => {
+            if (snapEnv.ok && snapEnv.data?.snapshot) {
+              applySnapshot(snapEnv.data.snapshot);
+            }
+          });
+        }
+        setBanner({
+          severity: "warning",
+          code,
+          message: `The document changed before ${command} ran — refreshed to the latest state.`,
+        });
+        announce("Document changed; refreshed to latest state.");
         return;
       }
 
@@ -1074,7 +1172,7 @@ export const App: React.FC = () => {
         message: `[${code}] ${message}`,
       });
     },
-    [announce, refreshWorkerStatus]
+    [announce, applySnapshot, refreshWorkerStatus]
   );
 
   // Move / translate active or multi-selected layers (Move tool drag & Arrow key nudges)
@@ -2487,7 +2585,10 @@ export const App: React.FC = () => {
         setUnstuckNotice(null);
         activeStrokeIdRef.current = env.data.strokeId;
         if (env.data.dirtyRegions) {
-          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+            document: st.doc.document,
+            incarnation: st.doc.incarnation,
+          });
         }
         return true;
       },
@@ -2515,7 +2616,10 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("paint.append", env);
         if (env.ok && env.data?.dirtyRegions) {
-          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+            document: st.doc.document,
+            incarnation: st.doc.incarnation,
+          });
         }
       },
       onStrokeCommit: async (recordedPoints?: PaintCoord[]) => {
@@ -2830,6 +2934,10 @@ export const App: React.FC = () => {
   }, [doc?.document, doc?.incarnation, doc?.width, doc?.height]);
 
   useEffect(() => {
+    controllerRef.current?.syncDocumentSnapshot(doc);
+  }, [doc]);
+
+  useEffect(() => {
     if (activeLayer) {
       controllerRef.current?.setActiveLayerMeta(
         activeLayer.id,
@@ -2949,7 +3057,10 @@ export const App: React.FC = () => {
       banner.severity !== "info" ||
       banner.unlockTarget ||
       banner.addAlphaLayerId ||
-      banner.offerSaveCopy
+      banner.offerSaveCopy ||
+      banner.openDocId ||
+      banner.visionConflict ||
+      banner.mcpStalePlacement
     ) {
       return;
     }
@@ -3017,8 +3128,6 @@ export const App: React.FC = () => {
 
   // D1 fix: sync dirty tab count to native Tauri quit/close guard + browser beforeunload + handle app-close-requested
   const pendingAppExitRef = useRef(false);
-  const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
 
   useEffect(() => {
     const dirtyCount = tabs.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint).length;
@@ -4793,7 +4902,8 @@ export const App: React.FC = () => {
         params?: Record<string, unknown>;
         costLabel?: string;
         sourceBinding?: AiLayerSourceBinding | null;
-      }
+      },
+      forceStalePlacement = false
     ): Promise<string | null> => {
       // P1: Target the exact document tab that originated the MCP job — never silently drop into an unrelated tab!
       const allTabs = tabsRef.current;
@@ -4894,6 +5004,7 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("assist.insertCandidate", {
+            expectedSession: targetDoc.session,
             document: targetDoc.document,
             incarnation: targetDoc.incarnation,
             arguments: {
@@ -4905,8 +5016,8 @@ export const App: React.FC = () => {
               height: region.height,
               name: `${job.serverName}: ${job.toolName}`.slice(0, 48),
               ...(region.sourceLayerId ? { sourceLayerId: region.sourceLayerId } : {}),
-              expectedRevision: targetDoc.revision,
-              allowStalePlacement: true,
+              expectedRevision: region.sourceRevision ?? targetDoc.revision,
+              allowStalePlacement: forceStalePlacement,
             },
           });
           recordCommandTiming("assist.insertCandidate", env);
@@ -4916,8 +5027,26 @@ export const App: React.FC = () => {
               component: "layer",
             });
             await persistRecipe(env.data.layerId);
+            setBanner((cur) => (cur?.mcpStalePlacement ? null : cur));
             announce(`Inserted ${job.toolName} result as non-destructive masked AI layer`);
             return env.data.layerId;
+          } else if (env.error?.code === "STALE_REVISION" && !forceStalePlacement) {
+            const msg = `The canvas changed while ${job.toolName} was running. Place the masked AI result onto the latest revision anyway, or discard it?`;
+            setBanner({
+              severity: "warning",
+              code: "STALE_REVISION",
+              message: msg,
+              mcpStalePlacement: {
+                job,
+                asset,
+                masked,
+                recipeHint,
+                baseRevision: region.sourceRevision ?? null,
+                currentRevision: targetDoc.revision,
+              },
+            });
+            announce(`${msg} Actions available.`);
+            return null;
           } else {
             handleProtocolFailure("assist.insertCandidate", env);
             return null;
@@ -5509,7 +5638,7 @@ export const App: React.FC = () => {
       recordCommandTiming("layer.rename", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce(`Renamed layer to ${name}`);
+        announce(formatCommittedRenameAnnouncement(env.data.snapshot, layerId, name));
       } else {
         handleProtocolFailure("layer.rename", env);
       }
@@ -6444,12 +6573,33 @@ export const App: React.FC = () => {
         const res = await localVisionAction({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: doc.session,
           layerId: activeLayer.id,
           action,
           scale: opts?.scale,
           denoise: opts?.denoise,
           invertMask: opts?.invertMask,
         });
+        if (res.staleConflict) {
+          const conflict = res.staleConflict;
+          void docCommand<{ snapshot?: DocumentSnapshot }>("document.snapshot", {
+            expectedSession: conflict.session,
+            document: conflict.document,
+            incarnation: conflict.incarnation,
+          }).then((snapEnv) => {
+            if (snapEnv.ok && snapEnv.data?.snapshot) {
+              applySnapshot(snapEnv.data.snapshot);
+            }
+          });
+          setBanner({
+            severity: "warning",
+            code: "STALE_REVISION",
+            message: conflict.message,
+            visionConflict: conflict,
+          });
+          announce(`${conflict.message} Actions available.`);
+          return;
+        }
         if (res.envelope?.ok && res.envelope.data?.snapshot) {
           applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
         }
@@ -6473,6 +6623,61 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
+  const handleResolveVisionConflict = useCallback(
+    async (
+      choice: "place-as-layer" | "rerun" | "discard",
+      conflict: VisionStaleConflict
+    ) => {
+      setBusyCmd(true);
+      try {
+        if (choice === "place-as-layer") {
+          const res = await localVisionResolveConflict({
+            resolution: "place-as-layer",
+            document: conflict.document,
+            incarnation: conflict.incarnation,
+            expectedSession: conflict.session,
+            layerId: conflict.layerId,
+            action: conflict.action,
+            candidatePath: conflict.candidatePath,
+            invertMask: conflict.invertMask,
+          });
+          if (res.envelope?.ok && res.envelope.data?.snapshot) {
+            applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
+          }
+          setBanner(null);
+          announce("Placed local AI result as a new layer");
+          return;
+        }
+        await localVisionResolveConflict({
+          resolution: "discard",
+          document: conflict.document,
+          incarnation: conflict.incarnation,
+          expectedSession: conflict.session,
+          layerId: conflict.layerId,
+          action: conflict.action,
+          candidatePath: conflict.candidatePath,
+          invertMask: conflict.invertMask,
+        });
+        setBanner(null);
+        if (choice === "rerun") {
+          announce("Re-running local AI on latest document revision");
+          await handleLocalVision(conflict.action, {
+            scale: conflict.scale === 4 ? 4 : conflict.scale === 2 ? 2 : undefined,
+            denoise: conflict.denoise ?? undefined,
+            invertMask: conflict.invertMask,
+          });
+        } else {
+          announce("Discarded stale local AI result");
+        }
+      } catch (err) {
+        setBanner({ severity: "error", message: String(err) });
+      } finally {
+        setBusyCmd(false);
+      }
+    },
+    [announce, applySnapshot, handleLocalVision]
+  );
+
   const handleLocalRefineMask = useCallback(
     async (params: {
       smooth: number;
@@ -6487,6 +6692,7 @@ export const App: React.FC = () => {
         const env = await localRefineMask({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: doc.session,
           layerId: activeLayer.id,
           ...params,
         });
@@ -6511,6 +6717,7 @@ export const App: React.FC = () => {
         const env = await localMatchColor({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: doc.session,
           layerId: activeLayer.id,
           referencePath,
           strength,
@@ -6562,6 +6769,7 @@ export const App: React.FC = () => {
       const res = await localGenerativeExpand({
         document: doc.document,
         incarnation: doc.incarnation,
+        expectedSession: doc.session,
         layerId: activeLayer.id,
         x: cropRect.x,
         y: cropRect.y,
@@ -6656,6 +6864,7 @@ export const App: React.FC = () => {
       const res = await localContentAwareFill({
         document: doc.document,
         incarnation: doc.incarnation,
+        expectedSession: doc.session,
         layerId: activeLayer.id,
         x: sel.x,
         y: sel.y,
@@ -6680,6 +6889,7 @@ export const App: React.FC = () => {
       const res = await localOcrDerasterizeText({
         document: doc.document,
         incarnation: doc.incarnation,
+        expectedSession: doc.session,
         layerId: activeLayer.id,
         inpaintBackground: true,
       });
@@ -6713,6 +6923,7 @@ export const App: React.FC = () => {
       const res = await localExplodeToLayers({
         document: doc.document,
         incarnation: doc.incarnation,
+        expectedSession: doc.session,
         layerId: activeLayer.id,
       });
       if (res.snapshot) {
@@ -6736,6 +6947,7 @@ export const App: React.FC = () => {
         const res = await localPortraitRetouch({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: doc.session,
           layerId: activeLayer.id,
           skinSmooth: opts.skinSmooth,
           eyeBrighten: opts.eyeBrighten,
@@ -7147,6 +7359,8 @@ export const App: React.FC = () => {
     void listen<{
       document: string;
       incarnation: number;
+      session?: string;
+      exchangeSeq?: number;
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
       actor?: string;
@@ -7155,12 +7369,12 @@ export const App: React.FC = () => {
       if (disposed) return;
       const p = event.payload;
       if (p?.snapshot) {
-        applySnapshot(p.snapshot, p.dirtyRegions && p.dirtyRegions.length > 0 ? p.dirtyRegions : undefined);
-        if (!p.dirtyRegions || p.dirtyRegions.length === 0) {
-          controllerRef.current?.invalidateDirtyRegions([
-            { x: 0, y: 0, width: p.snapshot.width, height: p.snapshot.height },
-          ]);
-        }
+        const snap: DocumentSnapshot = {
+          ...p.snapshot,
+          ...(p.session ? { session: p.session } : {}),
+          ...(typeof p.exchangeSeq === "number" ? { exchangeSeq: p.exchangeSeq } : {}),
+        };
+        applySnapshot(snap, p.dirtyRegions);
         announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
       }
     }).then((fn) => {
@@ -7170,17 +7384,32 @@ export const App: React.FC = () => {
     void listen<{
       document: string;
       incarnation: number;
+      session?: string;
+      exchangeSeq?: number;
       snapshot: DocumentSnapshot;
       actor?: string;
     }>("agent-doc-opened", (event) => {
       if (disposed) return;
-      const snap = event.payload?.snapshot;
-      if (!snap) return;
+      const rawSnap = event.payload?.snapshot;
+      if (!rawSnap) return;
+      const snap: DocumentSnapshot = {
+        ...rawSnap,
+        ...(event.payload?.session ? { session: event.payload.session } : {}),
+        ...(typeof event.payload?.exchangeSeq === "number"
+          ? { exchangeSeq: event.payload.exchangeSeq }
+          : {}),
+      };
+      latestSnapshotByDocRef.current.set(snap.document, snap);
       const def = pickDefaultLayer(snap.layers);
       const target = def ? { layerId: def.id, component: "layer" as const } : null;
       setTabs((prev) => {
         if (prev.some((t) => t.snapshot.document === snap.document)) {
-          return prev.map((t) => (t.snapshot.document === snap.document ? { ...t, snapshot: snap } : t));
+          return prev.map((t) =>
+            t.snapshot.document === snap.document &&
+            shouldAcceptSnapshot(t.snapshot, snap).accept
+              ? { ...t, snapshot: snap }
+              : t
+          );
         }
         return [
           ...prev,
@@ -7192,8 +7421,23 @@ export const App: React.FC = () => {
           },
         ];
       });
-      setActiveDocId(snap.document);
-      announce(`Agent created "${snap.name}" (${snap.width}×${snap.height})`);
+      const userInteracting = Boolean(
+        activeStrokeIdRef.current ||
+          opacityGestureRef.current ||
+          blurPreviewRef.current ||
+          blendPreviewOrigRef.current
+      );
+      if (userInteracting) {
+        setBanner({
+          severity: "info",
+          message: `Agent opened "${snap.name}" (${snap.width}×${snap.height}) in a background tab.`,
+          openDocId: snap.document,
+        });
+        announce(`Agent opened "${snap.name}" in a background tab. Actions available.`);
+      } else {
+        switchActiveTab(snap.document);
+        announce(`Agent created "${snap.name}" (${snap.width}×${snap.height})`);
+      }
     }).then((fn) => {
       if (disposed) fn();
       else unlistenOpened = fn;
@@ -7203,7 +7447,7 @@ export const App: React.FC = () => {
       if (unlistenUpdate) unlistenUpdate();
       if (unlistenOpened) unlistenOpened();
     };
-  }, [announce, applySnapshot]);
+  }, [announce, applySnapshot, switchActiveTab]);
 
   // ⌘K `>` Deterministic Command-Line Script Power Strip executor
   const handleRunCliScript = useCallback(
@@ -7929,7 +8173,10 @@ export const App: React.FC = () => {
               )
             );
             if (env.data.dirtyRegions) {
-              controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+              controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+                document: env.data.snapshot.document,
+                incarnation: env.data.snapshot.incarnation,
+              });
             }
           }
         });
@@ -8152,7 +8399,10 @@ export const App: React.FC = () => {
           );
           recordCommandTiming("opacity.update", env);
           if (env.ok && env.data?.dirtyRegions) {
-            controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+            controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+              document: currentDoc.document,
+              incarnation: currentDoc.incarnation,
+            });
           }
         }
       } finally {
@@ -8333,7 +8583,10 @@ export const App: React.FC = () => {
         );
         recordCommandTiming("filter.previewUpdate", env);
         if (env.ok && env.data?.dirtyRegions) {
-          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+          controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+            document: currentDoc.document,
+            incarnation: currentDoc.incarnation,
+          });
           if (histogramOpen) {
             void handleRefreshHistogram();
           }
@@ -8486,7 +8739,10 @@ export const App: React.FC = () => {
         });
       }
       if (env.data.dirtyRegions) {
-        controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions);
+        controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+          document: doc.document,
+          incarnation: doc.incarnation,
+        });
       }
       announce(`${name} live preview started`);
     },
@@ -12838,13 +13094,101 @@ export const App: React.FC = () => {
             )}
 
             {banner && (
-              <div className="floating-alert-stack">
+              <div
+                className="floating-alert-stack"
+                role="region"
+                aria-label="Notifications"
+              >
                 <div
                   role={banner.severity === "error" ? "alert" : "status"}
                   className={`action-banner floating-pill-banner is-${banner.severity}`}
                 >
                   <span className="banner-msg">{banner.message}</span>
                   <div className="banner-actions">
+                    {banner.visionConflict && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() =>
+                            void handleResolveVisionConflict(
+                              "place-as-layer",
+                              banner.visionConflict!
+                            )
+                          }
+                        >
+                          Place as New Layer
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() =>
+                            void handleResolveVisionConflict(
+                              "rerun",
+                              banner.visionConflict!
+                            )
+                          }
+                        >
+                          Re-run on Latest
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() =>
+                            void handleResolveVisionConflict(
+                              "discard",
+                              banner.visionConflict!
+                            )
+                          }
+                        >
+                          Discard
+                        </button>
+                      </>
+                    )}
+                    {banner.mcpStalePlacement && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            const pending = banner.mcpStalePlacement!;
+                            setBanner(null);
+                            void handleInsertMcpAssetAsLayer(
+                              pending.job,
+                              pending.asset,
+                              pending.masked,
+                              pending.recipeHint,
+                              true
+                            );
+                          }}
+                        >
+                          Place on Latest Anyway
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => {
+                            setBanner(null);
+                            announce("Discarded stale AI placement");
+                          }}
+                        >
+                          Discard
+                        </button>
+                      </>
+                    )}
+                    {banner.openDocId && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => {
+                          const id = banner.openDocId!;
+                          setBanner(null);
+                          switchActiveTab(id);
+                        }}
+                      >
+                        Switch to Tab
+                      </button>
+                    )}
                     {banner.unlockTarget && (
                       <button
                         type="button"
@@ -12909,7 +13253,21 @@ export const App: React.FC = () => {
                       type="button"
                       className="icon-btn mini-btn"
                       aria-label="Dismiss notification"
-                      onClick={() => setBanner(null)}
+                      onClick={() => {
+                        if (banner.visionConflict) {
+                          void localVisionResolveConflict({
+                            resolution: "discard",
+                            document: banner.visionConflict.document,
+                            incarnation: banner.visionConflict.incarnation,
+                            expectedSession: banner.visionConflict.session,
+                            layerId: banner.visionConflict.layerId,
+                            action: banner.visionConflict.action,
+                            candidatePath: banner.visionConflict.candidatePath,
+                            invertMask: banner.visionConflict.invertMask,
+                          }).catch(() => {});
+                        }
+                        setBanner(null);
+                      }}
                     >
                       <X size={13} weight="bold" aria-hidden="true" />
                     </button>

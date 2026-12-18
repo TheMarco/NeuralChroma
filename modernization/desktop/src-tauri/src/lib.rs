@@ -5,6 +5,7 @@ mod agent_server;
 mod assist;
 mod automation;
 mod command_schemas;
+mod commands;
 mod formats;
 mod llm;
 mod vision;
@@ -23,6 +24,7 @@ use assist::{
 use automation::{
     resolve_batch_targets, BatchConfig, BatchCoordinator, BatchItemReport, BatchSummary,
 };
+use commands::registry::{self, AliasEffect, PluginCapability};
 use formats::{
     convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import,
     write_psd_or_psb_multilayer, ExternalImportResult, PsdExportLayer, PsdExportMask,
@@ -537,6 +539,7 @@ async fn local_generative_expand(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     x: i32,
     y: i32,
@@ -545,7 +548,18 @@ async fn local_generative_expand(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        local_generative_expand_sync(app, state, document, incarnation, layer_id, x, y, width, height)
+        local_generative_expand_sync(
+            app,
+            state,
+            document,
+            incarnation,
+            expected_session,
+            layer_id,
+            x,
+            y,
+            width,
+            height,
+        )
     })
     .await
     .map_err(|e| format!("Generative expand task failed: {e}"))?
@@ -557,6 +571,7 @@ fn local_generative_expand_sync(
     state: AsyncHandles,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     x: i32,
     y: i32,
@@ -568,37 +583,26 @@ fn local_generative_expand_sync(
     }
     let work_dir = resolve_config_dir(&app).join("gen-expand-tmp");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let in_png = work_dir.join(format!("exp-in-{ts}.png"));
-    let out_png = work_dir.join(format!("exp-out-{ts}.png"));
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(&work_dir, "exp-in", "png");
+    let out_png = temps.path(&work_dir, "exp-out", "png");
+    let export = LayerExport::capture(
+        &state.worker,
+        expected_session.as_deref(),
+        &document,
+        incarnation,
+        None,
+        &layer_id,
+        &in_png,
+        false,
+    )?;
+    let (old_w, old_h) = (export.width, export.height);
 
-    // 1. Export current layer pixels before resize so we know exact original footprint
-    let (old_w, old_h) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer before Generative Expand".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(1) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(1) as usize,
-        )
-    };
     let (dec_w, dec_h, src_rgba) = formats::decode_png_to_rgba(&in_png)?;
-    let _ = std::fs::remove_file(&in_png);
     let sw = dec_w as usize;
     let sh = dec_h as usize;
 
-    // 2. Build expanded canvas buffer + exact outpaint mask for every border pixel outside original image
+    // Build the expanded buffer and mask every pixel outside the original image.
     let nw = width as usize;
     let nh = height as usize;
     let mut expanded = vec![0u8; nw * nh * 4];
@@ -644,58 +648,21 @@ fn local_generative_expand_sync(
     let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("Failed writing expanded PNG: {e}"))?;
 
-    // 3. Resize document canvas + replace layer pixels + align layer back to (0, 0)
-    let final_env = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (resize_env, _, _) = host
-            .request(
-                "image.resizeCanvas",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({
-                    "width": width,
-                    "height": height,
-                    "offsetX": off_x,
-                    "offsetY": off_y,
-                    "fill": "transparent"
-                }),
-            )
-            .map_err(|e| e.message)?;
-        if resize_env.get("ok").and_then(Value::as_bool) != Some(true) {
-            let _ = std::fs::remove_file(&out_png);
-            return Err(resize_env
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("Failed resizing canvas")
-                .to_string());
-        }
-        let (mut env, _, _) = host
-            .request(
-                "layer.replacePixels",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": out_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) == Some(true) && (off_x != 0 || off_y != 0) {
-            // image.resizeCanvas shifted the layer to (off_x, off_y); align the expanded full-canvas buffer back to (0, 0)
-            if let Ok((t_env, _, _)) = host.request(
-                "layer.translate",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "dx": -off_x, "dy": -off_y }),
-            ) {
-                if t_env.get("ok").and_then(Value::as_bool) == Some(true) {
-                    env = t_env;
-                }
+    // Resize and align the expanded layer at the canvas origin.
+    let final_env =
+        {
+            let mut batch = export.begin_batch()?;
+            batch.commit("image.resizeCanvas", json!({
+            "width": width, "height": height, "offsetX": off_x, "offsetY": off_y, "fill": "transparent",
+        }))?;
+            let mut env =
+                batch.commit("layer.replacePixels", json!({ "layerId": layer_id, "path": out_png }))?;
+            if off_x != 0 || off_y != 0 {
+                env = batch
+                    .commit("layer.translate", json!({ "layerId": layer_id, "dx": -off_x, "dy": -off_y }))?;
             }
-        }
-        env
-    };
-    let _ = std::fs::remove_file(&out_png);
+            env
+        };
     Ok(json!({
         "engine": "Pure-Rust Multi-Scale Border-Diffusion Outpaint",
         "width": width,
@@ -1028,7 +995,8 @@ async fn plugins_run_pipeline(
         let has_vision_step = steps.iter().any(|s| {
             s.get("command")
                 .and_then(Value::as_str)
-                .is_some_and(|c| c.starts_with("vision."))
+                .and_then(registry::lookup)
+                .is_some_and(|meta| meta.vision_action.is_some())
         });
         if has_vision_step {
             for (idx, step) in steps.iter().enumerate() {
@@ -1047,16 +1015,9 @@ async fn plugins_run_pipeline(
             !has_vision_step,
             Some(&effective_permissions),
             |snap, dirty, count| {
-                let _ = app.emit(
-                    "agent-doc-updated",
-                    json!({
-                        "document": &document,
-                        "incarnation": incarnation,
-                        "snapshot": snap,
-                        "dirtyRegions": dirty,
-                        "actor": "plugin-pipeline",
-                        "stepCount": count,
-                    }),
+                emit_agent_document(
+                    &app, "agent-doc-updated", snap,
+                    json!({ "dirtyRegions": dirty, "actor": "plugin-pipeline", "stepCount": count }),
                 );
             },
         )?;
@@ -3532,6 +3493,7 @@ async fn local_vision_action(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     action: String,
     scale: Option<f32>,
@@ -3540,7 +3502,18 @@ async fn local_vision_action(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        local_vision_action_sync(app, state, document, incarnation, layer_id, action, scale, denoise, invert_mask)
+        local_vision_action_sync(
+            app,
+            state,
+            document,
+            incarnation,
+            expected_session,
+            layer_id,
+            action,
+            scale,
+            denoise,
+            invert_mask,
+        )
     })
     .await
     .map_err(|e| format!("Local vision task failed: {e}"))?
@@ -3552,6 +3525,7 @@ fn local_vision_action_sync(
     state: AsyncHandles,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     action: String,
     scale: Option<f32>,
@@ -3560,44 +3534,27 @@ fn local_vision_action_sync(
 ) -> Result<Value, String> {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
-    let ts = now_millis();
-    let in_png = dir.join(format!("in-{ts}.png"));
-    let in_raw = dir.join(format!("in-{ts}.rgba"));
-    let out_png = dir.join(format!("out-{ts}.png"));
-
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(&dir, "in", "png");
+    let in_raw = temps.path(&dir, "in", "rgba");
+    let out_png = temps.path(&dir, "out", "png");
     let has_apple = vision::find_macos_helper().is_some();
-
-    // 1. Export active layer (PNG on macOS with Apple Neural helper; raw RGBA for cross-platform pure-Rust fallback!)
-    let (lw, lh) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (path_str, raw_flag) = if has_apple {
-            (in_png.to_string_lossy().to_string(), false)
-        } else {
-            (in_raw.to_string_lossy().to_string(), true)
-        };
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": path_str, "raw": raw_flag }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for local Vision processing".into());
-        }
-        let d = env.get("data").and_then(Value::as_object);
-        (
-            d.and_then(|o| o.get("width")).and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.and_then(|o| o.get("height")).and_then(Value::as_u64).unwrap_or(0) as usize,
-        )
-    };
+    let export = LayerExport::capture(
+        &state.worker,
+        expected_session.as_deref(),
+        &document,
+        incarnation,
+        None,
+        &layer_id,
+        if has_apple { &in_png } else { &in_raw },
+        !has_apple,
+    )?;
+    let (lw, lh) = (export.width, export.height);
 
     let in_s = in_png.to_string_lossy().to_string();
     let out_s = out_png.to_string_lossy().to_string();
 
-    // 2. Run Apple Neural Engine on macOS, or graceful pure-Rust cross-platform fallback on Linux/Windows!
+    // Run the native helper or the cross-platform Rust fallback outside the worker lock.
     let meta = if has_apple {
         match action.as_str() {
             "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
@@ -3612,8 +3569,6 @@ fn local_vision_action_sync(
                 let m = vision::run_macos_helper(&["depth-map", &in_s, &out_s])?;
                 let bytes = std::fs::read(&out_png).map_err(|e| format!("Failed reading depth PNG: {e}"))?;
                 let src_bytes = std::fs::read(&in_png).map_err(|e| format!("Failed reading src PNG: {e}"))?;
-                let _ = std::fs::remove_file(&in_png);
-                let _ = std::fs::remove_file(&out_png);
                 return Ok(json!({
                     "meta": m,
                     "depthPng": bytes,
@@ -3653,7 +3608,6 @@ fn local_vision_action_sync(
                 let d = vision::fallback_depth_map_rgba(&rgba, lw, lh);
                 let depth_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &d);
                 let src_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &rgba);
-                let _ = std::fs::remove_file(&in_raw);
                 return Ok(json!({
                     "meta": { "ok": true, "engine": "cross-platform-rust" },
                     "depthPng": depth_bytes,
@@ -3663,37 +3617,207 @@ fn local_vision_action_sync(
             _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
     };
-    let _ = std::fs::remove_file(&in_raw);
 
-    // 3. Apply result cleanly back into GIMP worker (100% undoable!)
-    let worker_res = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (cmd, args) = match action.as_str() {
-            "lift-subject" | "select-sky" => (
-                "mask.fromPng",
-                json!({ "layerId": layer_id, "path": out_s, "invert": invert_mask.unwrap_or(false) }),
-            ),
-            "auto-enhance" | "super-res" => (
-                "layer.replacePixels",
-                json!({ "layerId": layer_id, "path": out_s }),
-            ),
-            _ => unreachable!(),
-        };
-        let (env, _, _) = host
-            .request(cmd, Some(&document), Some(incarnation), None, args)
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("Failed applying {action} result to layer"));
+    commit_local_vision(
+        &export,
+        &dir.join("conflicts"),
+        &out_png,
+        meta,
+        &layer_id,
+        &action,
+        invert_mask.unwrap_or(false),
+        scale,
+        denoise,
+    )
+}
+
+// Serialize pruning and resolution so two simultaneous clicks cannot place the same PNG twice.
+static VISION_CONFLICTS: Mutex<()> = Mutex::new(());
+
+fn prune_vision_conflicts(dir: &Path, newest: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == newest || !name.starts_with("conflict-") || !name.ends_with(".png") {
+            continue;
         }
-        env
-    };
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            if let Ok(modified) = meta.modified() {
+                files.push((modified, path));
+            }
+        }
+    }
+    files.sort_unstable_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (i, (modified, path)) in files.into_iter().enumerate() {
+        if i >= 19 || modified.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(3600)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
-    let _ = std::fs::remove_file(&in_png);
-    let _ = std::fs::remove_file(&out_png);
+#[allow(clippy::too_many_arguments)]
+fn commit_local_vision(
+    export: &LayerExport<'_>,
+    conflicts_dir: &Path,
+    out_png: &Path,
+    meta: Value,
+    layer_id: &str,
+    action: &str,
+    invert_mask: bool,
+    scale: Option<f32>,
+    denoise: Option<f32>,
+) -> Result<Value, String> {
+    let is_mask = matches!(action, "lift-subject" | "select-sky");
+    let env = if is_mask {
+        export
+            .request("mask.fromPng", json!({ "layerId": layer_id, "path": out_png, "invert": invert_mask }))?
+    } else {
+        export.request("layer.replacePixels", json!({ "layerId": layer_id, "path": out_png }))?
+    };
+    if env["ok"] == true {
+        return Ok(json!({ "meta": meta, "envelope": env }));
+    }
+    if env["error"]["code"] != "STALE_REVISION" {
+        return Err(worker_step_error(&env));
+    }
+
+    let current_revision = export.worker.lock().ok().and_then(|mut host| {
+        fetch_snapshot_locked(&mut host, Some(&export.session), export.document, export.incarnation)
+            .ok()
+            .and_then(|snap| snapshot_revision(&snap).ok())
+    });
+    let _lock = VISION_CONFLICTS.lock().map_err(|_| "Conflict lock poisoned")?;
+    std::fs::create_dir_all(conflicts_dir).map_err(|e| format!("Create vision conflicts directory: {e}"))?;
+    if conflicts_dir.is_symlink() {
+        return Err("Invalid vision conflicts directory".into());
+    }
+    let mut temps = TempFileGuard::default();
+    let candidate = temps.path(conflicts_dir, "conflict", "png");
+    std::fs::rename(out_png, &candidate).map_err(|e| format!("Preserve vision result: {e}"))?;
+    temps.keep(&candidate);
+    prune_vision_conflicts(conflicts_dir, &candidate);
     Ok(json!({
-        "meta": meta,
-        "envelope": worker_res,
+        "meta": meta, "envelope": env,
+        "staleConflict": {
+            "code": "STALE_REVISION", "document": export.document, "incarnation": export.incarnation,
+            "session": export.session, "layerId": layer_id, "action": action,
+            "baseRevision": export.revision, "currentRevision": current_revision,
+            "candidatePath": candidate, "isMask": is_mask, "invertMask": invert_mask,
+            "scale": scale, "denoise": denoise,
+            "message": "The document changed while local AI was running. Choose how to handle the AI result."
+        }
     }))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn local_vision_resolve_conflict(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    resolution: String,
+    document: String,
+    incarnation: u64,
+    expected_session: Option<String>,
+    layer_id: String,
+    action: String,
+    candidate_path: String,
+    invert_mask: Option<bool>,
+) -> Result<Value, String> {
+    let worker = state.worker.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app).join("vision-work").join("conflicts");
+        resolve_vision_conflict_core(
+            &worker,
+            &dir,
+            &resolution,
+            &document,
+            incarnation,
+            expected_session.as_deref(),
+            &layer_id,
+            &action,
+            Path::new(&candidate_path),
+            invert_mask.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("Resolve vision conflict task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_vision_conflict_core(
+    worker: &Mutex<WorkerHost>,
+    conflicts_dir: &Path,
+    resolution: &str,
+    document: &str,
+    incarnation: u64,
+    expected_session: Option<&str>,
+    layer_id: &str,
+    action: &str,
+    candidate_path: &Path,
+    invert_mask: bool,
+) -> Result<Value, String> {
+    let _lock = VISION_CONFLICTS.lock().map_err(|_| "Conflict lock poisoned")?;
+    let invalid = "Invalid vision conflict candidate path";
+    if conflicts_dir.is_symlink()
+        || !candidate_path.is_absolute()
+        || candidate_path.is_symlink()
+        || candidate_path.components().any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(invalid.into());
+    }
+    let dir = conflicts_dir.canonicalize().map_err(|_| invalid)?;
+    let path = candidate_path.canonicalize().map_err(|_| invalid)?;
+    if path.parent() != Some(dir.as_path()) || !path.is_file() {
+        return Err(invalid.into());
+    }
+    let remove = || std::fs::remove_file(&path).map_err(|e| format!("Remove vision conflict: {e}"));
+    match resolution {
+        "discard" => {
+            remove()?;
+            return Ok(json!({ "ok": true, "discarded": true }));
+        }
+        "place-as-layer" => {}
+        _ => return Err(format!("Unknown vision conflict resolution '{resolution}'")),
+    }
+    let is_mask = match action {
+        "lift-subject" | "select-sky" => true,
+        "auto-enhance" | "super-res" => false,
+        _ => return Err(format!("Unsupported local Vision action: {action}")),
+    };
+    let (mut batch, _) = ProtectedBatch::begin_bound(worker, expected_session, document, incarnation, None)?;
+    let env = if is_mask {
+        let duplicate = batch.dispatch("layer.duplicate", &json!({ "layerId": layer_id }))?;
+        if duplicate["ok"] == true {
+            let id = duplicate["data"]["layerId"].as_str().ok_or("Missing duplicate layer ID")?;
+            let masked = batch.dispatch(
+                "mask.fromPng",
+                &json!({
+                    "layerId": id, "path": path, "invert": invert_mask,
+                }),
+            )?;
+            if masked["ok"] != true {
+                if !worker_outcome_uncertain(&masked) {
+                    batch.rollback()?;
+                }
+                return Err(worker_step_error(&masked));
+            }
+            masked
+        } else if duplicate["error"]["code"] == "INVALID_TARGET" {
+            // The original layer has been deleted. The matte is still usable on its own.
+            batch.commit("layer.pastePng", json!({ "path": path, "name": "AI Matte Result" }))?
+        } else {
+            return Err(worker_step_error(&duplicate));
+        }
+    } else {
+        batch.commit("layer.pastePng", json!({ "path": path, "name": format!("AI {action} Result") }))?
+    };
+    drop(batch);
+    remove()?;
+    Ok(json!({ "ok": true, "envelope": env }))
 }
 
 #[tauri::command]
@@ -3703,6 +3827,7 @@ async fn local_content_aware_fill(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     rect_x: i32,
     rect_y: i32,
@@ -3711,78 +3836,54 @@ async fn local_content_aware_fill(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let src_raw = dir.join(format!("caf-src-{ts}.rgba"));
-    let out_raw = dir.join(format!("caf-out-{ts}.rgba"));
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let src_raw = temps.path(&dir, "caf-src", "rgba");
+        let out_raw = temps.path(&dir, "caf-out", "rgba");
+        let export = LayerExport::capture(
+            &state.worker,
+            expected_session.as_deref(),
+            &document,
+            incarnation,
+            None,
+            &layer_id,
+            &src_raw,
+            true,
+        )?;
+        let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
 
-    let (w, h, ox, oy) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": src_raw.to_string_lossy(), "raw": true }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for Content-Aware Fill".into());
+        let mut rgba = std::fs::read(&src_raw).map_err(|e| format!("read raw failed: {e}"))?;
+        let mut mask = vec![false; w * h];
+        let lx0 = (rect_x - ox).clamp(0, w as i32) as usize;
+        let ly0 = (rect_y - oy).clamp(0, h as i32) as usize;
+        let lx1 = (rect_x + rect_w - ox).clamp(0, w as i32) as usize;
+        let ly1 = (rect_y + rect_h - oy).clamp(0, h as i32) as usize;
+        for y in ly0..ly1 {
+            for x in lx0..lx1 {
+                mask[y * w + x] = true;
+            }
         }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
-            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
-        )
-    };
-    let mut rgba = std::fs::read(&src_raw).map_err(|e| format!("read raw failed: {e}"))?;
-    let mut mask = vec![false; w * h];
-    let lx0 = (rect_x - ox).clamp(0, w as i32) as usize;
-    let ly0 = (rect_y - oy).clamp(0, h as i32) as usize;
-    let lx1 = (rect_x + rect_w - ox).clamp(0, w as i32) as usize;
-    let ly1 = (rect_y + rect_h - oy).clamp(0, h as i32) as usize;
-    for y in ly0..ly1 {
-        for x in lx0..lx1 {
-            mask[y * w + x] = true;
-        }
-    }
-    vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
-    std::fs::write(&out_raw, &rgba).map_err(|e| format!("write raw failed: {e}"))?;
+        vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+        std::fs::write(&out_raw, &rgba).map_err(|e| format!("write raw failed: {e}"))?;
 
-    let env = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.replacePixels",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({
-                    "layerId": layer_id,
-                    "path": out_raw.to_string_lossy(),
-                    "raw": true,
-                    "width": w,
-                    "height": h
-                }),
-            )
-            .map_err(|e| e.message)?;
-        env
-    };
-    let _ = std::fs::remove_file(&src_raw);
-    let _ = std::fs::remove_file(&out_raw);
-    state.agent.record_provenance(agent_server::ProvenanceEntry {
-        timestamp_ms: now_millis(),
-        document_id: document,
-        actor: "apple-vision".into(),
-        action: "content-aware-fill".into(),
-        detail: format!("Offline multi-scale border-diffusion inpaint [{rect_x},{rect_y},{rect_w}x{rect_h}]"),
-        layer_id: Some(layer_id),
-    });
-    Ok(env)
+        let env = export.commit(
+            "layer.replacePixels",
+            json!({
+                "layerId": layer_id, "path": out_raw, "raw": true, "width": w, "height": h,
+            }),
+        )?;
+        state.agent.record_provenance(agent_server::ProvenanceEntry {
+            timestamp_ms: now_millis(),
+            document_id: document,
+            actor: "apple-vision".into(),
+            action: "content-aware-fill".into(),
+            detail: format!(
+                "Offline multi-scale border-diffusion inpaint [{rect_x},{rect_y},{rect_w}x{rect_h}]"
+            ),
+            layer_id: Some(layer_id),
+        });
+        Ok(env)
     })
     .await
     .map_err(|e| format!("Content-aware fill task failed: {e}"))?
@@ -3793,20 +3894,44 @@ fn is_loopback_llm_endpoint(cfg: &llm::LlmConfig) -> bool {
         return false;
     }
     let endpoint = cfg.effective_endpoint();
-    let after = endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .unwrap_or("");
+    let after = endpoint.strip_prefix("http://").or_else(|| endpoint.strip_prefix("https://")).unwrap_or("");
     let authority = after.split(['/', '?', '#']).next().unwrap_or("");
     mcp::is_loopback_authority(authority)
 }
 
+fn ocr_text_layer(
+    block: &Value,
+    index: usize,
+    ox: i32,
+    oy: i32,
+    prefix: &str,
+    limit: usize,
+) -> Option<(String, Value)> {
+    let text = block["text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let short: String = text.chars().take(limit).collect();
+    let args = json!({
+        "name": format!("{prefix} {} · {short}", index + 1),
+        "content": text,
+        "font": "Sans-serif",
+        "size": block["fontSizePx"].as_f64().unwrap_or(32.0),
+        "colorHex": block["colorHex"].as_str().unwrap_or("#FFFFFF"),
+        "x": block["x"].as_i64().unwrap_or(20) as i32 + ox,
+        "y": block["y"].as_i64().unwrap_or(20) as i32 + oy,
+    });
+    Some((short, args))
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn local_ocr_derasterize_text(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     remove_original_text: Option<bool>,
     allow_cloud_fallback: Option<bool>,
@@ -3815,32 +3940,14 @@ async fn local_ocr_derasterize_text(
     tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let in_png = dir.join(format!("ocr-in-{ts}.png"));
-    let out_raw = dir.join(format!("ocr-clean-{ts}.rgba"));
-
-    let (w, h, ox, oy) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for OCR text extraction".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
-            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
-        )
-    };
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(&dir, "ocr-in", "png");
+    let out_raw = temps.path(&dir, "ocr-clean", "rgba");
+    let export = LayerExport::capture(
+        &state.worker, expected_session.as_deref(), &document, incarnation, None,
+        &layer_id, &in_png, false,
+    )?;
+    let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
 
     // Cross-platform OCR pipeline: Apple Vision (macOS) -> Tesseract CLI (Linux/Windows) -> Vision-LLM fallback
     let ocr_res = if vision::find_macos_helper().is_some() {
@@ -3890,7 +3997,6 @@ async fn local_ocr_derasterize_text(
             )?;
             llm::extract_json_value(&raw)?
         } else {
-            let _ = std::fs::remove_file(&in_png);
             return Err("Offline OCR De-Rasterize uses Apple Vision on macOS, local `tesseract` CLI, or loopback Ollama. Install `tesseract` locally (cloud Vision-LLM upload is disabled by default for offline privacy).".into());
         }
     };
@@ -3901,11 +4007,10 @@ async fn local_ocr_derasterize_text(
         .unwrap_or_default();
 
     if blocks.is_empty() {
-        let _ = std::fs::remove_file(&in_png);
         return Ok(json!({ "detectedCount": 0, "blocks": [], "snapshot": Value::Null }));
     }
 
-    // 1. Cleanly inpaint the original rasterized text off the layer if requested!
+    // Inpaint the original text before creating the editable layers.
     if remove_original_text.unwrap_or(true) {
         if let Ok((dw, dh, mut rgba)) = formats::decode_png_to_rgba(&in_png) {
             if dw as usize == w && dh as usize == h {
@@ -3928,67 +4033,29 @@ async fn local_ocr_derasterize_text(
                 }
                 vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
                 std::fs::write(&out_raw, &rgba).map_err(|e| format!("write clean raw: {e}"))?;
-                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                let _ = host.request(
-                    "layer.replacePixels",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({
-                        "layerId": layer_id,
-                        "path": out_raw.to_string_lossy(),
-                        "raw": true,
-                        "width": w,
-                        "height": h
-                    }),
-                );
             }
         }
     }
 
-    // 2. Spawn live editable NeuralChroma Text Layers at each block's exact location, size, and sampled hex color!
-    let mut latest_snap: Option<Value> = None;
-    let mut created = 0usize;
+    let mut latest_snap = None;
+    let mut created = 0;
     {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        for (i, b) in blocks.iter().take(24).enumerate() {
-            let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if txt.is_empty() {
-                continue;
-            }
-            let bx = b.get("x").and_then(Value::as_i64).unwrap_or(20) as i32 + ox;
-            let by = b.get("y").and_then(Value::as_i64).unwrap_or(20) as i32 + oy;
-            let sz = b.get("fontSizePx").and_then(Value::as_f64).unwrap_or(32.0);
-            let hex = b.get("colorHex").and_then(Value::as_str).unwrap_or("#FFFFFF");
-            let short_name: String = txt.chars().take(22).collect();
-            let (env, _, _) = host
-                .request(
-                    "text.create",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({
-                        "name": format!("OCR {} · {}", i + 1, short_name),
-                        "content": txt,
-                        "font": "Sans-serif",
-                        "size": sz,
-                        "colorHex": hex,
-                        "x": bx,
-                        "y": by
-                    }),
-                )
-                .map_err(|e| e.message)?;
-            if env.get("ok").and_then(Value::as_bool) == Some(true) {
+        let mut batch = export.begin_batch()?;
+        if remove_original_text.unwrap_or(true) && out_raw.is_file() {
+            let env = batch.commit("layer.replacePixels", json!({
+                "layerId": layer_id, "path": out_raw, "raw": true, "width": w, "height": h,
+            }))?;
+            latest_snap = env.pointer("/data/snapshot").cloned();
+        }
+        for (i, block) in blocks.iter().take(24).enumerate() {
+            if let Some((_, args)) = ocr_text_layer(block, i, ox, oy, "OCR", 22) {
+                let env = batch.commit("text.create", args)?;
                 created += 1;
-                if let Some(s) = env.pointer("/data/snapshot") {
-                    latest_snap = Some(s.clone());
-                }
+                latest_snap = env.pointer("/data/snapshot").cloned();
             }
         }
     }
 
-    let _ = std::fs::remove_file(&in_png);
-    let _ = std::fs::remove_file(&out_raw);
     state.agent.record_provenance(agent_server::ProvenanceEntry {
         timestamp_ms: now_millis(),
         document_id: document,
@@ -4013,230 +4080,133 @@ async fn local_explode_to_layers(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     include_ocr: Option<bool>,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let src_png = dir.join(format!("exp-src-{ts}.png"));
-    let fg_matte_png = dir.join(format!("exp-fg-{ts}.png"));
-    let sky_matte_png = dir.join(format!("exp-sky-{ts}.png"));
-    let bg_clean_png = dir.join(format!("exp-bgclean-{ts}.png"));
-
-    let (w, h, ox, oy) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": src_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting source layer for Explode to Layers".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
-            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
-        )
-    };
-
-    let src_s = src_png.to_string_lossy().to_string();
-    let fg_s = fg_matte_png.to_string_lossy().to_string();
-    let sky_s = sky_matte_png.to_string_lossy().to_string();
-
-    let has_apple = vision::find_macos_helper().is_some();
-    let has_fg = if has_apple {
-        vision::run_macos_helper(&["lift-subject", &src_s, &fg_s]).is_ok() && fg_matte_png.is_file()
-    } else {
-        // Pure-Rust cross-platform fallback via raw RGBA export
-        let raw_tmp = dir.join(format!("exp-raw-{ts}.rgba"));
-        let ok = state
-            .worker
-            .lock()
-            .ok()
-            .and_then(|mut h| {
-                h.request(
-                    "layer.exportPng",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({ "layerId": layer_id, "path": raw_tmp.to_string_lossy(), "raw": true }),
-                )
-                .ok()
-            })
-            .is_some();
-        if ok {
-            if let Ok(rgba) = std::fs::read(&raw_tmp) {
-                let fg = vision::fallback_lift_subject_matte(&rgba, w, h);
-                let _ = std::fs::write(&fg_matte_png, formats::encode_rgba_png(w as u32, h as u32, &fg));
-                let sky = vision::fallback_select_sky_matte(&rgba, w, h);
-                let _ = std::fs::write(&sky_matte_png, formats::encode_rgba_png(w as u32, h as u32, &sky));
-            }
-        }
-        let _ = std::fs::remove_file(&raw_tmp);
-        fg_matte_png.is_file()
-    };
-    let has_sky = if has_apple {
-        vision::run_macos_helper(&["select-sky", &src_s, &sky_s]).is_ok() && sky_matte_png.is_file()
-    } else {
-        sky_matte_png.is_file()
-    };
-
-    let mut created_layers: Vec<String> = Vec::new();
-    let mut latest_snap: Option<Value> = None;
-
-    // 1. Create Inpainted Clean Background Layer (original minus foreground subject)
-    if has_fg {
-        if let (Ok((sw, sh, mut bg_rgba)), Ok((mw, mh, fg_rgba))) = (
-            formats::decode_png_to_rgba(&src_png),
-            formats::decode_png_to_rgba(&fg_matte_png),
-        ) {
-            if sw == mw && sh == mh && sw as usize == w && sh as usize == h {
-                let mask: Vec<bool> = fg_rgba.chunks_exact(4).map(|px| px[3] > 64).collect();
-                let fg_pix = mask.iter().filter(|&&b| b).count();
-                if fg_pix > 32 && fg_pix < (w * h * 9 / 10) {
-                    vision::patchmatch_inpaint_rgba(&mut bg_rgba, &mask, w, h);
-                    let bytes = formats::encode_rgba_png(w as u32, h as u32, &bg_rgba);
-                    if std::fs::write(&bg_clean_png, &bytes).is_ok() {
-                        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                        if let Ok((env, _, _)) = host.request(
-                            "layer.pastePng",
-                            Some(&document),
-                            Some(incarnation),
-                            None,
-                            json!({ "path": bg_clean_png.to_string_lossy(), "name": "Clean Background (Inpainted)", "x": ox, "y": oy }),
-                        ) {
-                            if env.get("ok").and_then(Value::as_bool) == Some(true) {
-                                created_layers.push("Clean Background (Inpainted)".into());
-                                latest_snap = env.pointer("/data/snapshot").cloned();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Create Sky Layer (masked to sky matte) if significant sky detected
-    if has_sky {
-        if let Ok((_, _, sky_rgba)) = formats::decode_png_to_rgba(&sky_matte_png) {
-            let sky_pix = sky_rgba.chunks_exact(4).filter(|px| px[3] > 128).count();
-            if sky_pix > (w * h / 40) {
-                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                if let Ok((p_env, _, _)) = host.request(
-                    "layer.pastePng",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({ "path": src_s, "name": "Sky Layer", "x": ox, "y": oy }),
-                ) {
-                    if let Some(new_id) = p_env.pointer("/data/layerId").and_then(Value::as_str) {
-                        if let Ok((m_env, _, _)) = host.request(
-                            "mask.fromPng",
-                            Some(&document),
-                            Some(incarnation),
-                            None,
-                            json!({ "layerId": new_id, "path": sky_s, "invert": false }),
-                        ) {
-                            created_layers.push("Sky Layer".into());
-                            latest_snap = m_env.pointer("/data/snapshot").cloned();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Create Foreground Subject Layer (masked to Apple Neural foreground matte)
-    if has_fg {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        if let Ok((p_env, _, _)) = host.request(
-            "layer.pastePng",
-            Some(&document),
-            Some(incarnation),
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let src_png = temps.path(&dir, "exp-src", "png");
+        let fg_matte_png = temps.path(&dir, "exp-fg", "png");
+        let sky_matte_png = temps.path(&dir, "exp-sky", "png");
+        let bg_clean_png = temps.path(&dir, "exp-bgclean", "png");
+        let export = LayerExport::capture(
+            &state.worker,
+            expected_session.as_deref(),
+            &document,
+            incarnation,
             None,
-            json!({ "path": src_s, "name": "Foreground Subject", "x": ox, "y": oy }),
-        ) {
-            if let Some(new_id) = p_env.pointer("/data/layerId").and_then(Value::as_str) {
-                if let Ok((m_env, _, _)) = host.request(
-                    "mask.fromPng",
-                    Some(&document),
-                    Some(incarnation),
-                    None,
-                    json!({ "layerId": new_id, "path": fg_s, "invert": false }),
-                ) {
-                    created_layers.push("Foreground Subject".into());
-                    latest_snap = m_env.pointer("/data/snapshot").cloned();
+            &layer_id,
+            &src_png,
+            false,
+        )?;
+        let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
+
+        let src_s = src_png.to_string_lossy().to_string();
+        let fg_s = fg_matte_png.to_string_lossy().to_string();
+        let sky_s = sky_matte_png.to_string_lossy().to_string();
+
+        let has_apple = vision::find_macos_helper().is_some();
+        let has_fg = if has_apple {
+            vision::run_macos_helper(&["lift-subject", &src_s, &fg_s]).is_ok() && fg_matte_png.is_file()
+        } else {
+            // Use the same exported pixels for both mattes, including on non-Apple hosts.
+            let (_, _, rgba) = formats::decode_png_to_rgba(&src_png)?;
+            let fg = vision::fallback_lift_subject_matte(&rgba, w, h);
+            formats::write_rgba_png(&fg_matte_png, w as u32, h as u32, &fg)?;
+            let sky = vision::fallback_select_sky_matte(&rgba, w, h);
+            formats::write_rgba_png(&sky_matte_png, w as u32, h as u32, &sky)?;
+            fg_matte_png.is_file()
+        };
+        let has_sky = if has_apple {
+            vision::run_macos_helper(&["select-sky", &src_s, &sky_s]).is_ok() && sky_matte_png.is_file()
+        } else {
+            sky_matte_png.is_file()
+        };
+
+        // Finish all image processing and OCR before taking the worker lock for the edits.
+        let mut layers = Vec::new();
+        // Inpaint the background when the foreground mask leaves enough context.
+        if has_fg {
+            if let (Ok((sw, sh, mut bg_rgba)), Ok((mw, mh, fg_rgba))) =
+                (formats::decode_png_to_rgba(&src_png), formats::decode_png_to_rgba(&fg_matte_png))
+            {
+                if sw == mw && sh == mh && sw as usize == w && sh as usize == h {
+                    let mask: Vec<bool> = fg_rgba.chunks_exact(4).map(|px| px[3] > 64).collect();
+                    let fg_pix = mask.iter().filter(|&&b| b).count();
+                    if fg_pix > 32 && fg_pix < (w * h * 9 / 10) {
+                        vision::patchmatch_inpaint_rgba(&mut bg_rgba, &mask, w, h);
+                        formats::write_rgba_png(&bg_clean_png, sw, sh, &bg_rgba)?;
+                        layers.push(("Clean Background (Inpainted)", &bg_clean_png, None));
+                    }
                 }
             }
         }
-    }
 
-    // 4. Optional OCR Text Layer extraction on top
-    if include_ocr.unwrap_or(true) {
-        if let Ok(ocr_val) = vision::run_macos_helper(&["ocr-text", &src_s]) {
-            if let Some(blocks) = ocr_val.get("blocks").and_then(Value::as_array) {
-                let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                for (i, b) in blocks.iter().take(12).enumerate() {
-                    let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if txt.is_empty() {
-                        continue;
-                    }
-                    let bx = b.get("x").and_then(Value::as_i64).unwrap_or(20) as i32 + ox;
-                    let by = b.get("y").and_then(Value::as_i64).unwrap_or(20) as i32 + oy;
-                    let sz = b.get("fontSizePx").and_then(Value::as_f64).unwrap_or(32.0);
-                    let hex = b.get("colorHex").and_then(Value::as_str).unwrap_or("#FFFFFF");
-                    let short: String = txt.chars().take(18).collect();
-                    if let Ok((t_env, _, _)) = host.request(
-                        "text.create",
-                        Some(&document),
-                        Some(incarnation),
-                        None,
+        if has_sky {
+            if let Ok((_, _, sky_rgba)) = formats::decode_png_to_rgba(&sky_matte_png) {
+                let sky_pix = sky_rgba.chunks_exact(4).filter(|px| px[3] > 128).count();
+                if sky_pix > w * h / 40 {
+                    layers.push(("Sky Layer", &src_png, Some(&sky_matte_png)));
+                }
+            }
+        }
+        if has_fg {
+            layers.push(("Foreground Subject", &src_png, Some(&fg_matte_png)));
+        }
+        let ocr = include_ocr
+            .unwrap_or(true)
+            .then(|| vision::run_macos_helper(&["ocr-text", &src_s]).ok())
+            .flatten();
+
+        let mut created_layers = Vec::new();
+        let mut latest_snap = None;
+        {
+            let mut batch = export.begin_batch()?;
+            for (name, path, matte) in layers {
+                let mut env = batch.commit(
+                    "layer.pastePng",
+                    json!({
+                        "path": path, "name": name, "x": ox, "y": oy,
+                    }),
+                )?;
+                if let Some(matte) = matte {
+                    let id = env["data"]["layerId"].as_str().ok_or("Missing pasted layer ID")?;
+                    env = batch.commit(
+                        "mask.fromPng",
                         json!({
-                            "name": format!("Text {} · {}", i + 1, short),
-                            "content": txt,
-                            "font": "Sans-serif",
-                            "size": sz,
-                            "colorHex": hex,
-                            "x": bx,
-                            "y": by
+                            "layerId": id, "path": matte, "invert": false,
                         }),
-                    ) {
-                        if t_env.get("ok").and_then(Value::as_bool) == Some(true) {
-                            created_layers.push(format!("Text: {short}"));
-                            latest_snap = t_env.pointer("/data/snapshot").cloned();
-                        }
+                    )?;
+                }
+                created_layers.push(name.to_owned());
+                latest_snap = env.pointer("/data/snapshot").cloned();
+            }
+            if let Some(blocks) = ocr.as_ref().and_then(|v| v["blocks"].as_array()) {
+                for (i, block) in blocks.iter().take(12).enumerate() {
+                    if let Some((short, args)) = ocr_text_layer(block, i, ox, oy, "Text", 18) {
+                        let env = batch.commit("text.create", args)?;
+                        created_layers.push(format!("Text: {short}"));
+                        latest_snap = env.pointer("/data/snapshot").cloned();
                     }
                 }
             }
         }
-    }
-
-    let _ = std::fs::remove_file(&src_png);
-    let _ = std::fs::remove_file(&fg_matte_png);
-    let _ = std::fs::remove_file(&sky_matte_png);
-    let _ = std::fs::remove_file(&bg_clean_png);
-    state.agent.record_provenance(agent_server::ProvenanceEntry {
-        timestamp_ms: now_millis(),
-        document_id: document,
-        actor: "apple-vision".into(),
-        action: "explode-to-layers".into(),
-        detail: format!("Decomposed flat layer into {} semantic layers", created_layers.len()),
-        layer_id: Some(layer_id),
-    });
-    Ok(json!({
-        "createdLayers": created_layers,
-        "snapshot": latest_snap,
-    }))
+        state.agent.record_provenance(agent_server::ProvenanceEntry {
+            timestamp_ms: now_millis(),
+            document_id: document,
+            actor: "apple-vision".into(),
+            action: "explode-to-layers".into(),
+            detail: format!("Decomposed flat layer into {} semantic layers", created_layers.len()),
+            layer_id: Some(layer_id),
+        });
+        Ok(json!({
+            "createdLayers": created_layers,
+            "snapshot": latest_snap,
+        }))
     })
     .await
     .map_err(|e| format!("Explode layers task failed: {e}"))?
@@ -4249,6 +4219,7 @@ async fn local_portrait_retouch(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     skin_smooth: f32,
     eye_brighten: f32,
@@ -4259,32 +4230,14 @@ async fn local_portrait_retouch(
     tauri::async_runtime::spawn_blocking(move || {
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let in_png = dir.join(format!("port-in-{ts}.png"));
-    let out_png = dir.join(format!("port-out-{ts}.png"));
-
-    let (w, h, ox, oy) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for Face Landmarks Portrait Retouch".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
-            d.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
-        )
-    };
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(&dir, "port-in", "png");
+    let out_png = temps.path(&dir, "port-out", "png");
+    let export = LayerExport::capture(
+        &state.worker, expected_session.as_deref(), &document, incarnation, None,
+        &layer_id, &in_png, false,
+    )?;
+    let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
 
     let (faces, portrait_engine, portrait_detail) = if vision::find_macos_helper().is_some() {
         let lm = vision::run_macos_helper(&["face-landmarks", &in_png.to_string_lossy()])?;
@@ -4339,45 +4292,17 @@ async fn local_portrait_retouch(
         (fallback_faces, engine, detail)
     };
     if faces.is_empty() {
-        let _ = std::fs::remove_file(&in_png);
         return Err("No faces detected in this layer.".into());
     }
 
-    let mut rgba = if vision::find_macos_helper().is_some() {
-        formats::decode_png_to_rgba(&in_png)?.2
-    } else {
-        let raw_tmp = dir.join(format!("port-raw-{ts}.rgba"));
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let _ = host.request(
-            "layer.exportPng",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({ "layerId": layer_id, "path": raw_tmp.to_string_lossy(), "raw": true }),
-        );
-        let bytes = std::fs::read(&raw_tmp).map_err(|e| format!("read portrait raw: {e}"))?;
-        let _ = std::fs::remove_file(&raw_tmp);
-        bytes
-    };
+    let (_, _, mut rgba) = formats::decode_png_to_rgba(&in_png)?;
     vision::apply_portrait_retouch_rgba(&mut rgba, w, h, &faces, skin_smooth, eye_brighten, lip_vibrance);
     let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &rgba);
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("write portrait PNG: {e}"))?;
 
-    let env = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.pastePng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "path": out_png.to_string_lossy(), "name": "Smart Portrait Retouch", "x": ox, "y": oy }),
-            )
-            .map_err(|e| e.message)?;
-        env
-    };
-    let _ = std::fs::remove_file(&in_png);
-    let _ = std::fs::remove_file(&out_png);
+    let env = export.commit("layer.pastePng", json!({
+        "path": out_png, "name": "Smart Portrait Retouch", "x": ox, "y": oy,
+    }))?;
     state.agent.record_provenance(agent_server::ProvenanceEntry {
         timestamp_ms: now_millis(),
         document_id: document,
@@ -4398,74 +4323,47 @@ async fn local_portrait_retouch(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn local_match_color(
     app: AppHandle,
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     reference_path: String,
     strength: f32,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let src_raw = dir.join(format!("mc-src-{ts}.rgba"));
-    let out_raw = dir.join(format!("mc-out-{ts}.rgba"));
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let src_raw = temps.path(&dir, "mc-src", "rgba");
+        let out_raw = temps.path(&dir, "mc-out", "rgba");
+        let export = LayerExport::capture(
+            &state.worker,
+            expected_session.as_deref(),
+            &document,
+            incarnation,
+            None,
+            &layer_id,
+            &src_raw,
+            true,
+        )?;
+        let (w, h) = (export.width, export.height);
 
-    let (w, h) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": src_raw.to_string_lossy(), "raw": true }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer pixels for Match Color".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        let mut src_rgba = std::fs::read(&src_raw).map_err(|e| format!("Failed reading src raw: {e}"))?;
+        let ref_rgba = formats::decode_png_to_rgba(std::path::Path::new(&reference_path))?;
+        vision::reinhard_match_color_rgba(&mut src_rgba, &ref_rgba.2, strength);
+        std::fs::write(&out_raw, &src_rgba).map_err(|e| format!("Failed writing matched pixels: {e}"))?;
+
+        export.commit(
+            "layer.replacePixels",
+            json!({
+                "layerId": layer_id, "path": out_raw, "raw": true, "width": w, "height": h,
+            }),
         )
-    };
-
-    let mut src_rgba = std::fs::read(&src_raw).map_err(|e| format!("Failed reading src raw: {e}"))?;
-    let ref_rgba = formats::decode_png_to_rgba(std::path::Path::new(&reference_path))?;
-    vision::reinhard_match_color_rgba(&mut src_rgba, &ref_rgba.2, strength);
-    std::fs::write(&out_raw, &src_rgba).map_err(|e| format!("Failed writing matched pixels: {e}"))?;
-
-    let worker_res = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.replacePixels",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({
-                    "layerId": layer_id,
-                    "path": out_raw.to_string_lossy(),
-                    "raw": true,
-                    "width": w,
-                    "height": h
-                }),
-            )
-            .map_err(|e| e.message)?;
-        env
-    };
-    let _ = std::fs::remove_file(&src_raw);
-    let _ = std::fs::remove_file(&out_raw);
-    Ok(worker_res)
     })
     .await
     .map_err(|e| format!("Match color task failed: {e}"))?
@@ -4478,6 +4376,7 @@ async fn local_refine_mask(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: Option<String>,
     layer_id: String,
     smooth: f32,
     feather: f32,
@@ -4487,101 +4386,74 @@ async fn local_refine_mask(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let src_png = dir.join(format!("ref-src-{ts}.png"));
-    let raw_matte = dir.join(format!("ref-matte-{ts}.png"));
-    let final_matte = dir.join(format!("ref-final-matte-{ts}.png"));
-    let decon_raw = dir.join(format!("ref-decon-{ts}.rgba"));
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let src_png = temps.path(&dir, "ref-src", "png");
+        let raw_matte = temps.path(&dir, "ref-matte", "png");
+        let final_matte = temps.path(&dir, "ref-final-matte", "png");
+        let decon_raw = temps.path(&dir, "ref-decon", "rgba");
+        let export = LayerExport::capture(
+            &state.worker,
+            expected_session.as_deref(),
+            &document,
+            incarnation,
+            None,
+            &layer_id,
+            &src_png,
+            false,
+        )?;
+        let (w, h) = (export.width, export.height);
 
-    let (w, h) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": src_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(0) as usize,
-        )
-    };
+        // Start from Apple Vision Neural foreground matte
+        let _ = vision::run_macos_helper(&[
+            "lift-subject",
+            &src_png.to_string_lossy(),
+            &raw_matte.to_string_lossy(),
+        ])?;
 
-    // Start from Apple Vision Neural foreground matte
-    let _ = vision::run_macos_helper(&[
-        "lift-subject",
-        &src_png.to_string_lossy(),
-        &raw_matte.to_string_lossy(),
-    ])?;
+        let (_, _, mut src_rgba) = formats::decode_png_to_rgba(&src_png)?;
+        let (_, _, matte_rgba) = formats::decode_png_to_rgba(&raw_matte)?;
+        let matte_gray: Vec<u8> = matte_rgba.chunks_exact(4).map(|px| px[3]).collect();
+        let refined = vision::refine_matte_and_decontaminate(
+            &mut src_rgba,
+            &matte_gray,
+            w,
+            h,
+            smooth,
+            feather,
+            contrast,
+            shift_edge,
+            decontaminate,
+        );
+        let mut out_matte_rgba = vec![255u8; w * h * 4];
+        for (i, &v) in refined.iter().enumerate() {
+            out_matte_rgba[i * 4] = v;
+            out_matte_rgba[i * 4 + 1] = v;
+            out_matte_rgba[i * 4 + 2] = v;
+            out_matte_rgba[i * 4 + 3] = v;
+        }
+        let matte_png_bytes = formats::encode_rgba_png(w as u32, h as u32, &out_matte_rgba);
+        std::fs::write(&final_matte, &matte_png_bytes).map_err(|e| format!("write matte failed: {e}"))?;
 
-    let (_, _, mut src_rgba) = formats::decode_png_to_rgba(&src_png)?;
-    let (_, _, matte_rgba) = formats::decode_png_to_rgba(&raw_matte)?;
-    let matte_gray: Vec<u8> = matte_rgba.chunks_exact(4).map(|px| px[3]).collect();
-    let refined = vision::refine_matte_and_decontaminate(
-        &mut src_rgba,
-        &matte_gray,
-        w,
-        h,
-        smooth,
-        feather,
-        contrast,
-        shift_edge,
-        decontaminate,
-    );
-    let mut out_matte_rgba = vec![255u8; w * h * 4];
-    for (i, &v) in refined.iter().enumerate() {
-        out_matte_rgba[i * 4] = v;
-        out_matte_rgba[i * 4 + 1] = v;
-        out_matte_rgba[i * 4 + 2] = v;
-        out_matte_rgba[i * 4 + 3] = v;
-    }
-    let matte_png_bytes = formats::encode_rgba_png(w as u32, h as u32, &out_matte_rgba);
-    std::fs::write(&final_matte, &matte_png_bytes).map_err(|e| format!("write matte failed: {e}"))?;
-
-    let worker_res = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
         if decontaminate > 0.01 {
             std::fs::write(&decon_raw, &src_rgba).map_err(|e| format!("write decon failed: {e}"))?;
-            let _ = host.request(
-                "layer.replacePixels",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({
-                    "layerId": layer_id,
-                    "path": decon_raw.to_string_lossy(),
-                    "raw": true,
-                    "width": w,
-                    "height": h
-                }),
-            );
         }
-        let (env, _, _) = host
-            .request(
-                "mask.fromPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": final_matte.to_string_lossy(), "invert": false }),
-            )
-            .map_err(|e| e.message)?;
-        env
-    };
-
-    let _ = std::fs::remove_file(&src_png);
-    let _ = std::fs::remove_file(&raw_matte);
-    let _ = std::fs::remove_file(&final_matte);
-    let _ = std::fs::remove_file(&decon_raw);
-    Ok(worker_res)
+        let mut batch = export.begin_batch()?;
+        if decontaminate > 0.01 {
+            batch.commit(
+                "layer.replacePixels",
+                json!({
+                    "layerId": layer_id, "path": decon_raw, "raw": true, "width": w, "height": h,
+                }),
+            )?;
+        }
+        batch.commit(
+            "mask.fromPng",
+            json!({
+                "layerId": layer_id, "path": final_matte, "invert": false,
+            }),
+        )
     })
     .await
     .map_err(|e| format!("Refine mask task failed: {e}"))?
@@ -5104,14 +4976,150 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn unique_work_stem(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("{prefix}-{}-{}-{}", std::process::id(), now_millis(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[derive(Default)]
+struct TempFileGuard(Vec<PathBuf>);
+
+impl TempFileGuard {
+    fn path(&mut self, dir: &Path, prefix: &str, extension: &str) -> PathBuf {
+        let path = dir.join(unique_work_stem(prefix)).with_extension(extension);
+        self.0.push(path.clone());
+        path
+    }
+
+    fn keep(&mut self, path: &Path) {
+        self.0.retain(|p| p != path);
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn host_error(e: HostError) -> String {
+    format!("{}: {}", e.code, e.message)
+}
+
+// Older v1 workers omit revision on export. Read it before releasing the lock.
+fn export_revision_locked(
+    host: &mut WorkerHost,
+    data: &Value,
+    session: &str,
+    document: &str,
+    incarnation: u64,
+) -> Result<i64, String> {
+    match data["revision"].as_i64().filter(|r| *r >= 0) {
+        Some(revision) => Ok(revision),
+        None => snapshot_revision(&fetch_snapshot_locked(host, Some(session), document, incarnation)?),
+    }
+}
+
+// Keep the session and revision together while computation runs without the worker lock.
+struct LayerExport<'a> {
+    worker: &'a Mutex<WorkerHost>,
+    document: &'a str,
+    incarnation: u64,
+    session: String,
+    revision: i64,
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+}
+
+impl<'a> LayerExport<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        worker: &'a Mutex<WorkerHost>,
+        expected_session: Option<&str>,
+        document: &'a str,
+        incarnation: u64,
+        expected_revision: Option<i64>,
+        layer_id: &str,
+        path: &Path,
+        raw: bool,
+    ) -> Result<Self, String> {
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let (env, _, _) = host
+            .request_bound(
+                "layer.exportPng",
+                expected_session,
+                Some(document),
+                Some(incarnation),
+                expected_revision,
+                json!({ "layerId": layer_id, "path": path, "raw": raw }),
+            )
+            .map_err(host_error)?;
+        if env["ok"] != true {
+            return Err(worker_step_error(&env));
+        }
+        let data = &env["data"];
+        let session = host.session_id().ok_or("Missing worker session")?.to_owned();
+        let revision = export_revision_locked(&mut host, data, &session, document, incarnation)?;
+        Ok(Self {
+            worker,
+            document,
+            incarnation,
+            session,
+            revision,
+            width: data["width"].as_u64().ok_or("Missing layer width")? as usize,
+            height: data["height"].as_u64().ok_or("Missing layer height")? as usize,
+            x: data["x"].as_i64().unwrap_or(0) as i32,
+            y: data["y"].as_i64().unwrap_or(0) as i32,
+        })
+    }
+
+    fn request(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        self.worker
+            .lock()
+            .map_err(|_| "Worker lock poisoned")?
+            .request_bound(
+                cmd,
+                Some(&self.session),
+                Some(self.document),
+                Some(self.incarnation),
+                Some(self.revision),
+                args,
+            )
+            .map(|(env, _, _)| env)
+            .map_err(host_error)
+    }
+
+    fn commit(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        let env = self.request(cmd, args)?;
+        if env["ok"] != true {
+            return Err(worker_step_error(&env));
+        }
+        Ok(env)
+    }
+
+    fn begin_batch(&self) -> Result<ProtectedBatch<'a>, String> {
+        ProtectedBatch::begin_bound(
+            self.worker,
+            Some(&self.session),
+            self.document,
+            self.incarnation,
+            Some(self.revision),
+        )
+        .map(|(batch, _)| batch)
+    }
+}
+
 fn fetch_document_snapshot(
     worker: &Arc<Mutex<WorkerHost>>,
     document: &str,
     incarnation: u64,
 ) -> Result<Value, String> {
-    let mut host = worker
-        .lock()
-        .map_err(|_| "Worker host lock poisoned".to_string())?;
+    let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
     fetch_snapshot_locked(&mut host, None, document, incarnation)
 }
 
@@ -5122,21 +5130,12 @@ fn fetch_snapshot_locked(
     incarnation: u64,
 ) -> Result<Value, String> {
     let (env, _, _) = host
-        .request_bound(
-            "document.snapshot",
-            session,
-            Some(document),
-            Some(incarnation),
-            None,
-            json!({}),
-        )
-        .map_err(|e| e.message)?;
+        .request_bound("document.snapshot", session, Some(document), Some(incarnation), None, json!({}))
+        .map_err(host_error)?;
     if env.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(worker_step_error(&env));
     }
-    env.pointer("/data/snapshot")
-        .cloned()
-        .ok_or_else(|| "Snapshot missing from worker response".into())
+    env.pointer("/data/snapshot").cloned().ok_or_else(|| "Snapshot missing from worker response".into())
 }
 
 fn capture_document_rgba(
@@ -5145,19 +5144,29 @@ fn capture_document_rgba(
     document: &str,
     incarnation: u64,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    capture_document_rgba_bound(worker, work_dir, document, incarnation, None, None)
+}
+
+fn capture_document_rgba_bound(
+    worker: &Mutex<WorkerHost>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    expected_session: Option<&str>,
+    expected_revision: Option<i64>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let tmp_png = work_dir.join(format!("agent-cap-{ts}-{}.png", std::process::id()));
+    let mut temps = TempFileGuard::default();
+    let tmp_png = temps.path(work_dir, "agent-cap", "png");
     {
-        let mut host = worker
-            .lock()
-            .map_err(|_| "Worker host lock poisoned".to_string())?;
+        let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
         let (env, _, _) = host
-            .request(
+            .request_bound(
                 "document.exportImage",
+                expected_session,
                 Some(document),
                 Some(incarnation),
-                None,
+                expected_revision,
                 json!({
                     "destPath": tmp_png.to_string_lossy(),
                     "format": "png",
@@ -5165,16 +5174,15 @@ fn capture_document_rgba(
                     "bitDepth": 8
                 }),
             )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting canvas PNG for agent preview".into());
+            .map_err(host_error)?;
+        if env["ok"] != true {
+            return Err(worker_step_error(&env));
         }
     }
-    let decoded = formats::decode_png_to_rgba(&tmp_png);
-    let _ = std::fs::remove_file(&tmp_png);
-    decoded
+    formats::decode_png_to_rgba(&tmp_png)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_vision_action_impl(
     worker: &Arc<Mutex<WorkerHost>>,
     work_dir: &Path,
@@ -5188,13 +5196,11 @@ fn run_vision_action_impl(
     invert_mask: Option<bool>,
 ) -> Result<Value, String> {
     std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let in_png = work_dir.join(format!("av-in-{ts}.png"));
-    let out_png = work_dir.join(format!("av-out-{ts}.png"));
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(work_dir, "av-in", "png");
+    let out_png = temps.path(work_dir, "av-out", "png");
     let (session, revision) = {
-        let mut host = worker
-            .lock()
-            .map_err(|_| "Worker lock poisoned".to_string())?;
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
         let (env, _, _) = host
             .request_bound(
                 "layer.exportPng",
@@ -5204,17 +5210,16 @@ fn run_vision_action_impl(
                 None,
                 json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
             )
-            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            .map_err(host_error)?;
         if worker_outcome_uncertain(&env) {
             return Ok(env);
         }
         if env["ok"] != true {
             return Err(worker_step_error(&env));
         }
-        // The helper runs outside the lock. Bind its output to the exact
-        // exported document, including its revision on newer v1 workers.
         let session = host.session_id().ok_or("Missing worker session")?.to_owned();
-        (session, env["data"]["revision"].as_i64())
+        let revision = export_revision_locked(&mut host, &env["data"], &session, document, incarnation)?;
+        (session, Some(revision))
     };
     let in_s = in_png.to_string_lossy().to_string();
     let out_s = out_png.to_string_lossy().to_string();
@@ -5229,66 +5234,49 @@ fn run_vision_action_impl(
         }
         _ => return Err(format!("Unsupported Vision action '{action}'")),
     };
-    let worker_res = {
-        let mut host = worker
-            .lock()
-            .map_err(|_| "Worker lock poisoned".to_string())?;
+    {
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
         let (cmd, args) = match action {
             "lift-subject" | "select-sky" => (
                 "mask.fromPng",
                 json!({ "layerId": layer_id, "path": out_s, "invert": invert_mask.unwrap_or(false) }),
             ),
-            _ => (
-                "layer.replacePixels",
-                json!({ "layerId": layer_id, "path": out_s }),
-            ),
+            _ => ("layer.replacePixels", json!({ "layerId": layer_id, "path": out_s })),
         };
         host.request_bound(cmd, Some(&session), Some(document), Some(incarnation), revision, args)
             .map(|(env, _, _)| env)
-            .map_err(|e| format!("{}: {}", e.code, e.message))
-    };
-    let _ = std::fs::remove_file(&in_png);
-    let _ = std::fs::remove_file(&out_png);
-    worker_res
+            .map_err(host_error)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_semantic_mask_impl(
     worker: &Arc<Mutex<WorkerHost>>,
     work_dir: &Path,
     document: &str,
     incarnation: u64,
+    expected_session: Option<&str>,
+    expected_revision: Option<i64>,
     layer_id: &str,
     box_norm: [f32; 4],
     feather: f32,
 ) -> Result<Value, String> {
     std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = now_millis();
-    let in_png = work_dir.join(format!("sem-in-{ts}.png"));
-    let raw_matte = work_dir.join(format!("sem-matte-{ts}.png"));
-    let final_matte = work_dir.join(format!("sem-final-{ts}.png"));
-
-    let (w, h) = {
-        let mut host = worker
-            .lock()
-            .map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer for semantic mask".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing layer data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(1) as usize,
-            d.get("height").and_then(Value::as_u64).unwrap_or(1) as usize,
-        )
-    };
+    let mut temps = TempFileGuard::default();
+    let in_png = temps.path(work_dir, "sem-in", "png");
+    let raw_matte = temps.path(work_dir, "sem-matte", "png");
+    let final_matte = temps.path(work_dir, "sem-final", "png");
+    let export = LayerExport::capture(
+        worker,
+        expected_session,
+        document,
+        incarnation,
+        expected_revision,
+        layer_id,
+        &in_png,
+        false,
+    )?;
+    let (w, h) = (export.width, export.height);
 
     // Intersect Apple Vision Neural foreground matte with the Vision-LLM object box;
     // if neural foreground matte is unavailable or empty inside box, fall back cleanly to feathered box mask.
@@ -5313,31 +5301,15 @@ fn run_semantic_mask_impl(
     }
 
     let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &masked);
-    std::fs::write(&final_matte, &png_bytes)
-        .map_err(|e| format!("Failed writing semantic matte: {e}"))?;
+    std::fs::write(&final_matte, &png_bytes).map_err(|e| format!("Failed writing semantic matte: {e}"))?;
 
-    let env = {
-        let mut host = worker
-            .lock()
-            .map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "mask.fromPng",
-                Some(document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": final_matte.to_string_lossy(), "invert": false }),
-            )
-            .map_err(|e| e.message)?;
-        env
-    };
-    let _ = std::fs::remove_file(&in_png);
-    let _ = std::fs::remove_file(&raw_matte);
-    let _ = std::fs::remove_file(&final_matte);
-    Ok(env)
+    export.commit(
+        "mask.fromPng",
+        json!({
+            "layerId": layer_id, "path": final_matte, "invert": false,
+        }),
+    )
 }
-
-const SVG_GEOMETRY_COMMANDS: &[&str] = &["shape.create", "shape.update"];
 
 fn scan_value_for_disallowed_agent_paths(
     cmd: &str,
@@ -5359,7 +5331,7 @@ fn scan_value_for_disallowed_agent_paths(
             if let Some(k) = key_hint {
                 let kl = k.to_ascii_lowercase();
                 // `svgPath` on shape.create / shape.update is an SVG geometry `d`-string, never a filesystem path.
-                if kl == "svgpath" && SVG_GEOMETRY_COMMANDS.contains(&cmd) {
+                if kl == "svgpath" && registry::lookup(cmd).is_some_and(|meta| meta.svg_geometry) {
                     return Ok(());
                 }
                 let is_path_key = kl == "path"
@@ -5382,81 +5354,8 @@ fn scan_value_for_disallowed_agent_paths(
     Ok(())
 }
 
-const EXTERNAL_FILE_COMMANDS: &[&str] = &[
-    "document.open",
-    "document.importImage",
-    "document.save",
-    "document.saveCopy",
-    "document.exportImage",
-    "export.recipeRun",
-    "batch.resizeExport",
-    "layer.exportPng",
-    "layer.pastePng",
-    "layer.replacePixels",
-    "layer.placeLinked",
-    "layer.repairLink",
-    "mask.fromPng",
-    "edit.copyToPng",
-    "assist.capturePatch",
-    "assist.insertCandidate",
-];
-
-const VISION_LLM_COMMANDS: &[&str] = &[
-    "filter.commitLive",
-    "filter.revise",
-    "filter.remove",
-    "filter.setVisible",
-    "layer.applyLut",
-    "layer.addAdjustment",
-    "layer.setMode",
-    "layer.translate",
-    "layer.alignCenter",
-    "layer.align",
-    "layer.rename",
-    "layer.setVisibility",
-    "layer.duplicate",
-    "layer.create",
-    "layer.setTransform",
-    "layer.applyStyle",
-    "layer.fill",
-    "layer.reorder",
-    "layer.groupSelected",
-    "layer.setClipping",
-    "opacity.commit",
-    "text.create",
-    "text.update",
-    "shape.create",
-    "path.create",
-    "path.stroke",
-    "path.toSelection",
-    "paint.gradient",
-    "paint.bucketFill",
-    "select.rect",
-    "select.ellipse",
-    "select.lasso",
-    "select.clear",
-    "select.invert",
-    "select.refine",
-    "select.all",
-    "select.fromLayerAlpha",
-    "select.stroke",
-    "mask.add",
-    "select.maskBackground",
-    "mask.invert",
-    "mask.setDisabled",
-    "image.crop",
-    "image.scale",
-    "image.resizeCanvas",
-    "image.flatten",
-    "layer.mergeVisible",
-    "image.frequencySeparation",
-    "vision.liftSubject",
-    "vision.selectSky",
-    "vision.autoEnhance",
-];
-
 pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> Result<(), String> {
-    if EXTERNAL_FILE_COMMANDS.contains(&cmd) {
+    if registry::lookup(cmd).is_some_and(|meta| meta.external_file_blocked) {
         return Err(format!(
             "External MCP agents cannot directly invoke '{cmd}' on arbitrary filesystem paths; use interactive NeuralChroma Save/Export."
         ));
@@ -5465,10 +5364,9 @@ pub(crate) fn enforce_external_agent_command_policy(cmd: &str, args: &Value) -> 
 }
 
 pub(crate) fn enforce_vision_llm_command_policy(cmd: &str, args: &Value) -> Result<(), String> {
-    enforce_external_agent_command_policy(cmd, args).map_err(|e| {
-        format!("Vision-LLM plan step '{cmd}' blocked by filesystem sandbox: {e}")
-    })?;
-    if !VISION_LLM_COMMANDS.contains(&cmd) {
+    enforce_external_agent_command_policy(cmd, args)
+        .map_err(|e| format!("Vision-LLM plan step '{cmd}' blocked by filesystem sandbox: {e}"))?;
+    if !registry::lookup(cmd).is_some_and(|meta| meta.vision_llm_allowed) {
         return Err(format!(
             "Vision-LLM plan step '{cmd}' is not permitted; only sandboxed in-document editing commands are allowed."
         ));
@@ -5481,80 +5379,29 @@ pub(crate) fn enforce_plugin_pipeline_policy(
     cmd: &str,
     args: &Value,
 ) -> Result<(), String> {
-    // 1. Always enforce full filesystem/path isolation (blocks document.exportImage, saveCopy, open, etc.)
+    // Filesystem restrictions apply regardless of declared capabilities.
     enforce_external_agent_command_policy(cmd, args).map_err(|e| {
         format!("Sandboxed plugin pipeline cannot access the filesystem or invoke '{cmd}': {e}")
     })?;
 
-    // 2. Block session lifecycle / batch / export / assist commands unconditionally
-    if matches!(cmd, "document.create" | "document.close")
-        || cmd.starts_with("export.")
-        || cmd.starts_with("batch.")
-        || cmd.starts_with("assist.")
-    {
-        return Err(format!(
-            "Sandboxed plugin pipelines are not permitted to invoke '{cmd}'"
-        ));
-    }
-
-    // 3. Enforce declared capability permissions (default-deny)
     let has_perm = |p: &str| permissions.iter().any(|declared| declared == p);
-    let required: Option<(&[&str], &str)> = match cmd {
-        // Non-mutating read queries
-        "document.snapshot"
-        | "session.ping"
-        | "session.inventory"
-        | "session.commands"
-        | "session.documents"
-        | "color.sample"
-        | "image.histogram"
-        | "history.list"
-        | "text.listFonts"
-        | "layer.pickAt" => None,
-
-        // Live filters, adjustments, LUTs, and layer styles
-        "filter.previewBegin"
-        | "filter.previewUpdate"
-        | "filter.previewAbort"
-        | "filter.commitLive"
-        | "filter.revise"
-        | "filter.setVisible"
-        | "filter.remove"
-        | "layer.addAdjustment"
-        | "layer.applyLut"
-        | "layer.applyStyle" => Some((&["document:filter"], "document:filter")),
-
-        // Layer stack, masks, opacity, selections, painting, shapes, text, paths, history
-        c if c.starts_with("layer.")
-            || c.starts_with("mask.")
-            || c.starts_with("opacity.")
-            || c.starts_with("select.")
-            || c.starts_with("paint.")
-            || c.starts_with("text.")
-            || c.starts_with("shape.")
-            || c.starts_with("path.")
-            || matches!(c, "history.undo" | "history.redo" | "history.jump") =>
-        {
-            Some((&["layer:write"], "layer:write"))
-        }
-
-        // Document-wide geometry, color mode, precision, flatten, frequency separation
-        c if c.starts_with("image.") => {
-            Some((&["document:write", "image:write"], "document:write"))
-        }
-
-        // Local neural vision helpers
-        "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes" => {
+    let capability =
+        registry::lookup(cmd).map(|meta| meta.plugin_capability).unwrap_or(PluginCapability::Denied);
+    let required: Option<(&[&str], &str)> = match capability {
+        PluginCapability::ReadOnly => None,
+        PluginCapability::Filter => Some((&["document:filter"], "document:filter")),
+        PluginCapability::LayerWrite => Some((&["layer:write"], "layer:write")),
+        PluginCapability::DocumentWrite => Some((&["document:write", "image:write"], "document:write")),
+        PluginCapability::VisionAndLayerWrite => {
             if !has_perm("vision:local") || !has_perm("layer:write") {
-                return Err(format!("Plugin pipeline requires 'vision:local' and 'layer:write' to invoke '{cmd}'"));
+                return Err(format!(
+                    "Plugin pipeline requires 'vision:local' and 'layer:write' to invoke '{cmd}'"
+                ));
             }
             None
         }
-
-        _ => {
-            return Err(format!(
-                "Sandboxed plugin pipeline rejected unknown or disallowed command '{cmd}'"
-            ));
+        PluginCapability::Denied => {
+            return Err(format!("Sandboxed plugin pipeline rejected unknown or disallowed command '{cmd}'"));
         }
     };
 
@@ -5567,6 +5414,18 @@ pub(crate) fn enforce_plugin_pipeline_policy(
         }
     }
     Ok(())
+}
+
+fn emit_agent_document(app: &AppHandle, event: &str, snap: &Value, mut payload: Value) {
+    if !snap.is_object() {
+        return;
+    }
+    payload["document"] = snap["document"].clone();
+    payload["incarnation"] = snap["incarnation"].clone();
+    payload["session"] = snap["session"].clone();
+    payload["exchangeSeq"] = snap["exchangeSeq"].clone();
+    payload["snapshot"] = snap.clone();
+    let _ = app.emit(event, payload);
 }
 
 fn execute_agent_steps_impl(
@@ -5619,16 +5478,29 @@ impl<'a> ProtectedBatch<'a> {
         document: &'a str,
         incarnation: u64,
     ) -> Result<(Self, Value), String> {
+        Self::begin_bound(worker, None, document, incarnation, None)
+    }
+
+    fn begin_bound(
+        worker: &'a Mutex<WorkerHost>,
+        expected_session: Option<&str>,
+        document: &'a str,
+        incarnation: u64,
+        expected_revision: Option<i64>,
+    ) -> Result<(Self, Value), String> {
         let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
-        host.ensure_started().map_err(|e| e.message)?;
+        let snapshot = fetch_snapshot_locked(&mut host, expected_session, document, incarnation)?;
         let session = host.session_id().ok_or("Missing worker session")?.to_owned();
-        let snapshot = fetch_snapshot_locked(&mut host, Some(&session), document, incarnation)?;
+        let revision = snapshot_revision(&snapshot)?;
+        if expected_revision.is_some_and(|expected| revision != expected) {
+            return Err("STALE_REVISION: Document changed while background operation was running".into());
+        }
         let batch = Self {
             host,
             document,
             incarnation,
             session,
-            expected_revision: snapshot_revision(&snapshot)?,
+            expected_revision: revision,
             baseline_undo_depth: snapshot_undo_depth(&snapshot)?,
         };
         Ok((batch, snapshot))
@@ -5655,6 +5527,14 @@ impl<'a> ProtectedBatch<'a> {
                 env["data"]["snapshot"] = self.snapshot()?;
             }
             self.expected_revision = snapshot_revision(&env["data"]["snapshot"])?;
+        }
+        Ok(env)
+    }
+
+    fn commit(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
+        let env = self.dispatch(cmd, &args)?;
+        if env["ok"] != true {
+            return Err(worker_step_error(&env));
         }
         Ok(env)
     }
@@ -5911,54 +5791,15 @@ fn validate_agent_step(
         "vision-llm" => enforce_vision_llm_command_policy(cmd, args)?,
         _ => enforce_external_agent_command_policy(cmd, args)?,
     }
-    if atomic {
-        // Allow only self-contained commits that create their own interaction.
-        // text.update and shape.update are ordinary undoable edits.
-        let unsafe_step = match cmd {
-            "document.create"
-            | "document.close"
-            | "document.save"
-            | "history.undo"
-            | "history.redo"
-            | "history.jump"
-            | "layer.setLockContent"
-            | "filter.setVisible"
-            | "mask.setShow"
-            | "paint.begin"
-            | "paint.append"
-            | "paint.cancel"
-            | "paint.commit"
-            | "opacity.begin"
-            | "opacity.update"
-            | "opacity.cancel"
-            | "filter.previewBegin"
-            | "filter.previewUpdate"
-            | "filter.previewAbort" => true,
-            "image.colorProfile" => args["action"] == "softProof",
-            // This mode also changes simulation settings without pushing undo.
-            "image.convertMode" => args["mode"] == "cmyk-proof",
-            "filter.commitLive" => args.get("previewId").is_some(),
-            "opacity.commit" => {
-                args.get("gestureId").is_some()
-                    || args.get("layerId").or_else(|| args.get("layer")).is_none()
-                    || args["opacity"].as_f64().is_none()
-            }
-            _ => cmd.starts_with("vision."),
-        };
-        if unsafe_step {
-            return Err(format!("'{cmd}' cannot be safely rolled back in an atomic batch"));
-        }
-    }
-    if !is_allowed_json_command(cmd)
-        && !matches!(
-            cmd,
-            "vision.liftSubject" | "vision.selectSky" | "vision.autoEnhance" | "vision.superRes"
-        )
-    {
+    let Some(meta) = registry::lookup(cmd).filter(|meta| meta.json_allowed || meta.vision_action.is_some())
+    else {
         let hint = agent_server::suggest_closest_match(cmd, worker::allowed_json_commands())
             .map(|s| format!(" Did you mean '{s}'?"))
             .unwrap_or_default();
         return Err(format!("Disallowed or unknown command '{cmd}'.{hint} Call neuralchroma_describe_command to inspect supported commands."));
+    };
+    if atomic && !meta.allows_atomic(args) {
+        return Err(format!("'{cmd}' cannot be safely rolled back in an atomic batch"));
     }
     validate_command_arguments(cmd, args)
         .map_err(|err| format!("Invalid arguments for '{cmd}': {}", err.message))
@@ -6033,16 +5874,11 @@ fn execute_agent_steps_opts(
         atomic,
         None,
         |snap, dirty, count| {
-            let _ = app.emit(
+            emit_agent_document(
+                app,
                 "agent-doc-updated",
-                json!({
-                    "document": document,
-                    "incarnation": incarnation,
-                    "snapshot": snap,
-                    "dirtyRegions": dirty,
-                    "actor": actor,
-                    "stepCount": count,
-                }),
+                snap,
+                json!({ "dirtyRegions": dirty, "actor": actor, "stepCount": count }),
             );
         },
     )
@@ -6059,12 +5895,12 @@ pub(crate) fn execute_agent_steps_core<F>(
     actor: &str,
     atomic: bool,
     plugin_permissions: Option<&[String]>,
-    mut emit_updated: F,
+    emit_updated: F,
 ) -> Result<Value, String>
 where
     F: FnMut(&Value, &[Value], usize),
 {
-    if atomic {
+    let initial = if atomic {
         if steps.len() > MAX_ATOMIC_STEPS {
             return Err(format!("Atomic batches support at most {MAX_ATOMIC_STEPS} steps"));
         }
@@ -6072,14 +5908,45 @@ where
             validate_agent_step(step, actor, plugin_permissions, true)
                 .map_err(|err| format!("Atomic preflight step {}: {err}", idx + 1))?;
         }
-    }
-
-    let active_layer_hint = agent.active_layer();
-    let (mut protected, mut latest_snapshot) = if atomic {
-        let (batch, snapshot) = ProtectedBatch::begin(worker, document, incarnation)?;
-        (Some(batch), Some(snapshot))
+        Some(ProtectedBatch::begin(worker, document, incarnation)?)
     } else {
-        (None, fetch_document_snapshot(worker, document, incarnation).ok())
+        None
+    };
+    execute_agent_steps_in_batch(
+        worker,
+        agent,
+        work_dir,
+        document,
+        incarnation,
+        steps,
+        actor,
+        initial,
+        plugin_permissions,
+        emit_updated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_agent_steps_in_batch<F>(
+    worker: &Arc<Mutex<WorkerHost>>,
+    agent: &Arc<agent_server::AgentServerManager>,
+    work_dir: &Path,
+    document: &str,
+    incarnation: u64,
+    steps: &[Value],
+    actor: &str,
+    initial: Option<(ProtectedBatch<'_>, Value)>,
+    plugin_permissions: Option<&[String]>,
+    mut emit_updated: F,
+) -> Result<Value, String>
+where
+    F: FnMut(&Value, &[Value], usize),
+{
+    let active_layer_hint = agent.active_layer();
+    let atomic = initial.is_some();
+    let (mut protected, mut latest_snapshot) = match initial {
+        Some((batch, snapshot)) => (Some(batch), Some(snapshot)),
+        None => (None, fetch_document_snapshot(worker, document, incarnation).ok()),
     };
     let mut results = Vec::new();
     let mut all_dirty: Vec<Value> = Vec::new();
@@ -6099,24 +5966,28 @@ where
         let raw_args = step.get("arguments").unwrap_or(&empty);
         let step_result = (|| -> Result<(Value, Value), String> {
             let args = resolve_step_layer_args(
-                raw_args, latest_snapshot.as_ref(), active_layer_hint.as_deref(),
-                last_created_layer.as_deref(), last_created_path.as_deref(), &saved_layers,
+                raw_args,
+                latest_snapshot.as_ref(),
+                active_layer_hint.as_deref(),
+                last_created_layer.as_deref(),
+                last_created_path.as_deref(),
+                &saved_layers,
             )?;
             let env = if let Some(batch) = protected.as_mut() {
                 batch.dispatch(cmd, &args)?
-            } else if cmd.starts_with("vision.") {
+            } else if let Some(action) = registry::lookup(cmd).and_then(|meta| meta.vision_action) {
                 let lid = args["layerId"].as_str().ok_or("Missing layerId")?;
-                let action = match cmd {
-                    "vision.liftSubject" => "lift-subject",
-                    "vision.selectSky" => "select-sky",
-                    "vision.autoEnhance" => "auto-enhance",
-                    "vision.superRes" => "super-res",
-                    _ => return Err(format!("Unsupported vision command '{cmd}'")),
-                };
                 run_vision_action_impl(
-                    worker, work_dir, document, incarnation,
-                    latest_snapshot.as_ref().and_then(|s| s["session"].as_str()), lid, action,
-                    args["scale"].as_f64().map(|v| v as f32), None, args["invertMask"].as_bool(),
+                    worker,
+                    work_dir,
+                    document,
+                    incarnation,
+                    latest_snapshot.as_ref().and_then(|s| s["session"].as_str()),
+                    lid,
+                    action,
+                    args["scale"].as_f64().map(|v| v as f32),
+                    None,
+                    args["invertMask"].as_bool(),
                 )?
             } else {
                 let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
@@ -6137,7 +6008,8 @@ where
                     "code": "FRAME_TOO_LARGE", "uncertainOutcome": true,
                     "step": idx + 1, "command": cmd, "rollbackStatus": "notAttempted",
                     "message": "The worker response was too large. Inspect the document before continuing."
-                }).to_string());
+                })
+                .to_string());
             }
             Ok(pair) => pair,
             Err(err) => {
@@ -6153,25 +6025,27 @@ where
                     Err(reason) => Err(json!({
                         "message": error, "rollbackStatus": "incomplete",
                         "uncertainOutcome": true, "rollbackError": reason,
-                    }).to_string()),
+                    })
+                    .to_string()),
                 };
             }
         };
         let ok = env["ok"] == true;
-        let step_data = env
-            .get("data")
-            .map(strip_snapshot_from_step_data)
-            .unwrap_or_else(|| json!({}));
+        let step_data = env.get("data").map(strip_snapshot_from_step_data).unwrap_or_else(|| json!({}));
 
         if ok {
             if let Some(new_lid) = step_data.get("layerId").and_then(Value::as_str) {
-                last_created_layer = Some(new_lid.to_string());
+                if registry::lookup(cmd).is_some_and(|m| m.alias_effect == AliasEffect::SetsLastLayer) {
+                    last_created_layer = Some(new_lid.to_string());
+                }
                 if let Some(save_as) = step.get("saveAs").and_then(Value::as_str) {
                     saved_layers.insert(save_as.to_string(), new_lid.to_string());
                 }
             }
-            if let Some(new_pid) = step_data.get("pathId").and_then(Value::as_str) {
-                last_created_path = Some(new_pid.to_string());
+            if registry::lookup(cmd).is_some_and(|m| m.alias_effect == AliasEffect::SetsLastPath) {
+                if let Some(new_pid) = step_data.get("pathId").and_then(Value::as_str) {
+                    last_created_path = Some(new_pid.to_string());
+                }
             }
         }
 
@@ -6460,10 +6334,7 @@ fn handle_neuralchroma_mcp_rpc(
                                 detail: format!("Created {width}x{height} '{name}'"),
                                 layer_id: None,
                             });
-                            let _ = app.emit(
-                                "agent-doc-opened",
-                                json!({ "document": doc_id, "incarnation": inc, "snapshot": snap, "actor": "external-agent" }),
-                            );
+                            emit_agent_document(app, "agent-doc-opened", &snap, json!({ "actor": "external-agent" }));
                         }
                         let graph = agent_server::compact_scene_graph(&snap);
                         let base = vec![json!({
@@ -6553,10 +6424,7 @@ fn handle_neuralchroma_mcp_rpc(
                     let snap = fetch_document_snapshot(worker, &doc_id, inc)?;
                     let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
                     agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
-                    let _ = app.emit(
-                        "agent-doc-opened",
-                        json!({ "document": doc_id, "incarnation": inc, "snapshot": snap, "actor": "external-agent" }),
-                    );
+                    emit_agent_document(app, "agent-doc-opened", &snap, json!({ "actor": "external-agent" }));
                     let compact = json!({
                         "ok": true,
                         "document": doc_id,
@@ -7227,10 +7095,7 @@ fn handle_neuralchroma_mcp_rpc(
                             .cloned()
                             .or_else(|| fetch_document_snapshot(worker, &doc, inc).ok())
                             .unwrap_or(Value::Null);
-                        let _ = app.emit(
-                            "agent-doc-updated",
-                            json!({ "document": doc, "incarnation": inc, "snapshot": s, "actor": "external-agent", "stepCount": 1 }),
-                        );
+                        emit_agent_document(app, "agent-doc-updated", &s, json!({ "actor": "external-agent", "stepCount": 1 }));
                         s
                     };
                     agent.record_provenance(agent_server::ProvenanceEntry {
@@ -7601,7 +7466,7 @@ fn handle_neuralchroma_mcp_rpc(
                         layer_id: Some(lid.clone()),
                     });
                     if let Some(snap2) = env.pointer("/data/snapshot") {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap2, "actor": "external-agent", "stepCount": 1 }));
+                        emit_agent_document(app, "agent-doc-updated", snap2, json!({ "actor": "external-agent", "stepCount": 1 }));
                     }
                     let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "action": action }).to_string() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
@@ -7620,7 +7485,10 @@ fn handle_neuralchroma_mcp_rpc(
                         box_arr[3].as_f64().unwrap_or(1.0) as f32,
                     ];
                     let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(2.0) as f32;
-                    let env = run_semantic_mask_impl(worker, &work_dir, &doc, inc, &lid, b, feather)?;
+                    let env = run_semantic_mask_impl(
+                        worker, &work_dir, &doc, inc, snap["session"].as_str(),
+                        Some(snapshot_revision(&snap)?), &lid, b, feather,
+                    )?;
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
@@ -7630,7 +7498,7 @@ fn handle_neuralchroma_mcp_rpc(
                         layer_id: Some(lid.clone()),
                     });
                     if let Some(snap2) = env.pointer("/data/snapshot") {
-                        let _ = app.emit("agent-doc-updated", json!({ "document": doc, "incarnation": inc, "snapshot": snap2, "actor": "external-agent", "stepCount": 1 }));
+                        emit_agent_document(app, "agent-doc-updated", snap2, json!({ "actor": "external-agent", "stepCount": 1 }));
                     }
                     let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "box": b }).to_string() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &doc, inc))
@@ -7915,11 +7783,14 @@ async fn agent_semantic_mask(
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let work_dir = resolve_config_dir(&app).join("agent-work");
+        let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
         let env = run_semantic_mask_impl(
             &state.worker,
             &work_dir,
             &document,
             incarnation,
+            snap["session"].as_str(),
+            Some(snapshot_revision(&snap)?),
             &layer_id,
             box_norm,
             feather.unwrap_or(2.0),
@@ -8164,7 +8035,17 @@ fn llm_semantic_select_sync(
     let cfg_dir = resolve_config_dir(&app);
     let cfg = llm::load_llm_config(&cfg_dir);
     let work_dir = cfg_dir.join("agent-work");
-    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+    let session = snap["session"].as_str().ok_or("Missing worker session")?;
+    let base_revision = snapshot_revision(&snap)?;
+    let (w, h, rgba) = capture_document_rgba_bound(
+        &state.worker,
+        &work_dir,
+        &document,
+        incarnation,
+        Some(session),
+        Some(base_revision),
+    )?;
     let (_ow, _oh, png, _) = agent_server::render_annotated_som_png(w, h, &rgba, &[], 1024, false);
     let b64 = agent_server::encode_base64_str(&png);
 
@@ -8174,10 +8055,8 @@ fn llm_semantic_select_sync(
     if grounded.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(format!("Vision-LLM could not locate \"{description}\" in the image."));
     }
-    let arr = grounded
-        .get("box")
-        .and_then(Value::as_array)
-        .ok_or("Vision-LLM response missing [x,y,w,h] box")?;
+    let arr =
+        grounded.get("box").and_then(Value::as_array).ok_or("Vision-LLM response missing [x,y,w,h] box")?;
     if arr.len() != 4 {
         return Err("Vision-LLM returned invalid bounding box".into());
     }
@@ -8192,6 +8071,8 @@ fn llm_semantic_select_sync(
         &work_dir,
         &document,
         incarnation,
+        Some(session),
+        Some(base_revision),
         &layer_id,
         box_norm,
         feather.unwrap_or(2.0),
@@ -8201,7 +8082,10 @@ fn llm_semantic_select_sync(
         document_id: document,
         actor: "vision-llm".into(),
         action: "semantic-object-mask".into(),
-        detail: format!("\"{description}\" -> box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
+        detail: format!(
+            "\"{description}\" -> box [{:.2},{:.2},{:.2},{:.2}]",
+            box_norm[0], box_norm[1], box_norm[2], box_norm[3]
+        ),
         layer_id: Some(layer_id),
     });
     Ok(json!({
@@ -8238,8 +8122,17 @@ fn llm_auto_name_layers_sync(
     let cfg = llm::load_llm_config(&cfg_dir);
     let work_dir = cfg_dir.join("agent-work");
     let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+    let session = snap["session"].as_str().ok_or("Missing worker session")?;
+    let base_revision = snapshot_revision(&snap)?;
+    let (w, h, rgba) = capture_document_rgba_bound(
+        &state.worker,
+        &work_dir,
+        &document,
+        incarnation,
+        Some(session),
+        Some(base_revision),
+    )?;
     let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
-    let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
     let (_ow, _oh, png, legend) = agent_server::render_annotated_som_png(w, h, &rgba, &layers, 1024, true);
     let b64 = agent_server::encode_base64_str(&png);
 
@@ -8250,11 +8143,7 @@ fn llm_auto_name_layers_sync(
     );
     let raw = llm::call_vision_llm(&cfg, llm::AUTO_NAME_LAYERS_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
     let parsed = llm::extract_json_value(&raw)?;
-    let renames = parsed
-        .get("renames")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let renames = parsed.get("renames").and_then(Value::as_array).cloned().unwrap_or_default();
 
     let steps: Vec<Value> = renames
         .iter()
@@ -8269,20 +8158,35 @@ fn llm_auto_name_layers_sync(
         })
         .collect();
 
-    let exec = if !steps.is_empty() {
-        execute_agent_steps_impl(
-            &app,
-            &state.worker,
-            &state.agent,
-            &work_dir,
-            &document,
-            incarnation,
-            &steps,
-            "vision-llm",
-        )?
-    } else {
-        json!({ "executed": 0, "snapshot": snap })
-    };
+    for step in &steps {
+        validate_agent_step(step, "vision-llm", None, true)?;
+    }
+    let initial = ProtectedBatch::begin_bound(
+        &state.worker,
+        Some(session),
+        &document,
+        incarnation,
+        Some(base_revision),
+    )?;
+    let exec = execute_agent_steps_in_batch(
+        &state.worker,
+        &state.agent,
+        &work_dir,
+        &document,
+        incarnation,
+        &steps,
+        "vision-llm",
+        Some(initial),
+        None,
+        |snap, dirty, count| {
+            emit_agent_document(
+                &app,
+                "agent-doc-updated",
+                snap,
+                json!({ "dirtyRegions": dirty, "actor": "vision-llm", "stepCount": count }),
+            );
+        },
+    )?;
 
     Ok(json!({
         "renames": renames,
@@ -8750,6 +8654,7 @@ pub fn run() {
             prepare_print_png,
             get_platform_capabilities,
             local_vision_action,
+            local_vision_resolve_conflict,
             local_content_aware_fill,
             local_ocr_derasterize_text,
             local_explode_to_layers,
@@ -9871,6 +9776,118 @@ mod unit_tests {
     use super::*;
 
     #[test]
+    fn command_registry_is_unique_complete_and_gates_last_layer_aliases() {
+        let mut names = std::collections::HashSet::new();
+        let creators = [
+            "layer.create",
+            "layer.duplicate",
+            "layer.viaCopy",
+            "layer.pastePng",
+            "layer.placeLinked",
+            "layer.addAdjustment",
+            "layer.groupSelected",
+            "layer.mergeDown",
+            "layer.mergeSelected",
+            "layer.mergeVisible",
+            "layer.stampVisible",
+            "text.create",
+            "shape.create",
+            "assist.insertCandidate",
+        ];
+        for meta in registry::COMMANDS {
+            assert!(names.insert(meta.name), "duplicate {}", meta.name);
+            let expected = if creators.contains(&meta.name) {
+                AliasEffect::SetsLastLayer
+            } else if meta.name == "path.create" {
+                AliasEffect::SetsLastPath
+            } else {
+                AliasEffect::None
+            };
+            assert_eq!(meta.alias_effect, expected, "{}", meta.name);
+        }
+        assert_eq!(names.len(), 124);
+        assert_eq!(worker::allowed_json_commands().len(), 118);
+        for name in creators {
+            assert!(names.contains(name), "{name}");
+        }
+        for name in ["layer.pickAt", "layer.applyLut", "layer.rasterize", "layer.ungroup", "layer.repairLink"]
+        {
+            assert_eq!(registry::lookup(name).unwrap().alias_effect, AliasEffect::None);
+        }
+    }
+
+    #[test]
+    fn vision_conflict_resolution_rejects_paths_outside_conflicts_dir() {
+        let root = std::env::temp_dir().join(unique_work_stem("nc-paths"));
+        let dir = root.join("conflicts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("conflict-outside.png");
+        let inside = dir.join("conflict-inside.png");
+        std::fs::write(&outside, b"untouched").unwrap();
+        std::fs::write(&inside, b"discard").unwrap();
+        let worker = Mutex::new(WorkerHost::new());
+        let resolve = |resolution: &str, path: &Path| {
+            resolve_vision_conflict_core(
+                &worker,
+                &dir,
+                resolution,
+                "doc-1",
+                1,
+                None,
+                "layer-1",
+                "auto-enhance",
+                path,
+                false,
+            )
+        };
+        for path in [
+            &outside,
+            &dir.join("../conflict-outside.png"),
+            &dir.join("../conflicts/conflict-inside.png"),
+            &dir,
+        ] {
+            for resolution in ["discard", "place-as-layer"] {
+                assert!(resolve(resolution, path).unwrap_err().contains("candidate path"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            let symlink = dir.join("conflict-link.png");
+            std::os::unix::fs::symlink(&outside, &symlink).unwrap();
+            assert!(resolve("discard", &symlink).is_err());
+            assert!(symlink.is_symlink());
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        assert_eq!(resolve("discard", &inside).unwrap(), json!({"ok":true,"discarded":true}));
+        assert!(!inside.exists());
+        assert!(worker.lock().unwrap().session_id().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vision_conflicts_are_pruned_by_age_and_count() {
+        let dir = std::env::temp_dir().join(unique_work_stem("nc-prune"));
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("conflict-old.png");
+        let newest = dir.join("conflict-new.png");
+        let unrelated = dir.join("other.png");
+        let file = std::fs::File::create(&old).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3601)).unwrap();
+        drop(file);
+        std::fs::write(&newest, []).unwrap();
+        std::fs::write(&unrelated, []).unwrap();
+        prune_vision_conflicts(&dir, &newest);
+        assert!(!old.exists());
+        for _ in 0..25 {
+            std::fs::write(dir.join(unique_work_stem("conflict")).with_extension("png"), []).unwrap();
+        }
+        prune_vision_conflicts(&dir, &newest);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 21);
+        assert!(newest.exists() && unrelated.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn vision_policy_allows_native_edit_commands() {
         for cmd in [
             "filter.revise",
@@ -10477,6 +10494,7 @@ mod real_worker_tests {
         host.restart().unwrap();
         let second = create(&mut host);
         assert_ne!(host.session_id(), Some(session1.as_str()));
+        assert!(second["exchangeSeq"].as_u64().unwrap() > first["exchangeSeq"].as_u64().unwrap());
         assert_eq!(first["layers"][0]["id"], second["layers"][0]["id"]);
         let err = host
             .request_bound(
@@ -10502,9 +10520,8 @@ mod real_worker_tests {
         let Some(mut host) = require_worker_for_integration_test() else {
             return;
         };
-        let (env, _, _) = host
-            .request("session.commands", None, None, None, json!({}))
-            .expect("read worker registry");
+        let (env, _, _) =
+            host.request("session.commands", None, None, None, json!({})).expect("read worker registry");
         assert_eq!(env["ok"], true, "{env}");
         let commands = env["data"]["commands"].as_array().unwrap();
         assert_eq!(env["data"]["count"], commands.len());
@@ -10512,47 +10529,29 @@ mod real_worker_tests {
         assert_eq!(native.len(), commands.len(), "duplicate worker command");
 
         let binary = ["projection.readRect", "layer.thumbnail"];
-        let routes: BTreeSet<_> = worker::allowed_json_commands()
-            .iter()
-            .copied()
-            .chain(binary)
-            .collect();
-        assert_eq!(
-            routes.len(),
-            worker::allowed_json_commands().len() + binary.len()
-        );
+        let routes: BTreeSet<_> = worker::allowed_json_commands().iter().copied().chain(binary).collect();
+        assert_eq!(routes.len(), worker::allowed_json_commands().len() + binary.len());
         assert_eq!(native, routes);
 
         let mut supported = native;
-        supported.extend([
-            "vision.liftSubject",
-            "vision.selectSky",
-            "vision.autoEnhance",
-            "vision.superRes",
-        ]);
+        supported.extend(["vision.liftSubject", "vision.selectSky", "vision.autoEnhance", "vision.superRes"]);
         let catalog = command_schemas::all_protocol_command_schemas();
-        let schemas: BTreeMap<_, _> = catalog
-            .iter()
-            .map(|entry| (entry["command"].as_str().unwrap(), entry))
-            .collect();
+        let schemas: BTreeMap<_, _> =
+            catalog.iter().map(|entry| (entry["command"].as_str().unwrap(), entry)).collect();
         assert_eq!(schemas.len(), catalog.len(), "duplicate schema");
         assert_eq!(schemas.keys().copied().collect::<BTreeSet<_>>(), supported);
-        for &id in VISION_LLM_COMMANDS
-            .iter()
-            .chain(EXTERNAL_FILE_COMMANDS)
-            .chain(SVG_GEOMETRY_COMMANDS)
-        {
-            assert!(supported.contains(id), "phantom agent policy command: {id}");
+        let registered: BTreeSet<_> = registry::COMMANDS.iter().map(|meta| meta.name).collect();
+        assert_eq!(registered.len(), registry::COMMANDS.len(), "duplicate registry entry");
+        assert_eq!(registered, supported);
+        for meta in registry::COMMANDS {
+            assert_eq!(meta.vision_action.is_some(), meta.name.starts_with("vision."), "{}", meta.name);
+            assert_eq!(meta.svg_geometry, matches!(meta.name, "shape.create" | "shape.update"));
         }
 
         for command in commands {
             let id = command["id"].as_str().unwrap();
             for key in ["mutatesDocument", "createsUndo"] {
-                assert_eq!(
-                    schemas[id][key],
-                    command[key].as_bool().unwrap(),
-                    "{id}.{key}"
-                );
+                assert_eq!(schemas[id][key], command[key].as_bool().unwrap(), "{id}.{key}");
             }
             let file_access = command["requiredGrants"]
                 .as_array()
@@ -10567,7 +10566,7 @@ mod real_worker_tests {
                 "{id}.externalAgentAllowed"
             );
             assert_eq!(
-                EXTERNAL_FILE_COMMANDS.contains(&id),
+                registry::lookup(id).unwrap().external_file_blocked,
                 file_access && !matches!(id, "layer.applyLut" | "image.colorProfile"),
                 "{id} file policy"
             );
@@ -10664,6 +10663,162 @@ mod real_worker_tests {
             .unwrap();
         assert_eq!(env["ok"], true, "{cmd}: {env}");
         env["data"].clone()
+    }
+
+    #[test]
+    fn non_creating_layer_commands_preserve_last_layer_alias() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let original = &snap["layers"][0]["id"];
+        let steps = [
+            json!({"command":"layer.create","arguments":{"name":"Transparent"}}),
+            json!({"command":"layer.pickAt","arguments":{"x":4,"y":4},"saveAs":"picked"}),
+            json!({"command":"layer.rasterize","arguments":{"layerId":"picked"}}),
+            json!({"command":"layer.rename","arguments":{"layerId":"$lastLayer","name":"Created layer"}}),
+        ];
+        let out = execute_agent_steps_core(
+            &worker,
+            &Arc::new(agent_server::AgentServerManager::new()),
+            &std::env::temp_dir(),
+            snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(),
+            &steps,
+            "external-agent",
+            true,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let results = &out["results"];
+        assert_eq!(&results[1]["data"]["layerId"], original);
+        assert_eq!(&results[2]["data"]["layerId"], original);
+        let layers = out["snapshot"]["layers"].as_array().unwrap();
+        assert_eq!(
+            layers.iter().find(|l| l["id"] == results[0]["data"]["layerId"]).unwrap()["name"],
+            "Created layer"
+        );
+        assert_eq!(layers.iter().find(|l| &l["id"] == original).unwrap()["name"], "Unsaved user edit");
+    }
+
+    #[test]
+    fn exchange_seq_advances_monotonically_across_same_revision_save() {
+        let Some(mut host) = require_worker_for_integration_test() else { return };
+        let (created, _, _) =
+            host.request("document.create", None, None, None, json!({"width":32,"height":32})).unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        let snap = &created["data"]["snapshot"];
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "nc-same-revision", "xcf");
+        let (saved, _, _) = host
+            .request_bound(
+                "document.save",
+                snap["session"].as_str(),
+                snap["document"].as_str(),
+                snap["incarnation"].as_u64(),
+                snap["revision"].as_i64(),
+                json!({"destPath":path}),
+            )
+            .unwrap();
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert!(path.is_file());
+        assert_eq!(saved["data"]["snapshot"]["revision"], snap["revision"]);
+        for env in [&created, &saved] {
+            assert_eq!(env["data"]["snapshot"]["exchangeSeq"], env["exchangeSeq"]);
+            assert_eq!(env["data"]["snapshot"]["session"], host.session_id().unwrap());
+        }
+        assert!(saved["exchangeSeq"].as_u64().unwrap() > created["exchangeSeq"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn vision_conflict_and_auto_name_guard_preserve_intervening_user_edits() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let session = snap["session"].as_str().unwrap();
+        let id = snap["layers"][0]["id"].as_str().unwrap();
+        let dir = std::env::temp_dir().join(unique_work_stem("nc-vision"));
+        let conflicts = dir.join("conflicts");
+        std::fs::create_dir(&dir).unwrap();
+        let mut temps = TempFileGuard::default();
+        let source = temps.path(&dir, "source", "png");
+        let export =
+            LayerExport::capture(&worker, Some(session), doc, inc, None, id, &source, false).unwrap();
+        assert_eq!(export.revision, snapshot_revision(&snap).unwrap());
+        let edited = protected_test_request(
+            &worker,
+            &snap,
+            "layer.rename",
+            json!({"layerId":id,"name":"Intervening edit"}),
+        );
+        let error = ProtectedBatch::begin_bound(&worker, Some(session), doc, inc, Some(export.revision))
+            .err()
+            .expect("must reject stale auto-name batch");
+        assert_eq!(error, "STALE_REVISION: Document changed while background operation was running");
+        let result = temps.path(&dir, "processed", "png");
+        formats::write_rgba_png(&result, 2, 2, &[255; 16]).unwrap();
+        let stale = commit_local_vision(
+            &export,
+            &conflicts,
+            &result,
+            json!({"engine":"test"}),
+            id,
+            "auto-enhance",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let conflict = &stale["staleConflict"];
+        assert_eq!(stale["envelope"]["error"]["code"], "STALE_REVISION");
+        assert_eq!(conflict["session"], session);
+        assert_eq!(conflict["baseRevision"], export.revision);
+        assert_eq!(conflict["currentRevision"], edited["snapshot"]["revision"]);
+        assert_eq!(conflict["isMask"], false);
+        let path = Path::new(conflict["candidatePath"].as_str().unwrap());
+        assert!(path.is_file() && !result.exists());
+        let place = |expected: &str, layer: &str, action: &str| {
+            resolve_vision_conflict_core(
+                &worker,
+                &conflicts,
+                "place-as-layer",
+                doc,
+                inc,
+                Some(expected),
+                layer,
+                action,
+                path,
+                false,
+            )
+        };
+        assert!(place("wrong-session", id, "auto-enhance").unwrap_err().starts_with("STALE_SESSION:"));
+        assert!(path.is_file());
+        let current = fetch_document_snapshot(&worker, doc, inc).unwrap();
+        assert_eq!(current["revision"], edited["snapshot"]["revision"]);
+        assert_eq!(current["layers"], edited["snapshot"]["layers"]);
+        let placed = place(session, id, "auto-enhance").unwrap();
+        assert!(!path.exists());
+        let layers = placed["envelope"]["data"]["snapshot"]["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(layers.iter().any(|l| l["name"] == "AI auto-enhance Result" && l["id"] != id));
+        let original = layers.iter().find(|l| l["id"] == id).unwrap();
+        assert_eq!(original["name"], "Intervening edit");
+        assert_eq!(original["width"], snap["layers"][0]["width"]);
+
+        std::fs::copy(&source, path).unwrap();
+        let masked = place(session, id, "lift-subject").unwrap();
+        let layers = masked["envelope"]["data"]["snapshot"]["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 3);
+        assert!(layers.iter().any(|l| l["id"] != id && l["hasMask"] == true));
+        assert!(layers.iter().any(|l| l["id"] == id && l["hasMask"] == false));
+        assert!(!path.exists());
+
+        std::fs::copy(&source, path).unwrap();
+        let matte = place(session, "layer-999999", "select-sky").unwrap();
+        let layers = matte["envelope"]["data"]["snapshot"]["layers"].as_array().unwrap();
+        assert!(layers.iter().any(|l| l["name"] == "AI Matte Result"));
+        assert!(!path.exists());
+        drop(temps);
+        assert!(!source.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn rejected_atomic_batch(worker: &Arc<Mutex<WorkerHost>>, snap: &Value, steps: &[Value]) -> String {

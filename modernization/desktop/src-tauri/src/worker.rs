@@ -1,3 +1,4 @@
+use crate::commands::registry;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -57,127 +58,6 @@ pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BIN_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_RING_CAPACITY: usize = 120;
 
-const ALLOWED_JSON_COMMANDS: &[&str] = &[
-    "session.ping",
-    "session.inventory",
-    "session.commands",
-    "session.documents",
-    "batch.resizeExport",
-    "document.create",
-    "document.open",
-    "document.importImage",
-    "document.exportImage",
-    "document.snapshot",
-    "document.save",
-    "document.saveCopy",
-    "document.close",
-    "image.setResolution",
-    "image.convertMode",
-    "image.convertPrecision",
-    "image.colorProfile",
-    "image.resizeCanvas",
-    "image.scale",
-    "image.flip",
-    "image.rotate90",
-    "image.flatten",
-    "image.crop",
-    "image.histogram",
-    "edit.copyToPng",
-    "export.recipeRun",
-    "export.estimateSize",
-    "color.sample",
-    "layer.create",
-    "layer.duplicate",
-    "layer.viaCopy",
-    "layer.delete",
-    "layer.mergeDown",
-    "layer.mergeSelected",
-    "layer.mergeVisible",
-    "layer.stampVisible",
-    "layer.ungroup",
-    "layer.rasterize",
-    "layer.flip",
-    "layer.rotate90",
-    "layer.fill",
-    "layer.pastePng",
-    "layer.exportPng",
-    "layer.setClipping",
-    "layer.addAdjustment",
-    "layer.applyLut",
-    "layer.applyStyle",
-    "layer.replacePixels",
-    "layer.setAiRecipe",
-    "image.frequencySeparation",
-    "select.byRange",
-    "mask.fromPng",
-    "layer.rename",
-    "layer.reorder",
-    "layer.setMode",
-    "layer.translate",
-    "layer.alignCenter",
-    "layer.align",
-    "layer.resizeToImage",
-    "layer.rotate",
-    "layer.pickAt",
-    "layer.groupSelected",
-    "layer.addAlpha",
-    "layer.placeLinked",
-    "layer.setTransform",
-    "layer.repairLink",
-    "layer.setVisibility",
-    "layer.setLockContent",
-    "shape.create",
-    "shape.update",
-    "path.create",
-    "path.delete",
-    "path.toSelection",
-    "path.stroke",
-    "assist.capturePatch",
-    "assist.insertCandidate",
-    "text.listFonts",
-    "text.create",
-    "text.update",
-    "select.rect",
-    "select.ellipse",
-    "select.fromLayerAlpha",
-    "select.clearPixels",
-    "select.contiguous",
-    "select.lasso",
-    "select.refine",
-    "select.all",
-    "select.clear",
-    "select.invert",
-    "select.moveContent",
-    "select.stroke",
-    "select.maskBackground",
-    "mask.add",
-    "mask.delete",
-    "mask.setShow",
-    "mask.setDisabled",
-    "mask.invert",
-    "opacity.begin",
-    "opacity.update",
-    "opacity.cancel",
-    "opacity.commit",
-    "paint.begin",
-    "paint.append",
-    "paint.cancel",
-    "paint.commit",
-    "paint.bucketFill",
-    "paint.gradient",
-    "filter.previewBegin",
-    "filter.previewUpdate",
-    "filter.previewAbort",
-    "filter.commitLive",
-    "filter.revise",
-    "filter.setVisible",
-    "filter.remove",
-    "history.undo",
-    "history.redo",
-    "history.list",
-    "history.jump",
-];
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerStatus {
@@ -231,11 +111,11 @@ impl HostError {
 }
 
 pub fn is_allowed_json_command(command: &str) -> bool {
-    ALLOWED_JSON_COMMANDS.contains(&command)
+    registry::lookup(command).is_some_and(|meta| meta.json_allowed)
 }
 
 pub fn allowed_json_commands() -> &'static [&'static str] {
-    ALLOWED_JSON_COMMANDS
+    registry::allowed_json_commands()
 }
 
 pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<(), HostError> {
@@ -504,7 +384,8 @@ pub struct WorkerHost {
     session_id: Option<String>,
     gimp_version: Option<String>,
     spawn_count: u64,
-    request_seq: u64,
+    // Host lifetime, independent of the child process and its document revisions.
+    exchange_seq: u64,
     crashed: bool,
     last_exit_note: Option<String>,
 }
@@ -521,7 +402,7 @@ impl WorkerHost {
             session_id: None,
             gimp_version: None,
             spawn_count: 0,
-            request_seq: 0,
+            exchange_seq: 0,
             crashed: false,
             last_exit_note: None,
         }
@@ -813,8 +694,8 @@ impl WorkerHost {
         base_revision: Option<i64>,
         arguments: Value,
     ) -> Result<(Value, Vec<u8>, f64), HostError> {
-        self.request_seq += 1;
-        let request_id = format!("req-{}", self.request_seq);
+        self.exchange_seq += 1;
+        let request_id = format!("req-{}", self.exchange_seq);
 
         let mut env_obj = serde_json::Map::new();
         env_obj.insert("protocol".to_string(), json!(PROTOCOL_VERSION));
@@ -864,12 +745,15 @@ impl WorkerHost {
         })?;
 
         if let Some(obj) = resp_val.as_object_mut() {
+            obj.insert("exchangeSeq".into(), json!(self.exchange_seq));
             obj.insert("hostMs".to_string(), json!(round_ms(host_ms)));
         }
         // Keep the originating session attached when the UI stores a snapshot
         // separately from its envelope (notably for deferred recovery saves).
-        if let Some(session) = resp_val.get("session").cloned() {
-            if let Some(snapshot) = resp_val.pointer_mut("/data/snapshot").and_then(Value::as_object_mut) {
+        let session = resp_val.get("session").cloned();
+        if let Some(snapshot) = resp_val.pointer_mut("/data/snapshot").and_then(Value::as_object_mut) {
+            snapshot.insert("exchangeSeq".into(), json!(self.exchange_seq));
+            if let Some(session) = session {
                 snapshot.insert("session".into(), session);
             }
         }
