@@ -209,6 +209,15 @@ pub struct AgentSessionBinding {
     pub incarnation: u64,
 }
 
+pub const STALE_SESSION: &str = "STALE_SESSION: Worker restarted since this session observed document IDs — call neuralchroma_documents_list, neuralchroma_document_activate, or neuralchroma_create_document first";
+
+// Observing IDs and choosing a default document are separate operations.
+// Closing the chosen document must not erase the observed worker identity.
+struct McpSessionState {
+    worker_session: String,
+    document: Option<(String, u64)>,
+}
+
 pub struct AgentServerManager {
     pub config_dir: Mutex<PathBuf>,
     pub port: Mutex<u16>,
@@ -217,8 +226,8 @@ pub struct AgentServerManager {
     pub running: Arc<AtomicBool>,
     pub request_count: Arc<Mutex<u64>>,
     pub active_doc: Arc<Mutex<Option<ActiveDocPointer>>>,
-    // None marks a previously bound client that must explicitly rebind after restart.
-    session_docs: Mutex<HashMap<String, Option<AgentSessionBinding>>>,
+    // None is a tombstone for an observer of a previous worker.
+    sessions: Mutex<HashMap<String, Option<McpSessionState>>>,
     // Worker session, document, incarnation, MCP session. Never pool different clients' edits.
     agent_undos: Mutex<HashMap<(String, String, u64, String), HashSet<u64>>>,
     pub active_layer_id: Arc<Mutex<Option<String>>>,
@@ -235,7 +244,7 @@ impl AgentServerManager {
             running: Arc::new(AtomicBool::new(false)),
             request_count: Arc::new(Mutex::new(0)),
             active_doc: Arc::new(Mutex::new(None)),
-            session_docs: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             agent_undos: Mutex::new(HashMap::new()),
             active_layer_id: Arc::new(Mutex::new(None)),
             provenance: Arc::new(Mutex::new(Vec::new())),
@@ -373,28 +382,47 @@ impl AgentServerManager {
         }
     }
 
-    pub fn bind_document(&self, session: Option<&str>, binding: &AgentSessionBinding) {
-        if let Some(id) = session {
-            self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_owned(), Some(binding.clone()));
-        }
+    /// Preflight also covers tools that can answer without resolving a document.
+    /// An unknown client only becomes an observer on its first worker request.
+    pub fn is_stale_session(&self, id: &str, live: Option<&str>) -> bool {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id)
+            .is_some_and(|state| state.as_ref().is_none_or(|s| Some(s.worker_session.as_str()) != live))
     }
 
-    pub fn bound_document(&self, session: Option<&str>, worker_session: &str)
+    // Observe while holding the worker lock. Only explicit discovery or rebind
+    // may reset a stale session, and doing so drops its old document selection.
+    pub fn observe_worker(&self, session: Option<&str>, worker: &str, rediscover: bool)
         -> Result<Option<AgentSessionBinding>, String>
     {
         let Some(id) = session else { return Ok(None) };
-        let mut bindings = self.session_docs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = bindings.get_mut(id) else { return Ok(None) };
-        if entry.as_ref().is_none_or(|binding| binding.worker_session != worker_session) {
-            *entry = None;
-            return Err("STALE_SESSION: Worker session has changed".into());
+        let fresh = || Some(McpSessionState { worker_session: worker.to_owned(), document: None });
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let state = sessions.entry(id.to_owned()).or_insert_with(fresh);
+        if state.as_ref().is_none_or(|s| s.worker_session != worker) {
+            if !rediscover {
+                *state = None;
+                return Err(STALE_SESSION.into());
+            }
+            *state = fresh();
         }
-        Ok(entry.clone())
+        Ok(state.as_ref().and_then(|s| s.document.as_ref()).map(|(doc, inc)| AgentSessionBinding {
+            worker_session: worker.to_owned(), document: doc.clone(), incarnation: *inc,
+        }))
+    }
+
+    pub fn bind_document(&self, session: Option<&str>, binding: &AgentSessionBinding) {
+        let Some(id) = session else { return };
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // A late completion from a previous worker cannot re-anchor a session.
+        if let Some(Some(state)) = sessions.get_mut(id) {
+            if state.worker_session == binding.worker_session {
+                state.document = Some((binding.document.clone(), binding.incarnation));
+            }
+        }
     }
 
     pub fn invalidate_worker_session(&self) {
-        for entry in self.session_docs.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+        for entry in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
             *entry = None;
         }
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -402,8 +430,11 @@ impl AgentServerManager {
     }
 
     pub fn forget_document(&self, doc: &str, inc: u64) {
-        self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
-            .retain(|_, entry| entry.as_ref().is_none_or(|b| b.document != doc || b.incarnation != inc));
+        for state in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut().flatten() {
+            if state.document.as_ref().is_some_and(|(id, generation)| id == doc && *generation == inc) {
+                state.document = None;
+            }
+        }
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
             .retain(|(_, id, generation, _), _| id != doc || *generation != inc);
         let cleared = if let Ok(mut g) = self.active_doc.lock() {

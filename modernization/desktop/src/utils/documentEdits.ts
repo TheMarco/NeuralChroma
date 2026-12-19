@@ -130,20 +130,31 @@ export function textHistoryAction(text: string, source: "palette" | "voice"): Hi
   if (/\bredo\b/.test(normalized)) return "redo";
 }
 
-/** Apply the response before reconciling recovery. A late response can invalidate
- * tiles, but only an accepted clean snapshot can replace or discard a checkpoint. */
-export async function runHistoryCommand<T extends CheckpointTab>(
+/** A recognizer can outlive many tab switches. Resolve the dispatcher when
+ * a final result arrives, never when the microphone was started. */
+export function voiceResultHandler(
+  handleVoicePhraseRef: { current: (transcript: string) => Promise<void> },
+  setTranscript: (transcript: string) => void
+) {
+  return (ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => {
+    const last = ev.results[ev.results.length - 1];
+    if (!last) return;
+    const transcript = last[0]?.transcript ?? "";
+    setTranscript(transcript);
+    if (last.isFinal && transcript.trim()) return handleVoicePhraseRef.current(transcript);
+  };
+}
+
+export async function runHistoryCommand(
   target: DocumentTarget, action: HistoryAction, hooks: {
-    cancelBlendModePreview: () => Promise<void>;
+    cancelBlendModePreview: (target: DocumentTarget) => Promise<void>;
     prepare?: () => Promise<boolean>;
     recordCommandTiming: (command: string, env: Envelope<unknown>) => void;
     handleProtocolFailure: (command: string, env: Envelope<unknown>) => void;
-    applyHistorySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => T | undefined;
-    checkpointTab: (tab: T) => void;
-    discardTabCheckpoint: (tab: T) => Promise<void>;
+    applyHistorySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => void;
   }
 ) {
-  await hooks.cancelBlendModePreview();
+  await hooks.cancelBlendModePreview(target);
   if (hooks.prepare && !await hooks.prepare()) return;
   const command = typeof action === "string" ? `history.${action}` : "history.jump";
   const env = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(command, {
@@ -156,12 +167,7 @@ export async function runHistoryCommand<T extends CheckpointTab>(
     return;
   }
   const { snapshot, dirtyRegions } = env.data;
-  const tab = hooks.applyHistorySnapshot(snapshot, dirtyRegions);
-  if (tab && !snapshot.dirty) {
-    const clean = { ...tab, snapshot };
-    if (tab.recoveredFromCheckpoint) hooks.checkpointTab(clean);
-    else void hooks.discardTabCheckpoint(clean);
-  }
+  hooks.applyHistorySnapshot(snapshot, dirtyRegions);
   return snapshot;
 }
 
@@ -170,6 +176,20 @@ export async function runHistoryCommand<T extends CheckpointTab>(
 export class SessionCheckpoints {
   readonly written = new Map<string, RecoveryEntry>();
   readonly pending = new Map<string, Promise<void>>();
+
+  /** Called only after snapshot ordering has accepted the update. Queue
+   * behind any in-flight publication so an older edit cannot reappear. */
+  reconcileClean<T extends CheckpointTab>(
+    tab: T, snapshot: DocumentSnapshot, checkpointTab: (tab: T) => void,
+    discardTabCheckpoint: (tab: T) => Promise<void>
+  ) {
+    if (snapshot.dirty) return;
+    const key = checkpointKey(snapshot);
+    if (checkpointKey(tab.snapshot) !== key || (!this.written.has(key) && !this.pending.has(key))) return;
+    const clean = { ...tab, snapshot };
+    if (tab.recoveredFromCheckpoint) checkpointTab(clean);
+    else void discardTabCheckpoint(clean);
+  }
 
   shouldPublish(tab: CheckpointTab) {
     const published = this.written.get(checkpointKey(tab.snapshot));
@@ -417,13 +437,19 @@ export async function finishRasterImport(
   }
   if (iccPath) snapshot = await assignImportedProfile(run, iccPath, warnings) ?? snapshot;
   snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
-  const importWarning: ImportWarning | undefined = warnings.length ? {
+  return { snapshot, importWarning: rasterImportWarning(snapshot, warnings, result.formatLabel) };
+}
+
+export function rasterImportWarning(
+  snapshot: DocumentSnapshot, notes: readonly string[] = [], label = snapshot.name
+): ImportWarning | undefined {
+  const warnings = [...new Set([...notes, ...(snapshot.warnings ?? [])])];
+  return warnings.length ? {
     severity: "warning",
-    message: `Imported ${result.formatLabel || snapshot.name} with notes: ${warnings.slice(0, 3).join(" · ")}` +
+    message: `Imported ${label || snapshot.name} with notes: ${warnings.slice(0, 3).join(" · ")}` +
       (warnings.length > 3 ? ` (+${warnings.length - 3} more)` : ""),
     details: warnings.join("\n"),
   } : undefined;
-  return { snapshot, importWarning };
 }
 
 /** One accumulator per Open operation. Only batch callers defer their banners. */

@@ -5904,7 +5904,7 @@ fn run_semantic_mask_impl(
     let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &masked);
     std::fs::write(&final_matte, &png_bytes).map_err(|e| format!("Failed writing semantic matte: {e}"))?;
 
-    export.commit(
+    export.request(
         "mask.fromPng",
         json!({
             "layerId": layer_id, "path": final_matte, "cropToLayer": false, "invert": false,
@@ -6039,7 +6039,8 @@ fn execute_agent_steps_impl(
     steps: &[Value],
     actor: &str,
 ) -> Result<Value, String> {
-    execute_agent_steps_opts(Some(app), worker, agent, work_dir, document, incarnation, steps, actor, false, None, None)
+    execute_agent_steps_core(worker, agent, work_dir, document, incarnation, steps, actor,
+        false, None, None, None, |event| emit_agent_event(app, actor, event))
 }
 
 fn snapshot_undo_top_id(snapshot: &Value) -> Result<u64, String> {
@@ -6480,6 +6481,31 @@ fn validate_agent_step(
         .map_err(|err| format!("Invalid arguments for '{cmd}': {}", err.message))
 }
 
+// A shortcut is one logical edit. The projection may already have changed
+// during begin (hover restoration) or update, even for a no-op commit.
+fn merge_shortcut_damage(mut result: Value, prior: &[&Value]) -> Value {
+    let dest = if result["ok"] == true {
+        &mut result["data"]
+    } else if let Some(begin) = prior.iter().find(|env| env["data"]["restoredPreview"] == true) {
+        let details = &mut result["error"]["details"];
+        for key in ["restoredPreview", "document", "incarnation", "revision"] {
+            details[key] = begin["data"][key].clone();
+        }
+        details
+    } else {
+        return result;
+    };
+    for step in prior {
+        if let Some(rects) = step["data"]["dirtyRegions"].as_array().filter(|r| !r.is_empty()) {
+            if !dest["dirtyRegions"].is_array() {
+                dest["dirtyRegions"] = json!([]);
+            }
+            dest["dirtyRegions"].as_array_mut().unwrap().extend(rects.iter().cloned());
+        }
+    }
+    result
+}
+
 fn dispatch_native_step(
     host: &mut WorkerHost,
     document: &str,
@@ -6501,7 +6527,8 @@ fn dispatch_native_step(
                 return Ok(preview);
             }
             let id = preview["data"]["previewId"].as_str().ok_or("Missing preview ID")?;
-            request(cmd, json!({ "previewId": id }))
+            let commit = request(cmd, json!({ "previewId": id }))?;
+            Ok(merge_shortcut_damage(commit, &[&preview]))
         }
         "opacity.commit" if args.get("gestureId").is_none() => {
             let opacity = args["opacity"].as_f64().filter(|n| n.is_finite())
@@ -6523,18 +6550,21 @@ fn dispatch_native_step(
                 if !worker_outcome_uncertain(&update) {
                     let cancel = request("opacity.cancel", json!({ "gestureId": id }))?;
                     if cancel["ok"] != true {
-                        return Ok(cancel);
+                        return Ok(merge_shortcut_damage(cancel, &[&begin]));
                     }
+                    return Ok(merge_shortcut_damage(update, &[&begin, &cancel]));
                 }
-                return Ok(update);
+                return Ok(merge_shortcut_damage(update, &[&begin]));
             }
-            request(cmd, json!({ "gestureId": id }))
+            let commit = request(cmd, json!({ "gestureId": id }))?;
+            Ok(merge_shortcut_damage(commit, &[&begin, &update]))
         }
         _ => request(cmd, args.clone()),
     }
 }
 
 pub(crate) enum AgentDocumentEvent<'a> {
+    Opened { snapshot: &'a Value },
     Updated { snapshot: &'a Value, dirty: Option<&'a [Value]>, count: usize, restored_preview: bool },
     Closed { document: &'a str, incarnation: u64, session: &'a str },
     Uncertain { document: &'a str, incarnation: u64, session: &'a str, code: &'a str, message: &'a str },
@@ -6542,6 +6572,9 @@ pub(crate) enum AgentDocumentEvent<'a> {
 
 fn emit_agent_event(app: &AppHandle, actor: &str, event: AgentDocumentEvent<'_>) {
     match event {
+        AgentDocumentEvent::Opened { snapshot } => emit_agent_document(
+            app, "agent-doc-opened", snapshot, json!({ "actor": actor }),
+        ),
         AgentDocumentEvent::Updated { snapshot, dirty, count, restored_preview } => emit_agent_document(
             app,
             "agent-doc-updated",
@@ -6566,36 +6599,6 @@ fn emit_agent_event(app: &AppHandle, actor: &str, event: AgentDocumentEvent<'_>)
             );
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_agent_steps_opts(
-    app: Option<&AppHandle>,
-    worker: &Arc<Mutex<WorkerHost>>,
-    agent: &Arc<agent_server::AgentServerManager>,
-    work_dir: &Path,
-    document: &str,
-    incarnation: u64,
-    steps: &[Value],
-    actor: &str,
-    atomic: bool,
-    expected_session: Option<&str>,
-    mcp_session: Option<&str>,
-) -> Result<Value, String> {
-    execute_agent_steps_core(
-        worker,
-        agent,
-        work_dir,
-        document,
-        incarnation,
-        steps,
-        actor,
-        atomic,
-        None,
-        expected_session,
-        mcp_session,
-        |event| { if let Some(app) = app { emit_agent_event(app, actor, event); } },
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6769,8 +6772,7 @@ where
             Ok((args, env)) if env["ok"] == true => (args, env),
             failure => {
                 let restoration = failure.as_ref().ok()
-                    .and_then(|(_, env)| env.pointer("/error/details"))
-                    .filter(|details| details["restoredPreview"] == true);
+                    .and_then(|(_, env)| restoration_details(env));
                 let restored_preview = restoration.is_some();
                 let (reason, uncertain) = match &failure {
                     Err(err) => (err.clone(), false),
@@ -6931,6 +6933,35 @@ where
     }))
 }
 
+fn restoration_details(env: &Value) -> Option<&Value> {
+    env.pointer("/error/details").filter(|details| details["restoredPreview"] == true)
+}
+
+// Direct requests have no batch accumulator. Refresh before converting the
+// rejection to an MCP error, using the worker that actually returned it.
+fn check_mcp_response(
+    worker: &Mutex<WorkerHost>,
+    session: &str,
+    env: &Value,
+    emit: &dyn Fn(AgentDocumentEvent<'_>),
+) -> Result<(), String> {
+    if env["ok"] == true {
+        return Ok(());
+    }
+    if let Some(details) = restoration_details(env) {
+        let snapshot = {
+            let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+            fetch_snapshot_locked(&mut host, Some(session),
+                details["document"].as_str().ok_or("Missing restoration document")?,
+                details["incarnation"].as_u64().ok_or("Missing restoration incarnation")?)?
+        };
+        let dirty = details["dirtyRegions"].as_array()
+            .filter(|_| snapshot["revision"] == details["revision"]).map(Vec::as_slice);
+        emit(AgentDocumentEvent::Updated { snapshot: &snapshot, dirty, count: 0, restored_preview: true });
+    }
+    Err(worker_step_error(env))
+}
+
 impl AgentSessionBinding {
     fn snapshot(&self, worker: &Mutex<WorkerHost>) -> Result<Value, String> {
         let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
@@ -6979,6 +7010,20 @@ fn check_mcp_incarnation(args: &Value, actual: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn default_mcp_document(
+    agent: &agent_server::AgentServerManager,
+    docs: &[Value],
+    bound: Option<AgentSessionBinding>,
+) -> Option<(String, u64)> {
+    let live = |(doc, inc): &(String, u64)| docs.iter()
+        .any(|d| d["document"] == *doc && d["incarnation"] == *inc);
+    let bound = bound.map(|b| (b.document, b.incarnation)).filter(live);
+    bound.or_else(|| agent.active_doc.lock().ok()?.as_ref()
+        .map(|p| (p.document.clone(), p.incarnation)).filter(live))
+        .or_else(|| Some((docs.first()?["document"].as_str()?.to_owned(),
+                          docs.first()?["incarnation"].as_u64()?)))
+}
+
 fn resolve_mcp_document(
     worker: &Arc<Mutex<WorkerHost>>,
     agent: &Arc<agent_server::AgentServerManager>,
@@ -6988,7 +7033,7 @@ fn resolve_mcp_document(
 ) -> Result<AgentSessionBinding, String> {
     let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
     let (worker_session, docs) = worker_documents_in_session(&mut host)?;
-    let bound = agent.bound_document(session, &worker_session)?;
+    let bound = agent.observe_worker(session, &worker_session, false)?;
     let selected = if let Some(target) = args.get("document") {
         let query = target.as_str().map(str::trim).filter(|q| !q.is_empty())
             .ok_or("Expected a nonempty document ID")?;
@@ -7005,13 +7050,7 @@ fn resolve_mcp_document(
                     .to_string(),
             );
         }
-        let live = |(doc, inc): &(String, u64)| docs.iter()
-            .any(|d| d["document"] == *doc && d["incarnation"] == *inc);
-        let bound = bound.map(|b| (b.document, b.incarnation)).filter(live);
-        bound.or_else(|| agent.active_doc.lock().ok()?.as_ref()
-            .map(|p| (p.document.clone(), p.incarnation)).filter(live))
-            .or_else(|| Some((docs.first()?["document"].as_str()?.to_owned(),
-                              docs.first()?["incarnation"].as_u64()?)))
+        default_mcp_document(agent, &docs, bound)
             .ok_or("No open document in NeuralChroma. Call neuralchroma_create_document first.")?
     };
     check_mcp_incarnation(args, selected.1)?;
@@ -7020,7 +7059,7 @@ fn resolve_mcp_document(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_neuralchroma_mcp_rpc(
-    app: Option<&AppHandle>,
+    emit_event: &dyn Fn(AgentDocumentEvent<'_>),
     worker: &Arc<Mutex<WorkerHost>>,
     agent: &Arc<agent_server::AgentServerManager>,
     config_dir: &Path,
@@ -7073,14 +7112,16 @@ fn handle_neuralchroma_mcp_rpc(
     let work_dir = config_dir.join("agent-work");
 
     let resolve_tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    // Only pure queries may fall back to the active tab without an MCP session.
+    // Both visual_diff aliases execute arbitrary steps, as do dynamic skills.
     let resolve_is_mutating = rpc_method == "tools/call"
         && !matches!(
             resolve_tool_name,
-            "" | "neuralchroma_scene_graph"
-                | "neuralchroma_render_annotated"
+            "neuralchroma_scene_graph" | "aimp_scene_graph"
+                | "neuralchroma_render_annotated" | "aimp_render_annotated"
                 | "neuralchroma_export_preview"
-                | "neuralchroma_visual_diff"
-                | "neuralchroma_list_commands"
+                | "neuralchroma_sample_and_histogram"
+                | "neuralchroma_list_commands" | "aimp_list_commands"
                 | "neuralchroma_describe_command"
                 | "neuralchroma_list_documents"
                 | "neuralchroma_documents_list"
@@ -7097,6 +7138,23 @@ fn handle_neuralchroma_mcp_rpc(
             resolve_is_mutating,
         )
     };
+    let session_request = |command: &str, args: Value| -> Result<(String, Value), String> {
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let (session, env) = host.request_in_live_session(command, args).map_err(host_error)?;
+        // A rejected document.create must not clear a stale session's tombstone.
+        if command != "document.create" || env["ok"] == true {
+            agent.observe_worker(mcp_session, &session, command == "document.create")?;
+        }
+        drop(host);
+        check_mcp_response(worker, &session, &env, emit_event)?;
+        Ok((session, env))
+    };
+    let discover_documents = || -> Result<_, String> {
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let (session, docs) = worker_documents_in_session(&mut host)?;
+        let bound = agent.observe_worker(mcp_session, &session, true)?;
+        Ok((session, docs, bound))
+    };
     let provenance = || {
         let document = match resolve_doc() {
             Ok(binding) => Some(binding.document),
@@ -7106,20 +7164,23 @@ fn handle_neuralchroma_mcp_rpc(
         };
         Ok(agent.list_provenance(document.as_deref()))
     };
-    let mcp_error = |mut message: String| {
-        if message.contains("STALE_SESSION:") {
-            message.push_str(". List documents with neuralchroma_documents_list (neuralchroma_list_documents), then re-bind with neuralchroma_document_activate (neuralchroma_activate_document).");
-        }
-        message
+    let mcp_error = |message: String| {
+        if message.contains("STALE_SESSION:") { agent_server::STALE_SESSION.to_owned() } else { message }
     };
     let execute_steps = |binding: &AgentSessionBinding, steps: &[Value], atomic: bool| {
-        execute_agent_steps_opts(app, worker, agent, &work_dir, &binding.document, binding.incarnation,
-            steps, "external-agent", atomic, Some(&binding.worker_session), mcp_session)
+        execute_agent_steps_core(worker, agent, &work_dir, &binding.document, binding.incarnation,
+            steps, "external-agent", atomic, None, Some(&binding.worker_session), mcp_session, emit_event)
     };
-    let emit_document = |name: &str, snap: &Value, payload: Value| {
-        if let Some(app) = app {
-            emit_agent_document(app, name, snap, payload);
-        }
+    let direct_request = |binding: &AgentSessionBinding, command: &str, args: Value| {
+        let env = {
+            let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+            binding.request(&mut host, command, args)?
+        };
+        check_mcp_response(worker, &binding.worker_session, &env, emit_event)?;
+        Ok::<_, String>(env)
+    };
+    let emit_edit = |snapshot: &Value, restored_preview: bool| {
+        emit_event(AgentDocumentEvent::Updated { snapshot, dirty: None, count: 1, restored_preview });
     };
 
     let result_json = match rpc_method {
@@ -7241,44 +7302,39 @@ fn handle_neuralchroma_mcp_rpc(
                         "background": background,
                         "precision": precision
                     });
-                    let (worker_session, env) = worker.lock().map_err(|_| "Worker lock poisoned")?
-                        .request_in_live_session("document.create", create_args).map_err(host_error)?;
-                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
-                        Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed creating document").to_string())
-                    } else {
-                        let snap = env.pointer("/data/snapshot").cloned().unwrap_or(Value::Null);
-                        let doc_id = snap.get("document").and_then(Value::as_str).unwrap_or("").to_string();
-                        let inc = snap.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
-                        let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
-                        let binding = AgentSessionBinding { worker_session, document: doc_id.clone(), incarnation: inc };
-                        if !doc_id.is_empty() {
-                            agent.bind_document(mcp_session, &binding);
-                            agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
-                            agent.record_provenance(agent_server::ProvenanceEntry {
-                                timestamp_ms: now_millis(),
-                                document_id: doc_id.clone(),
-                                actor: "external-agent".into(),
-                                action: "document.create".into(),
-                                detail: format!("Created {width}x{height} '{name}'"),
-                                layer_id: None,
-                            });
-                            emit_document("agent-doc-opened", &snap, json!({ "actor": "external-agent" }));
-                        }
-                        let graph = agent_server::compact_scene_graph(&snap);
-                        let base = vec![json!({
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&json!({ "ok": true, "sceneGraph": graph })).unwrap_or_default()
-                        })];
-                        Ok(if !doc_id.is_empty() {
-                            attach_optional_preview(base, &args, worker, &work_dir, &binding)
-                        } else {
-                            base
-                        })
+                    let (worker_session, env) = session_request("document.create", create_args)?;
+                    let snap = env.pointer("/data/snapshot").cloned().unwrap_or(Value::Null);
+                    let doc_id = snap.get("document").and_then(Value::as_str).unwrap_or("").to_string();
+                    let inc = snap.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
+                    let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
+                    let binding = AgentSessionBinding { worker_session, document: doc_id.clone(), incarnation: inc };
+                    if !doc_id.is_empty() {
+                        agent.bind_document(mcp_session, &binding);
+                        agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
+                        agent.record_provenance(agent_server::ProvenanceEntry {
+                            timestamp_ms: now_millis(),
+                            document_id: doc_id.clone(),
+                            actor: "external-agent".into(),
+                            action: "document.create".into(),
+                            detail: format!("Created {width}x{height} '{name}'"),
+                            layer_id: None,
+                        });
+                        emit_event(AgentDocumentEvent::Opened { snapshot: &snap });
                     }
+                    let graph = agent_server::compact_scene_graph(&snap);
+                    let base = vec![json!({
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&json!({ "ok": true, "sceneGraph": graph })).unwrap_or_default()
+                    })];
+                    Ok(if !doc_id.is_empty() {
+                        attach_optional_preview(base, &args, worker, &work_dir, &binding)
+                    } else {
+                        base
+                    })
                 })(),
                 "neuralchroma_list_documents" | "neuralchroma_documents_list" => (|| -> Result<Vec<Value>, String> {
-                    let docs = list_worker_documents(worker)?;
-                    let active_id = resolve_doc().ok().map(|b| b.document);
+                    let (_, docs, bound) = discover_documents()?;
+                    let active_id = default_mcp_document(agent, &docs, bound).map(|(id, _)| id);
                     let enriched: Vec<Value> = docs
                         .into_iter()
                         .map(|mut d| {
@@ -7353,12 +7409,18 @@ fn handle_neuralchroma_mcp_rpc(
                     let doc_id = target.get("document").and_then(Value::as_str).unwrap_or("").to_string();
                     let inc = target.get("incarnation").and_then(Value::as_u64).unwrap_or(1);
                     check_mcp_incarnation(&args, inc)?;
-                    let binding = AgentSessionBinding { worker_session, document: doc_id.clone(), incarnation: inc };
-                    let snap = binding.snapshot(worker)?;
-                    agent.bind_document(mcp_session, &binding);
+                    let binding = AgentSessionBinding { worker_session: worker_session.clone(), document: doc_id.clone(), incarnation: inc };
+                    let snap = {
+                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+                        let snap = fetch_snapshot_locked(&mut host, Some(&worker_session), &doc_id, inc)?;
+                        // Only clear staleness / rebind after verifying the target in the live worker.
+                        agent.observe_worker(mcp_session, &worker_session, true)?;
+                        agent.bind_document(mcp_session, &binding);
+                        snap
+                    };
                     let top_lid = snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from);
                     agent.set_active_doc(Some(doc_id.clone()), Some(inc), top_lid);
-                    emit_document("agent-doc-opened", &snap, json!({ "actor": "external-agent" }));
+                    emit_event(AgentDocumentEvent::Opened { snapshot: &snap });
                     let compact = json!({
                         "ok": true,
                         "document": doc_id,
@@ -7367,6 +7429,12 @@ fn handle_neuralchroma_mcp_rpc(
                     });
                     Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&compact).unwrap_or_default() })])
                 })(),
+                // Only the three discovery/rebind operations above can cross a
+                // restart. Recheck on actual dispatch to close the race with restart.
+                _ if mcp_session.is_some_and(|id| {
+                    let host = worker.lock().unwrap_or_else(|e| e.into_inner());
+                    agent.is_stale_session(id, host.session_id())
+                }) => Err(agent_server::STALE_SESSION.into()),
                 "neuralchroma_list_fonts" => (|| -> Result<Vec<Value>, String> {
                     let filter = args
                         .get("filter")
@@ -7374,13 +7442,7 @@ fn handle_neuralchroma_mcp_rpc(
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(120).clamp(1, 500) as usize;
-                    let env = {
-                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                        host.request_in_live_session("text.listFonts", json!({})).map_err(host_error)?.1
-                    };
-                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
-                        return Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed listing fonts").to_string());
-                    }
+                    let env = session_request("text.listFonts", json!({}))?.1;
                     let all_fonts: Vec<String> = env
                         .pointer("/data/fonts")
                         .and_then(Value::as_array)
@@ -7994,15 +8056,9 @@ fn handle_neuralchroma_mcp_rpc(
                     if let Some(pos) = args.get("position").and_then(Value::as_i64) {
                         paste_args["position"] = json!(pos);
                     }
-                    let paste_res = {
-                        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                        binding.request(&mut host, "layer.pastePng", paste_args)
-                    };
+                    let paste_res = direct_request(&binding, "layer.pastePng", paste_args);
                     let _ = std::fs::remove_file(&tmp_path);
                     let env = paste_res?;
-                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
-                        return Err(env.pointer("/error/message").and_then(Value::as_str).unwrap_or("Failed pasting image layer").to_string());
-                    }
                     agent.record_undo(mcp_session, &env);
                     let new_lid = env.pointer("/data/layerId").and_then(Value::as_str).map(String::from);
                     let mut follow_steps: Vec<Value> = Vec::new();
@@ -8017,17 +8073,18 @@ fn handle_neuralchroma_mcp_rpc(
                             follow_steps.push(json!({ "command": "layer.setClipping", "label": "Image Clipping Mask", "arguments": { "layerId": lid, "clipped": clip } }));
                         }
                     }
-                    let snap = if !follow_steps.is_empty() {
+                    // The paste already committed outside the optional property
+                    // batch. Refresh it even if those steps fail or do no damage.
+                    let pasted = match env.pointer("/data/snapshot") {
+                        Some(snapshot) => snapshot.clone(),
+                        None => binding.snapshot(worker)?,
+                    };
+                    emit_edit(&pasted, env["data"]["restoredPreview"] == true);
+                    let snap = if follow_steps.is_empty() {
+                        pasted
+                    } else {
                         let fout = execute_steps(&binding, &follow_steps, true)?;
                         fout.get("snapshot").cloned().unwrap_or(Value::Null)
-                    } else {
-                        let s = env
-                            .pointer("/data/snapshot")
-                            .cloned()
-                            .or_else(|| binding.snapshot(worker).ok())
-                            .unwrap_or(Value::Null);
-                        emit_document("agent-doc-updated", &s, json!({ "actor": "external-agent", "stepCount": 1 }));
-                        s
                     };
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
@@ -8241,15 +8298,14 @@ fn handle_neuralchroma_mcp_rpc(
                 }),
                 "neuralchroma_sample_and_histogram" => resolve_doc().and_then(|binding| {
                     let mut report = serde_json::Map::new();
-                    let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
                     if let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
                         let radius = args.get("radius").and_then(Value::as_i64).unwrap_or(1).clamp(0, 64);
-                        let env = binding.request(&mut host, "color.sample", json!({ "x": x, "y": y, "radius": radius, "scope": "merged" }))?;
+                        let env = direct_request(&binding, "color.sample", json!({ "x": x, "y": y, "radius": radius, "scope": "merged" }))?;
                         report.insert("sample".into(), env.get("data").cloned().unwrap_or(Value::Null));
                     }
                     if args.get("includeHistogram").and_then(Value::as_bool).unwrap_or(true) {
                         let bins = args.get("bins").and_then(Value::as_i64).unwrap_or(64).clamp(16, 256);
-                        let env = binding.request(&mut host, "image.histogram", json!({ "scope": "merged", "bins": bins }))?;
+                        let env = direct_request(&binding, "image.histogram", json!({ "scope": "merged", "bins": bins }))?;
                         report.insert("histogram".into(), env.get("data").cloned().unwrap_or(Value::Null));
                     }
                     Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&Value::Object(report)).unwrap_or_default() })])
@@ -8357,12 +8413,7 @@ fn handle_neuralchroma_mcp_rpc(
                     ])
                 }),
                 "neuralchroma_list_commands" | "aimp_list_commands" => {
-                    let res = worker
-                        .lock()
-                        .map_err(|_| "Worker lock poisoned".to_string())
-                        .and_then(|mut h| {
-                            h.request_in_live_session("session.commands", json!({})).map_err(host_error)
-                        });
+                    let res = session_request("session.commands", json!({}));
                     res.map(|(_, env)| {
                         vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&env["data"]).unwrap_or_default() })]
                     })
@@ -8374,6 +8425,7 @@ fn handle_neuralchroma_mcp_rpc(
                     let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
                     let inv = args.get("invertMask").and_then(Value::as_bool);
                     let env = run_vision_action_impl(worker, &work_dir, &binding.document, binding.incarnation, Some(&binding.worker_session), &lid, action, scale, None, inv)?;
+                    check_mcp_response(worker, &binding.worker_session, &env, emit_event)?;
                     agent.record_undo(mcp_session, &env);
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
@@ -8384,7 +8436,7 @@ fn handle_neuralchroma_mcp_rpc(
                         layer_id: Some(lid.clone()),
                     });
                     if let Some(snap2) = env.pointer("/data/snapshot") {
-                        emit_document("agent-doc-updated", snap2, json!({ "actor": "external-agent", "stepCount": 1 }));
+                        emit_edit(snap2, env["data"]["restoredPreview"] == true);
                     }
                     let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "action": action }).to_string() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &binding))
@@ -8407,6 +8459,7 @@ fn handle_neuralchroma_mcp_rpc(
                         worker, &work_dir, &binding.document, binding.incarnation, Some(&binding.worker_session),
                         Some(snapshot_revision(&snap)?), &lid, b, feather,
                     )?;
+                    check_mcp_response(worker, &binding.worker_session, &env, emit_event)?;
                     agent.record_undo(mcp_session, &env);
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
@@ -8417,7 +8470,7 @@ fn handle_neuralchroma_mcp_rpc(
                         layer_id: Some(lid.clone()),
                     });
                     if let Some(snap2) = env.pointer("/data/snapshot") {
-                        emit_document("agent-doc-updated", snap2, json!({ "actor": "external-agent", "stepCount": 1 }));
+                        emit_edit(snap2, env["data"]["restoredPreview"] == true);
                     }
                     let base = vec![json!({ "type": "text", "text": json!({ "ok": env.get("ok"), "layerId": lid, "box": b }).to_string() })];
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &binding))
@@ -8504,7 +8557,9 @@ fn agent_server_start(
     let token_arc = Arc::clone(&state.agent.token);
     let cfg_for_handler = cfg_dir.clone();
     let handler = Arc::new(move |method: &str, path: &str, body: &str, session: Option<&str>| {
-        handle_neuralchroma_mcp_rpc(Some(&app_clone), &worker_clone, &agent_clone, &cfg_for_handler,
+        handle_neuralchroma_mcp_rpc(
+            &|event| emit_agent_event(&app_clone, "external-agent", event),
+            &worker_clone, &agent_clone, &cfg_for_handler,
             method, path, body, session)
     });
     agent_server::spawn_mcp_http_server(listen_port, running_flag, token_arc, handler)?;
@@ -8711,6 +8766,9 @@ async fn agent_semantic_mask(
             box_norm,
             feather.unwrap_or(2.0),
         )?;
+        if env["ok"] != true {
+            return Err(worker_step_error(&env));
+        }
         state.agent.record_provenance(agent_server::ProvenanceEntry {
             timestamp_ms: now_millis(),
             document_id: document,
@@ -8999,6 +9057,9 @@ fn llm_semantic_select_sync(
         box_norm,
         feather.unwrap_or(2.0),
     )?;
+    if env["ok"] != true {
+        return Err(worker_step_error(&env));
+    }
     state.agent.record_provenance(agent_server::ProvenanceEntry {
         timestamp_ms: now_millis(),
         document_id: document,
@@ -12554,10 +12615,86 @@ mod real_worker_tests {
     ) -> Value {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":tool,"arguments":args}});
-        let (status, _, response) = handle_neuralchroma_mcp_rpc(None, worker, agent,
+        let (status, _, response) = handle_neuralchroma_mcp_rpc(&|_| {}, worker, agent,
             &std::env::temp_dir(), "POST", "/mcp", &body.to_string(), Some(session));
         assert_eq!(status, 200);
         serde_json::from_str::<Value>(&response).unwrap()["result"].clone()
+    }
+
+    #[test]
+    fn real_worker_mcp_unbound_inspection_rejects_reused_explicit_id_until_rediscovery() {
+        let (worker, _) = wave2_document(json!({"width":16,"height":16}));
+        let worker = Arc::new(worker);
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        let create = |name| protected_test_request(&worker, &Value::Null, "document.create",
+            json!({"name":name,"width":16,"height":16}))["snapshot"].clone();
+        let original = create("A");
+        let call = |client, tool, args| mcp_test_call(&worker, &agent, client, tool, args);
+        let target = json!({"document":"doc-2","incarnation":2});
+        let scene = "neuralchroma_scene_graph";
+        let list = "neuralchroma_documents_list";
+        assert_eq!(call("inspect", scene, target.clone())["isError"], false);
+        assert_eq!(call("list", list, json!({}))["isError"], false);
+        assert_eq!(call("commands", "neuralchroma_list_commands", json!({}))["isError"], false);
+        worker.lock().unwrap().restart().unwrap();
+        create("A");
+        let other = create("B");
+        assert_ne!(original["session"], other["session"]);
+        assert_eq!(other["document"], "doc-2");
+        assert_eq!(other["incarnation"], 2);
+        let mut edit = target.clone();
+        edit["steps"] = json!([{"command":"layer.create","arguments":{"name":"Mark"}}]);
+        let batch = "neuralchroma_batch_execute";
+        for client in ["inspect", "list", "commands"] {
+            for (tool, args) in [(batch, edit.clone()), (scene, target.clone()), (scene, json!({})),
+                                 ("neuralchroma_describe_command", json!({}))] {
+                let rejected = call(client, tool, args);
+                assert_eq!(rejected["isError"], true, "{rejected}");
+                assert_eq!(rejected["content"][0]["text"], agent_server::STALE_SESSION);
+            }
+        }
+        let after = fetch_document_snapshot(&worker, "doc-2", 2).unwrap();
+        for key in ["revision", "layers", "history", "dirty"] {
+            assert_eq!(after[key], other[key], "B's {key} changed");
+        }
+        // Failed rediscovery/rebind calls must NOT clear a stale session's tombstone.
+        assert_eq!(call("list", "neuralchroma_document_activate", json!({"document":"doc-2","incarnation":999}))["isError"], true);
+        assert_eq!(call("list", batch, edit.clone())["content"][0]["text"], agent_server::STALE_SESSION);
+        assert_eq!(call("commands", "neuralchroma_create_document", json!({"width":0,"height":0}))["isError"], true);
+        assert_eq!(call("commands", batch, edit.clone())["content"][0]["text"], agent_server::STALE_SESSION);
+        assert_eq!(call("inspect", list, json!({}))["isError"], false);
+        assert_eq!(call("inspect", scene, target.clone())["isError"], false);
+        assert_eq!(call("list", "neuralchroma_document_activate", target.clone())["isError"], false);
+        assert_eq!(call("list", batch, json!({"steps":edit["steps"]}))["isError"], false);
+        assert_eq!(fetch_document_snapshot(&worker, "doc-2", 2).unwrap()["layers"][0]["name"], "Mark");
+        assert_eq!(call("commands", "neuralchroma_create_document", json!({"width":16,"height":16}))["isError"], false);
+        assert_eq!(call("commands", scene, json!({}))["isError"], false);
+        agent.invalidate_worker_session();
+        assert!(call("inspect", batch, edit).to_string().contains("STALE_SESSION"));
+    }
+
+    #[test]
+    fn real_worker_mcp_visual_diff_requires_unambiguous_target() {
+        let (worker, a) = wave2_document(json!({"width":16,"height":16}));
+        let worker = Arc::new(worker);
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        let b = protected_test_request(&worker, &Value::Null, "document.create",
+            json!({"width":16,"height":16}))["snapshot"].clone();
+        for tool in ["neuralchroma_visual_diff", "aimp_visual_diff"] {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":tool,"arguments":{"steps":[{"command":"layer.create","arguments":{"name":"Mark"}}]}}});
+            let (_, _, response) = handle_neuralchroma_mcp_rpc(&|_| {}, &worker, &agent,
+                &std::env::temp_dir(), "POST", "/mcp", &body.to_string(), None);
+            let result = &serde_json::from_str::<Value>(&response).unwrap()["result"];
+            assert_eq!(result["isError"], true, "{result}");
+            assert!(response.contains("Multiple documents"), "{response}");
+        }
+        for before in [a, b] {
+            let after = protected_test_request(&worker, &before, "document.snapshot", json!({}));
+            for key in ["revision", "layers", "history", "dirty"] {
+                assert_eq!(after["snapshot"][key], before[key]);
+            }
+        }
     }
 
     #[test]
@@ -12605,13 +12742,12 @@ mod real_worker_tests {
         // A previously resolved request cannot race the restart either.
         assert!(old.request(&mut worker.lock().unwrap(), "layer.create", json!({"name":"Late"}))
             .unwrap_err().contains("STALE_SESSION"));
-        assert_eq!(call("neuralchroma_documents_list", json!({}))["isError"], false);
         let report = call("neuralchroma_provenance_report", json!({}));
         assert_eq!(report["isError"], true, "{report}");
         assert!(report.to_string().contains("STALE_SESSION"));
         let resource = json!({"jsonrpc":"2.0","id":2,"method":"resources/read",
             "params":{"uri":"neuralchroma://provenance.json"}});
-        let (_, _, response) = handle_neuralchroma_mcp_rpc(None, &worker, &agent,
+        let (_, _, response) = handle_neuralchroma_mcp_rpc(&|_| {}, &worker, &agent,
             &std::env::temp_dir(), "POST", "/mcp", &resource.to_string(), Some("old-client"));
         let response: Value = serde_json::from_str(&response).unwrap();
         let error = response["error"]["message"].as_str().unwrap();
@@ -12639,7 +12775,7 @@ mod real_worker_tests {
         let doc = &snap["document"];
         success(call("first", "neuralchroma_activate_document", json!({"document":doc})));
         success(call("second", "neuralchroma_create_document", json!({"width":64,"height":64})));
-        let other = agent.bound_document(Some("second"), snap["session"].as_str().unwrap()).unwrap().unwrap();
+        let other = agent.observe_worker(Some("second"), snap["session"].as_str().unwrap(), false).unwrap().unwrap();
         agent.set_active_doc(Some(other.document.clone()), Some(other.incarnation), None);
         let undo = "neuralchroma_undo_redo";
         let rejected = call("first", undo, json!({"action":"undo"}));
@@ -14099,6 +14235,78 @@ mod real_worker_tests {
         assert_eq!(sample(), committed);
     }
 
+    fn assert_mcp_hover_update(tool: &str, rejected: bool, arguments: impl FnOnce(&Value) -> Value) {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16,"background":"black"}));
+        let worker = Arc::new(worker);
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let layer = call("layer.create", json!({"fill":"white"}))["snapshot"]["layers"][0].clone();
+        let sample = || call("color.sample", json!({"x":4,"y":4,"scope":"merged"}))["documentRgba"].clone();
+        let committed = sample();
+        let hover = call("layer.setMode", json!({"layerId":layer["id"],"mode":"multiply","preview":true}));
+        assert_ne!(sample(), committed);
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":tool,"arguments":arguments(&layer)}});
+        let updates = std::cell::RefCell::new(Vec::new());
+        let (_, _, response) = handle_neuralchroma_mcp_rpc(&|event| {
+            let AgentDocumentEvent::Updated { snapshot, dirty, count, restored_preview } = event
+                else { panic!("expected a document update") };
+            updates.borrow_mut().push((snapshot.clone(), dirty.map(|r| r.to_vec()), count, restored_preview));
+        }, &worker, &agent, &std::env::temp_dir(), "POST", "/mcp", &body.to_string(), Some("hover"));
+        let result = &serde_json::from_str::<Value>(&response).unwrap()["result"];
+        assert_eq!(result["isError"], rejected, "{result}");
+        let mut updates = updates.into_inner();
+        assert_eq!(updates.len(), 1, "{result}");
+        let (fresh, dirty, count, restored) = updates.pop().unwrap();
+        assert_eq!(count, usize::from(!rejected));
+        assert_eq!(fresh["document"], snap["document"]);
+        assert_eq!(fresh["session"], snap["session"]);
+        assert_eq!(fresh["layers"][0]["mode"], "normal");
+        if rejected {
+            assert!(restored);
+            assert!(response.contains("INVALID_ARGUMENT"), "{response}");
+            assert_eq!(fresh["revision"], hover["snapshot"]["revision"].as_u64().unwrap() + 1);
+        }
+        assert!(dirty.unwrap().iter().any(|r| {
+            let x = r["x"].as_i64().unwrap();
+            let y = r["y"].as_i64().unwrap();
+            x <= 4 && y <= 4 && x + r["width"].as_i64().unwrap() > 4 && y + r["height"].as_i64().unwrap() > 4
+        }), "missing restoration damage");
+        assert_eq!(sample(), committed);
+    }
+
+    #[test]
+    fn real_worker_mcp_rejected_mode_commit_reports_and_emits_restoration() {
+        assert_rejected_hover_restoration("layer.setMode", "INVALID_ARGUMENT");
+        assert_mcp_hover_update("neuralchroma_batch_execute", true, |layer| json!({
+            "atomic":false,"steps":[{"command":"layer.setMode",
+                "arguments":{"layerId":layer["id"],"mode":"pass-through"}}]
+        }));
+    }
+
+    #[test]
+    fn real_worker_mcp_rejected_image_layer_emits_restoration() {
+        let png = formats::encode_rgba_png(1, 1, &[255, 0, 0, 255]);
+        assert_mcp_hover_update("neuralchroma_add_image_layer", true, |_| json!({
+            "imageBase64":agent_server::encode_base64_str(&png),"position":-1
+        }));
+    }
+
+    #[test]
+    fn real_worker_mcp_noop_opacity_shortcut_emits_begin_damage() {
+        assert_mcp_hover_update("neuralchroma_batch_execute", false, |layer| json!({
+            "steps":[{"command":"opacity.commit","arguments":{"layerId":layer["id"],"opacity":layer["opacity"]}}]
+        }));
+    }
+
+    #[test]
+    fn real_worker_mcp_filter_shortcut_preserves_begin_rejection() {
+        assert_mcp_hover_update("neuralchroma_batch_execute", true, |layer| json!({
+            "steps":[{"command":"filter.commitLive","arguments":{
+                "layerId":layer["id"],"operation":"gegl:exposure","properties":{"exposure":"bad"}}}]
+        }));
+    }
+
     #[test]
     fn real_worker_rejected_fill_reports_hover_restoration_damage() {
         assert_rejected_hover_restoration("layer.fill", "TARGET_LOCKED");
@@ -14121,6 +14329,7 @@ mod real_worker_tests {
 
         let args = match command {
             "layer.fill" => json!({"layerId":top,"colorHex":"#ff0000"}),
+            "layer.setMode" => json!({"layerId":top,"mode":"pass-through"}),
             "image.setResolution" => json!({"resolutionX":0,"resolutionY":72}),
             _ => unreachable!(),
         };
@@ -14379,6 +14588,37 @@ mod real_worker_tests {
             assert!(std::fs::read_to_string(result.xmp_path.unwrap()).unwrap().contains("NeuralCreator"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_worker_import_webp_warns_on_malformed_embedded_icc() {
+        let worker = Mutex::new(require_worker_for_integration_test().expect("build gimp-next-worker"));
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "bad-icc", "webp");
+        // Wrap a valid 1x1 lossless frame in VP8X with the ICC flag set.
+        let mut encoded = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+            .encode(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+        assert_eq!(&encoded[12..16], b"VP8L");
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        bytes.extend_from_slice(&[0x20,0,0,0,0,0,0,0,0,0]);
+        bytes.extend_from_slice(b"ICCP\x04\0\0\0junk");
+        bytes.extend_from_slice(&encoded[12..]);
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let imported = protected_test_request(&worker, &Value::Null, "document.importImage", json!({"path":path}));
+        let snap = &imported["snapshot"];
+        assert_eq!(snap["width"], 1);
+        assert_eq!(snap["height"], 1);
+        assert!(snap["warnings"].as_array().unwrap().iter().any(|w|
+            w.as_str().is_some_and(|s| s.contains("ICC profile"))), "{snap}");
+        let sample = protected_test_request(&worker, snap, "color.sample", json!({"x":0,"y":0,"scope":"merged"}));
+        let rgba = &sample["documentRgba"];
+        assert!(rgba[0].as_f64().unwrap() > 0.99 && rgba[1].as_f64().unwrap() < 0.01
+            && rgba[2].as_f64().unwrap() < 0.01 && rgba[3].as_f64().unwrap() > 0.99, "{rgba}");
+        let clean = protected_test_request(&worker, &Value::Null, "document.create", json!({"width":16,"height":16}));
+        assert_eq!(clean["snapshot"]["warnings"], json!([]));
     }
 
     #[test]

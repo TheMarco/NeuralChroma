@@ -183,9 +183,9 @@ import {
 import {
   BlendPreviewQueue, SessionCheckpoints, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
-  finishRasterImport, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
+  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
-  type HistoryAction, runHistoryCommand, textHistoryAction,
+  type HistoryAction, runHistoryCommand, textHistoryAction, voiceResultHandler,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
@@ -1084,6 +1084,80 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const checkpointsRef = useRef(new SessionCheckpoints());
+  const failedCheckpointBackoffRef = useRef<Record<string, { rev: number; retryAfterMs: number }>>({});
+  const checkpointTab = useCallback((tab: OpenTab) => {
+    const s = latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
+    const cpKey = checkpointKey(s);
+    const checkpoints = checkpointsRef.current;
+    const failInfo = failedCheckpointBackoffRef.current[cpKey];
+    if (failInfo && failInfo.rev === s.revision && Date.now() < failInfo.retryAfterMs) {
+      return;
+    }
+    void checkpoints.publish({ ...tab, snapshot: s }, (previous) => {
+      let docKey = tab.recoveryKey;
+      if (!docKey) {
+        docKey = makeRecoveryKey();
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.snapshot.document === s.document && !t.recoveryKey
+              ? { ...t, recoveryKey: docKey }
+              : t
+          )
+        );
+      }
+      return saveRecoveryCheckpoint({
+        expectedPrevious: previous?.docKey === docKey ? previous : undefined,
+        expectedSession: s.session,
+        document: s.document,
+        incarnation: s.incarnation,
+        docKey,
+        displayName: tab.displayNameOverride || s.name,
+        sourcePath: tab.recoveredFromCheckpoint
+          ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
+          : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
+        currentPath: s.path,
+        revision: s.revision,
+        width: s.width,
+        height: s.height,
+      })
+        .then((entry) => {
+          delete failedCheckpointBackoffRef.current[cpKey];
+          if (entry && typeof entry.revision === "number") {
+            setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+          }
+          void listRecoverable().then(setRecoverable).catch(() => {});
+          return entry;
+        })
+        .catch((err) => {
+          failedCheckpointBackoffRef.current[cpKey] = {
+            rev: s.revision,
+            retryAfterMs: Date.now() + 30_000,
+          };
+          setBanner({
+            severity: "warning",
+            message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
+          });
+          return undefined;
+        });
+    });
+  }, []);
+
+  const discardTabCheckpoint = useCallback(async (tab: OpenTab, explicit = false) => {
+    const key = checkpointKey(tab.snapshot);
+    try {
+      await checkpointsRef.current.discard(tab, async (entry) => {
+        await discardRecovery(entry.docKey, entry);
+        setRecoverable((entries) => entries.filter((e) =>
+          e.docKey !== entry.docKey || e.generation !== entry.generation || e.checkpointPath !== entry.checkpointPath
+        ));
+      }, explicit);
+    } catch (error) {
+      setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` });
+    }
+    delete failedCheckpointBackoffRef.current[key];
+  }, []);
+
   const applySnapshot = useCallback(
     (
       snap: DocumentSnapshot,
@@ -1129,6 +1203,9 @@ export const App: React.FC = () => {
         return;
       }
       latestSnapshotByDocRef.current.set(snap.document, snap);
+      if (existingTab) {
+        checkpointsRef.current.reconcileClean(existingTab, snap, checkpointTab, discardTabCheckpoint);
+      }
 
       setTabs((prev) =>
         prev.map((tab) => {
@@ -1184,7 +1261,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    []
+    [checkpointTab, discardTabCheckpoint]
   );
 
   const drainBlendModeHoverQueue = useCallback(() => {
@@ -3607,80 +3684,6 @@ export const App: React.FC = () => {
 
   // D6 / M7 fix: continuous 15-second max-interval checkpointing across ALL dirty tabs,
   // keyed by (session, document, incarnation) with bounded retry backoff on transient errors.
-  const checkpointsRef = useRef(new SessionCheckpoints());
-  const failedCheckpointBackoffRef = useRef<Record<string, { rev: number; retryAfterMs: number }>>({});
-  const checkpointTab = useCallback((tab: OpenTab) => {
-    const s = latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
-    const cpKey = checkpointKey(s);
-    const checkpoints = checkpointsRef.current;
-    const failInfo = failedCheckpointBackoffRef.current[cpKey];
-    if (failInfo && failInfo.rev === s.revision && Date.now() < failInfo.retryAfterMs) {
-      return;
-    }
-    void checkpoints.publish({ ...tab, snapshot: s }, (previous) => {
-      let docKey = tab.recoveryKey;
-      if (!docKey) {
-        docKey = makeRecoveryKey();
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.snapshot.document === s.document && !t.recoveryKey
-              ? { ...t, recoveryKey: docKey }
-              : t
-          )
-        );
-      }
-      return saveRecoveryCheckpoint({
-        expectedPrevious: previous?.docKey === docKey ? previous : undefined,
-        expectedSession: s.session,
-        document: s.document,
-        incarnation: s.incarnation,
-        docKey,
-        displayName: tab.displayNameOverride || s.name,
-        sourcePath: tab.recoveredFromCheckpoint
-          ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
-          : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
-        currentPath: s.path,
-        revision: s.revision,
-        width: s.width,
-        height: s.height,
-      })
-        .then((entry) => {
-          delete failedCheckpointBackoffRef.current[cpKey];
-          if (entry && typeof entry.revision === "number") {
-            setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
-          }
-          void listRecoverable().then(setRecoverable).catch(() => {});
-          return entry;
-        })
-        .catch((err) => {
-          failedCheckpointBackoffRef.current[cpKey] = {
-            rev: s.revision,
-            retryAfterMs: Date.now() + 30_000,
-          };
-          setBanner({
-            severity: "warning",
-            message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
-          });
-          return undefined;
-        });
-    });
-  }, []);
-
-  const discardTabCheckpoint = useCallback(async (tab: OpenTab, explicit = false) => {
-    const key = checkpointKey(tab.snapshot);
-    try {
-      await checkpointsRef.current.discard(tab, async (entry) => {
-        await discardRecovery(entry.docKey, entry);
-        setRecoverable((entries) => entries.filter((e) =>
-          e.docKey !== entry.docKey || e.generation !== entry.generation || e.checkpointPath !== entry.checkpointPath
-        ));
-      }, explicit);
-    } catch (error) {
-      setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` });
-    }
-    delete failedCheckpointBackoffRef.current[key];
-  }, []);
-
   useEffect(() => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -4078,6 +4081,7 @@ export const App: React.FC = () => {
           }
           snap = detached.data.snapshot;
         }
+        if (isRaster && !extResForRaster) importWarning = rasterImportWarning(snap);
         const defaultLayer = pickDefaultLayer(snap.layers);
         const initialTarget: ActiveTarget | null = defaultLayer
           ? { layerId: defaultLayer.id, component: "layer" }
@@ -4109,7 +4113,7 @@ export const App: React.FC = () => {
         if (!openedFromRecovery && !opts?.fromClipboard) {
           addRecentFile(path, snap.name);
         }
-        if (snap.warnings.length > 0) {
+        if (!isRaster && snap.warnings.length > 0) {
           setCompatOpen(true);
         }
         if (importWarning) {
@@ -4468,10 +4472,12 @@ export const App: React.FC = () => {
   );
 
   // A queued restore may still be behind a hover IPC even after pointer leave.
-  const cancelBlendModePreview = useCallback(async () => {
-    handleBlendModeHover(null);
+  const cancelBlendModePreview = useCallback(async (
+    target: Pick<DocumentSnapshot, "document" | "incarnation" | "session"> | null = stateRef.current.doc
+  ) => {
+    if (target) blendPreviewsRef.current.restore(target);
     await drainBlendModeHoverQueue();
-  }, [handleBlendModeHover, drainBlendModeHoverQueue]);
+  }, [drainBlendModeHoverQueue]);
 
   const handleExportImage = useCallback(
     async (req: ExportRequest): Promise<boolean> => {
@@ -8363,13 +8369,18 @@ export const App: React.FC = () => {
   const handleRunCopilotPlan = useCallback(
     async (
       steps: CopilotStep[],
-      onStepDone: (idx: number) => void
+      onStepDone: (idx: number) => void,
+      target = stateRef.current.doc,
+      layerId = stateRef.current.activeLayer?.id ?? null
     ): Promise<OfflinePlanRunResult> => {
-      if (!doc) return { completed: 0, failedIdx: 0, error: "No active document." };
+      if (!target) return { completed: 0, failedIdx: 0, error: "No active document." };
       setBusyCmd(true);
       try {
-        let curSnap = doc;
-        let curLayerId = activeLayer?.id ?? pickDefaultLayer(doc.layers)?.id ?? null;
+        const identity = {
+          expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+        };
+        let curSnap = target;
+        let curLayerId = layerId ?? pickDefaultLayer(target.layers)?.id ?? null;
 
         let completedSteps = 0;
         for (let i = 0; i < steps.length; i++) {
@@ -8379,8 +8390,7 @@ export const App: React.FC = () => {
           let failedEnv: Envelope<unknown> | null = null;
           if (a.kind === "filter" && curLayerId) {
             const pEnv = await docCommand<{ previewId: string }>("filter.previewBegin", {
-              document: curSnap.document,
-              incarnation: curSnap.incarnation,
+              ...identity,
               arguments: {
                 layerId: curLayerId,
                 operation: a.op,
@@ -8392,8 +8402,7 @@ export const App: React.FC = () => {
               const cEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
                 "filter.commitLive",
                 {
-                  document: curSnap.document,
-                  incarnation: curSnap.incarnation,
+                  ...identity,
                   arguments: { previewId: pEnv.data.previewId },
                 }
               );
@@ -8413,8 +8422,7 @@ export const App: React.FC = () => {
             const env = await docCommand<{ layerId?: string; snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "layer.applyLut",
               {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
+                ...identity,
                 arguments: { layerId: curLayerId, preset: a.preset, strength: a.strength, asNewLayer: true },
               }
             );
@@ -8432,9 +8440,7 @@ export const App: React.FC = () => {
             }
           } else if (a.kind === "vision" && curLayerId) {
             const res = await localVisionAction({
-              document: curSnap.document,
-              incarnation: curSnap.incarnation,
-              expectedSession: curSnap.session,
+              ...identity,
               layerId: curLayerId,
               action: a.action,
               scale: a.scale,
@@ -8465,8 +8471,7 @@ export const App: React.FC = () => {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.frequencySeparation",
               {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
+                ...identity,
                 arguments: { radius: a.radius, ...(curLayerId ? { layerId: curLayerId } : {}) },
               }
             );
@@ -8482,8 +8487,7 @@ export const App: React.FC = () => {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "layer.applyStyle",
               {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
+                ...identity,
                 arguments: { layerId: curLayerId, styles: a.patch },
               }
             );
@@ -8507,8 +8511,7 @@ export const App: React.FC = () => {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.crop",
               {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
+                ...identity,
                 arguments: { x: cx, y: cy, width: cw, height: ch, deletePixels: false },
               }
             );
@@ -8523,7 +8526,7 @@ export const App: React.FC = () => {
           } else if (a.kind === "precision") {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.convertPrecision",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { precision: a.precision } }
+              { ...identity, arguments: { precision: a.precision } }
             );
             if (env.ok && env.data?.snapshot) {
               curSnap = env.data.snapshot;
@@ -8537,8 +8540,7 @@ export const App: React.FC = () => {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.colorProfile",
               {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
+                ...identity,
                 arguments: { action: "convert", preset: a.preset, intent: "relative", bpc: true },
               }
             );
@@ -8553,7 +8555,7 @@ export const App: React.FC = () => {
           } else if (a.kind === "align-center" && curLayerId) {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "layer.alignCenter",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
+              { ...identity, arguments: { layerId: curLayerId } }
             );
             if (env.ok && env.data?.snapshot) {
               curSnap = env.data.snapshot;
@@ -8566,7 +8568,7 @@ export const App: React.FC = () => {
           } else if (a.kind === "flip") {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.flip",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { direction: a.direction } }
+              { ...identity, arguments: { direction: a.direction } }
             );
             if (env.ok && env.data?.snapshot) {
               curSnap = env.data.snapshot;
@@ -8579,7 +8581,7 @@ export const App: React.FC = () => {
           } else if (a.kind === "flatten") {
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "image.flatten",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
+              { ...identity, arguments: {} }
             );
             if (env.ok && env.data?.snapshot) {
               curSnap = env.data.snapshot;
@@ -8615,7 +8617,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [activeLayer?.id, announce, applySnapshot, doc, handleProtocolFailure]
+    [announce, applySnapshot, handleProtocolFailure]
   );
 
   // Sync Computer-Use Agent Mode (⇧⌘A) into WebGL/Overlay Canvas Controller
@@ -8850,16 +8852,11 @@ export const App: React.FC = () => {
 
   const runHistory = useCallback(
     (target: DocumentSnapshot, action: HistoryAction, prepare?: () => Promise<boolean>) =>
-      runHistoryCommand<OpenTab>(target, action, {
+      runHistoryCommand(target, action, {
         cancelBlendModePreview, prepare, recordCommandTiming, handleProtocolFailure,
-        checkpointTab, discardTabCheckpoint,
-        applyHistorySnapshot(snap, regions) {
-          applySnapshot(snap, regions);
-          if (latestSnapshotByDocRef.current.get(snap.document) !== snap) return;
-          return tabsRef.current.find((tab) => checkpointKey(tab.snapshot) === checkpointKey(snap));
-        },
+        applyHistorySnapshot: applySnapshot,
       }),
-    [applySnapshot, cancelBlendModePreview, checkpointTab, discardTabCheckpoint, handleProtocolFailure, recordCommandTiming]
+    [applySnapshot, cancelBlendModePreview, handleProtocolFailure, recordCommandTiming]
   );
 
   // ⌘K `>` Deterministic Command-Line Script Power Strip executor
@@ -9163,6 +9160,7 @@ export const App: React.FC = () => {
   // Push-to-Talk Voice Studio (⇧⌘V) using Web Speech API (macOS dictation / speech recognition)
   const handleVoicePhrase = useCallback(
     async (raw: string) => {
+      const liveDoc = stateRef.current.doc;
       const p = raw.trim().toLowerCase();
       if (!p) return;
       setVoiceTranscript(raw.trim());
@@ -9196,8 +9194,8 @@ export const App: React.FC = () => {
         return;
       }
       const history = textHistoryAction(p, "voice");
-      if (history && doc) {
-        await runHistory(doc, history);
+      if (history && liveDoc) {
+        await runHistory(liveDoc, history);
         return;
       }
       if (/mirror\s+view|flip\s+view/.test(p)) {
@@ -9211,14 +9209,19 @@ export const App: React.FC = () => {
         return;
       }
       const steps = planNaturalLanguageEdits(p);
-      if (steps.length > 0 && doc) {
-        await handleRunCopilotPlan(steps, () => {});
+      if (steps.length > 0 && liveDoc) {
+        const layerId = stateRef.current.activeLayer?.id ?? null;
+        await cancelBlendModePreview(liveDoc);
+        await handleRunCopilotPlan(steps, () => {}, liveDoc, layerId);
       } else {
         announce(`Voice heard: "${raw.trim()}"`);
       }
     },
-    [announce, doc, handleRunCopilotPlan, runHistory]
+    [announce, cancelBlendModePreview, handleRunCopilotPlan, runHistory]
   );
+
+  const handleVoicePhraseRef = useRef(handleVoicePhrase);
+  handleVoicePhraseRef.current = handleVoicePhrase;
 
   const handleToggleVoiceStudio = useCallback(() => {
     if (voiceListening) {
@@ -9261,15 +9264,7 @@ export const App: React.FC = () => {
       rec.continuous = true;
       rec.interimResults = true;
       rec.lang = "en-US";
-      rec.onresult = (ev) => {
-        const last = ev.results[ev.results.length - 1];
-        if (!last) return;
-        const txt = last[0]?.transcript ?? "";
-        setVoiceTranscript(txt);
-        if (last.isFinal && txt.trim()) {
-          void handleVoicePhrase(txt);
-        }
-      };
+      rec.onresult = voiceResultHandler(handleVoicePhraseRef, setVoiceTranscript);
       rec.onerror = () => {
         setVoiceTranscript("Mic unavailable — type or dictate a command below");
       };
@@ -9284,7 +9279,7 @@ export const App: React.FC = () => {
       setVoiceListening(true);
       setVoiceTranscript("");
     }
-  }, [handleVoicePhrase, voiceListening]);
+  }, [voiceListening]);
 
   const handlePromoteVariant = useCallback(
     async (variant: VisualVariantSpec) => {

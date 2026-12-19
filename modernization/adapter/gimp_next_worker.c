@@ -1195,7 +1195,9 @@ record_open_warning (Document    *doc,
   /* xcf_load_effect reports the filter's display name and operation,
    * but drops the node before the adapter can inspect its owner.
    */
-  if (discard)
+  if (strstr (message, "embedded ICC profile"))
+    summary = "The embedded ICC profile could not be applied";
+  else if (discard)
     {
       const gchar *op = g_strrstr_len (message, discard - message, " (");
       const gchar *quote = strchr (message, '"');
@@ -10847,12 +10849,9 @@ layer_command (Request *r)
   const gchar *cmd = r->command;
   GimpLayer   *layer;
 
-  /* Restore the complete hover selection before resolving a commit, including
-   * commits with invalid targets, an explicit preview:false, or a new selection.
-   */
+  /* Commit restoration belongs to run_with_damage, including invalid targets. */
   if (str_eq (cmd, "layer.setMode"))
     {
-      gboolean preview = FALSE;
       gboolean restore = FALSE;
 
       if (json_object_has_member (r->args, "restorePreview") &&
@@ -10868,8 +10867,6 @@ layer_command (Request *r)
             }
           return TRUE;
         }
-      if (! get_bool (r->args, "preview", &preview) || ! preview)
-        clear_mode_preview_baselines (doc, TRUE);
     }
   if (str_eq (cmd, "layer.placeLinked"))
     return link_asset (r, NULL);
@@ -11219,22 +11216,37 @@ run_with_damage (Request           *r,
       (ok || r->doc->revision != before_revision))
     sync_clipping_masks (r->doc->image);
   finish_damage (r, damage);
-  if (! ok && restore_preview)
+  if (restore_preview && (! ok || r->doc->interaction))
     {
-      /* The edit failed, but the projection changed. Error envelopes omit
-       * data, so carry just the restoration damage in error.details. */
-      JsonObject *details = json_object_new ();
-      JsonArray  *rects = json_object_get_array_member (r->data, "dirtyRegions");
+      /* Keep restoration metadata on gesture begin in case a later step
+       * fails. Rejections omit data, so move the damage to error.details. */
+      JsonObject *details = r->data;
 
-      r->doc->revision++;
+      if (! ok)
+        {
+          JsonArray *rects = json_object_get_array_member (r->data, "dirtyRegions");
+
+          r->doc->revision++;
+          details = json_object_new ();
+          json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
+          json_object_set_object_member (r->error, "details", details);
+        }
       json_object_set_boolean_member (details, "restoredPreview", TRUE);
       json_object_set_string_member (details, "document", r->doc->id);
       json_object_set_int_member (details, "incarnation", r->doc->incarnation);
       json_object_set_int_member (details, "revision", r->doc->revision);
-      json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
-      json_object_set_object_member (r->error, "details", details);
     }
   return ok;
+}
+
+static gboolean
+is_mode_preview_or_restore (Request *r)
+{
+  gboolean flag;
+
+  return str_eq (r->command, "layer.setMode") &&
+         ((get_bool (r->args, "preview", &flag) && flag) ||
+          (get_bool (r->args, "restorePreview", &flag) && flag));
 }
 
 static gboolean
@@ -11315,7 +11327,7 @@ dispatch (Request    *r,
     before_undo = undo_entry_id (gimp_undo_stack_peek (gimp_image_get_undo_stack (r->doc->image)));
   if (! run_with_damage (r, spec, has_preview &&
                          (spec->effects & (MUTATES | PREVIEW)) &&
-                         ! str_eq (r->command, "layer.setMode")))
+                         ! is_mode_preview_or_restore (r)))
     return FALSE;
   if (spec->run == close_document)
     {

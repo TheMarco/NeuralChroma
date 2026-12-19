@@ -808,8 +808,9 @@ gimp_next_raster_format (const gchar *path)
 }
 
 static guint8 *
-extract_webp_icc (const gchar *path,
-                  gsize       *out_len)
+extract_webp_icc (GimpNextSession *session,
+                  const gchar     *path,
+                  gsize           *out_len)
 {
   g_autoptr (GMappedFile) map = g_mapped_file_new (path, FALSE, NULL);
   const guchar           *data;
@@ -829,17 +830,20 @@ extract_webp_icc (const gchar *path,
 
       memcpy (&chunk_size, data + pos + 4, 4);
       chunk_size = GUINT32_FROM_LE (chunk_size);
-      if (chunk_size > size - pos - 8)
-        break;
       if (memcmp (data + pos, "ICCP", 4) == 0)
         {
-          if (chunk_size > 0 && chunk_size <= 16u * 1024u * 1024u)
+          if (chunk_size > size - pos - 8 || chunk_size > 16u * 1024u * 1024u)
+            g_ptr_array_add (session->warnings,
+                             g_strdup ("The embedded ICC profile is truncated or too large. Colors may differ."));
+          else if (chunk_size > 0)
             {
               *out_len = chunk_size;
               return g_memdup2 (data + pos + 8, chunk_size);
             }
           return NULL;
         }
+      if (chunk_size > size - pos - 8)
+        break;
       padded = (gsize) chunk_size + (chunk_size & 1u);
       if (padded > size - pos - 8)
         break;
@@ -1068,6 +1072,32 @@ decode_raster (GFile               *file,
   return buffer;
 }
 
+/* Keep the decoded pixels usable even if their embedded profile is invalid.
+ * WebP needs assignment after the layer exists, other decoders supply a
+ * working space before copying samples into the image. */
+static void
+import_embedded_profile (GimpNextSession *session,
+                         GimpImage       *image,
+                         const guint8    *bytes,
+                         gsize            length,
+                         gboolean         assign)
+{
+  g_autoptr (GError)           error = NULL;
+  g_autoptr (GimpColorProfile) profile = NULL;
+
+  if (! bytes || ! length)
+    return;
+  profile = gimp_color_profile_new_from_icc_profile (bytes, length, &error);
+  if (profile && (assign ? gimp_image_assign_color_profile (image, profile, NULL, &error)
+                         : gimp_image_set_color_profile (image, profile, &error)))
+    return;
+
+  g_ptr_array_add (session->warnings,
+                   g_strdup_printf ("Could not %s the embedded ICC profile. Colors may differ. %s",
+                                    profile ? "assign" : "read",
+                                    error ? error->message : ""));
+}
+
 GimpImage *
 gimp_next_import_image (GimpNextSession  *session,
                         const gchar      *path,
@@ -1152,14 +1182,8 @@ gimp_next_import_image (GimpNextSession  *session,
       int         icc_len = 0;
       const char *icc_bytes = babl_space_get_icc (src_space, &icc_len);
 
-      if (icc_bytes && icc_len > 0)
-        {
-          g_autoptr (GimpColorProfile) profile =
-            gimp_color_profile_new_from_icc_profile ((const guint8 *) icc_bytes,
-                                                     (gsize) icc_len, NULL);
-          if (profile)
-            gimp_image_set_color_profile (image, profile, NULL);
-        }
+      if (icc_len > 0)
+        import_embedded_profile (session, image, (const guint8 *) icc_bytes, icc_len, FALSE);
     }
 
   /* Preserve the decoder's alpha model, including RGB-only imports. */
@@ -1184,15 +1208,9 @@ gimp_next_import_image (GimpNextSession  *session,
   if (g_str_equal (format, "webp") && ! gimp_image_get_color_profile (image))
     {
       gsize             icc_len = 0;
-      g_autofree guint8 *icc_bytes = extract_webp_icc (path, &icc_len);
+      g_autofree guint8 *icc_bytes = extract_webp_icc (session, path, &icc_len);
 
-      if (icc_bytes && icc_len > 0)
-        {
-          g_autoptr (GimpColorProfile) profile =
-            gimp_color_profile_new_from_icc_profile (icc_bytes, icc_len, NULL);
-          if (profile)
-            gimp_image_assign_color_profile (image, profile, NULL, NULL);
-        }
+      import_embedded_profile (session, image, icc_bytes, icc_len, TRUE);
     }
 
   /* Auto-rotate sideways phone photos & TIFFs carrying EXIF Orientation 2..8,

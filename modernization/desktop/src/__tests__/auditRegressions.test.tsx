@@ -1,13 +1,14 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { shouldAcceptSnapshot } from "../utils/snapshotOrdering";
 import { ExportDialog } from "../components/ExportDialog";
 import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
 import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../protocol";
 import {
-  SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
+  BlendPreviewQueue, SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
   placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
-  finishRasterImport, nextBannerOnTabSwitch, runHistoryCommand, textHistoryAction,
+  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, runHistoryCommand, textHistoryAction, voiceResultHandler,
 } from "../utils/documentEdits";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -27,6 +28,40 @@ function entry(docKey: string): RecoveryEntry {
   };
 }
 
+it("dispatches continuous speech and hover cancellation to B after starting on A", async () => {
+  const a = snapshot;
+  const b = { ...snapshot, document: "doc-2", incarnation: 2 };
+  const queue = new BlendPreviewQueue();
+  queue.hover(a, { id: "a", mode: "normal" }, "multiply");
+  queue.hover(b, { id: "b", mode: "normal" }, "multiply");
+  await queue.drain(async () => {});
+  const restored: string[] = [];
+  const dispatch = (target: DocumentSnapshot) => vi.fn(async (text: string) => {
+    const action = textHistoryAction(text, "voice")!;
+    await runHistoryCommand(target, action, {
+      cancelBlendModePreview: async (doc) => {
+        queue.restore(doc);
+        await queue.drain(async (request) => { restored.push(request.document); });
+      },
+      recordCommandTiming: vi.fn(), handleProtocolFailure: vi.fn(), applyHistorySnapshot: vi.fn(),
+    });
+  });
+  const first = dispatch(a);
+  const ref = { current: first };
+  const onresult = voiceResultHandler(ref, vi.fn());
+  const result = (isFinal: boolean) => ({ results: [{ isFinal, 0: { transcript: "undo" } }] });
+  invoke.mockReset().mockResolvedValue({ ok: true, data: { snapshot: b } });
+  await onresult(result(false));
+  ref.current = dispatch(b);
+  await onresult(result(true));
+  expect(first).not.toHaveBeenCalled();
+  expect(restored).toEqual([b.document]);
+  expect(queue.isHovering(a)).toBe(true);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("doc_command", expect.objectContaining({
+    command: "history.undo", document: b.document, incarnation: b.incarnation, expectedSession: b.session,
+  }));
+});
+
 describe("tab-owned recovery", () => {
   it.each([
     ["palette", "undo", "history.undo"], ["palette", "REDO", "history.redo"],
@@ -42,9 +77,11 @@ describe("tab-owned recovery", () => {
       const key = checkpointKey(snapshot);
       checkpoints.written.set(key, prior);
       const dirtyRegions = [{ x: 0, y: 0, width: 4, height: 4 }];
-      const apply = vi.fn(() => tab);
       const remove = vi.fn().mockResolvedValue(undefined);
       const publish = vi.fn(async () => ({ ...prior, revision: snapshot.revision, generation: prior.generation + 1 }));
+      const apply = vi.fn((accepted: DocumentSnapshot) => checkpoints.reconcileClean(
+        tab, accepted, (clean) => checkpoints.publish(clean, publish), (clean) => checkpoints.discard(clean, remove)
+      ));
       let restored!: () => void;
       const pending = new Promise<void>((resolve) => { restored = resolve; });
       invoke.mockReset().mockResolvedValue({ ok: true, data: { snapshot, dirtyRegions } });
@@ -53,8 +90,6 @@ describe("tab-owned recovery", () => {
         recordCommandTiming: vi.fn(),
         handleProtocolFailure: vi.fn(),
         applyHistorySnapshot: apply,
-        checkpointTab: (clean) => checkpoints.publish(clean, publish),
-        discardTabCheckpoint: (clean) => checkpoints.discard(clean, remove),
       });
       await Promise.resolve();
       expect(invoke).not.toHaveBeenCalled();
@@ -76,6 +111,40 @@ describe("tab-owned recovery", () => {
       }
     }
   });
+
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    "reconciles agent-doc-updated after MCP edit, autosave and clean undo (recovered %s, published %s)",
+    async (recoveredFromCheckpoint, published) => {
+      const session = new SessionCheckpoints();
+      const tab = { snapshot, recoveryKey: "rec-agent", recoveredFromCheckpoint };
+      const key = checkpointKey(snapshot);
+      const remove = vi.fn().mockResolvedValue(undefined);
+      const publish = vi.fn((next: typeof tab) => session.publish(next, async (prev) => ({
+        ...entry(tab.recoveryKey), revision: next.snapshot.revision, generation: (prev?.generation ?? 0) + 1,
+      })));
+      const agentUpdated = (next: DocumentSnapshot) => {
+        if (!shouldAcceptSnapshot(tab.snapshot, next).accept) return;
+        session.reconcileClean(tab, next, publish, (clean) => session.discard(clean, remove));
+        tab.snapshot = next;
+      };
+      agentUpdated({ ...snapshot, dirty: true, revision: 8 });
+      const saving = publish({ ...tab });
+      if (published) await saving;
+      const pending = session.pending.get(key);
+      expect(session.written.has(key)).toBe(published);
+      agentUpdated(snapshot); // late clean response cannot erase a published edit
+      expect(session.pending.get(key)).toBe(pending);
+      agentUpdated({ ...snapshot, dirty: false, revision: 9 });
+      await session.pending.get(key);
+      if (recoveredFromCheckpoint) {
+        expect(session.written.get(key)).toMatchObject({ revision: 9, generation: 2 });
+        expect(remove).not.toHaveBeenCalled();
+      } else {
+        expect(remove).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ revision: 8 }));
+        expect(session.written.has(key)).toBe(false);
+      }
+    }
+  );
 
   it.each([true, false])("republishes recovered layers on clean undo (edit already published: %s)", async (published) => {
     const session = new SessionCheckpoints();
@@ -256,6 +325,22 @@ describe("partial Photoshop placement", () => {
     expect(nextBannerOnTabSwitch(current, null)).toBe(current);
     expect(nextBannerOnTabSwitch({ message: "Saved" }, warning)).toBe(warning);
     expect(nextBannerOnTabSwitch(null, warning)).toBe(warning);
+  });
+
+  it("keeps native WebP profile warnings on single and multi-file Open", async () => {
+    const message = "Could not read the embedded ICC profile. Colors may differ.";
+    const show = vi.fn();
+    const open: Parameters<typeof openMultiplePaths>[1] = async (path, options) => {
+      const warning = rasterImportWarning({ ...snapshot, name: path, warnings: path === "A.webp" ? [message] : [] });
+      if (warning) (options?.onImportWarning ?? show)(warning);
+      return true;
+    };
+    await openMultiplePaths(["A.webp"], open);
+    expect(show).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ severity: "warning", details: message }));
+    const summary = await openMultiplePaths(["A.webp", "B.png"], open);
+    expect(summary?.details).toBe("A.webp\n" + message);
+    expect(summary?.importWarnings).toHaveLength(1);
+    expect(show).toHaveBeenCalledTimes(1);
   });
 
   it.each(["Invalid ICC header", ""])("reports flattened ICC rejection on single and batch Open (%s)", async (message) => {
