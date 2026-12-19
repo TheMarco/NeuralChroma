@@ -13941,6 +13941,37 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn real_worker_rejected_fill_reports_hover_restoration_damage() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16,"background":"black"}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let top = call("layer.create", json!({"fill":"white"}))["layerId"].clone();
+        call("layer.setLockContent", json!({"layerId":top,"component":"layer","locked":true}));
+        let sample = || call("color.sample", json!({"x":4,"y":4,"scope":"merged"}))["documentRgba"].clone();
+        let committed = sample();
+        let hover = call("layer.setMode", json!({"layerId":top,"mode":"multiply","preview":true}));
+        assert_ne!(sample(), committed, "the preview must visibly change the composite");
+
+        let env = worker.lock().unwrap().request("layer.fill", snap["document"].as_str(),
+            snap["incarnation"].as_u64(), None, json!({"layerId":top,"colorHex":"#ff0000"})).unwrap().0;
+        assert_eq!(env["ok"], false);
+        assert!(env.get("data").is_none());
+        assert_eq!(env["error"]["code"], "TARGET_LOCKED", "{env}");
+        assert_eq!(sample(), committed);
+        let details = &env["error"]["details"];
+        assert_eq!(details["restoredPreview"], true, "{env}");
+        assert_eq!(details["document"], snap["document"]);
+        assert_eq!(details["incarnation"], snap["incarnation"]);
+        assert_eq!(details["revision"], hover["snapshot"]["revision"].as_u64().unwrap() + 1);
+        assert_eq!(details["revision"], call("document.snapshot", json!({}))["snapshot"]["revision"]);
+        assert!(details["dirtyRegions"].as_array().unwrap().iter().any(|rect| {
+            let x = rect["x"].as_i64().unwrap();
+            let y = rect["y"].as_i64().unwrap();
+            x <= 4 && y <= 4 && x + rect["width"].as_i64().unwrap() > 4
+                && y + rect["height"].as_i64().unwrap() > 4
+        }), "restoration must invalidate the sampled pixel: {env}");
+    }
+
+    #[test]
     fn real_worker_hover_blocks_serialization_until_restore() {
         let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
         let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);

@@ -18,8 +18,81 @@ export function allowGroupModes(active: Pick<LayerNode, "kind"> | null, selected
   return active?.kind === "group" && selected.every((layer) => layer.kind === "group");
 }
 
-export function checkpointKey(s: Identity): string {
+type DocumentTarget = Omit<Identity, "revision">;
+
+export function checkpointKey(s: DocumentTarget): string {
   return `${s.session ?? ""}:${s.document}:${s.incarnation}`;
+}
+
+type BlendPreviewRequest = DocumentTarget & {
+  preview: { layerId: string; mode: string; preview: true } | { restorePreview: true };
+};
+
+/** Coalesce within one document only. A leave behind a slow hover keeps its
+ * FIFO position when another tab starts previewing. */
+export class BlendPreviewQueue {
+  private readonly desired = new Map<string, BlendPreviewRequest>();
+  private readonly originals = new Map<string, { layerId: string; mode: string }>();
+  private active?: BlendPreviewRequest;
+  private draining?: Promise<void>;
+
+  get hovering() { return this.originals.size > 0; }
+
+  isHovering(doc: DocumentTarget) { return this.originals.has(checkpointKey(doc)); }
+
+  has(doc: DocumentTarget) {
+    const key = checkpointKey(doc);
+    return this.originals.has(key) || this.desired.has(key) ||
+      (this.active !== undefined && checkpointKey(this.active) === key);
+  }
+
+  private enqueue({ document, incarnation, session }: DocumentTarget, preview: BlendPreviewRequest["preview"]) {
+    const request = { document, incarnation, session, preview };
+    this.desired.set(checkpointKey(request), request);
+  }
+
+  hover(doc: DocumentTarget, layer: Pick<LayerNode, "id" | "mode">, mode: string) {
+    const key = checkpointKey(doc);
+    if (!this.originals.has(key)) {
+      this.originals.set(key, { layerId: layer.id, mode: layer.mode ?? "normal" });
+    }
+    this.enqueue(doc, { layerId: layer.id, mode, preview: true });
+  }
+
+  restore(doc: DocumentTarget) {
+    const key = checkpointKey(doc);
+    if (!this.has(doc)) return;
+    this.originals.delete(key);
+    if (!this.desired.has(key) && this.active && "restorePreview" in this.active.preview &&
+        checkpointKey(this.active) === key) return;
+    this.enqueue(doc, { restorePreview: true });
+  }
+
+  takeForCommit(doc: DocumentTarget) {
+    const key = checkpointKey(doc);
+    const original = this.originals.get(key);
+    this.originals.delete(key);
+    // An already queued leave still needs to restore before the commit.
+    if (original) this.desired.delete(key);
+    return original;
+  }
+
+  drain(send: (request: BlendPreviewRequest) => Promise<void>): Promise<void> {
+    if (this.draining) return this.draining;
+    this.draining = Promise.resolve().then(async () => {
+      try {
+        for (const [key, request] of this.desired) {
+          this.desired.delete(key);
+          this.active = request;
+          await send(request);
+        }
+      } finally {
+        this.active = undefined;
+        this.draining = undefined;
+      }
+    });
+    return this.draining;
+  }
 }
 
 export function isInternalStagingPath(path: string): boolean {
@@ -36,11 +109,40 @@ export function makeRecoveryKey(): string {
   return `rec-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+interface CheckpointTab {
+  snapshot: Identity & { dirty: boolean };
+  recoveryKey?: string;
+  recoveredFromCheckpoint?: boolean;
+  uncertainDirty?: boolean;
+  openedCheckpoint?: RecoveryEntry;
+}
+
 /** Ownership starts when the host publishes a verified checkpoint, never on open.
  * Keep cleanup in the same per-tab queue so a pending save cannot resurrect it. */
 export class SessionCheckpoints {
   readonly written = new Map<string, RecoveryEntry>();
   readonly pending = new Map<string, Promise<void>>();
+
+  shouldPublish(tab: CheckpointTab) {
+    const published = this.written.get(checkpointKey(tab.snapshot));
+    return published?.revision !== tab.snapshot.revision &&
+      Boolean(tab.snapshot.dirty || tab.uncertainDirty || (tab.recoveredFromCheckpoint && published));
+  }
+
+  publish(tab: CheckpointTab, write: (previous?: RecoveryEntry) => Promise<RecoveryEntry | undefined>) {
+    const key = checkpointKey(tab.snapshot);
+    const pending = this.pending.get(key);
+    // Undo can reach the clean recovery baseline while an edit is publishing.
+    // Register its successor immediately so restart and discard wait for both.
+    if (pending && (!tab.recoveredFromCheckpoint || tab.snapshot.dirty)) return pending;
+    if (!pending && !this.shouldPublish(tab)) return Promise.resolve();
+    const publish = async () => {
+      if (!this.shouldPublish(tab)) return;
+      const entry = await write(this.written.get(key) ?? tab.openedCheckpoint);
+      if (typeof entry?.revision === "number") this.written.set(key, entry);
+    };
+    return this.track(key, pending ? pending.then(publish) : publish());
+  }
 
   track(key: string, task: Promise<void>) {
     const tracked = task.finally(() => {
@@ -51,13 +153,7 @@ export class SessionCheckpoints {
   }
 
   discard(
-    tab: {
-      snapshot: Identity & { dirty: boolean };
-      recoveryKey?: string;
-      recoveredFromCheckpoint?: boolean;
-      uncertainDirty?: boolean;
-      openedCheckpoint?: RecoveryEntry;
-    },
+    tab: CheckpointTab,
     remove: (entry: RecoveryEntry) => Promise<void>,
     explicit = false
   ): Promise<void> {
@@ -72,12 +168,12 @@ export class SessionCheckpoints {
   }
 }
 
-export function needsSave(tab: {
-  snapshot: { dirty: boolean };
+export function needsSave(tab: ({ snapshot: { dirty: boolean } } | { dirty: boolean }) & {
   recoveredFromCheckpoint?: boolean;
   uncertainDirty?: boolean;
 }): boolean {
-  return Boolean(tab.snapshot.dirty || tab.recoveredFromCheckpoint || tab.uncertainDirty);
+  const dirty = "snapshot" in tab ? tab.snapshot.dirty : tab.dirty;
+  return Boolean(dirty || tab.recoveredFromCheckpoint || tab.uncertainDirty);
 }
 
 // Cancellation kills the entire worker, so permission must precede even the first IPC.
@@ -93,6 +189,7 @@ export function restartSource<T extends Pick<RecoveryEntry, "checkpointPath" | "
   prev: {
     dirty: boolean;
     uncertainDirty?: boolean;
+    recoveredFromCheckpoint?: boolean;
     revision: number;
     checkpointRevision?: number;
     recoveredPath?: string;
@@ -100,14 +197,15 @@ export function restartSource<T extends Pick<RecoveryEntry, "checkpointPath" | "
   },
   checkpoint?: T
 ) {
-  const recovery = prev.dirty && checkpoint?.checkpointPath ? checkpoint : undefined;
+  const needsRecovery = needsSave(prev);
+  const recovery = needsRecovery && checkpoint?.checkpointPath ? checkpoint : undefined;
   const current = recovery && !prev.uncertainDirty &&
     (prev.recoveredPath === recovery.checkpointPath ||
       (prev.checkpointRevision === prev.revision && recovery.revision === prev.revision));
   return {
     path: recovery?.checkpointPath || prev.reopenPath,
     recovery,
-    lostEdits: prev.dirty && !current,
+    lostEdits: needsRecovery && !current,
   };
 }
 
@@ -235,6 +333,35 @@ export async function finalizeExternalImport(
     warnings.push(error?.message || "Could not finalize the imported document.");
     return;
   }
+}
+
+export interface ImportWarning {
+  severity: "warning";
+  message: string;
+  details?: string;
+}
+
+/** One accumulator per Open operation. Only batch callers defer their banners. */
+export async function openMultiplePaths(
+  paths: string[],
+  open: (path: string, options?: { onImportWarning: (warning: ImportWarning) => void }) => Promise<boolean>
+) {
+  if (paths.length < 2) {
+    if (paths.length) await open(paths[0]);
+    return;
+  }
+  const notes: Array<{ name: string; warning: ImportWarning }> = [];
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).pop() || path;
+    await open(path, { onImportWarning: (warning) => notes.push({ name, warning }) });
+  }
+  if (!notes.length) return;
+  return {
+    severity: "warning" as const,
+    message: notes.map(({ name, warning }) => `${name} — ${warning.message}`).join(" · "),
+    details: notes.map(({ name, warning }) => `${name}\n${warning.details ?? warning.message}`).join("\n\n"),
+    importWarnings: notes.map(({ warning }) => warning),
+  };
 }
 
 export async function openPsdLayers(

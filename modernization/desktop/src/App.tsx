@@ -181,9 +181,9 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import {
-  SessionCheckpoints, isInternalStagingPath, makeRecoveryKey,
+  BlendPreviewQueue, SessionCheckpoints, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
-  finalizeExternalImport, openPsdLayers, stagedImportFiles,
+  finalizeExternalImport, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
@@ -351,6 +351,7 @@ import {
 
 interface OpenTab {
   snapshot: DocumentSnapshot;
+  importWarning?: ImportWarning;
   target: ActiveTarget | null;
   selectedIds: string[];
   /** Shift-click range anchor preserved across repeated Shift+Click operations. */
@@ -406,6 +407,7 @@ function recipeDocumentId(tab: OpenTab): string {
 
 interface ActionBanner {
   severity: "info" | "warning" | "error";
+  importWarnings?: ImportWarning[];
   code?: string;
   message: string;
   details?: string;
@@ -964,15 +966,7 @@ export const App: React.FC = () => {
   const opacityPendingPreBeginRef = useRef<number | null>(null);
   const blurPreviewRef = useRef<EffectPreviewState | null>(null);
   const flushBlurUpdateRef = useRef<() => Promise<void>>(async () => {});
-  const blendPreviewOrigRef = useRef<{ layerId: string; mode: string } | null>(null);
-  const blendPreviewDesiredRef = useRef<{
-    docId: string;
-    incarnation: number;
-    session?: string;
-    preview: { layerId: string; mode: string; preview: true } | { restorePreview: true };
-  } | null>(null);
-  const blendPreviewInFlightRef = useRef<Promise<void> | null>(null);
-  const blendPreviewEpochRef = useRef(0);
+  const blendPreviewsRef = useRef(new BlendPreviewQueue());
   const visibilityQueueRef = useRef<Promise<void>>(Promise.resolve());
   const switchActiveTabRef = useRef<(nextDocId: string | null) => void>(() => {});
   const lastViewportDocKeyRef = useRef<string | null>(null);
@@ -1192,6 +1186,66 @@ export const App: React.FC = () => {
     []
   );
 
+  const drainBlendModeHoverQueue = useCallback(() => {
+    const queue = blendPreviewsRef.current;
+    return queue.drain(async (req) => {
+      if (queue !== blendPreviewsRef.current) return;
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>("layer.setMode", {
+        expectedSession: req.session,
+        document: req.document,
+        incarnation: req.incarnation,
+        arguments: req.preview,
+      }).catch(() => null);
+      if (!env || queue !== blendPreviewsRef.current) return;
+      const restoring = "restorePreview" in req.preview;
+      if (!restoring && !queue.isHovering(req)) return;
+      if (env.ok && env.data?.snapshot) {
+        if (restoring) {
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        } else {
+          const previewSnap = env.data.snapshot;
+          const docKey = previewSnap.document;
+          const latestHeld =
+            latestSnapshotByDocRef.current.get(docKey) ??
+            tabsRef.current.find((t) => t.snapshot.document === docKey)?.snapshot ??
+            null;
+          if (shouldAcceptSnapshot(latestHeld, previewSnap).accept) {
+            latestSnapshotByDocRef.current.set(docKey, {
+              ...(latestHeld ?? previewSnap),
+              revision: previewSnap.revision,
+              exchangeSeq: previewSnap.exchangeSeq,
+              session: previewSnap.session ?? latestHeld?.session,
+            });
+            setTabs((prev) =>
+              prev.map((tab) =>
+                tab.snapshot.document === docKey &&
+                shouldAcceptSnapshot(tab.snapshot, previewSnap).accept
+                  ? {
+                      ...tab,
+                      snapshot: {
+                        ...tab.snapshot,
+                        revision: previewSnap.revision,
+                        exchangeSeq: previewSnap.exchangeSeq,
+                      },
+                    }
+                  : tab
+              )
+            );
+            if (env.data.dirtyRegions) {
+              controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
+                document: previewSnap.document,
+                incarnation: previewSnap.incarnation,
+              });
+            }
+          }
+        }
+      }
+    });
+  }, [applySnapshot]);
+
   const restartingWorkerRef = useRef(false);
 
   const handleProtocolFailure = useCallback(
@@ -1207,6 +1261,31 @@ export const App: React.FC = () => {
           code === "WORKER_UNAVAILABLE")
       ) {
         return;
+      }
+
+      // A rejected edit can still have restored the committed projection.
+      // Use the request identity even when the user has switched tabs.
+      const details = env.error?.details;
+      const target = details ? { ...details, session: env.session } : env.requestDocument;
+      if (target && tabsRef.current.some((t) => checkpointKey(t.snapshot) === checkpointKey(target)) &&
+          (details?.restoredPreview || details?.dirtyRegions || blendPreviewsRef.current.has(target))) {
+        if (details?.dirtyRegions?.length) {
+          controllerRef.current?.invalidateDirtyRegions(details.dirtyRegions, target);
+        } else {
+          controllerRef.current?.invalidateAll(target);
+        }
+        // A late restore is a worker no-op when already restored. Its snapshot
+        // synchronizes the revision and covers a hover still in flight.
+        if (blendPreviewsRef.current.has(target)) {
+          blendPreviewsRef.current.restore(target);
+          void drainBlendModeHoverQueue();
+        } else {
+          void docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
+            expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+          }).then((fresh) => {
+            if (fresh.ok && fresh.data?.snapshot) applySnapshot(fresh.data.snapshot);
+          }).catch(() => {});
+        }
       }
 
       if (env.uncertainOutcome) {
@@ -1316,7 +1395,7 @@ export const App: React.FC = () => {
         message: `[${code}] ${message}`,
       });
     },
-    [announce, applySnapshot, refreshWorkerStatus]
+    [announce, applySnapshot, drainBlendModeHoverQueue, refreshWorkerStatus]
   );
 
   // Move / translate active or multi-selected layers (Move tool drag & Arrow key nudges)
@@ -3531,61 +3610,59 @@ export const App: React.FC = () => {
   const failedCheckpointBackoffRef = useRef<Record<string, { rev: number; retryAfterMs: number }>>({});
   const checkpointTab = useCallback((tab: OpenTab) => {
     const s = latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
-    if (!s.dirty && !tab.uncertainDirty) return;
     const cpKey = checkpointKey(s);
-    if (checkpointsRef.current.pending.has(cpKey) || checkpointsRef.current.written.get(cpKey)?.revision === s.revision) {
-      return;
-    }
+    const checkpoints = checkpointsRef.current;
     const failInfo = failedCheckpointBackoffRef.current[cpKey];
     if (failInfo && failInfo.rev === s.revision && Date.now() < failInfo.retryAfterMs) {
       return;
     }
-    let docKey = tab.recoveryKey;
-    if (!docKey) {
-      docKey = makeRecoveryKey();
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.snapshot.document === s.document && !t.recoveryKey
-            ? { ...t, recoveryKey: docKey }
-            : t
-        )
-      );
-    }
-    const previous = checkpointsRef.current.written.get(cpKey) ?? tab.openedCheckpoint;
-    const write = saveRecoveryCheckpoint({
-      expectedPrevious: previous?.docKey === docKey ? previous : undefined,
-      expectedSession: s.session,
-      document: s.document,
-      incarnation: s.incarnation,
-      docKey,
-      displayName: tab.displayNameOverride || s.name,
-      sourcePath: tab.recoveredFromCheckpoint
-        ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
-        : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
-      currentPath: s.path,
-      revision: s.revision,
-      width: s.width,
-      height: s.height,
-    })
-      .then((entry) => {
-        delete failedCheckpointBackoffRef.current[cpKey];
-        if (entry && typeof entry.revision === "number") {
-          checkpointsRef.current.written.set(cpKey, entry);
-          setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
-        }
-        void listRecoverable().then(setRecoverable).catch(() => {});
+    void checkpoints.publish({ ...tab, snapshot: s }, (previous) => {
+      let docKey = tab.recoveryKey;
+      if (!docKey) {
+        docKey = makeRecoveryKey();
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.snapshot.document === s.document && !t.recoveryKey
+              ? { ...t, recoveryKey: docKey }
+              : t
+          )
+        );
+      }
+      return saveRecoveryCheckpoint({
+        expectedPrevious: previous?.docKey === docKey ? previous : undefined,
+        expectedSession: s.session,
+        document: s.document,
+        incarnation: s.incarnation,
+        docKey,
+        displayName: tab.displayNameOverride || s.name,
+        sourcePath: tab.recoveredFromCheckpoint
+          ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
+          : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
+        currentPath: s.path,
+        revision: s.revision,
+        width: s.width,
+        height: s.height,
       })
-      .catch((err) => {
-        failedCheckpointBackoffRef.current[cpKey] = {
-          rev: s.revision,
-          retryAfterMs: Date.now() + 30_000,
-        };
-        setBanner({
-          severity: "warning",
-          message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
+        .then((entry) => {
+          delete failedCheckpointBackoffRef.current[cpKey];
+          if (entry && typeof entry.revision === "number") {
+            setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+          }
+          void listRecoverable().then(setRecoverable).catch(() => {});
+          return entry;
+        })
+        .catch((err) => {
+          failedCheckpointBackoffRef.current[cpKey] = {
+            rev: s.revision,
+            retryAfterMs: Date.now() + 30_000,
+          };
+          setBanner({
+            severity: "warning",
+            message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
+          });
+          return undefined;
         });
-      });
-    checkpointsRef.current.track(cpKey, write);
+    });
   }, []);
 
   const discardTabCheckpoint = useCallback(async (tab: OpenTab, explicit = false) => {
@@ -3609,11 +3686,12 @@ export const App: React.FC = () => {
     if (!isTauri) return;
     const id = window.setInterval(() => {
       if (restartingWorkerRef.current) return;
-      const dirtyTabs = tabsRef.current.filter(
-        (t) => t.snapshot.dirty || t.uncertainDirty
+      const dirtyTabs = tabsRef.current.filter((t) =>
+        checkpointsRef.current.shouldPublish(t) && !checkpointsRef.current.pending.has(checkpointKey(t.snapshot))
       );
       for (const tab of dirtyTabs) {
         const s = tab.snapshot;
+        if (blendPreviewsRef.current.has(s)) continue;
         // Skip autosave for the active document while an interactive stroke, slider gesture,
         // or live filter preview is open so 15s checkpointing never collides with BUSY_INTERACTION!
         if (
@@ -3621,8 +3699,6 @@ export const App: React.FC = () => {
           (activeStrokeIdRef.current !== null ||
             controllerRef.current?.hasActivePaintInteraction() ||
             opacityGestureRef.current !== null ||
-            blendPreviewOrigRef.current !== null ||
-            blendPreviewInFlightRef.current !== null ||
             blurPreviewRef.current !== null ||
             pendingInteractionCountRef.current > 0)
         ) {
@@ -3715,30 +3791,10 @@ export const App: React.FC = () => {
             .catch(() => {});
         }
       }
-      if (blendPreviewOrigRef.current) {
-        blendPreviewOrigRef.current = null;
-        blendPreviewDesiredRef.current = null;
-        blendPreviewEpochRef.current += 1;
-        const oldTab = curDocId
-          ? tabsRef.current.find((t) => t.snapshot.document === curDocId)
-          : null;
-        if (oldTab) {
-          void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-            "layer.setMode",
-            {
-              expectedSession: oldTab.snapshot.session,
-              document: oldTab.snapshot.document,
-              incarnation: oldTab.snapshot.incarnation,
-              arguments: { restorePreview: true },
-            }
-          )
-            .then((env) => {
-              if (env.ok && env.data?.snapshot) {
-                applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-              }
-            })
-            .catch(() => {});
-        }
+      const outgoing = tabsRef.current.find((t) => t.snapshot.document === curDocId)?.snapshot;
+      if (outgoing && blendPreviewsRef.current.has(outgoing)) {
+        blendPreviewsRef.current.restore(outgoing);
+        void drainBlendModeHoverQueue();
       }
       if (blurPreviewRef.current) {
         const prevBp = blurPreviewRef.current;
@@ -3810,6 +3866,7 @@ export const App: React.FC = () => {
       const nextTab = nextDocId
         ? tabsRef.current.find((t) => t.snapshot.document === nextDocId)
         : null;
+      if (nextTab?.importWarning) setBanner(nextTab.importWarning);
       if (nextTab?.viewport) {
         setViewRotationDeg(nextTab.viewport.viewRotationDeg);
         setViewMirroredX(nextTab.viewport.viewMirroredX);
@@ -3828,7 +3885,7 @@ export const App: React.FC = () => {
       ).catch(() => {});
       setActiveDocId(nextDocId);
     },
-    [applySnapshot, backdrop, closeAllPopovers, restorePreMaskColorsIfNeeded]
+    [applySnapshot, backdrop, closeAllPopovers, drainBlendModeHoverQueue, restorePreMaskColorsIfNeeded]
   );
   switchActiveTabRef.current = switchActiveTab;
 
@@ -3857,8 +3914,10 @@ export const App: React.FC = () => {
     async (path: string, opts?: {
       preserveBusy?: boolean;
       fromClipboard?: boolean;
+      onImportWarning?: (warning: ImportWarning) => void;
       recovery?: { entry: RecoveryEntry; suggestedSavePath?: string; displayName?: string };
     }): Promise<boolean> => {
+      if (!opts?.onImportWarning) setBanner(null);
       // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
       const existingTab = tabsRef.current.find(
         (t) =>
@@ -3868,6 +3927,7 @@ export const App: React.FC = () => {
       );
       if (existingTab) {
         switchActiveTab(existingTab.snapshot.document);
+        if (existingTab.importWarning) (opts?.onImportWarning ?? setBanner)(existingTab.importWarning);
         announce(`Switched to open document ${existingTab.snapshot.name}`);
         return true;
       }
@@ -3902,7 +3962,6 @@ export const App: React.FC = () => {
         lower.endsWith(".tiff");
 
       setBusyCmd(true);
-      setBanner(null);
       let stagedPaths: string[] = [];
       try {
         let importPath = path;
@@ -3961,6 +4020,7 @@ export const App: React.FC = () => {
               ...prev,
               {
                 snapshot: latestSnap,
+                importWarning: banner.severity === "warning" ? banner : undefined,
                 target: initialTarget,
                 selectedIds: initialTarget ? [initialTarget.layerId] : [],
                 selectedFilterId: null,
@@ -3971,7 +4031,8 @@ export const App: React.FC = () => {
             if (!isInternalRecoveryPath(path)) {
               addRecentFile(path, latestSnap.name);
             }
-            setBanner(banner);
+            if (!opts?.onImportWarning) setBanner(banner);
+            else if (banner.severity === "warning") opts.onImportWarning(banner);
             announce(`Imported multi-layer PSD ${latestSnap.name} with ${extRes.layers.length} layers`);
             return true;
           }
@@ -4045,8 +4106,15 @@ export const App: React.FC = () => {
         const openedFromRecovery = !!recovery || isInternalRecoveryPath(snap.path);
         const displayName = recovery?.entry.displayName || recovery?.displayName || undefined;
         if (recovery) snap = { ...snap, name: displayName || snap.name, dirty: true };
+        const importWarning: ImportWarning | undefined = externalWarnings.length ? {
+          severity: "warning",
+          message: `Imported ${importedFormatLabel || snap.name} with notes: ${externalWarnings.slice(0, 3).join(" · ")}` +
+            (externalWarnings.length > 3 ? ` (+${externalWarnings.length - 3} more)` : ""),
+          details: externalWarnings.join("\n"),
+        } : undefined;
         const newTab: OpenTab = {
           snapshot: snap,
+          importWarning,
           target: initialTarget,
           selectedIds: initialTarget ? [initialTarget.layerId] : [],
           selectedFilterId: null,
@@ -4069,15 +4137,7 @@ export const App: React.FC = () => {
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
         }
-        if (externalWarnings.length > 0) {
-          const previewWarn = externalWarnings.slice(0, 3).join(" · ");
-          const more =
-            externalWarnings.length > 3 ? ` (+${externalWarnings.length - 3} more)` : "";
-          setBanner({
-            severity: "warning",
-            message: `Imported ${importedFormatLabel || snap.name} with notes: ${previewWarn}${more}`,
-          });
-        }
+        if (importWarning) (opts?.onImportWarning ?? setBanner)(importWarning);
         announce(
           `${isRaster ? "Imported" : "Opened"} ${snap.name}${
             importedFormatLabel ? ` (${importedFormatLabel})` : ""
@@ -4105,7 +4165,19 @@ export const App: React.FC = () => {
     ]
   );
 
-  // Note: openAnyPath handles both XCF projects and raster imports cleanly.
+  const openPaths = useCallback(async (paths: string[]) => {
+    if (paths.length > 1) setBanner(null);
+    const summary = await openMultiplePaths(paths, openAnyPath);
+    if (summary) {
+      setBanner((current) => current?.severity === "error" ? {
+        ...current,
+        message: `${current.message} · ${summary.message}`,
+        details: [current.details ?? current.message, summary.details].join("\n\n"),
+        importWarnings: summary.importWarnings,
+      } : summary);
+    }
+  }, [openAnyPath]);
+
 
   const handleCreateDocument = useCallback(
     async (req: CreateDocumentRequest) => {
@@ -4379,7 +4451,7 @@ export const App: React.FC = () => {
 
   const handleBrowseOpen = useCallback(async () => {
     const selected = await openDialog({
-      multiple: false,
+      multiple: true,
       title: "Open Project or Import Image (XCF, PSD, PSB, HEIC, AVIF, SVG, PDF, RAW)",
       filters: [
         {
@@ -4396,79 +4468,8 @@ export const App: React.FC = () => {
         { name: "Camera RAW", extensions: ["dng", "cr2", "cr3", "nef", "arw", "orf", "raf"] },
       ],
     });
-    if (typeof selected === "string" && selected.length > 0) {
-      await openAnyPath(selected);
-    }
-  }, [openAnyPath]);
-
-  const drainBlendModeHoverQueue = useCallback(async () => {
-    if (blendPreviewInFlightRef.current) return;
-    const run = (async () => {
-      while (blendPreviewDesiredRef.current) {
-        const req = blendPreviewDesiredRef.current;
-        blendPreviewDesiredRef.current = null;
-        const epoch = blendPreviewEpochRef.current;
-        const env = await docCommand<{
-          snapshot: DocumentSnapshot;
-          dirtyRegions?: DirtyRect[];
-        }>("layer.setMode", {
-          expectedSession: req.session,
-          document: req.docId,
-          incarnation: req.incarnation,
-          arguments: req.preview,
-        });
-        const restoring = "restorePreview" in req.preview;
-        if (!restoring && epoch !== blendPreviewEpochRef.current) {
-          continue;
-        }
-        if (env.ok && env.data?.snapshot) {
-          if (restoring) {
-            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          } else {
-            const previewSnap = env.data.snapshot;
-            const docKey = previewSnap.document;
-            const latestHeld =
-              latestSnapshotByDocRef.current.get(docKey) ??
-              tabsRef.current.find((t) => t.snapshot.document === docKey)?.snapshot ??
-              null;
-            if (shouldAcceptSnapshot(latestHeld, previewSnap).accept) {
-              latestSnapshotByDocRef.current.set(docKey, {
-                ...(latestHeld ?? previewSnap),
-                revision: previewSnap.revision,
-                exchangeSeq: previewSnap.exchangeSeq,
-                session: previewSnap.session ?? latestHeld?.session,
-              });
-              setTabs((prev) =>
-                prev.map((tab) =>
-                  tab.snapshot.document === docKey &&
-                  shouldAcceptSnapshot(tab.snapshot, previewSnap).accept
-                    ? {
-                        ...tab,
-                        snapshot: {
-                          ...tab.snapshot,
-                          revision: previewSnap.revision,
-                          exchangeSeq: previewSnap.exchangeSeq,
-                        },
-                      }
-                    : tab
-                )
-              );
-              if (env.data.dirtyRegions) {
-                controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
-                  document: previewSnap.document,
-                  incarnation: previewSnap.incarnation,
-                });
-              }
-            }
-          }
-        }
-      }
-    })().finally(() => {
-      blendPreviewInFlightRef.current = null;
-    });
-    blendPreviewInFlightRef.current = run;
-    await run;
-  }, [applySnapshot]);
+    if (selected) await openPaths(Array.isArray(selected) ? selected : [selected]);
+  }, [openPaths]);
 
   const handleBlendModeHover = useCallback(
     (mode: string | null) => {
@@ -4479,39 +4480,20 @@ export const App: React.FC = () => {
       if (!isTauri) return;
       if (mode !== null) {
         if (!activeLayer) return;
-        if (!blendPreviewOrigRef.current) {
-          blendPreviewOrigRef.current = {
-            layerId: activeLayer.id,
-            mode: activeLayer.mode ?? "normal",
-          };
-        }
-        blendPreviewDesiredRef.current = {
-          docId: currentDoc.document,
-          incarnation: currentDoc.incarnation,
-          session: currentDoc.session,
-          preview: { layerId: activeLayer.id, mode, preview: true },
-        };
-        void drainBlendModeHoverQueue();
-      } else if (blendPreviewOrigRef.current) {
-        blendPreviewOrigRef.current = null;
-        blendPreviewDesiredRef.current = {
-          docId: currentDoc.document,
-          incarnation: currentDoc.incarnation,
-          session: currentDoc.session,
-          preview: { restorePreview: true },
-        };
-        void drainBlendModeHoverQueue();
+        blendPreviewsRef.current.hover(currentDoc, activeLayer, mode);
+      } else {
+        blendPreviewsRef.current.restore(currentDoc);
       }
+      void drainBlendModeHoverQueue();
     },
     [activeLayer, doc, drainBlendModeHoverQueue]
   );
 
   // A queued restore may still be behind a hover IPC even after pointer leave.
   const cancelBlendModePreview = useCallback(async () => {
-    blendPreviewEpochRef.current += 1;
     handleBlendModeHover(null);
-    await blendPreviewInFlightRef.current;
-  }, [handleBlendModeHover]);
+    await drainBlendModeHoverQueue();
+  }, [handleBlendModeHover, drainBlendModeHoverQueue]);
 
   const handleExportImage = useCallback(
     async (req: ExportRequest): Promise<boolean> => {
@@ -6224,14 +6206,15 @@ export const App: React.FC = () => {
         suggestedSavePath: safeUserPath(t.suggestedSavePath),
         projectPath,
         reopenPath: projectPath || safeUserPath(snap.importedPath),
-        dirty: needsSave({ ...t, snapshot: snap }),
+        dirty: snap.dirty,
+        recoveredFromCheckpoint: t.recoveredFromCheckpoint,
         uncertainDirty: t.uncertainDirty,
         revision: snap.revision,
         checkpointKey: checkpointKey(snap),
         recoveredPath: t.recoveredFromCheckpoint && t.recoveredRevision === snap.revision ? snap.path : undefined,
       };
     });
-    const decision = await restartDecision(prevTabs.some((t) => t.dirty), confirmedDiscard,
+    const decision = await restartDecision(prevTabs.some(needsSave), confirmedDiscard,
       cancelFirst ? cancelWorkerRequest : undefined);
     if (decision !== "restart") {
       restartWithCancelRef.current = decision === "confirm" && cancelFirst;
@@ -6270,9 +6253,7 @@ export const App: React.FC = () => {
       activeStrokeIdRef.current = null;
       activeStrokeOriginRef.current = null;
       void controllerRef.current?.cancelActiveStroke();
-      blendPreviewOrigRef.current = null;
-      blendPreviewDesiredRef.current = null;
-      blendPreviewEpochRef.current += 1;
+      blendPreviewsRef.current = new BlendPreviewQueue();
       setTabs([]);
       activeDocIdRef.current = null;
       setActiveDocId(null);
@@ -8805,7 +8786,7 @@ export const App: React.FC = () => {
           activeStrokeIdRef.current ||
           opacityGestureRef.current ||
           blurPreviewRef.current ||
-          blendPreviewOrigRef.current
+          blendPreviewsRef.current.hovering
       );
       if (userInteracting) {
         setBanner({
@@ -9574,13 +9555,8 @@ export const App: React.FC = () => {
   const handleSetBlendMode = useCallback(
     async (mode: string) => {
       if (!doc || !activeLayer) return;
-      const prevOrig = blendPreviewOrigRef.current;
-      blendPreviewOrigRef.current = null;
-      blendPreviewDesiredRef.current = null;
-      blendPreviewEpochRef.current += 1;
-      if (blendPreviewInFlightRef.current) {
-        await blendPreviewInFlightRef.current.catch(() => {});
-      }
+      const prevOrig = blendPreviewsRef.current.takeForCommit(doc);
+      await drainBlendModeHoverQueue();
       const targetIds =
         selectedIds.length > 1 && selectedIds.includes(activeLayer.id)
           ? selectedIds
@@ -9606,7 +9582,7 @@ export const App: React.FC = () => {
         );
         return;
       }
-      const currentDoc = stateRef.current.doc ?? doc;
+      const currentDoc = doc;
       const primaryId =
         prevOrig && targetIds.includes(prevOrig.layerId)
           ? prevOrig.layerId
@@ -9649,7 +9625,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
+    [activeLayer, announce, applySnapshot, doc, drainBlendModeHoverQueue, handleProtocolFailure, recordCommandTiming, selectedIds]
   );
 
   const handleToggleVisibility = useCallback(
@@ -10531,8 +10507,10 @@ export const App: React.FC = () => {
     applySnapshot(snap, regions);
     if (snap.dirty || latestSnapshotByDocRef.current.get(snap.document) !== snap) return;
     const tab = tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(snap));
-    if (tab) void discardTabCheckpoint({ ...tab, snapshot: snap });
-  }, [applySnapshot, discardTabCheckpoint]);
+    if (!tab) return;
+    if (tab.recoveredFromCheckpoint) checkpointTab({ ...tab, snapshot: snap });
+    else void discardTabCheckpoint({ ...tab, snapshot: snap });
+  }, [applySnapshot, checkpointTab, discardTabCheckpoint]);
 
   // Undo / Redo
   const handleUndo = useCallback(async () => {
@@ -13699,24 +13677,18 @@ export const App: React.FC = () => {
       .then((c) => setPlatformCaps(c))
       .catch(() => {});
     void getStartupOpenPaths()
-      .then((paths) => {
-        for (const p of paths) {
-          void openAnyPath(p);
-        }
-      })
+      .then(openPaths)
       .catch(() => {});
     let unlistenOpen: (() => void) | null = null;
     void listen<string[]>("open-file-paths", (event) => {
-      for (const p of event.payload ?? []) {
-        void openAnyPath(p);
-      }
+      void openPaths(event.payload ?? []);
     }).then((fn) => {
       unlistenOpen = fn;
     });
     return () => {
       unlistenOpen?.();
     };
-  }, [openAnyPath]);
+  }, [openPaths]);
 
   // Keep GPU Viewport Rotation & Mirror View synchronized
   useEffect(() => {
@@ -14042,11 +14014,7 @@ export const App: React.FC = () => {
           if (supported.length === 0) return;
           const allProjects = supported.every((p) => /\.(xcf|psd|psb)$/i.test(p));
           if (!doc || allProjects) {
-            void (async () => {
-              for (const path of supported) {
-                await openAnyPath(path);
-              }
-            })();
+            void openPaths(supported);
           } else {
             setPendingDropPaths(supported);
           }
@@ -14111,7 +14079,7 @@ export const App: React.FC = () => {
     handleSelectAction,
     handleStartEffectPreview,
     handleUndo,
-    openAnyPath,
+    openPaths,
     secondaryColor,
     updatePrefs,
   ]);
@@ -14996,6 +14964,10 @@ export const App: React.FC = () => {
                       className="icon-btn mini-btn"
                       aria-label="Dismiss notification"
                       onClick={() => {
+                        setTabs((tabs) => tabs.map((tab) =>
+                          tab.importWarning && (tab.importWarning === banner || banner.importWarnings?.includes(tab.importWarning))
+                            ? { ...tab, importWarning: undefined } : tab
+                        ));
                         if (banner.visionConflict) {
                           void localVisionResolveConflict({
                             resolution: "discard",
@@ -18250,9 +18222,7 @@ export const App: React.FC = () => {
               onClick={() => {
                 const paths = pendingDropPaths;
                 setPendingDropPaths(null);
-                void (async () => {
-                  for (const p of paths) await openAnyPath(p);
-                })();
+                void openPaths(paths);
               }}
             >
               Open as New Tab

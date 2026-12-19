@@ -69,6 +69,7 @@ export function trackRangePointer(
     events.removeEventListener("pointermove", handle, options);
     events.removeEventListener("pointerup", handle, options);
     events.removeEventListener("pointercancel", handle, options);
+    events.removeEventListener("keydown", onKeyDown, options);
     try {
       input.releasePointerCapture?.(pointerId);
     } catch {
@@ -83,6 +84,13 @@ export function trackRangePointer(
     else if (ev.type === "pointerup" || (ev.buttons & 1) === 0) finish(false);
     else drag.move(ev.clientX, ev);
   };
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key !== "Escape") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    finish(true);
+  };
+  events.addEventListener("keydown", onKeyDown, options);
   events.addEventListener("pointermove", handle, options);
   events.addEventListener("pointerup", handle, options);
   events.addEventListener("pointercancel", handle, options);

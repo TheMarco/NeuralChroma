@@ -71,7 +71,7 @@ it("Welcome confirms only the displayed generation and sends its identity to dis
 });
 
 for (const control of ["label", "readout"]) {
-  it.each(["pointercancel", "unmount", "pointerup", "lost buttons"])(
+  it.each(["pointercancel", "unmount", "pointerup", "lost buttons", "Escape"])(
     control + " scrub filters unrelated pointers and cleans up on %s", async (end) => {
       const events = new EventTarget();
       vi.stubGlobal("window", events);
@@ -94,12 +94,16 @@ for (const control of ["label", "readout"]) {
       expect(onEnd).not.toHaveBeenCalled();
       expect(onCancel).not.toHaveBeenCalled();
       if (end === "unmount") hooks.cleanup.splice(0).forEach((dispose) => dispose());
-      else send(end === "lost buttons" ? "pointermove" : end, 7, 150, 0);
+      else if (end === "Escape") {
+        const escape = () => Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+        expect(events.dispatchEvent(escape())).toBe(false);
+        expect(events.dispatchEvent(escape())).toBe(true);
+      } else send(end === "lost buttons" ? "pointermove" : end, 7, 150, 0);
       send("pointermove", 7, 50);
       send("pointerup", 7, 50, 0);
       expect(onChange).toHaveBeenCalledExactlyOnceWith(60);
       expect(target.releasePointerCapture).toHaveBeenCalledExactlyOnceWith(7);
-      const cancelled = end === "pointercancel" || end === "unmount";
+      const cancelled = end === "pointercancel" || end === "unmount" || end === "Escape";
       expect(onEnd.mock.calls).toEqual(cancelled ? [] : [[60]]);
       expect(onCancel).toHaveBeenCalledTimes(cancelled ? 1 : 0);
     }

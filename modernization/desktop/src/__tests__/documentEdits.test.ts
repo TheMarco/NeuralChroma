@@ -6,7 +6,7 @@ import {
   docCommand, resetSkillRecorderPreviewState, setSkillRecorderHook, type RecordedSkillStep,
 } from "../protocol";
 import {
-  PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
+  BlendPreviewQueue, PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "../utils/documentEdits";
 
@@ -51,6 +51,44 @@ describe("engine restart and recovery", () => {
     expect(results[0].path).toBe(cp.checkpointPath);
     expect(results[1].path).toBe("");
     expect(checkpointKey(doc)).not.toBe(checkpointKey({ ...doc, session: "worker-b" }));
+  });
+});
+
+describe("blend preview scheduling", () => {
+  it.each([true, false])("restores slow A before hovering B (left picker first: %s)", async (leave) => {
+    const queue = new BlendPreviewQueue();
+    const other = { ...doc, document: "doc-2" };
+    const layer = { id: "top", mode: "normal" };
+    const sent: unknown[] = [];
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    queue.hover(doc, layer, "multiply");
+    const drain = () => queue.drain(async ({ document, preview }) => {
+      sent.push([document, preview]);
+      if (sent.length === 1) await slow;
+    });
+    const done = drain();
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+    if (leave) {
+      queue.restore(doc);
+      void drain();
+      expect(queue.isHovering(doc)).toBe(false);
+    }
+    // Switching tabs must still see the in-flight hover or the queued leave.
+    expect(queue.has(doc)).toBe(true);
+    queue.restore(doc);
+    queue.hover(other, layer, "screen");
+    void drain();
+    release();
+    await done;
+    expect(sent).toEqual([
+      [doc.document, { layerId: "top", mode: "multiply", preview: true }],
+      [doc.document, { restorePreview: true }],
+      [other.document, { layerId: "top", mode: "screen", preview: true }],
+    ]);
+    expect(queue.has(doc)).toBe(false);
+    expect(queue.isHovering(other)).toBe(true);
   });
 });
 

@@ -513,12 +513,21 @@ export interface RecoveryEntry {
 
 export interface ProtocolError {
   uncertainOutcome?: boolean;
+  details?: {
+    document: string;
+    incarnation: number;
+    revision: number;
+    restoredPreview?: boolean;
+    dirtyRegions?: DirtyRect[];
+  };
   code: string;
   message: string;
   target?: string;
 }
 
 export interface Envelope<T = Record<string, unknown>> {
+  /** Local correlation for failures that may arrive after a tab switch. */
+  requestDocument?: Pick<DocumentSnapshot, "document" | "incarnation" | "session">;
   uncertainOutcome?: boolean;
   exchangeSeq?: number;
   protocol: number;
@@ -1028,6 +1037,12 @@ export async function docCommand<T = Record<string, unknown>>(
     baseRevision: opts.baseRevision ?? null,
     arguments: args,
   });
+
+  if (!env.ok && opts.document && opts.incarnation !== undefined) {
+    return { ...env, requestDocument: {
+      document: opts.document, incarnation: opts.incarnation, session: opts.expectedSession ?? env.session,
+    } };
+  }
 
   if (env.ok) {
     if (command === "filter.previewBegin") {

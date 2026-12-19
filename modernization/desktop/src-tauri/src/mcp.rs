@@ -2268,8 +2268,11 @@ fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
                     }
                 }
             }
-            for (_, v) in map {
-                collect_asset_ids_from_json(v, out);
+            for (key, value) in map {
+                // Link descriptors can supply a download URL, never a job's asset ID.
+                if !matches!(output_field(key), OutputField::Metadata | OutputField::Links) {
+                    collect_asset_ids_from_json(value, out);
+                }
             }
         }
         _ => {}
@@ -3574,27 +3577,7 @@ fn extract_assets_from_text(
     seen_urls: &mut Vec<String>,
     output: &mut McpToolOutput,
 ) {
-    // 1. Embedded data:image/...;base64,... URI
-    if let Some(pos) = text.find("data:image/") {
-        let slice = &text[pos..];
-        if let Some(comma) = slice.find(";base64,") {
-            let mime = &slice["data:".len()..comma];
-            let b64_part = &slice[comma + ";base64,".len()..];
-            let b64: String = b64_part
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
-                .collect();
-            if let Ok(bytes) = base64_decode(&b64) {
-                if let Some(asset) =
-                    save_verified_image(&bytes, mime, "Data URI", job_dir, output.assets.len())
-                {
-                    output.assets.push(asset);
-                }
-            }
-        }
-    }
-
-    // 2. If text is JSON, extract URL/path fields cleanly
+    // Parse first: a raw scan would also decode metadata such as a provider logo.
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
         collect_urls_from_json(&val, false, &mut |uri, image| {
             if image {
@@ -3604,7 +3587,11 @@ fn extract_assets_from_text(
         return;
     }
 
-    // 3. Scan whitespace/quote-delimited tokens for https://... or local image file paths (stdio only)
+    if let Some(pos) = text.find("data:image/") {
+        extract_data_image(&text[pos..], job_dir, output);
+    }
+
+    // Scan whitespace/quote-delimited tokens for https://... or local image file paths (stdio only)
     for raw_tok in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',')
     }) {
@@ -3636,6 +3623,19 @@ fn extract_assets_from_text(
     }
 }
 
+fn extract_data_image(uri: &str, job_dir: &Path, output: &mut McpToolOutput) {
+    let Some((mime, b64)) = uri.strip_prefix("data:").and_then(|s| s.split_once(";base64,")) else {
+        return;
+    };
+    let end = b64.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+        .unwrap_or(b64.len());
+    if let Ok(bytes) = base64_decode(&b64[..end]) {
+        if let Some(asset) = save_verified_image(&bytes, mime, "Data URI", job_dir, output.assets.len()) {
+            output.assets.push(asset);
+        }
+    }
+}
+
 fn is_windows_drive_path(s: &str) -> bool {
     s.len() >= 3
         && s.as_bytes()[0].is_ascii_alphabetic()
@@ -3648,10 +3648,42 @@ fn has_image_extension(uri: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext))
 }
 
+enum OutputField {
+    Metadata,
+    Links,
+    Image,
+    Url,
+    Container,
+    Other,
+}
+
+fn output_field(key: &str) -> OutputField {
+    match key.to_ascii_lowercase().replace('_', "").as_str() {
+        "metadata" | "meta" | "debug" | "info" | "stats" | "usage" | "billing"
+        | "account" | "user" | "author" | "provider" | "model" | "server"
+        | "error" | "errors" | "brand" | "branding" | "logo" => OutputField::Metadata,
+        "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
+        | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
+        | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
+        | "portalurl" | "accounturl" | "profileurl" | "docsurl" => OutputField::Metadata,
+        "links" => OutputField::Links,
+        "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs"
+        | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
+        | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
+        | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
+        | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => OutputField::Image,
+        "url" | "uri" | "href" | "src" | "link" => OutputField::Url,
+        "data" | "result" | "results" | "items" | "files" | "artifacts" | "media"
+        | "content" | "payload" => OutputField::Container,
+        _ => OutputField::Other,
+    }
+}
+
 fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnMut(&str, bool)) {
     match val {
         Value::String(s) => {
-            if s.starts_with("https://")
+            if (image_context && s.starts_with("data:image/"))
+                || s.starts_with("https://")
                 || s.starts_with("http://")
                 || s.starts_with("file://")
                 || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
@@ -3669,27 +3701,14 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                // Only extract nested URLs from allow-listed image/container keys so non-image
-                // metadata links (billing, webhook, status, docs, portal) never fail an image job.
-                let norm = k.to_ascii_lowercase().replace('_', "");
-                let image = match norm.as_str() {
-                    "metadata" | "meta" | "debug" | "info" | "stats" | "usage" | "billing"
-                    | "account" | "user" | "author" | "provider" | "model" | "server"
-                    | "error" | "errors" | "links" | "brand" | "branding" | "logo" => continue,
-                    "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
-                    | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
-                    | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
-                    | "portalurl" | "accounturl" | "profileurl" | "docsurl" => continue,
-                    "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs"
-                    | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
-                    | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
-                    | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
-                    | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => true,
-                    "url" | "uri" | "href" | "src" | "link" =>
-                        image_object || v.as_str().is_some_and(has_image_extension),
-                    "data" | "result" | "results" | "items" | "files" | "artifacts" | "media"
-                    | "content" | "payload" => image_object,
-                    _ => false,
+                let image = match output_field(k) {
+                    OutputField::Metadata => continue,
+                    OutputField::Links if !image_context => continue,
+                    // Re-evaluate explicit download keys without promoting every href.
+                    OutputField::Links | OutputField::Other => false,
+                    OutputField::Image => true,
+                    OutputField::Url => image_object || v.as_str().is_some_and(has_image_extension),
+                    OutputField::Container => image_object,
                 };
                 collect_urls_from_json(v, image, visit);
             }
@@ -3714,6 +3733,11 @@ fn collect_uri_asset(
         return;
     }
     seen.push(uri.to_string());
+
+    if image_expected && uri.starts_with("data:image/") {
+        extract_data_image(uri, job_dir, output);
+        return;
+    }
 
     let is_windows_drive_path = uri.len() >= 3
         && uri.as_bytes()[0].is_ascii_alphabetic()
@@ -4807,7 +4831,7 @@ for line in sys.stdin:
     if req['method'] == 'tools/call':
         name = req['params']['name']
         if name == 'generate':
-            result = {'content':[{'type':'text','text':json.dumps({'job_id':'job_42'})}]}
+            result = {'content':[{'type':'text','text':json.dumps({'job_id':'job_42','metadata':{'asset_id':'asset_logo_123'}})}]}
         elif name == sys.argv[1]:
             result = {'structuredContent':{'status':'completed','images':[{'download_url':sys.argv[2]}]}}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -4884,6 +4908,63 @@ for line in sys.stdin:
                 if image { images.push(uri.to_owned()); }
             });
             assert_eq!(images, [url]);
+        }
+    }
+
+    #[test]
+    fn output_context_ignores_metadata_asset_ids_while_polling() {
+        let result = json!({"structuredContent":{"job_id":"j1","metadata":{"asset_id":"asset_logo_123"}}});
+        let mut ids = Vec::new();
+        collect_asset_ids_from_json(&result["structuredContent"], &mut ids);
+        assert!(ids.is_empty());
+        collect_asset_ids_from_json(&json!({"outputs":[{"asset_id":"asset_render_123"}],
+            "_links":{"asset_id":"asset_logo_456"},"provider":{"assets":["asset_logo_789"]}}), &mut ids);
+        assert_eq!(ids, ["asset_render_123"]);
+    }
+
+    #[test]
+    fn output_context_decodes_only_image_data_uris_in_json_text() {
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-data-uri"));
+        fs::create_dir_all(&dir).unwrap();
+        let uri = format!("data:image/png;base64,{SAMPLE_PNG_B64}");
+        for (text, expected) in [
+            (json!({"job_id":"j1","metadata":{"logo":uri}}).to_string(), 0),
+            (json!({"outputs":[{"metadata":{"image_url":uri},"description":uri}]}).to_string(), 0),
+            (json!({"images":[{"url":uri}]}).to_string(), 1),
+            (format!("Rendered image ({uri})"), 1),
+        ] {
+            let mut output = McpToolOutput::default();
+            extract_assets_from_text(&text, &dir, &server, &mut Vec::new(), &mut output);
+            assert_eq!(output.assets.len(), expected, "{text}");
+            assert!(output.warnings.is_empty());
+            assert_eq!(output.download_attempts, 0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn output_context_allows_download_links_without_promoting_info_links() {
+        let url = "https://cdn.example/render.png";
+        let result = json!({"structuredContent":{"outputs":[{"links":{"download_url":url}}]}});
+        let mut downloads = Vec::new();
+        collect_urls_from_json(&result["structuredContent"], false, &mut |uri, image| {
+            downloads.push((uri.to_owned(), image));
+        });
+        assert_eq!(downloads, [(url.to_owned(), true)]);
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        for info in [
+            json!({"structuredContent":{"images":[{"links":{"href":"http://example.com/info"}}]}}),
+            json!({"structuredContent":{"type":"image","links":{"download_url":"http://example.com/logo.png"}}}),
+        ] {
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&info, &std::env::temp_dir(), &server, &mut output);
+            assert_eq!(output.download_attempts, 0);
+            assert!(output.warnings.is_empty() && output.assets.is_empty() && !output.image_expected);
         }
     }
 

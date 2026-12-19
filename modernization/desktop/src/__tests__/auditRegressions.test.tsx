@@ -5,8 +5,8 @@ import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
 import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../protocol";
 import {
-  SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes,
-  placementSummary, rasterPlacementSummary, makeRecoveryKey, openPsdLayers, stagedImportFiles,
+  SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
+  placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
 } from "../utils/documentEdits";
 
 const snapshot = {
@@ -24,6 +24,50 @@ function entry(docKey: string): RecoveryEntry {
 }
 
 describe("tab-owned recovery", () => {
+  it.each([true, false])("republishes recovered layers on clean undo (edit already published: %s)", async (published) => {
+    const session = new SessionCheckpoints();
+    const openedCheckpoint = entry("rec-art");
+    const tab = { recoveredFromCheckpoint: true, recoveryKey: openedCheckpoint.docKey, openedCheckpoint };
+    const original = { ...snapshot, path: openedCheckpoint.checkpointPath, layers: ["top", "base"] };
+    const deleted = { ...original, revision: 8, layers: ["base"], dirty: true };
+    const undone = { ...original, revision: 9, dirty: false };
+    const key = checkpointKey(original);
+    const files = new Map([[original.path, original.layers]]);
+    const publish = (s: typeof original, previous?: RecoveryEntry) => {
+      const checkpointPath = `/recovery/copy-gen${s.revision}.xcf`;
+      files.set(checkpointPath, s.layers);
+      return { ...openedCheckpoint, checkpointPath, revision: s.revision, generation: previous!.generation + 1 };
+    };
+    expect(session.shouldPublish({ ...tab, snapshot: original })).toBe(false);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const edit = session.publish({ ...tab, snapshot: deleted }, async (previous) => {
+      expect(previous).toBe(openedCheckpoint);
+      if (!published) await pending;
+      return publish(deleted, previous);
+    });
+    if (published) await edit;
+    const restart = () => {
+      const cp = session.written.get(key);
+      return restartSource({ ...tab, dirty: undone.dirty, revision: undone.revision,
+        checkpointRevision: cp?.revision, reopenPath: "" }, cp);
+    };
+    const cleanTab = { ...tab, snapshot: undone };
+    const rewrite = session.publish(cleanTab, async (previous) => {
+      expect(previous?.revision).toBe(deleted.revision);
+      expect(files.get(previous!.checkpointPath)).toEqual(["base"]);
+      expect(session.shouldPublish(cleanTab)).toBe(true);
+      expect(restart().lostEdits).toBe(true);
+      return publish(undone, previous);
+    });
+    expect(session.pending.get(key)).toBe(rewrite);
+    release();
+    await rewrite;
+    expect(restart().lostEdits).toBe(false);
+    expect(files.get(restart().path)).toEqual(["top", "base"]);
+    expect(session.shouldPublish(cleanTab)).toBe(false);
+  });
+
   it("leaves a prior crash checkpoint alone on undo and clean close, even at a matching path", async () => {
     const session = new SessionCheckpoints();
     const tab = { snapshot, recoveryKey: snapshot.path };
@@ -125,7 +169,7 @@ it("hides Overwrite Source for every staging directory, including Windows paths"
 });
 
 describe("mixed-opacity pointer tracking without native capture", () => {
-  it.each(["pointerup", "buttons", "pointercancel", "unmount"])("disarms on %s and ignores later hover", (end) => {
+  it.each(["pointerup", "buttons", "pointercancel", "unmount", "Escape"])("disarms on %s and ignores later hover", (end) => {
     const events = new EventTarget() as Window;
     const input = { setPointerCapture: vi.fn(() => { throw Error("not supported"); }) };
     const onChange = vi.fn(), onEnd = vi.fn(), onCancel = vi.fn(), finish = vi.fn();
@@ -137,6 +181,7 @@ describe("mixed-opacity pointer tracking without native capture", () => {
     send("pointerup", 99, 80, 0);
     send("pointermove", 42, 60, 1);
     if (end === "unmount") tracked.finish(true);
+    else if (end === "Escape") events.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
     else send(end === "buttons" ? "pointermove" : end, 42, 90, 0);
     send("pointermove", 42, 99, 0);
     send("pointermove", 42, 80, 1);
@@ -144,7 +189,7 @@ describe("mixed-opacity pointer tracking without native capture", () => {
     expect(input.setPointerCapture).toHaveBeenCalledWith(42);
     expect(onChange).toHaveBeenCalledExactlyOnceWith(0.6);
     expect(finish).toHaveBeenCalledOnce();
-    const cancel = end === "pointercancel" || end === "unmount";
+    const cancel = end === "pointercancel" || end === "unmount" || end === "Escape";
     expect(onCancel).toHaveBeenCalledTimes(cancel ? 1 : 0);
     expect(onEnd.mock.calls).toEqual(cancel ? [] : [[0.6]]);
   });
@@ -155,6 +200,31 @@ describe("partial Photoshop placement", () => {
     kind: "layer", id: "p", name: "Clouds", pngPath: "clouds.png", x: 0, y: 0, width: 4, height: 4,
     opacity: 0.5, mode: "multiply", visible: false, clipped: true, maskPngPath: "mask.png", maskDisabled: true,
   };
+  it("preserves layered PSD warnings across a clean XCF and aggregates only the current Open batch", async () => {
+    const opened: string[] = [];
+    const open: Parameters<typeof openMultiplePaths>[1] = async (path, options) => {
+      opened.push(path);
+      if (path.endsWith(".xcf")) return true;
+      const doc = { ...snapshot, layers: [] };
+      const { banner } = await openPsdLayers(async (cmd) =>
+        cmd === "layer.setMode" ? { ok: false, error: { message: `Unsupported mode in ${path}` } } :
+          { ok: true, data: { snapshot: doc, layerId: "clouds", gestureId: "g" } },
+        doc, path, { kind: "psd-layers", name: path, formatLabel: "PSD", width: 4, height: 4, layers: [layer] });
+      if (banner.severity === "warning") options?.onImportWarning(banner);
+      return true;
+    };
+    const first = await openMultiplePaths(["Sky.psd", "Clean.xcf"], open);
+    expect(opened).toEqual(["Sky.psd", "Clean.xcf"]);
+    expect(first?.severity).toBe("warning");
+    expect(first?.message).toContain("Unsupported mode in Sky.psd");
+    expect(first?.importWarnings).toHaveLength(1);
+    const second = await openMultiplePaths(["A.psd", "Clean.xcf", "B.psd"], open);
+    expect(second?.details).toContain("Unsupported mode in A.psd");
+    expect(second?.details).toContain("Unsupported mode in B.psd");
+    expect(second?.details).not.toContain("Sky.psd");
+    expect(await openMultiplePaths(["Clean.xcf"], open)).toBeUndefined();
+  });
+
   it.each(["layer.setMode", "opacity.begin", "opacity.update", "opacity.commit", "opacity.cancel",
     "layer.setVisibility", "layer.setClipping", "mask.fromPng", "mask.setDisabled"])("reports a rejected %s", async (failed) => {
     const commands: string[] = [];

@@ -11213,6 +11213,7 @@ dispatch (Request    *r,
   guint              i;
   GArray            *damage;
   gboolean           ok;
+  gboolean           restored_preview = FALSE;
 
   if (! get_int (envelope, "protocol", &protocol) || protocol != 1)
     return fail (r, "UNSUPPORTED_PROTOCOL", "Expected protocol version 1", "protocol");
@@ -11284,6 +11285,7 @@ dispatch (Request    *r,
     {
       clear_mode_preview_baselines (r->doc, TRUE);
       flush_projection (r->doc->image);
+      restored_preview = TRUE;
     }
   ok = spec->run (r);
   /* A failed history jump can still have moved through part of the stack. */
@@ -11292,7 +11294,24 @@ dispatch (Request    *r,
     sync_clipping_masks (r->doc->image);
   finish_damage (r, damage);
   if (! ok)
-    return FALSE;
+    {
+      if (restored_preview)
+        {
+          /* The edit failed, but the projection changed. Error envelopes omit
+           * data, so carry just the restoration damage in error.details. */
+          JsonObject *details = json_object_new ();
+          JsonArray  *rects = json_object_get_array_member (r->data, "dirtyRegions");
+
+          r->doc->revision++;
+          json_object_set_boolean_member (details, "restoredPreview", TRUE);
+          json_object_set_string_member (details, "document", r->doc->id);
+          json_object_set_int_member (details, "incarnation", r->doc->incarnation);
+          json_object_set_int_member (details, "revision", r->doc->revision);
+          json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
+          json_object_set_object_member (r->error, "details", details);
+        }
+      return FALSE;
+    }
   if (spec->run == close_document)
     {
       g_hash_table_remove (worker->documents, id);
