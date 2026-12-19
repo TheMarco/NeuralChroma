@@ -11956,7 +11956,8 @@ mod real_worker_tests {
         incarnation: u64,
     ) -> Result<Value, String> {
         let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
-        fetch_snapshot_locked(&mut host, None, document, incarnation)
+        let session = host.session_id().ok_or("Missing worker session")?.to_owned();
+        fetch_snapshot_locked(&mut host, Some(&session), document, incarnation)
     }
 
     fn list_worker_documents(worker: &Arc<Mutex<WorkerHost>>) -> Result<Vec<Value>, String> {
@@ -12371,7 +12372,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            created["session"].as_str(),
             None,
             |_| {},
         )
@@ -12468,7 +12469,7 @@ mod real_worker_tests {
         let id = snap["layers"][0]["id"].as_str().unwrap();
         let moved = protected_test_request(&worker, &snap, "layer.translate",
             json!({"layerId":id, "dx":-7, "dy":12}));
-        let snapshot = fetch_snapshot_locked(&mut worker.lock().unwrap(), None,
+        let snapshot = fetch_snapshot_locked(&mut worker.lock().unwrap(), snap["session"].as_str(),
             snap["document"].as_str().unwrap(), snap["incarnation"].as_u64().unwrap()).unwrap();
         let layer = mcp_region_from_snapshot(&snapshot, Some(id), true).unwrap();
         assert_eq!((layer.x, layer.y, layer.width, layer.height), (-7, 12, 64, 48));
@@ -13684,7 +13685,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            snap["session"].as_str(),
             None,
             |_| {},
         )
@@ -13718,7 +13719,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            snap["session"].as_str(),
             None,
             |_| {},
         )
@@ -13869,7 +13870,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            snap["session"].as_str(),
             None,
             |_| {
                 assert!(worker.try_lock().is_ok(), "UI callback must run outside the worker lock");
@@ -13896,7 +13897,7 @@ mod real_worker_tests {
                 "external-agent",
                 false,
                 None,
-                None,
+                snap["session"].as_str(),
                 None,
                 |event| {
                     assert!(worker.try_lock().is_ok());
@@ -13937,7 +13938,7 @@ mod real_worker_tests {
             "external-agent",
             false,
             None,
-            None,
+            scratch["session"].as_str(),
             None,
             |event| {
                 assert!(worker.try_lock().is_ok());
@@ -13976,7 +13977,7 @@ mod real_worker_tests {
             "external-agent",
             false,
             None,
-            None,
+            snap["session"].as_str(),
             None,
             |event| {
                 if let AgentDocumentEvent::Updated { snapshot, count, .. } = event {
@@ -14010,7 +14011,7 @@ mod real_worker_tests {
                 "external-agent",
                 true,
                 None,
-                None,
+                snap["session"].as_str(),
                 None,
                 |event| {
                     if let AgentDocumentEvent::Updated { dirty, .. } = event {
@@ -14776,7 +14777,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            created["session"].as_str(),
             None,
             |_| {},
         );
@@ -14810,7 +14811,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            created["session"].as_str(),
             None,
             |_| {},
         );
@@ -14892,7 +14893,7 @@ mod real_worker_tests {
             "external-agent",
             false,
             None,
-            None,
+            Some(session),
             None,
             |_| {},
         )
@@ -14912,7 +14913,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            Some(session),
             None,
             |_| {},
         )
@@ -15094,7 +15095,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            Some(session),
             None,
             |_| {},
         )
@@ -15145,7 +15146,7 @@ mod real_worker_tests {
             "external-agent",
             true,
             None,
-            None,
+            Some(session),
             None,
             |_| {},
         )
@@ -16551,7 +16552,7 @@ mod real_worker_tests {
             &mut host,
             &doc,
             inc,
-            None,
+            created["session"].as_str(),
             None,
             "opacity.commit",
             &json!({ "layerIds": [l1, l2], "opacity": 0.5 }),
@@ -16562,7 +16563,8 @@ mod real_worker_tests {
         assert!((find_layer(&res_op_only_ids["data"]["snapshot"], &l2)["opacity"].as_f64().unwrap() - 0.5).abs() < 0.02);
 
         // 7c. Zero-drag multi-layer opacity click-release does NOT overwrite mismatched sibling layer
-        let _ = dispatch_native_step(&mut host, &doc, inc, None, None, "opacity.commit", &json!({ "layerId": l2, "opacity": 1.0 })).unwrap();
+        let _ = dispatch_native_step(&mut host, &doc, inc, created["session"].as_str(), None,
+            "opacity.commit", &json!({ "layerId": l2, "opacity": 1.0 })).unwrap();
         let (zb, _, _) = host.request("opacity.begin", Some(&doc), Some(inc), None, json!({ "layerId": l1, "layerIds": [l1, l2] })).unwrap();
         let zgid = zb["data"]["gestureId"].as_str().unwrap().to_string();
         let (zc, _, _) = host.request("opacity.commit", Some(&doc), Some(inc), None, json!({ "gestureId": zgid })).unwrap();

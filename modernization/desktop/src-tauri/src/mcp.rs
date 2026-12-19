@@ -1836,6 +1836,11 @@ fn upload_fields(payloads: &[Value]) -> Result<Value, String> {
             for (name, child) in map {
                 if child.is_null() { continue; }
                 let key = match name.as_str() {
+                    "asset" => {
+                        // An asset can report failure, but its id is never an upload id.
+                        visit(fields, child, false)?;
+                        continue;
+                    }
                     "upload" | "data" | "result" | "structuredContent" => {
                         visit(fields, child, upload || name == "upload")?;
                         continue;
@@ -2026,14 +2031,16 @@ fn upload_scenario_asset_with_put(
     let resp = query_mcp_tool(config_dir, server.clone(), "upload_asset", Value::Object(args))?;
     let preallocated_asset_id = resp["asset_id"].as_str()
         .filter(|id| !id.trim().is_empty()).map(str::to_owned);
-    let transfer = ["upload_id", "parts", "upload_url"].iter().any(|key| resp.get(*key).is_some());
+    let upload_id = resp["upload_id"].as_str().filter(|id| !id.trim().is_empty());
+    let has_parts = resp["parts"].as_array().is_some_and(|parts| !parts.is_empty());
+    let has_upload_url = resp["upload_url"].as_str().is_some_and(|url| !url.trim().is_empty());
+    let transfer = upload_id.is_some() || has_parts || has_upload_url;
     if inline && !transfer {
         return preallocated_asset_id.ok_or_else(|| "upload_asset returned neither asset_id nor upload_id".into());
     }
 
     // Complete multipart presigned PUT upload
-    let upload_id = resp["upload_id"].as_str().filter(|id| !id.trim().is_empty())
-        .ok_or("Missing upload_id for presigned transfer")?;
+    let upload_id = upload_id.ok_or("Missing upload_id for presigned transfer")?;
     let transfers = plan_multipart_transfers(&resp, &bytes, inline)?;
     for part in &transfers {
         validate_outbound_fetch_url_ex(part.url, (server.transport != "stdio").then_some(server.url.as_str()),
@@ -2449,8 +2456,16 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
             }
             owners.requested = true;
         }
+        let unowned = owner.is_none();
         if let Some(map) = value.as_object_mut() {
-            map.retain(|key, child| keep(child, jid, matches!(key.as_str(), "job" | "jobs"), owners));
+            let mut child_owners = PollOwners::default();
+            map.retain(|key, child| keep(child, jid, matches!(key.as_str(), "job" | "jobs"), &mut child_owners));
+            owners.foreign |= child_owners.foreign;
+            owners.requested |= child_owners.requested;
+            // A surviving job cannot claim adjacent output on a mixed envelope.
+            if unowned && child_owners.foreign {
+                map.retain(|key, _| JOB_CONTAINERS.contains(&key.as_str()));
+            }
         }
         true
     }
@@ -2462,7 +2477,15 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
 // Text can be split even when other blocks contain complete JSON. Join
 // fragments before classifying any unowned content as safe to publish.
 fn scope_poll_reply(reply: &mut Value, jid: &str) {
+    // A transport block may carry its own job ID even if structuredContent
+    // reports another job. Scope those blocks separately from the envelope.
+    let content = reply.get_mut("content").filter(|v| v.is_array()).map(Value::take);
     let mut foreign = scope_polled_jobs(reply, jid).foreign;
+    if reply.is_null() { return; }
+    if let Some(mut content) = content {
+        foreign |= scope_polled_jobs(&mut content, jid).foreign;
+        reply["content"] = content;
+    }
     let Some(blocks) = reply.get_mut("content").and_then(Value::as_array_mut) else { return };
     let mut owned = vec![false; blocks.len()];
     let mut partial = String::new();
@@ -2516,11 +2539,21 @@ fn scope_poll_reply(reply: &mut Value, jid: &str) {
 
 const JOB_CONTAINERS: [&str; 6] = ["job", "jobs", "data", "result", "results", "structuredContent"];
 
-fn empty_job_list(value: &Value) -> bool {
-    if let Some(items) = value.as_array() { return items.iter().any(empty_job_list); }
-    ["jobs", "data"].iter().any(|key| value[*key].as_array().is_some_and(Vec::is_empty))
-        || ["job", "data", "result", "results", "structuredContent"].iter()
-            .any(|key| value.get(*key).is_some_and(empty_job_list))
+fn empty_job_list(value: &Value, job_object: bool) -> bool {
+    if let Some(items) = value.as_array() {
+        return items.iter().any(|item| empty_job_list(item, job_object));
+    }
+    if value["jobs"].as_array().is_some_and(Vec::is_empty) { return true; }
+    if value["data"].as_array().is_some_and(Vec::is_empty) {
+        let explicit_terminal = job_owner(value, job_object).is_some()
+            && (completed_job_text(value).is_some()
+                || ["status", "state"].iter().any(|key| value[*key].as_str().is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "completed" | "succeeded" | "done")
+                })));
+        if !explicit_terminal { return true; }
+    }
+    ["job", "data", "result", "results", "structuredContent"].into_iter()
+        .any(|key| value.get(key).is_some_and(|child| empty_job_list(child, key == "job")))
 }
 
 fn failed_status(status: &str) -> bool {
@@ -2531,24 +2564,35 @@ fn completed_status(status: &str) -> bool {
     matches!(status.trim().to_ascii_lowercase().as_str(), "success" | "succeeded" | "completed" | "done")
 }
 
-// Resolve ownership and lifecycle together. ID-only records inherit an
-// aggregate status. Explicit child states take precedence over wrappers.
+fn completed_job_text(value: &Value) -> Option<&str> {
+    // The payload may include a single job's adjacent output fields.
+    value.get("job").and_then(completed_job_text).or_else(|| {
+        ["text", "output_text", "outputText", "result", "output"].into_iter()
+            .filter_map(|key| value[key].as_str()).map(str::trim)
+            .find(|s| !s.is_empty() && !s.starts_with("asset_") && !s.starts_with("data:image/") &&
+                !s.starts_with("https://") && !s.starts_with("http://") && !s.starts_with("file://"))
+    })
+}
+
+// A jobs list can inherit a pending state, but aggregate success does
+// not establish that any particular member has finished.
 struct JobRecord<'a> {
     id: Option<&'a str>,
     status: Option<&'a str>,
     payload: &'a Value,
+    from_jobs: bool,
 }
 
-fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobRecord<'a>>) {
+fn normalize_jobs<'a>(value: &'a Value, job_object: bool, in_jobs: bool, records: &mut Vec<JobRecord<'a>>) {
     if let Some(items) = value.as_array() {
-        for item in items { normalize_jobs(item, job_object, records); }
+        for item in items { normalize_jobs(item, job_object, in_jobs, records); }
         return;
     }
     let Some(map) = value.as_object() else { return };
     let start = records.len();
     for key in JOB_CONTAINERS {
         if let Some(child) = map.get(key) {
-            normalize_jobs(child, matches!(key, "job" | "jobs"), records);
+            normalize_jobs(child, matches!(key, "job" | "jobs"), in_jobs || key == "jobs", records);
         }
     }
     let owner = job_owner(value, job_object);
@@ -2556,8 +2600,10 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
         .min_by_key(|s| !pending_status(s));
     let nested = &mut records[start..];
     if nested.is_empty() {
-        if owner.is_some() || status.is_some() {
-            records.push(JobRecord { id: owner, status, payload: value });
+        // Anonymous metadata such as data.status = "ready" is not a job.
+        // It must not displace the actual record, including inside jobs[].
+        if owner.is_some() || status.is_some_and(|s| pending_status(s) || failed_status(s) || completed_status(s)) {
+            records.push(JobRecord { id: owner, status, payload: value, from_jobs: in_jobs });
         }
         return;
     }
@@ -2565,21 +2611,19 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
         let child = &mut nested[0];
         let anonymous = child.id.is_none();
         child.id = child.id.or(owner);
-        if owner.is_some() && anonymous && status.is_some() && !value["jobs"].is_array()
+        if anonymous && status.is_some() && !child.from_jobs
+            && (owner.is_some() || job_object || status.is_some_and(failed_status))
             && (status.is_some_and(failed_status) || !child.status.is_some_and(|s| pending_status(s) || failed_status(s)))
         {
             child.status = status;
-            if !empty_job_list(value) { child.payload = value; }
+            if !empty_job_list(value, job_object) { child.payload = value; }
         }
         if child.status.is_none() {
-            child.status = status;
-            if pending_status(status.unwrap_or("")) || !value["jobs"].is_array() {
+            if status.is_some_and(pending_status) || !child.from_jobs {
+                child.status = status;
                 child.payload = value;
-            } else {
-                // A jobs_wait acknowledgement is not a terminal job record.
-                child.status = None;
             }
-        } else if value.get("job").is_some() && !empty_job_list(value) && !status.is_some_and(pending_status)
+        } else if value.get("job").is_some() && !empty_job_list(value, job_object) && !status.is_some_and(pending_status)
             && !child.status.is_some_and(|s| pending_status(s) || failed_status(s)) {
             child.payload = value;
         }
@@ -2587,7 +2631,7 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
     }
     if let Some(status) = status {
         for child in nested {
-            if child.status.is_none() && (pending_status(status) || !value["jobs"].is_array()) {
+            if child.status.is_none() && (pending_status(status) || !child.from_jobs) {
                 child.status = Some(status);
             }
         }
@@ -2607,8 +2651,8 @@ struct RemoteJob<'a> {
 impl<'a> RemoteJob<'a> {
     fn inspect(&mut self, value: &'a Value, job_object: bool) {
         let mut records = Vec::new();
-        normalize_jobs(value, job_object, &mut records);
-        for JobRecord { id, status, payload } in records {
+        normalize_jobs(value, job_object, false, &mut records);
+        for JobRecord { id, status, payload, .. } in records {
             if let Some(id) = id { self.ids.push(id); }
             let Some(status) = status else {
                 if let Some(id) = id { self.unsettled_jobs.push((id, payload)); }
@@ -2618,7 +2662,7 @@ impl<'a> RemoteJob<'a> {
                 self.pending_jobs.push((id, status));
             } else if failed_status(status) {
                 self.failed_jobs.push((id, status));
-            } else if completed_status(status) && !empty_job_list(payload) {
+            } else if completed_status(status) && !empty_job_list(payload, true) {
                 self.completed_ids.push(id);
                 if id.is_some() { self.completed_payloads.push(payload); }
             }
@@ -2683,14 +2727,14 @@ fn submitted_object(value: &Value, ids: &HashSet<String>) -> bool {
 fn independent_outputs<'a>(value: &'a Value, ids: &'a HashSet<String>) -> impl Iterator<Item = &'a Value> {
     let outputs = ["output", "outputs", "result", "results", "items", "generated"].into_iter()
         .filter_map(|key| value.get(key));
-    // Media nested under a submitted ID represents that same input unless
-    // the individual child identifies a different asset.
+    // Visit identified media even when it repeats the input ID. The next
+    // visit suppresses the echo but can still discover generated children.
     let media = ["image", "images", "asset", "assets"].into_iter()
         .filter_map(|key| value.get(key))
         .flat_map(|v| v.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(v)))
         .filter(move |child| {
             if let Some(id) = child.as_str() { return id.starts_with("asset_") && !ids.contains(id); }
-            !submitted_object(child, ids) && ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"]
+            ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"]
                 .iter().any(|key| child[*key].as_str().is_some_and(|id| !id.trim().is_empty()))
         });
     outputs.chain(media)
@@ -2929,7 +2973,7 @@ where
             match call(json!({"name":"asset_download", "arguments":args}), deadline) {
                 Ok((_, reply)) if reply["isError"] != true => {
                     extract_payload_assets(&reply, &extract_json_payloads(&reply), job_dir, server,
-                        &submitted_ids, output, Some(deadline));
+                        &submitted_ids, &mut Vec::new(), output, Some(deadline));
                     output.assets.truncate(4);
                     if before == (output.assets.len(), output.warnings.len()) {
                         output.warnings.push("Image download failed: asset_download returned no image".into());
@@ -2984,22 +3028,37 @@ where
         let before = (output.assets.len(), asset_ids.len());
         let (source, values) = if mixed { (&Value::Null, &completed) } else { (reply, &payloads) };
         let limit = (polling.is_some() || !pending_ids.is_empty()).then_some(deadline);
-        extract_payload_assets(source, values, job_dir, server, &submitted_ids, &mut output, limit);
-        for value in values {
-            collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
-        }
-        if limit.is_some() && Instant::now() >= deadline {
-            output.assets.truncate(before.0);
-            asset_ids.truncate(before.1);
-            return Err("MCP remote job timed out during image retrieval".into());
+        // Native blocks and each completed record have separate rollback
+        // boundaries, but share the reply's URL deduplication and deadline.
+        let mut seen_urls = Vec::new();
+        let expired = || limit.is_some_and(|end| Instant::now() >= end);
+        let timeout = "MCP remote job timed out during image retrieval";
+        let native = (!source.is_null()).then_some((source, &[][..]));
+        let items = values.iter().map(|value| (&Value::Null, std::slice::from_ref(value)));
+        for (blocks, item) in native.into_iter().chain(items) {
+            if expired() {
+                failures.push(timeout.into());
+                break;
+            }
+            let before_ids = asset_ids.len();
+            if let [value] = item {
+                collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
+            }
+            let before_item = output.assets.len();
+            extract_payload_assets(blocks, item, job_dir, server, &submitted_ids, &mut seen_urls, &mut output, limit);
+            if expired() {
+                output.assets.truncate(before_item);
+                asset_ids.truncate(before_ids);
+                failures.push(timeout.into());
+                break;
+            }
+            // Finish this record's downloads before a later sibling can stall.
+            resolve_assets(&asset_ids[before_ids..], &mut output, failures, on_stage);
         }
         // Only explicit completed text is a surviving output. Transport
         // acknowledgements and error messages do not turn a failure into success.
         for value in job.completed_payloads {
-            if let Some(text) = ["text", "output_text", "outputText", "result", "output"].iter()
-                .find_map(|key| value[*key].as_str()).map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("asset_") && !s.starts_with("data:image/") &&
-                    !s.starts_with("https://") && !s.starts_with("http://") && !s.starts_with("file://")) {
+            if let Some(text) = completed_job_text(value) {
                 completed_text.push(text.to_owned());
             }
         }
@@ -3009,9 +3068,6 @@ where
                 if !job.completed_ids.contains(&Some(id)) { pending_ids.push(id.to_owned()); }
             }
         }
-        // Materialize this reply's successes before any sibling can exhaust
-        // the shared deadline. Never retry an ID returned in another reply.
-        resolve_assets(&asset_ids[before.1..], &mut output, failures, on_stage);
         Ok((pending_ids, pending, terminal || has_output))
     };
 
@@ -3090,18 +3146,16 @@ where
     }
 
     let unresolved_output = !asset_ids.is_empty() && !has_tool("asset_download");
-    if !failures.is_empty() {
-        if output.assets.is_empty() && !unresolved_output && completed_text.is_empty() {
-            return Err(failures.join("; "));
-        }
-        if !completed_text.is_empty() {
-            text_output = completed_text.join("\n");
-            output.image_expected = false;
-        } else if unresolved_output {
-            text_output = asset_ids.join("\n");
-        }
-        output.warnings.extend(failures.into_iter().map(|error| format!("Partial failure: {error}")));
+    if !failures.is_empty() && output.assets.is_empty() && !unresolved_output && completed_text.is_empty() {
+        return Err(failures.join("; "));
     }
+    if !completed_text.is_empty() && (!failures.is_empty() || (output.assets.is_empty() && !unresolved_output)) {
+        text_output = completed_text.join("\n");
+        output.image_expected = false;
+    } else if !failures.is_empty() && unresolved_output {
+        text_output = asset_ids.join("\n");
+    }
+    output.warnings.extend(failures.into_iter().map(|error| format!("Partial failure: {error}")));
     output.text_output = text_output;
     Ok(output)
 }
@@ -4103,7 +4157,7 @@ fn extract_result_assets(
     output: &mut McpToolOutput,
 ) {
     let payloads = extract_json_payloads(result);
-    extract_payload_assets(result, &payloads, job_dir, server, submitted_ids, output, None);
+    extract_payload_assets(result, &payloads, job_dir, server, submitted_ids, &mut Vec::new(), output, None);
 }
 
 fn extract_payload_assets(
@@ -4112,17 +4166,17 @@ fn extract_payload_assets(
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
+    seen_urls: &mut Vec<String>,
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
-    let mut seen_urls = Vec::<String>::new();
-
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
         // Never rescan fragments of split JSON as prose: that bypasses
         // input ownership checks on the reconstructed object.
-        let split_json = arr.len() > 1 && payloads.len() > usize::from(structured_output(result).is_some())
+        let split_json = arr.len() > 1
             && !arr.iter().filter_map(|block| block["text"].as_str())
-                .any(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok());
+                .any(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok())
+            && serde_json::from_str::<serde::de::IgnoredAny>(&extract_plain_text(result)).is_ok();
         for item in arr {
             if submitted_object(item, submitted_ids) { continue; }
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -4140,7 +4194,7 @@ fn extract_payload_assets(
                         }
                     }
                 } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
-                    collect_uri_asset(uri, true, job_dir, server, &mut seen_urls, output, deadline);
+                    collect_uri_asset(uri, true, job_dir, server, seen_urls, output, deadline);
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
@@ -4157,13 +4211,13 @@ fn extract_payload_assets(
                 } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
                     let image = mime.is_some_and(|mime| mime.starts_with("image/"));
                     if image || kind == "resource" {
-                        collect_uri_asset(uri, image, job_dir, server, &mut seen_urls, output, deadline);
+                        collect_uri_asset(uri, image, job_dir, server, seen_urls, output, deadline);
                     }
                 }
             } else if kind == "text" && !split_json {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-                        extract_assets_from_text(text, job_dir, server, &mut seen_urls, submitted_ids, output, deadline);
+                        extract_assets_from_text(text, job_dir, server, seen_urls, submitted_ids, output, deadline);
                     }
                 }
             }
@@ -4171,7 +4225,7 @@ fn extract_payload_assets(
     }
 
     for payload in payloads {
-        extract_assets_from_json(payload, job_dir, server, &mut seen_urls, submitted_ids, output, deadline);
+        extract_assets_from_json(payload, job_dir, server, seen_urls, submitted_ids, output, deadline);
     }
 }
 
@@ -4464,6 +4518,8 @@ fn download_image_bytes(url: &str, server: &McpServerConfig, deadline: Option<In
     let configured = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(5, 60));
     let deadline = deadline.map_or(configured, |limit| limit.min(configured));
     let (url, server) = (url.to_owned(), server.clone());
+    #[cfg(test)]
+    let download_image_until = tests::NEXT_IMAGE_DOWNLOAD.take().unwrap_or(download_image_until);
     // Keep DNS and body reads off the polling thread. The watchdog only
     // returns bytes, so a late download cannot write into the job directory.
     http_with_deadline(deadline, move || download_image_until(&url, &server, deadline)
@@ -4969,6 +5025,60 @@ for line in sys.stdin:
         }
         fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
         assert_eq!(upload().unwrap(), "asset_reserved_123");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave20_upload_checks_nested_asset_failure_and_empty_inline_parts() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave20-upload"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("canvas.png");
+        let mock = r#"import json,sys
+initial, completion = map(json.loads, sys.argv[1:])
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name, args = req['params']['name'], req['params']['arguments']
+        if name == 'upload_asset':
+            assert args.get('data') or args['file_size'] == 80 * 1024
+            result = {'structuredContent':initial}
+        else:
+            assert name == 'upload_asset_complete' and args['upload_id'] == initial['upload_id']
+            result = {'structuredContent':completion}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let upload = |initial: Value, completion: Value| {
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,initial.to_string(),completion.to_string()]})).unwrap();
+            let mut puts = 0;
+            let result = upload_scenario_asset_with_put(&dir, &server, &src, None, None, &AtomicBool::new(false),
+                |part| {
+                    assert_eq!(part.bytes, vec![1; 80 * 1024]);
+                    puts += 1;
+                    Ok(())
+                });
+            assert_eq!(puts, usize::from(initial["upload_url"].is_string()));
+            result
+        };
+        fs::write(&src, vec![1; 80 * 1024]).unwrap();
+        let reserved = json!({"asset_id":"asset_reserved_123","upload_id":"u1",
+            "upload_url":"https://example.test/upload"});
+        for failed in [json!({"asset":{"id":"asset_reserved_123","status":"failed"}}),
+                       json!({"asset":{"status":"failed"}})] {
+            assert_eq!(upload(reserved.clone(), failed).unwrap_err(), "Remote asset upload failed");
+        }
+        let ready = json!({"asset":{"id":"asset_ok_123","status":"ready"}});
+        assert_eq!(upload(reserved, ready.clone()).unwrap(), "asset_ok_123");
+        assert_eq!(upload_fields(&[json!({"upload":{"id":"u1","asset":ready["asset"]}})]).unwrap(),
+            json!({"upload_id":"u1","asset_id":"asset_ok_123"}));
+        assert_eq!(upload(json!({"asset_id":"asset_reserved_123","parts":[]}), Value::Null).unwrap_err(),
+            "Missing upload_id for presigned transfer");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        let inline = json!({"asset_id":"asset_uploaded_123","status":"ready","parts":[]});
+        assert_eq!(upload(inline, Value::Null).unwrap(), "asset_uploaded_123");
+        assert_eq!(upload(json!({"upload_id":"u1","parts":[]}), ready).unwrap(), "asset_ok_123");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5571,6 +5681,145 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave20_mixed_poll_wrappers_discard_only_unowned_fields() {
+        let jobs = json!([{"id":"X","status":"completed","asset_id":"asset_foreign_X"},{"id":"B"}]);
+        let assets = json!([{"id":"asset_foreign_X"}]);
+        let scoped = json!({"jobs":[{"id":"B"}]});
+        for (mut reply, expected) in [
+            (json!({"jobs":jobs,"assets":assets}), scoped.clone()),
+            (json!({"status":"success","data":{"jobs":jobs},"assets":assets}), json!({"data":scoped})),
+            (json!({"result":{"status":"success","data":{"jobs":jobs,"images":assets}},"url":"foreign"}),
+             json!({"result":{"data":scoped}})),
+        ] {
+            let owners = scope_polled_jobs(&mut reply, "B");
+            assert!(owners.requested && owners.foreign);
+            assert_eq!(reply, expected);
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert!(job.completed_ids.is_empty());
+            assert_eq!(job.unsettled_jobs, [("B", &json!({"id":"B"}))]);
+        }
+        for original in [
+            json!({"job":{"id":"B"},"asset_id":"asset_render_B"}),
+            json!({"jobs":[{"id":"B"}],"status":"success","assets":[{"id":"asset_render_B"}]}),
+        ] {
+            let mut reply = original.clone();
+            let owners = scope_polled_jobs(&mut reply, "B");
+            assert!(owners.requested && !owners.foreign);
+            assert_eq!(reply, original);
+        }
+        let mut owned = json!({"job_id":"B","jobs":jobs,"asset_id":"asset_render_B"});
+        scope_polled_jobs(&mut owned, "B");
+        assert_eq!(owned, json!({"job_id":"B","jobs":[{"id":"B"}],"asset_id":"asset_render_B"}));
+    }
+
+    #[test]
+    fn wave20_anonymous_job_lifecycle_beats_nested_metadata() {
+        for status in ["failed", "running"] {
+            let child = json!({"status":status,"asset_id":"asset_bad_B","data":{"status":"ready"}});
+            for reply in [
+                json!({"job_id":"B","status":"success","job":child}),
+                json!({"job_id":"B","status":"success","job":{"result":child}}),
+                json!({"status":"success","jobs":[{"id":"B","job":child}]}),
+                json!({"job_id":"B","status":"success","job":{"status":status,
+                    "asset_id":"asset_bad_B","data":{"status":"completed"}}}),
+            ] {
+                let mut job = RemoteJob::default();
+                job.inspect(&reply, false);
+                if status == "failed" {
+                    assert_eq!(job.failed_jobs, [(Some("B"), "failed")], "{reply}");
+                } else {
+                    assert_eq!(job.pending_jobs, [(Some("B"), "running")], "{reply}");
+                }
+                assert!(job.completed_ids.is_empty());
+                assert!(find_asset_id_in_json(&reply, AssetContext::Generation).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn wave20_nested_jobs_inherit_pending_but_never_aggregate_success() {
+        for status in ["success", "running"] {
+            for single in [false, true] {
+                let mut jobs = json!([{"id":"A","status":"completed","asset_id":"asset_render_A"},{"id":"B"}]);
+                if single { jobs.as_array_mut().unwrap().remove(0); }
+                for data in [json!({"jobs":jobs}), json!({"result":{"structuredContent":{"jobs":jobs}}})] {
+                    let reply = json!({"status":status,"data":data});
+                    let mut job = RemoteJob::default();
+                    job.inspect(&reply, false);
+                    assert!(!job.completed_ids.contains(&Some("B")));
+                    if status == "running" {
+                        assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+                    } else {
+                        assert_eq!(job.unsettled_jobs, [("B", &json!({"id":"B"}))]);
+                    }
+                    if !single {
+                        assert_eq!(job.completed_ids, [Some("A")]);
+                        let mut failures = Vec::new();
+                        assert_eq!(job.submission_pending_ids(&HashSet::new(), &mut failures), ["B"]);
+                        assert!(failures.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave20_completed_text_job_distinguishes_empty_data_from_wait_ack() {
+        let reply = json!({"status":"success","job":{"id":"B","status":"completed",
+            "data":[],"output":"Generation complete"}});
+        assert!(!empty_job_list(&reply, false));
+        let mut job = RemoteJob::default();
+        job.inspect(&reply, false);
+        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Generation complete"));
+        for ack in [
+            json!({"status":"success","data":[]}),
+            json!({"id":"B","status":"success","data":[]}),
+            json!({"status":"success","job":{"id":"B","result":{"jobs":[]}}}),
+            json!({"job_id":"B","state":"completed","data":[],"results":[{"jobs":[]}]}),
+        ] {
+            assert!(empty_job_list(&ack, false));
+            let mut job = RemoteJob::default();
+            job.inspect(&ack, false);
+            assert!(job.completed_ids.is_empty());
+        }
+        for done in [
+            json!({"id":"B","status":"completed","data":[]}),
+            json!({"id":"B","status":"success","data":[],"output":"Done"}),
+        ] {
+            let mut job = RemoteJob::default();
+            job.inspect(&done, false);
+            assert_eq!(job.completed_ids, [Some("B")]);
+        }
+    }
+
+    #[test]
+    fn wave20_submitted_media_descends_only_through_identified_children() {
+        let submitted = HashSet::from(["asset_source_123".to_owned()]);
+        let collect = |value: Value| {
+            let mut ids = Vec::new();
+            let mut urls = Vec::new();
+            collect_asset_ids_from_json(&value, &submitted, &mut ids);
+            collect_urls_from_json(&value, false, &submitted, &mut |url, _| urls.push(url.to_owned()));
+            (ids, urls)
+        };
+        for image in [json!({"url":"https://cdn.example/source.png"}),
+                      json!({"id":"asset_source_123","url":"https://cdn.example/source.png"})] {
+            let (ids, urls) = collect(json!({"asset_id":"asset_source_123","image":image}));
+            assert!(ids.is_empty() && urls.is_empty());
+        }
+        let mut nested = json!({"asset_id":"asset_source_123","images":[{"id":"asset_source_123",
+            "generated":[{"id":"asset_render_456"}]}]});
+        assert_eq!(collect(nested.clone()).0, ["asset_render_456"]);
+        nested["images"][0]["url"] = json!("https://cdn.example/source.png");
+        nested["images"][0]["generated"][0]["url"] = json!("https://cdn.example/render.png");
+        let (ids, urls) = collect(nested);
+        assert_eq!(ids, ["asset_render_456"]);
+        assert_eq!(urls, ["https://cdn.example/render.png"]);
+    }
+
+    #[test]
     fn wave19_poll_ownership_spans_split_json_and_native_content() {
         let image = json!({"type":"image","mimeType":"image/png","data":SAMPLE_PNG_B64});
         let native = json!([image, {"type":"resource","resource":{"blob":SAMPLE_PNG_B64}},
@@ -5623,7 +5872,7 @@ for line in sys.stdin:
         assert!(job.completed_payloads.is_empty());
         assert!(find_asset_id_in_json(&failed, AssetContext::Generation).is_none());
         let ack = json!({"status":"success","job":{"id":"B","result":{"jobs":[]}}});
-        assert!(empty_job_list(&ack));
+        assert!(empty_job_list(&ack, false));
         let mut job = RemoteJob::default();
         job.inspect(&ack, false);
         assert!(job.completed_ids.is_empty());
@@ -5656,8 +5905,8 @@ for line in sys.stdin:
             "output":{"url":"https://cdn.example/render.png"}}));
     }
 
-    fn wave19_stdio_jobs(mode: &str, timeout: Duration, expected: &str) -> Result<McpToolOutput, String> {
-        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave19-jobs"));
+    fn run_stdio_jobs(mode: &str, timeout: Duration, expected: &str) -> Result<McpToolOutput, String> {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("stdio-jobs"));
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join("calls");
         let mock = r#"import json, sys, time
@@ -5674,10 +5923,19 @@ for line in sys.stdin:
         if name == 'generate':
             payload = {'jobs':[{'id':'A','status':'completed','asset_id':'asset_render_A'}, {'id':'B'}]}
             if mode == 'timeout': payload['jobs'][1]['status'] = 'running'
-            if mode == 'foreign' or mode == 'ack': payload = {'id':'B','status':'running'}
-            if mode == 'failed':
+            if mode in ('foreign', 'mixed', 'nested-mixed', 'ack', 'text'): payload = {'id':'B','status':'running'}
+            if mode in ('success', 'running'): payload = {'status':mode,'data':payload}
+            if mode in ('slow', 'slow-only'):
+                payload['jobs'][0]['image_url'] = 'data:image/png;base64,' + png
+                payload['jobs'][1].update(status='completed', image_url='https://example.invalid/slow.png')
+                payload['jobs'].append({'id':'C','status':'running'})
+                if mode == 'slow-only': del payload['jobs'][0]
+            if mode in ('failed', 'failed-metadata'):
                 payload = {'job_id':'B','status':'success','job':{'status':'failed',
                     'error':'Generation failed','asset_id':'asset_bad_B'}}
+                if mode == 'failed-metadata':
+                    del payload['job']['error']
+                    payload['job']['data'] = {'status':'ready'}
             if mode == 'echo':
                 payload = {'asset_id':'asset_unowned','jobs':[{'id':'A','asset_id':'asset_render_A'},
                     {'id':'B','asset_id':'asset_source_123'},{'id':'B'}]}
@@ -5688,6 +5946,14 @@ for line in sys.stdin:
             if mode == 'foreign':
                 result = {'content':[text({'id':'X','status':'completed'}),
                     {'type':'image','mimeType':'image/png','data':png}]}
+            elif mode in ('mixed', 'nested-mixed'):
+                payload = {'jobs':[{'id':'X','status':'completed','asset_id':'asset_foreign_X'}, {'id':'B'}]}
+                if mode == 'nested-mixed': payload = {'status':'success','data':payload}
+                payload['assets'] = [{'id':'asset_foreign_X'}]
+                result = {'content':[text(payload)]}
+            elif mode == 'text':
+                result = {'content':[text({'status':'success','job':{'id':'B','status':'completed',
+                    'data':[],'output':'Generation complete'}})]}
             else:
                 result = {'structuredContent':{'status':'success','job':{'id':'B','result':{'jobs':[]}}}}
         elif name == 'job_get':
@@ -5714,9 +5980,64 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave20_stdio_mixed_poll_requires_b_own_result() {
+        for mode in ["mixed", "nested-mixed"] {
+            let output = run_stdio_jobs(mode, Duration::from_secs(5), "wait B\nget B\nasset_render_B\n").unwrap();
+            assert_eq!(output.assets.len(), 1);
+            assert!(output.warnings.is_empty());
+            assert!(!output.text_output.contains("asset_foreign_X"));
+        }
+    }
+
+    #[test]
+    fn wave20_stdio_completed_job_with_empty_data_returns_text_without_retry() {
+        let output = run_stdio_jobs("text", Duration::from_secs(5), "wait B\n").unwrap();
+        assert_eq!(output.text_output, "Generation complete");
+        assert!(output.assets.is_empty() && output.warnings.is_empty());
+    }
+
+    #[test]
+    fn wave20_stdio_failed_metadata_never_downloads_and_nested_siblings_are_polled() {
+        let failure = run_stdio_jobs("failed-metadata", Duration::from_secs(5), "");
+        assert!(failure.is_err_and(|error| error.contains("job B ended with status 'failed'")));
+        for mode in ["success", "running"] {
+            let output = run_stdio_jobs(mode, Duration::from_secs(5),
+                "asset_render_A\nwait B\nget B\nasset_render_B\n").unwrap();
+            assert_eq!(output.assets.len(), 2);
+            assert!(output.warnings.is_empty());
+        }
+    }
+
+    // Substitute only the network read. The real HTTP watchdog, image
+    // verification, stdio exchanges and shared polling deadline still run.
+    type ImageDownload = fn(&str, &McpServerConfig, Instant) -> Result<Vec<u8>, String>;
+    thread_local! {
+        pub(super) static NEXT_IMAGE_DOWNLOAD: std::cell::Cell<Option<ImageDownload>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn wave20_stdio_slow_image_keeps_sibling_png_and_download() {
+        let stall = |url: &str, _: &McpServerConfig, deadline: Instant| {
+            assert_eq!(url, "https://example.invalid/slow.png");
+            thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+            base64_decode(SAMPLE_PNG_B64)
+        };
+        NEXT_IMAGE_DOWNLOAD.set(Some(stall));
+        let output = run_stdio_jobs("slow", Duration::from_millis(1200), "asset_render_A\n").unwrap();
+        assert_eq!(output.assets.len(), 2);
+        assert_eq!(output.download_attempts, 1);
+        assert!(output.warnings.iter().any(|w| w.contains("MCP HTTP deadline expired")));
+        assert!(output.warnings.iter().any(|w| w == "Partial failure: MCP remote job timed out during image retrieval"),
+            "{:?}", output.warnings);
+        NEXT_IMAGE_DOWNLOAD.set(Some(stall));
+        let failed = run_stdio_jobs("slow-only", Duration::from_millis(300), "");
+        assert!(failed.is_err_and(|e| e.contains("MCP remote job timed out during image retrieval")));
+    }
+
+    #[test]
     fn wave19_stdio_foreign_image_and_nested_ack_cannot_settle_b() {
         for mode in ["foreign", "ack"] {
-            let output = wave19_stdio_jobs(mode, Duration::from_secs(5), "wait B\nget B\nasset_render_B\n").unwrap();
+            let output = run_stdio_jobs(mode, Duration::from_secs(5), "wait B\nget B\nasset_render_B\n").unwrap();
             assert_eq!(output.assets.len(), 1);
             assert!(output.warnings.is_empty());
         }
@@ -5724,10 +6045,10 @@ for line in sys.stdin:
 
     #[test]
     fn wave19_stdio_failed_child_never_downloads_and_id_only_siblings_are_polled() {
-        let failure = wave19_stdio_jobs("failed", Duration::from_secs(5), "");
+        let failure = run_stdio_jobs("failed", Duration::from_secs(5), "");
         assert!(failure.is_err_and(|error| error.contains("job B ended with status 'failed'")));
         for mode in ["siblings", "echo"] {
-            let output = wave19_stdio_jobs(mode, Duration::from_secs(5),
+            let output = run_stdio_jobs(mode, Duration::from_secs(5),
                 "asset_render_A\nwait B\nget B\nasset_render_B\n").unwrap();
             assert_eq!(output.assets.len(), 2);
             assert!(output.warnings.is_empty());
@@ -5736,7 +6057,7 @@ for line in sys.stdin:
 
     #[test]
     fn wave19_stdio_downloads_completed_sibling_before_poll_timeout() {
-        let output = wave19_stdio_jobs("timeout", Duration::from_millis(1200), "asset_render_A\nwait B\n").unwrap();
+        let output = run_stdio_jobs("timeout", Duration::from_millis(1200), "asset_render_A\nwait B\n").unwrap();
         assert_eq!(output.assets.len(), 1);
         assert!(output.warnings.iter().any(|w| w.starts_with("Partial failure: MCP remote job timed out")));
     }
@@ -5925,7 +6246,7 @@ for line in sys.stdin:
         let payload = json!({"id":"B","status":"completed","image_url":"https://example.invalid/out.png"});
         let mut output = McpToolOutput::default();
         extract_payload_assets(&Value::Null, &[payload], &std::env::temp_dir(), &server, &HashSet::new(),
-            &mut output, Some(Instant::now()));
+            &mut Vec::new(), &mut output, Some(Instant::now()));
         assert!(output.assets.is_empty());
         assert_eq!(output.download_attempts, 1);
         assert!(output.warnings[0].contains("deadline expired"));

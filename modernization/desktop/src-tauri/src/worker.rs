@@ -918,12 +918,8 @@ impl WorkerHost {
         base_revision: Option<i64>,
         arguments: Value,
     ) -> Result<(Value, Vec<u8>, f64), HostError> {
-        let (response, bytes, elapsed) = self.request_bound(
-            command, None, document, incarnation, base_revision, arguments,
-        )?;
-        // Preserve fractional host timings for existing tile callers.
-        let host_ms = response.get("hostMs").and_then(Value::as_f64).unwrap_or(elapsed as f64);
-        Ok((response, bytes, host_ms))
+        self.ensure_started()?;
+        self.send_raw(command, document, incarnation, base_revision, arguments)
     }
 
     pub fn request_bound(
@@ -935,9 +931,9 @@ impl WorkerHost {
         base_revision: Option<i64>,
         arguments: Value,
     ) -> Result<(Value, Vec<u8>, u64), HostError> {
-        // Only test fixtures may dispatch document commands without a session.
-        #[cfg(not(test))]
-        super::validate_doc_session(document, expected_session)?;
+        // At the worker boundary a missing binding is as stale as a mismatched one.
+        super::validate_doc_session(document, expected_session)
+            .map_err(|err| HostError::new("STALE_SESSION", err.message))?;
         self.ensure_started()?;
         if let Some(expected) = expected_session {
             if self.session_id.as_deref() != Some(expected) {
@@ -1225,6 +1221,18 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave20_request_bound_rejects_missing_session_before_startup() {
+        for session in [None, Some(""), Some("   ")] {
+            let mut host = WorkerHost::new();
+            let error = host.request_bound("document.state", session, Some("doc-1"), Some(1), None, json!({}))
+                .unwrap_err();
+            assert_eq!(error.code, "STALE_SESSION");
+            assert_eq!((host.spawn_count, host.exchange_seq()), (0, 0));
+            assert!(host.child.is_none() && host.session_id().is_none());
+        }
+    }
 
     #[test]
     fn wave18_undecodable_mutation_marks_native_uncertainty() {
