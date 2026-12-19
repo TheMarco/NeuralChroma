@@ -2245,25 +2245,64 @@ fn structured_output(result: &Value) -> Option<&Value> {
     result.get("structuredContent").or_else(|| result.get("content").is_none().then_some(result))
 }
 
-fn job_status(value: &Value) -> Option<&str> {
-    ["status", "state"].into_iter().find_map(|key| value[key].as_str().or_else(|| value["job"][key].as_str()))
-}
-
 fn pending_status(status: &str) -> bool {
     matches!(status.trim().to_ascii_lowercase().as_str(),
         "queued" | "pending" | "starting" | "processing" | "running" |
         "in_progress" | "in-progress" | "submitted" | "created")
 }
 
-fn job_id(value: &Value) -> Option<&str> {
-    ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
-        .into_iter().find_map(|key| value[key].as_str())
-        .or_else(|| value["job"]["id"].as_str())
+// Inspect only job-bearing wrappers. Status fields on arbitrary image
+// metadata and echoed request objects are not job lifecycle signals.
+#[derive(Default)]
+struct RemoteJob<'a> {
+    id: Option<&'a str>,
+    pending_id: Option<&'a str>,
+    pending: Option<&'a str>,
+    failure: Option<&'a str>,
+    completed: bool,
 }
 
-fn pending_job(value: &Value) -> Option<&str> {
-    job_status(value).filter(|status| pending_status(status))?;
-    job_id(value).or_else(|| value["id"].as_str()).filter(|id| !id.is_empty())
+impl<'a> RemoteJob<'a> {
+    fn inspect(&mut self, value: &'a Value, job_object: bool) {
+        if let Some(items) = value.as_array() {
+            for item in items { self.inspect(item, job_object); }
+            return;
+        }
+        let Some(map) = value.as_object() else { return };
+        // Prefer the ID of the actual job over the wrapper's request ID.
+        for key in ["job", "jobs", "data", "result", "structuredContent"] {
+            if let Some(nested) = map.get(key) {
+                self.inspect(nested, matches!(key, "job" | "jobs"));
+            }
+        }
+        let id = ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
+            .into_iter().find_map(|key| value[key].as_str().filter(|id| !id.is_empty()));
+        let bare = value["id"].as_str().filter(|id| !id.is_empty());
+        self.id = self.id.or(id).or(if job_object { bare } else { None });
+        for status in ["status", "state"].into_iter().filter_map(|key| value[key].as_str()) {
+            if pending_status(status) {
+                self.pending = Some(status);
+                self.pending_id = self.pending_id.or(id).or(self.id).or(bare);
+            } else {
+                match status.trim().to_ascii_lowercase().as_str() {
+                    "failed" | "failure" | "error" | "canceled" | "cancelled" => self.failure = Some(status),
+                    "success" | "succeeded" | "completed" | "done" => self.completed = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn contains_pending_status(value: &Value) -> bool {
+    let mut job = RemoteJob::default();
+    job.inspect(value, false);
+    job.pending.is_some()
+}
+
+fn submitted_object(value: &Value, ids: &HashSet<String>) -> bool {
+    ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"].into_iter()
+        .any(|key| value[key].as_str().is_some_and(|id| ids.contains(id)))
 }
 
 // Deferred uploads have already been substituted into the final arguments.
@@ -2304,7 +2343,7 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                 }
             }
             Value::Object(map) => {
-                if submitted_ids.is_some() && pending_job(val).is_some() { return; }
+                if submitted_ids.is_some() && contains_pending_status(val) { return; }
                 let output_object = output_object
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -2403,7 +2442,23 @@ fn invoke_mcp_tool_with_progress<F>(
     arguments: Value,
     job_dir: &Path,
     cancel_flag: &AtomicBool,
+    on_stage: F,
+) -> Result<McpToolOutput, String>
+where
+    F: FnMut(String),
+{
+    let timeout = Duration::from_secs(server.timeout_seconds.clamp(30, 600));
+    invoke_with_poll_timeout(server, tool_name, arguments, job_dir, cancel_flag, on_stage, timeout)
+}
+
+fn invoke_with_poll_timeout<F>(
+    server: &McpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    job_dir: &Path,
+    cancel_flag: &AtomicBool,
     mut on_stage: F,
+    poll_timeout: Duration,
 ) -> Result<McpToolOutput, String>
 where
     F: FnMut(String),
@@ -2436,144 +2491,97 @@ where
     let mut submitted_ids = HashSet::new();
     collect_submitted_ids(&arguments, &mut submitted_ids);
     let mut asset_ids = Vec::new();
-    let parsed_resp = serde_json::from_str::<Value>(text_output.trim()).ok();
-    let responses = structured_output(&result).into_iter().chain(parsed_resp.as_ref());
-    // Decide whether this is a job before downloading any echoed src or
-    // walking another representation of the same response for asset IDs.
-    let pending = responses.clone().find_map(pending_job);
-    let pending_job_id = pending.or_else(|| responses.clone().find_map(job_id)).map(str::to_owned);
-    if pending.is_none() {
-        extract_result_assets(&result, job_dir, server, &mut output);
+    let team_id = arguments.get("team_id").and_then(Value::as_str);
+    let project_id = arguments.get("project_id").and_then(Value::as_str);
+    let has_tool = |name: &str| server.cached_tools.iter().any(|tool| tool.name == name);
+    let can_get = has_tool("job_get");
+    let mut use_wait = has_tool("jobs_wait");
+    let call = |params| {
+        if server.transport == "stdio" {
+            run_stdio_exchange(server, "tools/call", params)
+        } else {
+            run_http_exchange_detailed(server, "tools/call", params).map_err(|e| e.into_message())
+        }
+    };
+
+    // Inspect all representations before extracting anything. A successful
+    // transport wrapper may still contain a running job and its input image.
+    let mut inspect = |reply: &Value, text: &str, polling: bool| -> Result<_, String> {
+        let parsed = serde_json::from_str::<Value>(text.trim()).ok();
+        let responses = structured_output(reply).into_iter().chain(parsed.as_ref());
+        let mut job = RemoteJob::default();
+        job.inspect(reply, false);
+        if let Some(value) = parsed.as_ref() { job.inspect(value, false); }
+        let id = job.pending_id.or(job.id)
+            .or_else(|| job.pending.and_then(|_| responses.clone().find_map(|v| v["id"].as_str())))
+            .filter(|id| !id.is_empty()).map(str::to_owned);
+        if let Some(status) = job.pending {
+            return Ok((id, Some(status.to_owned()), false));
+        }
+        if let Some(status) = job.failure {
+            return Err(format!("Remote AI job ended with status '{status}'"));
+        }
+        if reply["isError"] == true {
+            return Err(format!("Remote AI job query failed: {text}"));
+        }
+        extract_result_assets(reply, job_dir, server, &submitted_ids, &mut output);
         for value in responses {
             collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
         }
-    }
+        let finished = job.completed || !asset_ids.is_empty() || !output.assets.is_empty()
+            || (!polling && id.is_none());
+        Ok((id, None, finished))
+    };
 
-    let team_id = arguments.get("team_id").and_then(Value::as_str);
-    let project_id = arguments.get("project_id").and_then(Value::as_str);
-
-    if output.assets.is_empty()
-        && asset_ids.is_empty()
-        && server.cached_tools.iter().any(|t| matches!(t.name.as_str(), "jobs_wait" | "job_get"))
-    {
-        if let Some(jid) = pending_job_id {
-            if cancel_flag.load(Ordering::SeqCst) {
-                if server.cached_tools.iter().any(|t| t.name == "job_cancel") {
-                    let mut c_args = serde_json::Map::new();
-                    c_args.insert("job_id".to_string(), json!(jid));
-                    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                        c_args.insert("team_id".to_string(), json!(tid));
-                    }
-                    let c_params = json!({ "name": "job_cancel", "arguments": Value::Object(c_args) });
-                    let _ = if server.transport == "stdio" {
-                        run_stdio_exchange(server, "tools/call", c_params)
-                    } else {
-                        run_http_exchange_detailed(server, "tools/call", c_params)
-                            .map_err(|e| e.into_message())
-                    };
-                }
-                return Err("Canceled by user".to_string());
+    let (job_id, pending, completed) = inspect(&result, &text_output, false)?;
+    if !completed {
+        let jid = job_id.ok_or("MCP remote job is pending without a job ID")?;
+        if !use_wait && !can_get {
+            return Err(format!("MCP remote job {jid} is pending without a polling tool"));
+        }
+        let deadline = Instant::now() + poll_timeout;
+        let mut last_status = pending.unwrap_or_else(|| "unknown".into());
+        on_stage("Waiting for AI model to finish…".to_string());
+        loop {
+            let mut args = json!({});
+            if let Some(team) = team_id.filter(|s| !s.trim().is_empty()) {
+                args["team_id"] = json!(team);
             }
-            on_stage("Waiting for AI model to finish…".to_string());
-            if server.cached_tools.iter().any(|t| t.name == "job_get") {
-                let poll_deadline = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(30, 600));
-                while Instant::now() < poll_deadline {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        if server.cached_tools.iter().any(|t| t.name == "job_cancel") {
-                            let mut c_args = serde_json::Map::new();
-                            c_args.insert("job_id".to_string(), json!(jid));
-                            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                                c_args.insert("team_id".to_string(), json!(tid));
-                            }
-                            let c_params = json!({ "name": "job_cancel", "arguments": Value::Object(c_args) });
-                            let _ = if server.transport == "stdio" {
-                                run_stdio_exchange(server, "tools/call", c_params)
-                            } else {
-                                run_http_exchange_detailed(server, "tools/call", c_params)
-                                    .map_err(|e| e.into_message())
-                            };
-                        }
-                        return Err("Canceled by user".to_string());
-                    }
-                    let mut g_args = serde_json::Map::new();
-                    g_args.insert("job_id".to_string(), json!(jid));
-                    g_args.insert("response_format".to_string(), json!("json"));
-                    if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                        g_args.insert("team_id".to_string(), json!(tid));
-                    }
-                    let g_params = json!({ "name": "job_get", "arguments": Value::Object(g_args) });
-                    let poll_res = if server.transport == "stdio" {
-                        run_stdio_exchange(server, "tools/call", g_params).ok()
-                    } else {
-                        run_http_exchange_detailed(server, "tools/call", g_params).ok()
-                    };
-                    if let Some((_, pval)) = poll_res {
-                        let pt = extract_plain_text(&pval);
-                        let parsed = serde_json::from_str::<Value>(pt.trim()).ok();
-                        let responses = structured_output(&pval).into_iter().chain(parsed.as_ref());
-                        // job_get can omit the already-known job ID.
-                        let st = responses.clone().find_map(job_status).unwrap_or("").to_ascii_lowercase();
-                        let pending = responses.clone().any(|v| job_status(v).is_some_and(pending_status));
-                        if !pending {
-                            for value in responses {
-                                collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
-                            }
-                        }
-                        if !pt.is_empty() {
-                            text_output = pt;
-                        }
-                        if matches!(st.as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled") {
-                            return Err(format!("Remote AI job {jid} ended with status '{st}'"));
-                        }
-                        let done = matches!(st.as_str(), "success" | "succeeded" | "completed" | "done")
-                            || !asset_ids.is_empty();
-                        if !pending && (done || st.is_empty()) {
-                            extract_result_assets(&pval, job_dir, server, &mut output);
-                            if done || output.image_expected || !output.assets.is_empty() {
-                                break;
-                            }
-                        }
-                    }
-                    for _ in 0..20 {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
+            if cancel_flag.load(Ordering::SeqCst) {
+                if has_tool("job_cancel") {
+                    args["job_id"] = json!(jid);
+                    let _ = call(json!({"name":"job_cancel", "arguments":args}));
                 }
+                return Err("Canceled by user".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("MCP remote job timed out before completion (last status: {last_status})"));
+            }
+            args["response_format"] = json!("json");
+            let tool = if use_wait {
+                args["job_ids"] = json!([jid]);
+                if let Some(project) = project_id.filter(|s| !s.trim().is_empty()) {
+                    args["project_id"] = json!(project);
+                }
+                "jobs_wait"
             } else {
-                let mut wait_args = serde_json::Map::new();
-                wait_args.insert("job_ids".to_string(), json!([jid]));
-                wait_args.insert("response_format".to_string(), json!("json"));
-                if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                    wait_args.insert("team_id".to_string(), json!(tid));
-                }
-                if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
-                    wait_args.insert("project_id".to_string(), json!(pid));
-                }
-                let wait_params = json!({
-                    "name": "jobs_wait",
-                    "arguments": Value::Object(wait_args)
-                });
-                let wait_res = if server.transport == "stdio" {
-                    run_stdio_exchange(server, "tools/call", wait_params).ok()
-                } else {
-                    run_http_exchange_detailed(server, "tools/call", wait_params).ok()
-                };
-                if let Some((_, wait_val)) = wait_res {
-                    let wt = extract_plain_text(&wait_val);
-                    let parsed = serde_json::from_str::<Value>(wt.trim()).ok();
-                    let responses = structured_output(&wait_val).into_iter().chain(parsed.as_ref());
-                    if !responses.clone().any(|v| job_status(v).is_some_and(pending_status)) {
-                        extract_result_assets(&wait_val, job_dir, server, &mut output);
-                        for value in responses {
-                            collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
-                        }
-                    }
-                    if !wt.is_empty() {
-                        text_output = wt;
-                    }
-                }
+                args["job_id"] = json!(jid);
+                "job_get"
+            };
+            if let Ok((_, reply)) = call(json!({"name":tool, "arguments":args})) {
+                let text = extract_plain_text(&reply);
+                let (_, pending, done) = inspect(&reply, &text, true)?;
+                if !text.is_empty() { text_output = text; }
+                if done { break; }
+                if let Some(status) = pending { last_status = status; }
+            }
+            if use_wait && can_get {
+                use_wait = false;
+                continue;
+            }
+            for _ in 0..20 {
+                if cancel_flag.load(Ordering::SeqCst) || Instant::now() >= deadline { break; }
+                thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
     }
@@ -2617,7 +2625,7 @@ where
             match dl_res {
                 Ok((_, dl_val)) if dl_val["isError"] != true => {
                     let before = (output.assets.len(), output.warnings.len());
-                    extract_result_assets(&dl_val, job_dir, server, &mut output);
+                    extract_result_assets(&dl_val, job_dir, server, &submitted_ids, &mut output);
                     if before == (output.assets.len(), output.warnings.len()) {
                         output.warnings.push("Image download failed: asset_download returned no image".into());
                     }
@@ -3563,12 +3571,14 @@ fn extract_result_assets(
     result: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
+    submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
     let mut seen_urls = Vec::<String>::new();
 
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
         for item in arr {
+            if submitted_object(item, submitted_ids) { continue; }
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             if kind == "image" {
                 if let Some(b64) = item.get("data").and_then(Value::as_str) {
@@ -3588,6 +3598,7 @@ fn extract_result_assets(
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
+                if submitted_object(res, submitted_ids) { continue; }
                 let mime = res.get("mimeType").or_else(|| item.get("mimeType")).and_then(Value::as_str);
                 if let Some(b64) = res.get("blob").and_then(Value::as_str) {
                     if let Ok(bytes) = base64_decode(b64) {
@@ -3605,14 +3616,14 @@ fn extract_result_assets(
                 }
             } else if kind == "text" {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    extract_assets_from_text(text, job_dir, server, &mut seen_urls, output);
+                    extract_assets_from_text(text, job_dir, server, &mut seen_urls, submitted_ids, output);
                 }
             }
         }
     }
 
     if let Some(structured) = structured_output(result) {
-        extract_assets_from_json(structured, job_dir, server, &mut seen_urls, output);
+        extract_assets_from_json(structured, job_dir, server, &mut seen_urls, submitted_ids, output);
     }
 }
 
@@ -3621,6 +3632,7 @@ fn extract_assets_from_json(
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
+    submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
     // A direct string output is an image candidate. Objects in mixed
@@ -3628,7 +3640,7 @@ fn extract_assets_from_json(
     let roots = val.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(val));
     for root in roots {
         let image = root.as_str().is_some_and(|s| s.starts_with("data:image/"));
-        collect_urls_from_json(root, image, &mut |uri, image| {
+        collect_urls_from_json(root, image, submitted_ids, &mut |uri, image| {
             if image {
                 collect_uri_asset(uri, true, job_dir, server, seen_urls, output);
             }
@@ -3641,11 +3653,12 @@ fn extract_assets_from_text(
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
+    submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
     // Parse first: a raw scan would also decode metadata such as a provider logo.
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-        extract_assets_from_json(&val, job_dir, server, seen_urls, output);
+        extract_assets_from_json(&val, job_dir, server, seen_urls, submitted_ids, output);
         return;
     }
 
@@ -3757,7 +3770,10 @@ fn output_field(name: &str, value: &Value) -> OutputField {
     }
 }
 
-fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnMut(&str, bool)) {
+fn collect_urls_from_json(
+    val: &Value, image_context: bool, submitted_ids: &HashSet<String>,
+    visit: &mut impl FnMut(&str, bool),
+) {
     match val {
         Value::String(s) => {
             if (image_context && s.starts_with("data:image/"))
@@ -3771,11 +3787,11 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_urls_from_json(item, image_context, visit);
+                collect_urls_from_json(item, image_context, submitted_ids, visit);
             }
         }
         Value::Object(map) => {
-            if pending_job(val).is_some() { return; }
+            if submitted_object(val, submitted_ids) || contains_pending_status(val) { return; }
             let image_object = image_context
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -3791,7 +3807,7 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                         has_image_extension(s) || s.starts_with("data:image/")),
                     OutputField::Container => image_object,
                 };
-                collect_urls_from_json(v, image, visit);
+                collect_urls_from_json(v, image, submitted_ids, visit);
             }
         }
         _ => {}
@@ -4907,8 +4923,10 @@ for line in sys.stdin:
             ("id","in-progress"), ("job_id","submitted"), ("task_id","created")] {
             let job = json!({(key):"job_42","state":state,"mimeType":"image/png",
                 "src":"https://example.invalid/input.png","image_asset_id":"asset_other_123"});
-            assert_eq!(pending_job(&job), Some("job_42"));
-            collect_urls_from_json(&job, false, &mut |_, _| panic!("queued src"));
+            let mut progress = RemoteJob::default();
+            progress.inspect(&job, false);
+            assert_eq!(progress.pending_id, Some("job_42"));
+            collect_urls_from_json(&job, false, &HashSet::new(), &mut |_, _| panic!("queued src"));
             collect_asset_ids_from_json(&job, &submitted, &mut ids);
             assert!(ids.is_empty());
         }
@@ -4916,6 +4934,88 @@ for line in sys.stdin:
             "images":["asset_uploaded_123",{"id":"asset_uploaded_123"},"asset_render_456"]}),
             &submitted, &mut ids);
         assert_eq!(ids, ["asset_render_456"]);
+    }
+
+    #[test]
+    fn wave15_nested_pending_beats_wrapper_and_excludes_submitted_urls() {
+        for nested in [
+            json!({"job":{"id":"job_42","status":"running"}}),
+            json!({"data":{"state":"queued","job_id":"job_42"}}),
+            json!({"result":{"job":{"id":"job_42","state":"processing"}}}),
+            json!({"data":{"job":{"id":"job_42","status":"pending"}}}),
+            json!({"result":{"status":"starting","task_id":"job_42"}}),
+        ] {
+            let mut reply = json!({"status":"success","id":"wrapper","type":"image",
+                "src":"https://example.invalid/input.png"});
+            reply.as_object_mut().unwrap().extend(nested.as_object().unwrap().clone());
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.pending_id, Some("job_42"));
+            collect_urls_from_json(&reply, false, &HashSet::new(), &mut |_, _| panic!("pending image"));
+        }
+        let submitted = HashSet::from(["asset_uploaded_123".to_owned()]);
+        for field in ["id","asset_id","assetId","image_asset_id","imageAssetId"] {
+            let reply = json!({"images":[{(field):"asset_uploaded_123","src":"https://example.invalid/input.png"},
+                {"id":"asset_render_456","url":"https://example.invalid/render.png"}]});
+            let mut urls = Vec::new();
+            collect_urls_from_json(&reply, false, &submitted, &mut |url, _| urls.push(url.to_owned()));
+            assert_eq!(urls, ["https://example.invalid/render.png"]);
+        }
+    }
+
+    #[test]
+    fn wave15_stdio_wait_falls_back_to_get_and_unfinished_job_times_out() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-pending"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("input.png");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        args = req['params']['arguments']
+        with open(sys.argv[2], 'a') as log: print(name, file=log)
+        result = {"status":"success","type":"image","src":sys.argv[1]}
+        if name == 'generate':
+            result['job'] = {"id":"job_42","status":"running"}
+        elif name == 'jobs_wait':
+            assert args['job_ids'] == ['job_42']
+            result['data'] = {"job":{"state":"processing"}}
+        elif name == 'job_get':
+            assert args['job_id'] == 'job_42'
+            if sys.argv[3] == 'pending':
+                result['result'] = {"job":{"status":"running"}}
+            else:
+                result = {"status":"completed","images":[{"id":"asset_uploaded_123","src":sys.argv[1]},
+                    {"id":"asset_render_456"}]}
+        elif name == 'asset_download':
+            assert args['asset_id'] == 'asset_render_456'
+            result = {"image_url":sys.argv[1]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'structuredContent':result}}), flush=True)
+"#;
+        for mode in ["complete", "pending"] {
+            let log = dir.join(mode);
+            let server = serde_json::from_value(json!({
+                "id":"studio","name":"Studio","transport":"stdio","command":"python3",
+                "args":["-c",mock,format!("file://{}", src.display()),log,mode],
+                "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]
+            })).unwrap();
+            let result = invoke_with_poll_timeout(&server, "generate",
+                json!({"images":["asset_uploaded_123"]}), &dir, &AtomicBool::new(false), |_| {},
+                Duration::from_secs(2));
+            let calls = fs::read_to_string(log).unwrap();
+            if mode == "pending" {
+                assert_eq!(calls, "generate\njobs_wait\njob_get\n");
+                assert_eq!(result.err().unwrap(), "MCP remote job timed out before completion (last status: running)");
+            } else {
+                assert_eq!(calls, "generate\njobs_wait\njob_get\nasset_download\n");
+                assert_eq!(result.unwrap().assets.len(), 1);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5054,7 +5154,7 @@ for line in sys.stdin:
                     "https://example.com/render.jpg#xyz", "https://example.com/render.webp"] {
             let result = json!({"structuredContent":{"url":url, "link":"https://example.com/info?ref=.png"}});
             let mut images = Vec::new();
-            collect_urls_from_json(&result["structuredContent"], false, &mut |uri, image| {
+            collect_urls_from_json(&result["structuredContent"], false, &HashSet::new(), &mut |uri, image| {
                 if image { images.push(uri.to_owned()); }
             });
             assert_eq!(images, [url]);
@@ -5085,7 +5185,7 @@ for line in sys.stdin:
             let payload = json!({(field):{"asset_id":"asset_source_123","url":"https://cdn.example/source.png"}});
             collect_asset_ids_from_json(&payload, &HashSet::new(), &mut ids);
             assert!(ids.is_empty(), "{field}");
-            collect_urls_from_json(&payload, false, &mut |_, _| panic!("echoed URL in {field}"));
+            collect_urls_from_json(&payload, false, &HashSet::new(), &mut |_, _| panic!("echoed URL in {field}"));
         }
     }
 
@@ -5154,7 +5254,7 @@ for line in sys.stdin:
             (format!("Rendered image ({uri})"), 1),
         ] {
             let mut output = McpToolOutput::default();
-            extract_assets_from_text(&text, &dir, &server, &mut Vec::new(), &mut output);
+            extract_assets_from_text(&text, &dir, &server, &mut Vec::new(), &HashSet::new(), &mut output);
             assert_eq!(output.assets.len(), expected, "{text}");
             assert!(output.warnings.is_empty());
             assert_eq!(output.download_attempts, 0);
@@ -5163,7 +5263,7 @@ for line in sys.stdin:
             let queued = json!({"job_id":"job_42","status":"queued",
                 (field):{"url":uri,"asset_id":"asset_echo_123"}});
             let mut output = McpToolOutput::default();
-            extract_result_assets(&json!({"structuredContent":queued}), &dir, &server, &mut output);
+            extract_result_assets(&json!({"structuredContent":queued}), &dir, &server, &HashSet::new(), &mut output);
             assert!(output.assets.is_empty() && !output.image_expected && output.download_attempts == 0);
             assert!(find_asset_id_in_json(&queued, AssetContext::Generation).is_none());
         }
@@ -5172,13 +5272,13 @@ for line in sys.stdin:
         {
             let queued_src = json!({"job_id":"job_42","status":"queued","src":uri});
             let mut output = McpToolOutput::default();
-            extract_result_assets(&json!({"structuredContent":queued_src}), &dir, &server, &mut output);
+            extract_result_assets(&json!({"structuredContent":queued_src}), &dir, &server, &HashSet::new(), &mut output);
             assert!(output.assets.is_empty() && !output.image_expected && output.download_attempts == 0);
         }
         for root in [json!(uri), json!([uri, {"metadata":{"logo":uri}}]), json!({"image":{"src":uri}}),
                      json!({"output":{"url":uri}}), json!({"images":[{"url":uri}]})] {
             let mut output = McpToolOutput::default();
-            extract_result_assets(&json!({"structuredContent":root}), &dir, &server, &mut output);
+            extract_result_assets(&json!({"structuredContent":root}), &dir, &server, &HashSet::new(), &mut output);
             assert_eq!(output.assets.len(), 1);
             assert!(output.warnings.is_empty());
         }
@@ -5190,7 +5290,7 @@ for line in sys.stdin:
         let url = "https://cdn.example/render.png";
         let result = json!({"structuredContent":{"outputs":[{"links":{"download_url":url}}]}});
         let mut downloads = Vec::new();
-        collect_urls_from_json(&result["structuredContent"], false, &mut |uri, image| {
+        collect_urls_from_json(&result["structuredContent"], false, &HashSet::new(), &mut |uri, image| {
             downloads.push((uri.to_owned(), image));
         });
         assert_eq!(downloads, [(url.to_owned(), true)]);
@@ -5202,7 +5302,7 @@ for line in sys.stdin:
             json!({"structuredContent":{"type":"image","links":{"download_url":"http://example.com/logo.png"}}}),
         ] {
             let mut output = McpToolOutput::default();
-            extract_result_assets(&info, &std::env::temp_dir(), &server, &mut output);
+            extract_result_assets(&info, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
             assert_eq!(output.download_attempts, 0);
             assert!(output.warnings.is_empty() && output.assets.is_empty() && !output.image_expected);
         }
@@ -5220,7 +5320,7 @@ for line in sys.stdin:
                 "provider":{"branding":{"images":[logo]}},"DEBUG":[{"type":"image","url":logo}]}}),
         ] {
             let mut output = McpToolOutput::default();
-            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
             assert_eq!(output.download_attempts, 0);
             assert!(output.assets.is_empty());
             assert!(!output.image_expected);
@@ -5243,13 +5343,13 @@ for line in sys.stdin:
             json!({"content":[{"type":"text","text":meta.to_string()}]}),
         ] {
             let mut output = McpToolOutput::default();
-            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
             assert_eq!(output.download_attempts, 0);
             assert!(output.warnings.is_empty() && output.assets.is_empty() && !output.image_expected);
         }
         let mut control = McpToolOutput::default();
         extract_result_assets(&json!({"structuredContent":{"image_url":uri}}),
-                              &std::env::temp_dir(), &server, &mut control);
+                              &std::env::temp_dir(), &server, &HashSet::new(), &mut control);
         assert_eq!(control.download_attempts, 1);
         assert_eq!(control.warnings.len(), 1);
     }
@@ -5269,7 +5369,7 @@ for line in sys.stdin:
         });
         let result = json!({"structuredContent":{"images":[{"download_url":format!("{origin}/asset/abc?signature=private")}]}});
         let mut output = McpToolOutput::default();
-        extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+        extract_result_assets(&result, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
         assert!(output.image_expected);
         let mut job = running_image_job();
         job.finish_tool(output);
@@ -5303,7 +5403,7 @@ for line in sys.stdin:
             json!({"content":[{"type":"text","text":uri}],"structuredContent":{"asset_url":uri}}),
         ] {
             let mut output = McpToolOutput::default();
-            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
             assert!(output.image_expected, "{result}");
             assert_eq!(output.warnings.len(), 1);
             let mut job = running_image_job();
@@ -5315,7 +5415,7 @@ for line in sys.stdin:
         let result = json!({"content":[{"type":"text","text":"See https://docs.example.com/guide"}],
             "structuredContent":{"images":[{"documentation":{"url":uri},"docs":uri,"help":uri,
                 "website":uri,"homepage":uri,"terms":uri,"privacy":uri,"error_url":uri}]}});
-        extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+        extract_result_assets(&result, &std::env::temp_dir(), &server, &HashSet::new(), &mut output);
         assert!(!output.image_expected);
         let mut job = running_image_job();
         job.finish_tool(output);
@@ -5341,7 +5441,7 @@ for line in sys.stdin:
                 }));
             }
             let mut output = McpToolOutput::default();
-            extract_result_assets(&result, &dir, &server, &mut output);
+            extract_result_assets(&result, &dir, &server, &HashSet::new(), &mut output);
             let mut job = running_image_job();
             assert!(job.warnings.is_empty());
             job.finish_tool(output);
@@ -5496,14 +5596,14 @@ for line in sys.stdin:
             "id":"test", "name":"Test", "url":"https://studio.example/mcp"
         })).unwrap();
         let mut remote = McpToolOutput::default();
-        extract_result_assets(&result_val, &job_remote, &server, &mut remote);
+        extract_result_assets(&result_val, &job_remote, &server, &HashSet::new(), &mut remote);
         assert!(
             remote.assets.is_empty(),
             "remote HTTP MCP server must not read local files, got {:?}", remote.assets
         );
         server.transport = "stdio".into();
         let mut stdio = McpToolOutput::default();
-        extract_result_assets(&result_val, &job_stdio, &server, &mut stdio);
+        extract_result_assets(&result_val, &job_stdio, &server, &HashSet::new(), &mut stdio);
         assert_eq!(stdio.assets.len(), 2, "local stdio MCP server should still read local image outputs");
 
         // 4. Chunked keychain roundtrip for >2,560-byte OAuth JWT bundles (Windows Credential Manager cap)
@@ -5615,7 +5715,7 @@ for line in sys.stdin:
             "custom_metadata_link": "https://api.example.com/info"
         });
         let mut urls: Vec<(String, bool)> = Vec::new();
-        collect_urls_from_json(&payload, false, &mut |u, img| urls.push((u.to_string(), img)));
+        collect_urls_from_json(&payload, false, &HashSet::new(), &mut |u, img| urls.push((u.to_string(), img)));
         assert!(urls.iter().any(|(u, img)| u == "https://cdn.example.com/out/123" && *img));
         assert!(!urls.iter().any(|(u, _)| u.contains("billing.example.com")));
         assert!(!urls.iter().any(|(u, _)| u.contains("hooks.example.com")));

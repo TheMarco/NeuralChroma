@@ -300,9 +300,12 @@ export interface OfflinePlanRunResult {
   error?: string;
 }
 
+type PlanOrigin = { workerSession: string; document: string; incarnation: number };
+
 interface AiCopilotDialogProps {
   open: boolean;
   busy: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   activeLayerId: string | null;
@@ -331,6 +334,7 @@ const PROVIDER_DEFAULTS: Record<LlmConfigPublic["provider"], { model: string; ba
 export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
   open,
   busy,
+  workerSession,
   documentId,
   incarnation,
   activeLayerId,
@@ -414,12 +418,16 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     }
   }, [open]);
 
-  const visionPlanOriginRef = useRef<{ documentId: string; incarnation: number } | null>(null);
-  const refPlanOriginRef = useRef<{ documentId: string; incarnation: number } | null>(null);
+  const visionPlanOriginRef = useRef<PlanOrigin | null>(null);
+  const refPlanOriginRef = useRef<PlanOrigin | null>(null);
 
+  const target = useMemo<PlanOrigin | null>(() => documentId && incarnation !== null
+    ? { workerSession, document: documentId, incarnation } : null, [workerSession, documentId, incarnation]);
+  const activeTarget = useRef<PlanOrigin | null>(null);
   // Clear document-scoped Vision-LLM & Reverse-Look plans on document/tab switch so
   // a plan generated for Document A can never execute against Document B!
-  useEffect(() => {
+  React.useLayoutEffect(() => {
+    activeTarget.current = target;
     visionPlanOriginRef.current = null;
     refPlanOriginRef.current = null;
     setVisionSteps([]);
@@ -430,7 +438,8 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     setVerifyReport(null);
     setRefSteps([]);
     setRefAnalysis(null);
-  }, [documentId, incarnation]);
+    return () => { activeTarget.current = null; };
+  }, [target]);
 
   const plannedSteps = useMemo(() => planNaturalLanguageEdits(prompt), [prompt]);
 
@@ -466,7 +475,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
   };
 
   const runVisionArtDirectorPlan = async () => {
-    if (!documentId || incarnation === null || !prompt.trim() || runningRef.current) return;
+    if (!target || !prompt.trim() || runningRef.current) return;
     runningRef.current = true;
     setRunning(true);
     setErrorMsg(null);
@@ -478,16 +487,13 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
       const effectivePrompt = styleLock
         ? `${prompt.trim()}\n\nFollow active Brand Style Lock: ${styleLock}`
         : prompt.trim();
-      const planDocId = documentId;
-      const planInc = incarnation;
       const res = await llmArtDirectorPlan({
-        document: planDocId,
-        incarnation: planInc,
+        ...target,
         prompt: effectivePrompt,
         includeImage: seeCanvas,
       });
-      if (documentId !== planDocId || incarnation !== planInc) return;
-      visionPlanOriginRef.current = { documentId: planDocId, incarnation: planInc };
+      if (activeTarget.current !== target) return;
+      visionPlanOriginRef.current = target;
       setVisionCritique(res.plan.critique ?? null);
       setVisionSummary(res.plan.summary ?? `Plan via ${res.provider}/${res.model}`);
       setVisionSteps(Array.isArray(res.plan.steps) ? res.plan.steps : []);
@@ -504,10 +510,10 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     stepsToRun: LlmPlanStep[],
     goalLabel: string,
     verify: boolean,
-    origin: { documentId: string; incarnation: number } | null
+    origin: PlanOrigin | null
   ) => {
     if (!documentId || incarnation === null || stepsToRun.length === 0 || runningRef.current) return;
-    if (origin && (origin.documentId !== documentId || origin.incarnation !== incarnation)) {
+    if (!origin || origin !== activeTarget.current) {
       setErrorMsg("This plan was generated for another document. Re-run planning on the active document.");
       return;
     }
@@ -517,12 +523,12 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     try {
       const effectiveVerify = Boolean(verify && seeCanvas);
       const res = await llmExecuteAndVerify({
-        document: documentId,
-        incarnation,
+        ...origin,
         goal: goalLabel,
         steps: stepsToRun,
         runVerify: effectiveVerify,
       });
+      if (activeTarget.current !== target) return;
       if (res.execution?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.execution.snapshot);
       }
@@ -547,12 +553,14 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     setSemResult(null);
     try {
       const res = await llmSemanticSelect({
+        workerSession,
         document: documentId,
         incarnation,
         layerId: activeLayerId,
         description: semQuery.trim(),
         feather: semFeather,
       });
+      if (activeTarget.current !== target) return;
       if (res.envelope?.data?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.envelope.data.snapshot);
       }
@@ -584,20 +592,17 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
   };
 
   const analyzeReferenceLook = async () => {
-    if (!documentId || incarnation === null || !activeLayerId || !refPath) return;
+    if (!target || !activeLayerId || !refPath) return;
     setRunning(true);
     setErrorMsg(null);
     try {
-      const planDocId = documentId;
-      const planInc = incarnation;
       const res = await llmReverseEngineerLook({
-        document: planDocId,
-        incarnation: planInc,
+        ...target,
         layerId: activeLayerId,
         referencePath: refPath,
       });
-      if (documentId !== planDocId || incarnation !== planInc) return;
-      refPlanOriginRef.current = { documentId: planDocId, incarnation: planInc };
+      if (activeTarget.current !== target) return;
+      refPlanOriginRef.current = target;
       setRefAnalysis(res.look.analysis ?? null);
       setRefSteps(Array.isArray(res.look.steps) ? res.look.steps : []);
       setStatusMsg(`Reverse-engineered "${res.look.summary ?? "Reference Look"}" (${(res.look.steps ?? []).length} editable steps).`);
@@ -615,10 +620,12 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     setRenameLog([]);
     try {
       const res = await llmAutoNameLayers({
+        workerSession,
         document: documentId,
         incarnation,
         renameAll,
       });
+      if (activeTarget.current !== target) return;
       setRenameLog(res.renames ?? []);
       if (res.execution?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.execution.snapshot);

@@ -893,6 +893,31 @@ extract_raster_icc (const guchar *data,
   const gsize max_icc = 16u * 1024u * 1024u;
 
   *out_len = 0;
+  if (g_str_equal (format, "webp"))
+    {
+      /* check_raster validated the RIFF header and container length. */
+      for (gsize pos = 12; pos <= size && size - pos >= 8; )
+        {
+          guint32 length;
+          gsize   len;
+
+          memcpy (&length, data + pos + 4, 4);
+          len = GUINT32_FROM_LE (length);
+          *has_icc = ! memcmp (data + pos, "ICCP", 4);
+          pos += 8;
+          if (len > size - pos || (len & 1u) > size - pos - len)
+            return NULL;
+          if (*has_icc)
+            {
+              if (! len || len > max_icc)
+                return NULL;
+              *out_len = len;
+              return g_memdup2 (data + pos, len);
+            }
+          pos += len + (len & 1u);
+        }
+      return NULL;
+    }
   if (g_str_equal (format, "png"))
     {
       if (size < 20 || memcmp (data, "\211PNG\r\n\032\n", 8))
@@ -1049,51 +1074,6 @@ extract_raster_icc (const guchar *data,
         }
     }
 
-  return NULL;
-}
-
-static guint8 *
-extract_webp_icc (GimpNextSession *session,
-                  const gchar     *path,
-                  gsize           *out_len)
-{
-  g_autoptr (GMappedFile) map = g_mapped_file_new (path, FALSE, NULL);
-  const guchar           *data;
-  gsize                   size, pos = 12;
-
-  *out_len = 0;
-  if (! map)
-    return NULL;
-  data = (const guchar *) g_mapped_file_get_contents (map);
-  size = g_mapped_file_get_length (map);
-  if (size < 20 || memcmp (data, "RIFF", 4) != 0 || memcmp (data + 8, "WEBP", 4) != 0)
-    return NULL;
-  while (pos + 8 <= size)
-    {
-      guint32 chunk_size;
-      gsize   padded;
-
-      memcpy (&chunk_size, data + pos + 4, 4);
-      chunk_size = GUINT32_FROM_LE (chunk_size);
-      if (memcmp (data + pos, "ICCP", 4) == 0)
-        {
-          if (! chunk_size || chunk_size > size - pos - 8 || chunk_size > 16u * 1024u * 1024u)
-            g_ptr_array_add (session->warnings,
-                             g_strdup ("The embedded ICC profile is empty, truncated or too large. Colors may differ."));
-          else
-            {
-              *out_len = chunk_size;
-              return g_memdup2 (data + pos + 8, chunk_size);
-            }
-          return NULL;
-        }
-      if (chunk_size > size - pos - 8)
-        break;
-      padded = (gsize) chunk_size + (chunk_size & 1u);
-      if (padded > size - pos - 8)
-        break;
-      pos += 8 + padded;
-    }
   return NULL;
 }
 
@@ -1437,7 +1417,8 @@ gimp_next_import_image (GimpNextSession  *session,
         import_embedded_profile (session, image, (const guint8 *) icc_bytes, icc_len, FALSE);
     }
 
-  if (has_icc && ! gimp_image_get_color_profile (image) &&
+  if (has_icc && ! g_str_equal (format, "webp") &&
+      ! gimp_image_get_color_profile (image) &&
       session->warnings->len == warnings_before_profile)
     {
       gboolean valid_srgb = FALSE;
@@ -1480,12 +1461,13 @@ gimp_next_import_image (GimpNextSession  *session,
   /* gegl:webp-load ignores WebP ICCP chunks and labels raw samples as sRGB.
    * Assign the embedded ICCP profile without altering pixel values.
    */
-  if (g_str_equal (format, "webp") && ! gimp_image_get_color_profile (image))
+  if (g_str_equal (format, "webp"))
     {
-      gsize             icc_len = 0;
-      g_autofree guint8 *icc_bytes = extract_webp_icc (session, path, &icc_len);
-
-      import_embedded_profile (session, image, icc_bytes, icc_len, TRUE);
+      if (raw_icc && raw_icc_len > 0)
+        import_embedded_profile (session, image, raw_icc, raw_icc_len, TRUE);
+      else if (has_icc)
+        g_ptr_array_add (session->warnings,
+                         g_strdup ("The embedded ICC profile is empty, truncated or too large. Colors may differ."));
     }
 
   /* Auto-rotate sideways phone photos & TIFFs carrying EXIF Orientation 2..8,

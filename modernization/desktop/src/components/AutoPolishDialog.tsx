@@ -27,6 +27,7 @@ const BRIEF_PRESETS = [
 
 interface AutoPolishDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   onClose: () => void;
@@ -35,6 +36,7 @@ interface AutoPolishDialogProps {
 
 export const AutoPolishDialog: React.FC<AutoPolishDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   onClose,
@@ -57,10 +59,14 @@ export const AutoPolishDialog: React.FC<AutoPolishDialogProps> = ({
     else if (!open && dlg.open) dlg.close();
   }, [open]);
 
+  // Every refinement belongs to the worker and tab that started this loop.
+  React.useLayoutEffect(() => () => { abortRef.current = true; }, [workerSession, documentId, incarnation, open]);
+
   if (!open) return null;
 
   const handleRunLoop = async () => {
     if (!documentId || incarnation === null || !goal.trim()) return;
+    const origin = { workerSession, document: documentId, incarnation };
     abortRef.current = false;
     setRunning(true);
     setError(null);
@@ -81,14 +87,14 @@ export const AutoPolishDialog: React.FC<AutoPolishDialogProps> = ({
         } else {
           setStatusMsg(`Round ${r}/${maxRounds}: Inspecting live canvas & planning edits…`);
           const planned = await llmArtDirectorPlan({
-            document: documentId,
-            incarnation,
+            ...origin,
             prompt:
               r === 1
                 ? goal
                 : `Continue polishing toward the creative brief: ${goal}. Fix any remaining contrast, color, or framing weaknesses.`,
             includeImage: true,
           });
+          if (abortRef.current) break;
           stepsToRun = planned.plan?.steps ?? [];
           summary = planned.plan?.summary ?? `Polish Round ${r}`;
           critique = planned.plan?.critique ?? "";
@@ -114,12 +120,12 @@ export const AutoPolishDialog: React.FC<AutoPolishDialogProps> = ({
         if (abortRef.current) break;
         setStatusMsg(`Round ${r}/${maxRounds}: Executing ${stepsToRun.length} non-destructive steps & running visual verification…`);
         const verified = await llmExecuteAndVerify({
-          document: documentId,
-          incarnation,
+          ...origin,
           goal,
           steps: stepsToRun,
           runVerify: true,
         });
+        if (abortRef.current) break;
         if (verified.execution?.snapshot) {
           onSnapshotUpdated(verified.execution.snapshot);
         }

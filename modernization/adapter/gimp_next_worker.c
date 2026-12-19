@@ -11511,9 +11511,26 @@ handle_frame (Worker      *worker,
   response = encode_response (&r, request_id, elapsed, &length);
   if (length > MAX_JSON)
     {
+      gboolean restored = FALSE;
+
+      /* Preserve the completed restoration even if its snapshot or damage
+       * cannot be sent. Only copy bounded, worker-owned fields. */
+      get_bool (r.data, "restoredPreview", &restored);
+      if (! restored && r.error && json_object_has_member (r.error, "details"))
+        get_bool (json_object_get_object_member (r.error, "details"), "restoredPreview", &restored);
       g_free (response);
       g_clear_pointer (&r.error, json_object_unref);
       fail (&r, "FRAME_TOO_LARGE", "Response JSON exceeds 4 MiB", "json");
+      if (restored && r.doc)
+        {
+          JsonObject *details = json_object_new ();
+
+          json_object_set_boolean_member (details, "restoredPreview", TRUE);
+          json_object_set_string_member (details, "document", r.doc->id);
+          json_object_set_int_member (details, "incarnation", r.doc->incarnation);
+          json_object_set_int_member (details, "revision", r.doc->revision);
+          json_object_set_object_member (r.error, "details", details);
+        }
       response = encode_response (&r, request_id, elapsed, &length);
     }
 

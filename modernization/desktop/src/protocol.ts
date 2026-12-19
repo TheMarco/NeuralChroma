@@ -518,6 +518,7 @@ export interface ProtocolError {
     incarnation: number;
     revision: number;
     restoredPreview?: boolean;
+    restoredPreviewAt?: { revision: number; exchangeSeq: number };
     dirtyRegions?: DirtyRect[];
   };
   code: string;
@@ -2187,6 +2188,7 @@ export async function llmTestConnection(): Promise<{
 export async function llmArtDirectorPlan(params: {
   document: string;
   incarnation: number;
+  workerSession: string;
   prompt: string;
   includeImage?: boolean;
 }): Promise<{
@@ -2200,6 +2202,7 @@ export async function llmArtDirectorPlan(params: {
 export async function llmExecuteAndVerify(params: {
   document: string;
   incarnation: number;
+  workerSession: string;
   goal: string;
   steps: LlmPlanStep[];
   runVerify: boolean;
@@ -2220,6 +2223,7 @@ export async function llmExecuteAndVerify(params: {
 export async function llmSemanticSelect(params: {
   document: string;
   incarnation: number;
+  workerSession: string;
   layerId: string;
   description: string;
   feather?: number;
@@ -2234,6 +2238,7 @@ export async function llmSemanticSelect(params: {
 export async function llmAutoNameLayers(params: {
   document: string;
   incarnation: number;
+  workerSession: string;
   renameAll?: boolean;
 }): Promise<{
   renames: Array<{ layerId: string; name: string; reason?: string }>;
@@ -2245,6 +2250,7 @@ export async function llmAutoNameLayers(params: {
 export async function llmReverseEngineerLook(params: {
   document: string;
   incarnation: number;
+  workerSession: string;
   layerId: string;
   referencePath: string;
 }): Promise<{
@@ -2475,7 +2481,7 @@ export async function pluginsRunPipeline(params: {
   pluginId: string;
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  workerSession: string;
   name: string;
   paramValues?: Record<string, unknown>;
   targetLayerId?: string;
@@ -2484,7 +2490,7 @@ export async function pluginsRunPipeline(params: {
     pluginId: params.pluginId,
     document: params.document,
     incarnation: params.incarnation,
-    expectedSession: params.expectedSession ?? null,
+    workerSession: params.workerSession,
     name: params.name,
     paramValues: params.paramValues ?? null,
     targetLayerId: params.targetLayerId ?? null,
@@ -2494,7 +2500,7 @@ export async function pluginsRunPipeline(params: {
 export async function runInteractiveActionPipeline(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   name: string;
   permissions: string[];
   steps: RecordedSkillStep[];
@@ -2502,7 +2508,7 @@ export async function runInteractiveActionPipeline(params: {
   return invoke("run_interactive_action_pipeline", {
     document: params.document,
     incarnation: params.incarnation,
-    expectedSession: params.expectedSession ?? null,
+    expectedSession: params.expectedSession,
     name: params.name,
     permissions: params.permissions,
     steps: params.steps,

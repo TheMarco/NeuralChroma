@@ -2,8 +2,8 @@ import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
-import type { DocumentSnapshot, RecoveryEntry } from "../protocol";
-import { BlendPreviewQueue, SessionCheckpoints, checkpointKey, textHistoryAction } from "../utils/documentEdits";
+import type { DocumentSnapshot, Envelope, RecoveryEntry } from "../protocol";
+import { BlendPreviewQueue, SessionCheckpoints, checkpointKey, needsSave, textHistoryAction } from "../utils/documentEdits";
 
 // Capture the live refs while rendering the App handlers without a WebView.
 // One SpeechRecognition instance stays running during the tab change.
@@ -11,7 +11,8 @@ const harness = vi.hoisted(() => ({
   refs: [] as Array<{ current: unknown }>, invoke: vi.fn(),
   events: new Map<string, (event: { payload: unknown }) => void>(),
   subscribe: undefined as undefined | (() => void),
-  tabs: undefined as unknown,
+  save: undefined as undefined | ((id: string) => Promise<{ ok: boolean }>),
+  failure: undefined as undefined | ((command: string, env: Partial<Envelope>) => void),
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
@@ -29,15 +30,11 @@ vi.mock("react", async (load) => {
       if (effect.toString().includes("agent-doc-updated")) harness.subscribe = effect;
       react.useEffect(effect, deps);
     },
-    useState(initial: unknown) {
-      const [value, set] = react.useState(initial);
-      return [value, (update: unknown) => {
-        // SSR has no commit phase. Apply the real tab updater to the live ref.
-        if (Array.isArray(initial) && initial === harness.tabs) {
-          const ref = harness.refs[0];
-          ref.current = typeof update === "function" ? update(ref.current) : update;
-        } else set(update);
-      }];
+    useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
+      const source = callback.toString();
+      if (source.includes("savedRevision") && source.includes("document.save")) harness.save = callback;
+      if (source.includes("env.uncertainOutcome")) harness.failure = callback;
+      return react.useCallback(callback, deps);
     },
     useRef(initial: unknown) {
       const ref = react.useRef(initial);
@@ -51,7 +48,8 @@ afterEach(() => {
   harness.refs.length = 0;
   harness.events.clear();
   harness.subscribe = undefined;
-  harness.tabs = undefined;
+  harness.save = undefined;
+  harness.failure = undefined;
   harness.invoke.mockReset();
   vi.unstubAllGlobals();
 });
@@ -190,7 +188,6 @@ function liveApp() {
   const [tabs, active, latest] = harness.refs as [
     { current: TestTab[] }, { current: string }, { current: Map<string, DocumentSnapshot> },
   ];
-  harness.tabs = tabs.current;
   tabs.current = [a, b].map((snapshot) => ({ snapshot, selectedIds: [], recoveryKey: snapshot.document }));
   const refs = harness.refs.map((r) => r.current);
   const state = refs.find((s) => s && typeof s === "object" && "doc" in s && "activeTarget" in s
@@ -254,7 +251,7 @@ it("protects A immediately when its oversized response arrives after switching t
   harness.invoke.mockImplementationOnce(async (_, args) => {
     expect(args.document).toBe("A");
     select(b);
-    return { ok: false, error: { code: "FRAME_TOO_LARGE", message: "too large" } };
+    return { ok: false, uncertainOutcome: true, error: { code: "FRAME_TOO_LARGE", message: "too large" } };
   });
   expect((await script("flatten")).ok).toBe(false);
   finish({ docKey: "A", revision: 10 } as RecoveryEntry);
@@ -312,4 +309,141 @@ it("drains the CLI Copilot hover before local auto-enhance", async () => {
   expect(harness.invoke.mock.calls.map(([name, args]) => [name, args.command ?? args.action]))
     .toEqual([["doc_command", "layer.setMode"], ["local_vision_action", "auto-enhance"]]);
   expect(harness.invoke.mock.calls[0][1].arguments).toEqual({ restorePreview: true });
+});
+
+it.each([12, undefined])("keeps the checkpoint when save 11 arrives after uncertainty %s", async (exchangeSeq) => {
+  const { tabs, checkpoints, a } = liveApp();
+  harness.subscribe!();
+  const key = checkpointKey(a);
+  const saved = { ...a, path: "/projects/a.xcf", name: "a.xcf", exchangeSeq: 11 };
+  tabs.current[0].snapshot = { ...saved, dirty: true, exchangeSeq: 10 };
+  checkpoints.written.set(key, { docKey: "A", revision: 10 } as RecoveryEntry);
+  let finish!: () => void;
+  harness.invoke.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { finish = resolve; });
+    return { ok: true, data: { savedRevision: 10, snapshot: saved, destPath: saved.path } };
+  });
+  const delayed = harness.save!("A");
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  harness.events.get("agent-doc-uncertain")!({ payload: { ...a, exchangeSeq } });
+  finish();
+  expect((await delayed).ok).toBe(false);
+  expect(needsSave(tabs.current[0])).toBe(true);
+  expect(checkpoints.written.has(key)).toBe(true);
+  expect(harness.invoke.mock.calls.some(([cmd]) => cmd === "recovery_discard")).toBe(false);
+
+  harness.invoke.mockResolvedValueOnce({ ok: true, data: {
+    savedRevision: 10, snapshot: { ...saved, exchangeSeq: 13 }, destPath: saved.path,
+  } });
+  expect((await harness.save!("A")).ok).toBe(true);
+  expect(needsSave(tabs.current[0])).toBe(false);
+  expect(checkpoints.written.has(key)).toBe(false);
+  expect(harness.invoke.mock.calls.filter(([cmd]) => cmd === "recovery_discard")).toHaveLength(1);
+});
+
+it.each([true, false])("protects an agent tab without a React flush (open first %s)", (openFirst) => {
+  const { tabs, a } = liveApp();
+  harness.subscribe!();
+  const snap = { ...a, document: "C", incarnation: 3 };
+  const open = () => harness.events.get("agent-doc-opened")!({ payload: { snapshot: snap } });
+  if (openFirst) open();
+  harness.events.get("agent-doc-uncertain")!({ payload: { ...snap, exchangeSeq: 11 } });
+  if (!openFirst) open();
+  expect(tabs.current[2].uncertainDirty).toBe(true);
+  expect(needsSave(tabs.current[2])).toBe(true);
+  expect(needsSave(tabs.current[0])).toBe(false);
+});
+
+it("ignores oversized host requests and never guesses a target for session commands", () => {
+  const { tabs, a } = liveApp();
+  const error = { code: "FRAME_TOO_LARGE", message: "request rejected" };
+  harness.failure!("layer.rename", { ok: false, error, requestDocument: a });
+  harness.failure!("document.open", { ok: false, error, uncertainOutcome: false });
+  harness.failure!("document.open", { ok: false, error, uncertainOutcome: true });
+  expect(tabs.current.some(needsSave)).toBe(false);
+});
+
+it.each([
+  [false, 22, "screen"], [true, 22, "screen"], [true, 20, "normal"], [true, 23, "screen"],
+] as const)("orders agent-first %s exchange %i against hover 21", async (agentFirst, seq, mode) => {
+  const { script, tabs, latest, queue, a, b, select } = liveApp();
+  harness.subscribe!();
+  queue.hover(a, a.layers[0], "multiply");
+  select(b);
+  let finish!: () => void;
+  harness.invoke.mockImplementation(async (_, args) => {
+    if (args.document === "B") return { ok: true, data: { snapshot: b } };
+    await new Promise<void>((resolve) => { finish = resolve; });
+    return { ok: true, data: { snapshot: { ...a, revision: 11, exchangeSeq: 21,
+      layers: [{ ...a.layers[0], mode: "multiply" }] } } };
+  });
+  const drain = script("undo");
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  const update = harness.events.get("agent-doc-updated")!;
+  const event = () => {
+    const restored = { ...a, revision: seq === 20 ? 10 : 12, exchangeSeq: Math.min(seq, 22),
+      layers: [{ ...a.layers[0], mode: seq === 20 ? "normal" : "screen" }] };
+    update({ payload: { snapshot: restored, restoredPreview: true } });
+    if (seq === 23) update({ payload: { snapshot: { ...restored, exchangeSeq: 23, warnings: ["new"] } } });
+  };
+  if (agentFirst) event();
+  finish();
+  await drain;
+  if (!agentFirst) event();
+  expect(queue.isHovering(a)).toBe(seq === 20);
+  expect(tabs.current[0].snapshot.layers[0].mode).toBe(mode);
+  expect(latest.current.get("A")).toEqual(tabs.current[0].snapshot);
+  expect(latest.current.get("A")?.exchangeSeq).toBe(Math.max(seq, 21));
+  if (seq === 23) expect(latest.current.get("A")?.warnings).toEqual(["new"]);
+});
+
+it.each(["agent", "protocol"])("clears a restored hover on %s uncertainty without a refresh", async (source) => {
+  const { tabs, queue, a } = liveApp();
+  harness.subscribe!();
+  queue.hover(a, a.layers[0], "multiply");
+  await queue.drain(async () => ({ revision: 11, exchangeSeq: 21 }));
+  const details = { ...a, revision: 12, exchangeSeq: 22, restoredPreview: true,
+    restoredPreviewAt: { revision: 12, exchangeSeq: 22 } };
+  harness.invoke.mockResolvedValue({ ok: false });
+  if (source === "agent") harness.events.get("agent-doc-uncertain")!({ payload: details });
+  else harness.failure!("layer.create", { ok: false, uncertainOutcome: true, requestDocument: a,
+    exchangeSeq: 22, error: { code: "FRAME_TOO_LARGE", message: "oversized", details } });
+  expect(queue.has(a)).toBe(false);
+  expect(needsSave(tabs.current[0])).toBe(true);
+});
+
+it("rejects a delayed save after the worker reuses the same document and incarnation", async () => {
+  const { tabs, checkpoints, a } = liveApp();
+  const saved = { ...a, path: "/projects/a.xcf", name: "a.xcf", exchangeSeq: 11 };
+  tabs.current[0].snapshot = { ...saved, exchangeSeq: 10 };
+  const replacement = { ...a, session: "W2", exchangeSeq: 12 };
+  const key = checkpointKey(replacement);
+  checkpoints.written.set(key, { docKey: "A", revision: 10 } as RecoveryEntry);
+  harness.invoke.mockImplementationOnce(async () => {
+    tabs.current[0].snapshot = replacement;
+    harness.subscribe!();
+    harness.events.get("agent-doc-uncertain")!({ payload: { ...replacement, exchangeSeq: 13 } });
+    return { ok: true, data: { savedRevision: 10, snapshot: saved, destPath: saved.path } };
+  });
+  expect((await harness.save!("A")).ok).toBe(false);
+  expect(tabs.current[0].snapshot).toBe(replacement);
+  expect(needsSave(tabs.current[0])).toBe(true);
+  expect(checkpoints.written.has(key)).toBe(true);
+});
+
+it("preserves a checkpoint when uncertainty arrives while save cleanup is queued", async () => {
+  const { tabs, checkpoints, a } = liveApp();
+  const tab = tabs.current[0];
+  const key = checkpointKey(a);
+  const remove = vi.fn();
+  let finish!: (entry: RecoveryEntry) => void;
+  void checkpoints.publish({ ...tab, snapshot: { ...a, dirty: true } },
+    () => new Promise<RecoveryEntry>((resolve) => { finish = resolve; }));
+  expect(checkpoints.acceptSave(a, checkpoints.beginSave(), a)).toBe(true);
+  const cleanup = checkpoints.discard(tab, remove, "saved");
+  checkpoints.markUncertain(a, 11);
+  finish({ docKey: "A", revision: 10 } as RecoveryEntry);
+  await cleanup;
+  expect(remove).not.toHaveBeenCalled();
+  expect(checkpoints.written.has(key)).toBe(true);
 });
