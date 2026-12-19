@@ -2468,11 +2468,47 @@ impl JsonDepth {
         self.seen_open && (!self.stack.is_empty() || self.in_string)
     }
 
-    fn can_accept_standalone(&self, val: &Value, next_text_starts_colon: bool) -> bool {
-        // Inside an open string literal, string/scalar fragments like `":"` can
-        // validly close and reopen the string, whereas a complete standalone JSON
-        // object or array (`{"job_id":"X",...}`) cannot and must be isolated.
-        if self.in_string { return !val.is_object() && !val.is_array(); }
+    fn can_continue_in_string(&self, raw: &str) -> bool {
+        // Synthesize a bounded valid JSON prefix matching the current container
+        // stack and last significant token, then validate `prefix + raw` with
+        // `serde_json` in O(raw.len() + depth) time and zero AST allocation.
+        if !self.in_string { return false; }
+        let depth = if self.stack.len() > 64 {
+            &self.stack[self.stack.len() - 64..]
+        } else {
+            &self.stack[..]
+        };
+        let mut probe = String::with_capacity(depth.len() * 6 + raw.len() + 12);
+        if let Some((&last, parents)) = depth.split_last() {
+            for &container in parents {
+                if container == b'{' {
+                    probe.push_str("{\"k\":");
+                } else {
+                    probe.push('[');
+                }
+            }
+            match last {
+                b'{' if matches!(self.last_sig, b'{' | b',') => probe.push_str("{\"a"),
+                b'{' if self.last_sig == b':' => probe.push_str("{\"k\":\"a"),
+                b'[' if matches!(self.last_sig, b'[' | b',') => probe.push_str("[\"a"),
+                _ => return false,
+            }
+        } else {
+            probe.push_str("\"a");
+        }
+        if self.escape { probe.push('\\'); }
+        probe.push_str(raw);
+        match serde_json::from_str::<serde::de::IgnoredAny>(&probe) {
+            Ok(_) => true,
+            Err(err) => err.is_eof(),
+        }
+    }
+
+    fn can_accept_standalone(&self, val: &Value, raw: &str, next_text_starts_colon: bool) -> bool {
+        // Inside an open string literal, accept a standalone JSON block if and
+        // only if appending its exact text remains a valid JSON prefix (keeping
+        // `[1]`, `{}` and `":"` intact while isolating `"ok"` and `{"job_id":"X",...}`).
+        if self.in_string { return self.can_continue_in_string(raw); }
         match self.stack.last().copied() {
             Some(b'{') => self.last_sig == b':'
                 || (val.is_string() && matches!(self.last_sig, b'{' | b',') && next_text_starts_colon),
@@ -2486,7 +2522,8 @@ enum ContentTextSlot {
     NotText,
     Json(Value, bool),
     Prose,
-    ConsumedFragment,
+    Incomplete,
+    ConsumedFragment(usize),
 }
 
 fn submitted_marker(item: &Value, submitted_ids: &HashSet<String>) -> Option<(String, Value)> {
@@ -2517,7 +2554,7 @@ fn parse_content_text_slots(blocks: &[Value], submitted_ids: &HashSet<String>) -
         let Some(text) = item.get("text").and_then(Value::as_str) else { continue };
         let trimmed = text.trim();
         let mut blk_depth = JsonDepth::default();
-        let blk_ok = blk_depth.feed(trimmed);
+        let blk_ok = blk_depth.feed(text);
         let mut standalone = if blk_ok && (blk_depth.balanced()
             || (!blk_depth.open() && (trimmed.starts_with('"')
                 || matches!(trimmed, "null" | "true" | "false"))))
@@ -2539,16 +2576,14 @@ fn parse_content_text_slots(blocks: &[Value], submitted_ids: &HashSet<String>) -
                         .filter_map(|b| b.get("text").and_then(Value::as_str))
                         .find(|t| !t.trim().is_empty())
                         .is_some_and(|t| t.trim_start().starts_with(':'));
-                if !pdepth.can_accept_standalone(&val, next_colon) {
+                if !pdepth.can_accept_standalone(&val, text, next_colon) {
                     slots[idx] = ContentTextSlot::Json(val, submitted_object(item, submitted_ids));
                     continue;
                 }
-                if !pdepth.in_string {
-                    // Can validly sit inside the open fragment; record as fallback in case
-                    // the surrounding split never closes.
-                    slots[idx] = ContentTextSlot::Json(val, submitted_object(item, submitted_ids));
-                }
             }
+            // A syntactically nested value cannot safely stand alone if the outer
+            // document is truncated. Its owner or input marker may be in another slot.
+            slots[idx] = ContentTextSlot::Incomplete;
             if pdepth.feed(text) {
                 partial.push_str(text);
                 frag_indices.push(idx);
@@ -2559,7 +2594,7 @@ fn parse_content_text_slots(blocks: &[Value], submitted_ids: &HashSet<String>) -
                             .any(|&k| submitted_object(&blocks[k], submitted_ids));
                         slots[start] = ContentTextSlot::Json(val, any_submitted);
                         for &k in &frag_indices[1..] {
-                            slots[k] = ContentTextSlot::ConsumedFragment;
+                            slots[k] = ContentTextSlot::ConsumedFragment(start);
                         }
                     }
                     partial.clear();
@@ -2571,16 +2606,17 @@ fn parse_content_text_slots(blocks: &[Value], submitted_ids: &HashSet<String>) -
             partial.clear();
             pdepth = JsonDepth::default();
             frag_indices.clear();
-            if matches!(slots[idx], ContentTextSlot::Json(_, _)) {
-                continue;
-            }
         }
         if let Some(val) = standalone {
             slots[idx] = ContentTextSlot::Json(val, submitted_object(item, submitted_ids));
         } else if blk_ok && blk_depth.open() && trimmed.starts_with(['{', '[']) {
+            slots[idx] = ContentTextSlot::Incomplete;
             partial.push_str(text);
             pdepth = blk_depth;
             frag_indices.push(idx);
+        } else if trimmed.strip_prefix('{').is_some_and(|rest| rest.trim_start().starts_with('"')) {
+            // Malformed object text must not expose its image fields as prose.
+            slots[idx] = ContentTextSlot::Incomplete;
         }
     }
     slots
@@ -2588,20 +2624,11 @@ fn parse_content_text_slots(blocks: &[Value], submitted_ids: &HashSet<String>) -
 
 // Providers mix prose, individual JSON blocks and split JSON responses.
 fn extract_json_payloads(reply: &Value) -> Vec<Value> {
-    extract_json_payloads_with_submitted(reply, &HashSet::new())
-        .into_iter().map(|(val, _)| val).collect()
-}
-
-fn extract_json_payloads_with_submitted(reply: &Value, submitted_ids: &HashSet<String>) -> Vec<(Value, bool)> {
-    let mut payloads: Vec<(Value, bool)> = structured_output(reply)
-        .cloned()
-        .into_iter()
-        .map(|val| (val, false))
-        .collect();
+    let mut payloads: Vec<Value> = structured_output(reply).cloned().into_iter().collect();
     if let Some(blocks) = reply["content"].as_array() {
-        for slot in parse_content_text_slots(blocks, submitted_ids) {
-            if let ContentTextSlot::Json(val, any_submitted) = slot {
-                payloads.push((val, any_submitted));
+        for slot in parse_content_text_slots(blocks, &HashSet::new()) {
+            if let ContentTextSlot::Json(val, _) = slot {
+                payloads.push(val);
             }
         }
     }
@@ -2613,15 +2640,46 @@ fn explicit_job_id(value: &Value) -> Option<&str> {
         .into_iter().find_map(|key| value[key].as_str().filter(|id| !id.trim().is_empty()))
 }
 
+fn is_explicit_job_type(value: &Value) -> bool {
+    ["type", "kind", "object"].into_iter().any(|k| {
+        value[k].as_str().is_some_and(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "job" | "task" | "prediction" | "run" | "generation" | "render" | "workflow_run" | "async_job"
+            )
+        })
+    })
+}
+
+fn is_non_job_type(value: &Value) -> bool {
+    ["type", "kind", "object"].into_iter().any(|k| {
+        value[k].as_str().is_some_and(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "model" | "user" | "account" | "organization" | "team" | "project"
+                    | "style" | "lora" | "checkpoint" | "provider" | "server"
+            )
+        })
+    })
+}
+
+fn is_non_job_readiness_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "ready" | "active" | "available" | "enabled" | "ok" | "online" | "loaded" | "healthy" | "valid" | "published"
+    )
+}
+
 fn job_owner(value: &Value, job_object: bool) -> Option<&str> {
     explicit_job_id(value).or_else(|| {
-        let lifecycle = ["status", "state"].iter().any(|k| {
-            value[*k].as_str().is_some_and(|s| {
-                pending_status(s) || failed_status(s) || completed_status(s)
-            })
-        });
-        value["id"].as_str().filter(|id| (job_object || lifecycle) &&
-            !id.trim().is_empty() && !id.starts_with("asset_"))
+        let id = value["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        if is_explicit_job_type(value) { return Some(id); }
+        if id.starts_with("asset_") { return None; }
+        if job_object { return Some(id); }
+        if is_non_job_type(value) { return None; }
+        ["status", "state"].iter().any(|k| {
+            value[*k].as_str().is_some_and(|s| !s.trim().is_empty() && !is_non_job_readiness_status(s))
+        }).then_some(id)
     })
 }
 
@@ -2629,6 +2687,7 @@ fn job_owner(value: &Value, job_object: bool) -> Option<&str> {
 struct PollOwners {
     requested: bool,
     foreign: bool,
+    foreign_uncontained: bool,
 }
 
 // Record ownership while scoping, before foreign evidence disappears.
@@ -2639,7 +2698,7 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
 
 fn is_non_job_metadata_key(name: &str, value: &Value) -> bool {
     matches!(output_field(name, value), OutputField::Metadata)
-        && !matches!(name, "error" | "errors" | "metadata")
+        && !matches!(name, "error" | "errors")
 }
 
 fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids: &HashSet<String>) -> PollOwners {
@@ -2657,6 +2716,7 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
                 let mut child = PollOwners::default();
                 let keep_item = keep(item, jid, job_object, submitted_ids, &mut child);
                 owners.foreign |= child.foreign;
+                owners.foreign_uncontained |= child.foreign_uncontained;
                 owners.requested |= child.requested;
                 any_foreign |= child.foreign;
                 if keep_item { item_requested.push(child.requested); }
@@ -2673,7 +2733,7 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
             return true;
         }
         // A single nested job also owns the wrapper's adjacent image fields,
-        // unless a sibling (such as `errors: [{job_id: X}]`) drops a foreign job.
+        // unless a non-metadata peer (such as `errors: [B, X]`) drops a foreign job.
         let direct_owner = job_owner(value, job_object);
         let has_direct_owner = direct_owner.is_some();
         let owner = direct_owner.or_else(|| {
@@ -2683,20 +2743,19 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
         if let Some(id) = owner {
             if id != jid {
                 owners.foreign = true;
+                owners.foreign_uncontained = true;
                 return false;
             }
             owners.requested = true;
         }
         let unowned = owner.is_none();
         let mut child_owners = PollOwners::default();
-        let mut foreign_outside_requested = false;
-        let mut foreign_sibling_of_job = false;
         if let Some(map) = value.as_object_mut() {
             map.retain(|key, child| {
-                // Non-error metadata and input references (e.g. chained `input: {job_id: A}`
-                // or `model: {id: "sdxl", status: "ready"}`) are not sibling jobs: prune any
-                // foreign job objects inside them without propagating foreign/requested flags
-                // onto the enclosing job envelope.
+                // Non-error metadata and input references (e.g. `input: {job_id: A}`,
+                // `metadata: {job_id: A}`, `model: {id: "sdxl", status: "ready"}`)
+                // are not sibling jobs: prune any foreign job objects inside them
+                // without propagating foreign/requested flags onto the job envelope.
                 let norm = normalized_output_key(key);
                 if is_non_job_metadata_key(&norm, child) {
                     let mut ignored = PollOwners::default();
@@ -2705,30 +2764,40 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
                 let mut entry = PollOwners::default();
                 let keep_child = keep(child, jid, matches!(key.as_str(), "job" | "jobs"), submitted_ids, &mut entry);
                 child_owners.foreign |= entry.foreign;
+                child_owners.foreign_uncontained |= entry.foreign_uncontained;
                 child_owners.requested |= entry.requested;
-                if entry.foreign && !entry.requested {
-                    foreign_outside_requested = true;
-                }
-                if !has_direct_owner && !unowned && key != "job" && entry.foreign {
-                    foreign_sibling_of_job = true;
-                }
                 keep_child
             });
             owners.foreign |= child_owners.foreign;
             owners.requested |= child_owners.requested;
+            // Empty results carry no job evidence. Remove the placeholder on
+            // scoped wrappers independently of whether metadata was pruned.
+            // Empty jobs/data, in contrast, can be wait acknowledgements.
+            if unowned && child_owners.requested
+                && map.get("results").and_then(Value::as_array).is_some_and(Vec::is_empty)
+            {
+                map.remove("results");
+            }
+            // Foreign drops strictly inside an explicitly owned `jid` object stay
+            // contained within that job and do not mark enclosing single-job wrappers
+            // as multi-job aggregate envelopes.
+            if !has_direct_owner {
+                owners.foreign_uncontained |= child_owners.foreign_uncontained;
+            }
         }
-        // On an unowned mixed envelope where a foreign job was dropped — or a wrapper
-        // that only inherited ownership from a singular `job` while a sibling like
-        // `errors` dropped a foreign job — prune aggregate status and unowned fields.
-        if (unowned && child_owners.foreign) || foreign_sibling_of_job {
+        // On an unowned envelope where a foreign job was dropped — or a wrapper
+        // that only inherited ownership from a singular `job` while an uncontained
+        // foreign peer (such as `errors: [B, X]`) was dropped — prune aggregate
+        // status and unowned fields.
+        if (unowned && child_owners.foreign) || (!has_direct_owner && child_owners.foreign_uncontained) {
             prune_unowned_for_job_ex(
                 value,
                 jid,
                 job_object,
                 submitted_ids,
-                !foreign_outside_requested && !foreign_sibling_of_job,
+                !child_owners.foreign_uncontained,
                 false,
-                foreign_sibling_of_job,
+                !has_direct_owner && child_owners.foreign_uncontained,
             );
         }
         true
@@ -2758,167 +2827,88 @@ fn scope_poll_reply_with_submitted(reply: &mut Value, jid: &str, submitted_ids: 
         reply["content"] = content;
     }
     let Some(blocks) = reply.get_mut("content").and_then(Value::as_array_mut) else { return };
-    let mut owned = vec![false; blocks.len()];
-    let mut explicit_owner = vec![false; blocks.len()];
-    let submitted_markers: Vec<Option<(String, Value)>> = blocks.iter()
-        .map(|b| submitted_marker(b, submitted_ids))
-        .collect();
-    let mut block_foreign = vec![false; blocks.len()];
-    let mut block_dropped_foreign = vec![false; blocks.len()];
-    let mut partial = String::new();
-    let mut pdepth = JsonDepth::default();
-    let mut frag_indices: Vec<usize> = Vec::new();
-    for idx in 0..blocks.len() {
-        let (previous, rest) = blocks.split_at_mut(idx);
-        let (item, following) = rest.split_first_mut().unwrap();
-        if item["type"] != "text" {
-            let owners = scope_polled_jobs_with_submitted(item, jid, submitted_ids);
-            block_foreign[idx] = owners.foreign;
-            if owners.foreign && !owners.requested { block_dropped_foreign[idx] = true; }
-            owned[idx] = owners.requested;
+    let mut slots = parse_content_text_slots(blocks, submitted_ids);
+    let mut explicit = vec![false; blocks.len()];
+    let mut rejected = vec![false; blocks.len()];
+    let mut incomplete = false;
+    // Fold the block-level evidence into the opening slot *after* assembly.
+    // Removing even one foreign fragment first could silently change a job ID.
+    for (idx, slot) in slots.iter().enumerate() {
+        let start = match slot {
+            ContentTextSlot::NotText => continue,
+            ContentTextSlot::ConsumedFragment(start) => *start,
+            ContentTextSlot::Incomplete => {
+                // Incomplete JSON leaves anonymous content ambiguous, but does
+                // not by itself prove a second job or invalidate a running state.
+                incomplete = true;
+                idx
+            }
+            _ => idx,
+        };
+        if let Some(id) = job_owner(&blocks[idx], false) {
+            explicit[start] |= id == jid;
+            rejected[start] |= id != jid;
+        }
+        if start != idx && !submitted_object(&blocks[start], submitted_ids) {
+            if let Some((key, marker)) = submitted_marker(&blocks[idx], submitted_ids) {
+                blocks[start][key] = marker;
+            }
+        }
+    }
+    let mut foreign = envelope_owners.foreign || incomplete;
+    let mut dropped_peer = false;
+    let mut requested = vec![false; blocks.len()];
+    for (idx, (item, slot)) in blocks.iter_mut().zip(&mut slots).enumerate() {
+        if rejected[idx] {
+            foreign = true;
+            dropped_peer = true;
+            *item = Value::Null;
             continue;
         }
-        if let Some(block_owner) = job_owner(item, false) {
-            if block_owner != jid {
-                block_foreign[idx] = true;
-                block_dropped_foreign[idx] = true;
+        let owners = match slot {
+            ContentTextSlot::NotText => scope_polled_jobs_with_submitted(item, jid, submitted_ids),
+            ContentTextSlot::Json(payload, _) => {
+                let owners = scope_polled_jobs_with_submitted(payload, jid, submitted_ids);
+                if payload.is_null() { *item = Value::Null; }
+                owners
+            }
+            ContentTextSlot::Prose => PollOwners::default(),
+            ContentTextSlot::ConsumedFragment(_) | ContentTextSlot::Incomplete => {
                 *item = Value::Null;
                 continue;
             }
-            owned[idx] = true;
-            explicit_owner[idx] = true;
-        }
-        let Some(text) = item["text"].as_str().map(str::to_owned) else { continue };
-        let trimmed = text.trim();
-        let mut blk_depth = JsonDepth::default();
-        let blk_ok = blk_depth.feed(trimmed);
-        let mut parsed = if blk_ok && (blk_depth.balanced()
-            || (!blk_depth.open() && (trimmed.starts_with('"')
-                || matches!(trimmed, "null" | "true" | "false"))))
-        {
-            serde_json::from_str::<Value>(trimmed).ok()
-        } else {
-            None
         };
-        let mut completed_split = false;
-        if !partial.is_empty() {
-            let started_in_string = pdepth.in_string;
-            let next_colon = !started_in_string
-                && parsed.as_ref().is_some_and(Value::is_string)
-                && following.iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .find(|t| !t.trim().is_empty())
-                    .is_some_and(|t| t.trim_start().starts_with(':'));
-            if parsed.as_ref().is_some_and(|v| !pdepth.can_accept_standalone(v, next_colon)) {
-                // Standalone complete JSON interleaved inside an open split: scope it
-                // at its own slot without disturbing the surrounding partial document.
-            } else if pdepth.feed(&text) {
-                partial.push_str(&text);
-                frag_indices.push(idx);
-                if pdepth.balanced() {
-                    if let Ok(value) = serde_json::from_str::<Value>(&partial) {
-                        parsed = Some(value);
-                        completed_split = true;
-                    } else {
-                        frag_indices.clear();
-                    }
-                    partial.clear();
-                    pdepth = JsonDepth::default();
-                } else if started_in_string {
-                    parsed = None;
-                }
-            } else {
-                partial.clear();
-                pdepth = JsonDepth::default();
-                frag_indices.clear();
-            }
-        }
-        if let Some(mut payload) = parsed {
-            let owners = scope_polled_jobs_with_submitted(&mut payload, jid, submitted_ids);
-            if completed_split {
-                let start = frag_indices[0];
-                // Store reconstructed JSON at the opening fragment position, preserving
-                // ownership and submitted-input markers from every consumed fragment
-                // (including intermediate `null` fragments) and clearing preliminary
-                // foreign/foreign-drop flags from superseded fragments.
-                for &k in &frag_indices[1..] {
-                    owned[start] |= owned[k];
-                    explicit_owner[start] |= explicit_owner[k];
-                    block_foreign[k] = false;
-                    block_dropped_foreign[k] = false;
-                    if let Some((ref mk, ref mv)) = submitted_markers[k] {
-                        if !submitted_object(&previous[start], submitted_ids) {
-                            if let Some(obj) = previous[start].as_object_mut() {
-                                obj.insert(mk.clone(), mv.clone());
-                            }
-                        }
-                    }
-                    if k < idx {
-                        previous[k] = Value::Null;
-                    } else {
-                        *item = Value::Null;
-                    }
-                }
-                block_foreign[start] = owners.foreign;
-                block_dropped_foreign[start] = owners.foreign && !owners.requested;
-                owned[start] |= owners.requested;
-                if payload.is_null() {
-                    previous[start] = Value::Null;
-                } else {
-                    previous[start]["text"] = Value::String(payload.to_string());
-                }
-                frag_indices.clear();
-            } else {
-                block_foreign[idx] = owners.foreign;
-                if owners.foreign && !owners.requested { block_dropped_foreign[idx] = true; }
-                owned[idx] |= owners.requested;
-                if payload.is_null() {
-                    *item = Value::Null;
-                } else {
-                    item["text"] = Value::String(payload.to_string());
-                }
-            }
-        } else if partial.is_empty() && blk_ok && blk_depth.open() && trimmed.starts_with(['{', '[']) {
-            partial.push_str(&text);
-            pdepth = blk_depth;
-            frag_indices.push(idx);
-        }
+        foreign |= owners.foreign;
+        dropped_peer |= owners.foreign_uncontained && !explicit[idx];
+        requested[idx] = explicit[idx] || owners.requested;
     }
-    let foreign = envelope_owners.foreign || block_foreign.into_iter().any(|x| x);
-    let dropped_foreign_block = block_dropped_foreign.into_iter().any(|x| x);
-    let mut owned_iter = owned.into_iter();
-    let mut explicit_iter = explicit_owner.into_iter();
     let mut any_content_requested = false;
+    let mut slots = slots.into_iter().enumerate();
     blocks.retain_mut(|item| {
-        let reports_jid = owned_iter.next().unwrap();
-        let block_owned = explicit_iter.next().unwrap();
-        if item.is_null() || (foreign && !reports_jid) { return false; }
-        if reports_jid { any_content_requested = true; }
-        // Cross-block foreign evidence also requires pruning unowned siblings
-        // inside retained unowned JSON text blocks (e.g. anonymous assets next to jid).
-        if foreign && item["type"] == "text" && !block_owned {
-            if let Some(mut payload) = item["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) {
+        let (idx, slot) = slots.next().unwrap();
+        if item.is_null() || (foreign && !requested[idx]) { return false; }
+        any_content_requested |= requested[idx];
+        if let ContentTextSlot::Json(mut payload, _) = slot {
+            if foreign && !explicit[idx] {
                 prune_unowned_for_job(&mut payload, jid, false, submitted_ids);
-                item["text"] = Value::String(payload.to_string());
             }
+            item["text"] = Value::String(payload.to_string());
         }
         true
     });
-    // If foreign evidence came from content blocks rather than the envelope,
-    // recursively prune any unowned envelope subtrees (such as structuredContent)
-    // while preserving outer lifecycle when `content` carries the single requested job.
-    if foreign && !envelope_owners.foreign {
+    // A single block may contain both the requested job and a foreign peer.
+    // Revisit the outer status even if the envelope had its own contained drops.
+    if dropped_peer || (foreign && !envelope_owners.foreign) {
         let content = reply.get_mut("content").map(Value::take);
-        let preserve_outer = any_content_requested && !dropped_foreign_block;
+        let preserve_outer = any_content_requested && !dropped_peer;
         prune_unowned_for_job_ex(
             reply,
             jid,
             false,
             submitted_ids,
-            !dropped_foreign_block,
+            !dropped_peer,
             preserve_outer,
-            false,
+            dropped_peer,
         );
         if let Some(content) = content {
             reply["content"] = content;
@@ -3044,9 +3034,7 @@ fn empty_job_list(value: &Value, job_object: bool, has_owner: bool) -> bool {
     if value["data"].as_array().is_some_and(Vec::is_empty) {
         let explicit_terminal = owned
             && (completed_job_text(value).is_some()
-                || ["status", "state"].iter().any(|key| value[*key].as_str().is_some_and(|s| {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "completed" | "succeeded" | "done")
-                })));
+                || ["status", "state"].iter().any(|key| value[*key].as_str().is_some_and(explicit_completion)));
         if !explicit_terminal { return true; }
     }
     ["job", "data", "result", "results", "structuredContent"].into_iter()
@@ -3058,30 +3046,71 @@ fn failed_status(status: &str) -> bool {
 }
 
 fn completed_status(status: &str) -> bool {
-    matches!(status.trim().to_ascii_lowercase().as_str(), "success" | "succeeded" | "completed" | "done")
+    matches!(status.trim().to_ascii_lowercase().as_str(), "success" | "succeeded" | "completed" | "done" | "finished")
+}
+
+fn explicit_completion(status: &str) -> bool {
+    completed_status(status) && !status.trim().eq_ignore_ascii_case("success")
+}
+
+fn lifecycle_status_priority(status: &str) -> u8 {
+    if failed_status(status) {
+        0
+    } else if pending_status(status) {
+        1
+    } else if completed_status(status) {
+        2
+    } else {
+        3
+    }
+}
+
+fn status_label(value: &Value) -> Option<&str> {
+    ["status", "state"].into_iter()
+        .filter_map(|key| value[key].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .min_by_key(|s| lifecycle_status_priority(s))
+}
+
+// Unknown provider labels (e.g. "ok") cannot override a known lifecycle.
+fn lifecycle_status(value: &Value) -> Option<&str> {
+    status_label(value).filter(|s| lifecycle_status_priority(s) < 3)
 }
 
 fn completed_job_text(value: &Value) -> Option<&str> {
-    // The payload may include a single job's adjacent output fields, or a
-    // wrapper whose owned `data`/`result`/`jobs[]` child carries the real job text.
-    let owner = job_owner(value, false);
-    value.get("job").and_then(completed_job_text)
-        .or_else(|| value.get("data").filter(|d| job_owner(d, false).is_some()).and_then(completed_job_text))
-        .or_else(|| value.get("result").filter(|r| job_owner(r, false).is_some()).and_then(completed_job_text))
-        .or_else(|| {
-            let oid = owner?;
-            ["jobs", "results", "data"].into_iter().find_map(|key| {
-                value.get(key).and_then(Value::as_array)?.iter()
-                    .filter(|item| job_owner(item, key == "jobs") == Some(oid))
-                    .find_map(completed_job_text)
-            })
-        })
-        .or_else(|| {
-            ["text", "output_text", "outputText", "result", "output"].into_iter()
-                .filter_map(|key| value[key].as_str()).map(str::trim)
-                .find(|s| !s.is_empty() && !s.starts_with("asset_") && !s.starts_with("data:image/") &&
-                    !s.starts_with("https://") && !s.starts_with("http://") && !s.starts_with("file://"))
-        })
+    completed_job_text_for(value, job_owner(value, true))
+}
+
+fn completed_job_text_for<'a>(value: &'a Value, owner: Option<&str>) -> Option<&'a str> {
+    // A submitted wrapper may be the shared payload for several records. Only
+    // descend into this record's job, preferring its explicit completion to
+    // wrapper text and then to statusless acknowledgements. Visit each child
+    // once, including completed subtrees that turn out to contain no text.
+    let mut fallback = None;
+    for key in ["job", "data", "result", "jobs", "results"] {
+        let Some(child) = value.get(key) else { continue };
+        let items = child.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(child));
+        for item in items {
+            if !item.is_object() { continue; }
+            let id = job_owner(item, matches!(key, "job" | "jobs"));
+            if id.is_some() && owner.is_some() && id != owner { continue; }
+            if child.is_array() && (owner.is_none() || id != owner) { continue; }
+            let status = lifecycle_status(item);
+            if status.is_some_and(|s| pending_status(s) || failed_status(s)) { continue; }
+            if id.is_none() && key != "job" && (status.is_none() || is_non_job_type(item)) { continue; }
+            let explicit = status.is_some() && (id.is_some() || key == "job");
+            if !explicit && fallback.is_some() { continue; }
+            if let Some(text) = completed_job_text_for(item, id.or(owner)) {
+                if explicit { return Some(text); }
+                fallback = Some(text);
+            }
+        }
+    }
+    ["text", "output_text", "outputText", "result", "output"].into_iter()
+        .filter_map(|key| value[key].as_str()).map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with("asset_") && !s.starts_with("data:image/") &&
+            !s.starts_with("https://") && !s.starts_with("http://") && !s.starts_with("file://"))
+        .or(fallback)
 }
 
 // A jobs list can inherit a pending state, but aggregate success does
@@ -3126,13 +3155,15 @@ fn normalize_jobs<'a>(
         }
     }
     let owner = job_owner(value, job_object);
-    let status = ["status", "state"].into_iter().filter_map(|key| value[key].as_str())
-        .min_by_key(|s| if failed_status(s) { 0 } else if pending_status(s) { 1 } else { 2 });
+    let status = lifecycle_status(value).filter(|_| owner.is_some() || !is_non_job_type(value));
     let nested = &mut records[start..];
     if nested.is_empty() {
         // Anonymous metadata such as data.status = "ready" is not a job.
         // It must not displace the actual record, including inside jobs[].
-        if owner.is_some() || status.is_some_and(|s| pending_status(s) || failed_status(s) || completed_status(s)) {
+        if owner.is_some() || status.is_some() {
+            // Preserve an unfamiliar label on a named leaf. Only genuinely
+            // statusless jobs can be promoted by an asset in a mixed submit.
+            let status = status.or_else(|| status_label(value));
             records.push(JobRecord { id: owner, status, payload: value, from_jobs: false, status_from_preview: false });
         }
         return;
@@ -3173,13 +3204,16 @@ fn normalize_jobs<'a>(
             child.status_from_preview = false;
             if !empty_job_list(value, job_object, owned) { child.payload = value; }
         }
-        if child.status.is_none() {
-            if status.is_some_and(|s| pending_status(s) || failed_status(s)) || !from_list {
+        if child.status.is_none() || (status.is_some() && child.status.is_some_and(|s| lifecycle_status_priority(s) == 3)) {
+            if status.is_some_and(|s| pending_status(s) || failed_status(s)) || !from_list
+                || (owner.is_some() && !anonymous && status.is_some_and(explicit_completion))
+            {
                 child.status = status;
                 child.status_from_preview = false;
                 child.payload = value;
             }
-        } else if value.get("job").is_some() && !empty_job_list(value, job_object, owned) && !status.is_some_and(pending_status)
+        } else if (value.get("job").is_some() || (owner.is_some() && status.is_some_and(completed_status)))
+            && !empty_job_list(value, job_object, owned) && !status.is_some_and(pending_status)
             && !child.status.is_some_and(|s| pending_status(s) || failed_status(s)) {
             child.payload = value;
         }
@@ -3235,7 +3269,7 @@ fn normalize_jobs<'a>(
     if let Some(status) = status {
         if pending_status(status) || failed_status(status) {
             for child in nested {
-                if child.status.is_none() {
+                if child.status.is_none_or(|s| lifecycle_status_priority(s) == 3) {
                     child.status = Some(status);
                 }
             }
@@ -3416,18 +3450,31 @@ fn collect_asset_ids_from_json(val: &Value, submitted_ids: &HashSet<String>, out
     collect_asset_ids(val, AssetContext::Generation, submitted_ids, out);
 }
 
+// An output can be a single asset ID, an object with an id, or an array
+// of either. Promotion and final extraction must recognize the same fields.
+fn asset_field_context(name: &str, output_object: bool) -> (bool, bool) {
+    let object = matches!(name, "output" | "outputs" | "image" | "images"
+        | "asset" | "assets" | "result" | "results" | "items" | "generated")
+        || (name == "data" && output_object);
+    let scalar = object || (output_object && name == "id")
+        || matches!(name, "imageassetid" | "imageassetids" | "assetid" | "assetids"
+            | "outputassetid" | "outputassetids" | "resultassetid" | "resultassetids"
+            | "generatedassetid" | "generatedassetids");
+    (object, scalar)
+}
+
 fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet<String>, out: &mut Vec<String>) {
     fn visit(
         val: &Value, output_object: bool, scalar: bool,
-        submitted_ids: Option<&HashSet<String>>, out: &mut Vec<String>,
+        submitted_ids: Option<&HashSet<String>>, seen: &mut HashSet<String>, out: &mut Vec<String>,
     ) {
         match val {
             Value::String(s) if scalar && s.starts_with("asset_") && s.len() > 8
                 && !s.contains(char::is_whitespace) && !submitted_ids.is_some_and(|ids| ids.contains(s))
-                && !out.contains(s) => out.push(s.clone()),
+                && seen.insert(s.clone()) => out.push(s.clone()),
             Value::Array(items) => {
                 for item in items {
-                    visit(item, output_object, scalar, submitted_ids, out);
+                    visit(item, output_object, scalar, submitted_ids, seen, out);
                 }
             }
             Value::Object(map) => {
@@ -3435,7 +3482,7 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                     if contains_pending_or_failed_job(val) { return; }
                     if submitted_object(val, ids) {
                         for child in independent_outputs(val, ids) {
-                            visit(child, true, true, submitted_ids, out);
+                            visit(child, true, true, submitted_ids, seen, out);
                         }
                         return;
                     }
@@ -3448,14 +3495,10 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                     if matches!(output_field(&name, value), OutputField::Metadata | OutputField::Links) {
                         continue;
                     }
-                    let scalar = matches!(name.as_str(), "imageassetid" | "imageassetids"
-                        | "assetid" | "assetids" | "outputassetid"
-                        | "outputassetids" | "resultassetid" | "resultassetids"
-                        | "generatedassetid" | "generatedassetids") || (output_object && name == "id");
-                    let object = matches!(name.as_str(), "output" | "outputs" | "image" | "images"
-                        | "asset" | "assets" | "result" | "results" | "items" | "generated")
-                        || (name == "data" && output_object);
-                    visit(value, object, scalar || (object && value.is_array()), submitted_ids, out);
+                    let (object, scalar) = asset_field_context(&name, output_object);
+                    if name != "id" || !is_explicit_job_type(val) {
+                        visit(value, object, scalar, submitted_ids, seen, out);
+                    }
                 }
             }
             _ => {}
@@ -3465,7 +3508,8 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
     // uploads can treat the bare root id inside that wrapper as an asset.
     let upload = matches!(context, AssetContext::Upload);
     let root = if upload && val.get("text").is_some() { val.get("raw").unwrap_or(val) } else { val };
-    visit(root, upload, false, (!upload).then_some(submitted_ids), out);
+    let mut seen = out.iter().cloned().collect();
+    visit(root, upload, false, (!upload).then_some(submitted_ids), &mut seen, out);
 }
 
 /// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
@@ -3583,7 +3627,7 @@ where
     }
 
     let mut output = McpToolOutput::default();
-    let mut text_output = extract_plain_text(&result);
+    let mut text_output = String::new();
     let mut submitted_ids = HashSet::new();
     collect_submitted_ids(&arguments, &mut submitted_ids);
     let mut asset_ids = Vec::new();
@@ -3605,6 +3649,8 @@ where
     let deadline = Instant::now() + poll_timeout;
     let mut failures = Vec::new();
     let mut completed_text = Vec::new();
+    let mut seen_text = HashSet::new();
+    let mut combine_captions = false;
     let mut seen_asset_ids = HashSet::new();
     let mut downloaded_asset_ids = HashSet::new();
     let mut next_file_idx = 0usize;
@@ -3689,19 +3735,19 @@ where
         added
     };
 
-    let mut inspect = |reply: &Value, text: &str, polling: Option<&str>,
+    let mut inspect = |reply: &Value, polling: Option<&str>,
                        failures: &mut Vec<String>, on_stage: &mut F| -> Result<_, String> {
         if reply["isError"] == true {
-            return Err(format!("Remote AI job query failed: {text}"));
+            return Err(format!("Remote AI job query failed: {}", extract_plain_text(reply)));
         }
-        let payloads = extract_json_payloads_with_submitted(reply, &submitted_ids);
+        let blocks = reply["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let text_slots = parse_content_text_slots(blocks, &submitted_ids);
         let mut job = RemoteJob::default();
-        if reply.get("content").is_some() || reply.get("structuredContent").is_some() {
-            job.inspect_with_submitted(reply, false, &submitted_ids, false);
-        }
-        let skip = usize::from(reply.get("structuredContent").is_some());
-        for (value, block_submitted) in payloads.iter().skip(skip) {
-            job.inspect_with_submitted(value, false, &submitted_ids, *block_submitted);
+        job.inspect_with_submitted(reply, false, &submitted_ids, false);
+        for slot in &text_slots {
+            if let ContentTextSlot::Json(value, block_submitted) = slot {
+                job.inspect_with_submitted(value, false, &submitted_ids, *block_submitted);
+            }
         }
         for &(id, status) in &job.failed_jobs {
             let name = id.or(polling).unwrap_or("unknown");
@@ -3738,7 +3784,7 @@ where
         }
         let terminal = job.completed_ids.contains(&polling)
             && !polling.is_some_and(|p| non_terminal.contains(p));
-        let before = (output.assets.len(), asset_ids.len());
+        let assets_before = output.assets.len();
         let (source, values): (&Value, &[Value]) = if mixed { (&Value::Null, &completed) } else { (reply, &[]) };
         let limit = (polling.is_some() || !pending_ids.is_empty()).then_some(deadline);
         // Phase 1 (zero network, exact source order): walk reply/completed records
@@ -3810,23 +3856,54 @@ where
         // jobs do not turn a failure into success.
         for (&cid, &value) in job.completed_payload_ids.iter().zip(&job.completed_payloads) {
             if non_terminal.contains(cid) { continue; }
-            if let Some(text) = completed_job_text(value) {
-                let owned = text.to_owned();
-                if !completed_text.contains(&owned) {
-                    completed_text.push(owned);
+            if let Some(text) = completed_job_text_for(value, Some(cid)) {
+                if seen_text.insert(text.to_owned()) {
+                    completed_text.push(text.to_owned());
                 }
             }
         }
-        let has_output = before != (output.assets.len(), asset_ids.len());
+        // A per-reply ID can settle this job even if another job already
+        // returned it. Deduplication only governs download and publication.
+        let has_output = assets_before != output.assets.len() || !seen_ids.is_empty();
         if polling.is_none() && !mixed && !has_output {
             if let Some(&id) = job.ids.first() {
                 if !job.completed_ids.contains(&Some(id)) { pending_ids.push(id.to_owned()); }
             }
         }
-        Ok((pending_ids, pending, terminal || has_output))
+        // Raw reply text is safe only when the entire reply survived inspection.
+        // For a mixed submit, only the per-job captions and assets above qualify.
+        let done = terminal || has_output;
+        // Keep a complete text-JSON response intact when it already carries
+        // the captions and IDs. Mixed records and structured captions instead
+        // need assembly from their individually verified outputs.
+        combine_captions |= !completed_text.is_empty()
+            && (mixed || reply.get("structuredContent").is_some() || !text_output.is_empty());
+        if !mixed && pending_ids.is_empty() && (polling.is_none() || done) {
+            let split = text_slots.iter().any(|s| matches!(s, ContentTextSlot::ConsumedFragment(_)));
+            let unresolved = !has_tool("asset_download") && !seen_ids.is_empty();
+            for (block, slot) in blocks.iter().zip(&text_slots) {
+                let raw = block["text"].as_str().unwrap_or_default().trim();
+                let text = match slot {
+                    ContentTextSlot::Json(value, false) if split => value.to_string(),
+                    ContentTextSlot::Json(_, false) => raw.to_owned(),
+                    ContentTextSlot::Prose if !submitted_object(block, &submitted_ids) => {
+                        if unresolved && !raw.is_empty() && seen_text.insert(raw.to_owned()) {
+                            completed_text.push(raw.to_owned());
+                        }
+                        raw.to_owned()
+                    }
+                    _ => continue,
+                };
+                if !text.is_empty() {
+                    if !text_output.is_empty() { text_output.push('\n'); }
+                    text_output.push_str(&text);
+                }
+            }
+        }
+        Ok((pending_ids, pending, done))
     };
 
-    let (pending_ids, pending, _) = inspect(&result, &text_output, None, &mut failures, &mut on_stage)?;
+    let (pending_ids, pending, _) = inspect(&result, None, &mut failures, &mut on_stage)?;
     for (index, jid) in pending_ids.iter().enumerate() {
         let mut use_wait = has_tool("jobs_wait");
         if !use_wait && !can_get {
@@ -3872,8 +3949,7 @@ where
             }
             if let Ok((_, mut reply)) = exchange {
                 scope_poll_reply_with_submitted(&mut reply, jid, &submitted_ids);
-                let text = extract_plain_text(&reply);
-                let (_, pending, done) = match inspect(&reply, &text, Some(jid), &mut failures, &mut on_stage) {
+                let (_, pending, done) = match inspect(&reply, Some(jid), &mut failures, &mut on_stage) {
                     Ok(result) => result,
                     Err(err) => { failures.push(format!("{err} (job {jid})")); break; }
                 };
@@ -3881,7 +3957,6 @@ where
                     failures.push(format!("MCP remote job timed out before completion ({jid})"));
                     break;
                 }
-                if !text.is_empty() { text_output = text; }
                 if done { break; }
                 if let Some(status) = pending { last_status = status; }
             }
@@ -3904,11 +3979,38 @@ where
     if !failures.is_empty() && output.assets.is_empty() && !unresolved_output && completed_text.is_empty() {
         return Err(failures.join("; "));
     }
-    if !completed_text.is_empty() && (!failures.is_empty() || (output.assets.is_empty() && !unresolved_output)) {
+    let append_missing_asset_ids = |text_out: &mut String, ids: &[String]| {
+        // Tokenize once in O(|text_out| + |ids|) so prefix collisions (like
+        // `asset_final_B_preview`) never mask `asset_final_B`, legitimate prose
+        // is preserved, and large ID lists never incur quadratic scans.
+        let tokens: HashSet<&str> = text_out
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
+            })
+            .map(|t| t.trim_end_matches(['.', ':', '!']))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let missing: Vec<&str> = ids.iter().map(String::as_str).filter(|id| !tokens.contains(id)).collect();
+        if !missing.is_empty() {
+            let joined = missing.join("\n");
+            if text_out.trim().is_empty() {
+                *text_out = joined;
+            } else {
+                text_out.push('\n');
+                text_out.push_str(&joined);
+            }
+        }
+    };
+    if !completed_text.is_empty() && (!failures.is_empty() || text_output.is_empty()
+        || (output.assets.is_empty() && (!unresolved_output || combine_captions)))
+    {
         text_output = completed_text.join("\n");
         output.image_expected = false;
-    } else if unresolved_output && (!failures.is_empty() || asset_ids.iter().any(|id| !text_output.contains(id.as_str()))) {
-        text_output = asset_ids.join("\n");
+    }
+    if unresolved_output {
+        append_missing_asset_ids(&mut text_output, &asset_ids);
+        output.image_expected = false;
     }
     output.warnings.extend(failures.into_iter().map(|error| format!("Partial failure: {error}")));
     output.text_output = text_output;
@@ -5038,7 +5140,7 @@ fn collect_ordered_slots(
                             collect_text_slots(text, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
                         }
                     }
-                    ContentTextSlot::ConsumedFragment | ContentTextSlot::NotText => {}
+                    ContentTextSlot::ConsumedFragment(_) | ContentTextSlot::Incomplete | ContentTextSlot::NotText => {}
                 }
             }
         }
@@ -5134,16 +5236,9 @@ fn collect_json_slots(
                     let skip_uri = !emit_uri
                         || (matches!(field, OutputField::Links) && !image_context)
                         || (matches!(field, OutputField::ImageUrlOnly) && !img_obj);
-                    let skip_id = matches!(field, OutputField::Links);
+                    let skip_id = matches!(field, OutputField::Links) || (name == "id" && is_explicit_job_type(val));
                     if skip_uri && (!include_ids || skip_id) { continue; }
-                    let child_scalar_id = !skip_id && (matches!(name.as_str(), "imageassetid" | "imageassetids"
-                        | "assetid" | "assetids" | "outputassetid"
-                        | "outputassetids" | "resultassetid" | "resultassetids"
-                        | "generatedassetid" | "generatedassetids") || (out_obj && name == "id"));
-                    let child_out_obj = !skip_id && (matches!(name.as_str(), "output" | "outputs" | "image" | "images"
-                        | "asset" | "assets" | "result" | "results" | "items" | "generated")
-                        || (name == "data" && out_obj));
-                    let child_scalar = child_scalar_id || (child_out_obj && v.is_array());
+                    let (child_out_obj, child_scalar) = asset_field_context(&name, out_obj);
                     walk(
                         v,
                         if skip_uri { false } else { child_image },
@@ -7025,6 +7120,577 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave30_empty_results_do_not_depend_on_foreign_metadata() {
+        for metadata in [json!({}), json!({"job_id":"X"})] {
+            let mut poll = json!({"state":"running","results":[],"data":{"job_id":"B","metadata":metadata}});
+            let owners = scope_polled_jobs(&mut poll, "B");
+            assert!(owners.requested && !owners.foreign);
+            assert!(poll.get("results").is_none());
+            assert_eq!(poll["state"], "running");
+            assert_eq!(poll["data"]["job_id"], "B");
+        }
+        let mut ack = json!({"status":"success","data":{"job_id":"B"},"jobs":[]});
+        scope_polled_jobs(&mut ack, "B");
+        assert!(empty_job_list(&ack, false, false));
+    }
+
+    #[test]
+    fn wave30_mixed_submit_and_polled_text_only_publish_surviving_outputs() {
+        let mock = r#"import json, sys
+replies = json.loads(sys.argv[1])
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        p = req['params']
+        result = replies[p['arguments'].get('job_id', p['name'])]
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let run = |replies: Value| {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-publish"));
+            fs::create_dir_all(&dir).unwrap();
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,replies.to_string()],"cachedTools":[{"name":"job_get"}]})).unwrap();
+            let result = invoke_with_poll_timeout(&server, "generate", json!({"input":"asset_input_123"}),
+                &dir, &AtomicBool::new(false), |_| {}, Duration::from_secs(5));
+            fs::remove_dir_all(&dir).unwrap();
+            result.unwrap()
+        };
+        let submit = json!({"content":[{"type":"text","text":json!({"jobs":[
+            {"id":"A","status":"completed","output_text":"Caption A","asset_id":"asset_final_A"},
+            {"id":"B","status":"running","asset_id":"asset_final_B_preview"}
+        ]}).to_string()}]});
+        let mut replies = json!({"generate":submit,
+            "B":{"structuredContent":{"job_id":"B","status":"completed","asset_id":"asset_final_B"}}});
+        assert_eq!(run(replies.clone()).text_output, "Caption A\nasset_final_A\nasset_final_B");
+        replies["B"]["content"] = json!([{"type":"text","text":"Caption B"}]);
+        assert_eq!(run(replies).text_output, "Caption A\nCaption B\nasset_final_A\nasset_final_B");
+
+        // A statusless result still settles B when a provider shares an ID
+        // between jobs. Deduplication must not cause an extra poll or timeout.
+        let out = run(json!({"generate":submit, "B":{
+            "structuredContent":{"job_id":"B","asset_id":"asset_final_A"},
+            "content":[{"type":"text","text":"Caption B"}]
+        }}));
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(out.text_output, "Caption A\nCaption B\nasset_final_A");
+
+        NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| Err("thumbnail unavailable".into())));
+        let out = run(json!({"generate":{"structuredContent":{
+            "job_id":"B","status":"completed","asset_id":"asset_final_B",
+            "thumbnail_url":"https://example.invalid/thumb.png"
+        }}}));
+        assert_eq!(out.text_output, "asset_final_B");
+        assert!(!out.image_expected);
+        assert!(out.warnings.iter().any(|w| w.contains("thumbnail unavailable")));
+
+        let out = run(json!({"generate":{"structuredContent":{"asset_id":"asset_input_123","data":[
+            {"job_id":"A","status":"completed","output_text":"Caption A"},
+            {"job_id":"B","status":"completed","output_text":"Caption B"},
+            {"job_id":"C","status":"failed","output_text":"Failed"}
+        ]}}}));
+        assert_eq!(out.text_output, "Caption A\nCaption B");
+        assert!(out.warnings.iter().any(|w| w.contains("job C")));
+
+        let out = run(json!({"generate":{"content":[
+            {"type":"text","text":"{\"job_id\":\"B\",\"status\":\"completed\",\"output_text\":\"Final\",\"asset_ids\":[\"asset_fi"},
+            {"type":"text","text":"nal_B\"]}"}
+        ]}}));
+        let parsed: Value = serde_json::from_str(&out.text_output).unwrap();
+        assert_eq!(parsed["output_text"], "Final");
+        assert_eq!(parsed["asset_ids"], json!(["asset_final_B"]));
+
+        let out = run(json!({"generate":{"structuredContent":{"jobs":[
+            {"id":"A","status":"completed","image_url":format!("data:image/png;base64,{SAMPLE_PNG_B64}")},
+            {"id":"B","status":"running"}
+        ]}}, "B":{"content":[{"type":"text","text":json!({
+            "job_id":"B","status":"failed","asset_id":"asset_wrong_B"
+        }).to_string()}]}}));
+        assert_eq!(out.assets.len(), 1);
+        assert!(out.text_output.is_empty());
+        assert!(out.warnings.iter().any(|w| w.contains("job B")));
+    }
+
+    #[test]
+    fn wave30_scalar_asset_ids_agree_with_statusless_promotion_and_ordered_extraction() {
+        let submitted = HashSet::from(["asset_input_123".to_owned()]);
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio","command":"python3"})).unwrap();
+        let mut ids: Vec<_> = (0..5001).map(|n| format!("asset_{n:05}")).collect();
+        let mut repeated = ids.clone();
+        repeated.extend(ids.iter().cloned());
+        let reply = json!({"jobs":[
+            {"id":"A","output":"asset_final_A","image":"asset_input_123"},
+            {"id":"B","result":"asset_final_B","outputs":[{"type":"job","id":"asset_task_B"}]},
+            {"id":"C","asset_ids":repeated},
+            {"id":"D","status":"running","asset_id":"asset_preview_D"}
+        ]});
+        let mut job = RemoteJob::default();
+        job.inspect(&reply, false);
+        assert_eq!(job.submission_pending_ids(&submitted, &mut Vec::new()), ["D"]);
+        let mut found = Vec::new();
+        let mut slots = Vec::new();
+        let mut seen = HashSet::new();
+        for value in job.completed_payloads {
+            collect_asset_ids_from_json(value, &submitted, &mut found);
+            collect_json_slots(value, Path::new("."), &server, &mut Vec::new(), &mut seen, true, &submitted,
+                &mut McpToolOutput::default(), &mut slots, &mut 0, &mut 0, 8);
+        }
+        ids.splice(..0, ["asset_final_A".to_owned(), "asset_final_B".to_owned()]);
+        assert_eq!(found, ids);
+        assert_eq!(slots.len(), ids.len());
+        for (slot, id) in slots.iter().zip(ids) {
+            assert!(matches!(slot, OrderedSlot::AssetId(s) if *s == id));
+        }
+    }
+
+    #[test]
+    fn wave30_job_types_and_metadata_do_not_exchange_lifecycles() {
+        let mut poll = json!({"structuredContent":{
+            "kind":"task","id":"asset_task_X","status":"archived","asset_id":"asset_wrong_X"
+        }});
+        scope_poll_reply(&mut poll, "B");
+        assert!(poll["structuredContent"].is_null());
+        for data in [
+            json!({"type":"model","id":"sdxl","status":"failed"}),
+            json!({"type":"model","id":"sdxl","status":"completed","text":"Model loaded"}),
+            json!({"status":"success","text":"Acknowledged"}),
+        ] {
+            let reply = json!({"job_id":"B","state":"completed","output_text":"Final","data":data});
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.completed_ids, [Some("B")], "{reply}");
+            assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"));
+        }
+    }
+
+    #[test]
+    fn wave30_nested_lifecycle_keeps_explicit_completion() {
+        for reply in [
+            json!({"job_id":"B","status":"finished","data":[]}),
+            json!({"job_id":"B","status":"ok","result":{"state":"completed","output_text":"Final"}}),
+            json!({"job_id":"B","status":"completed","output_text":"Final","data":{"job_id":"B","status":"ok"}}),
+            json!({"job_id":"B","state":"ok","jobs":[{"id":"B","status":"completed","output_text":"Final"}],
+                   "result":{"status":"success"}}),
+            json!({"job_id":"B","state":"completed","output_text":"Final","jobs":[{"id":"B","text":"Queued"}]}),
+            json!({"job_id":"B","state":"completed","output_text":"Final","result":{"job_id":"B","status":"done"}}),
+        ] {
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.completed_ids, [Some("B")], "{reply}");
+            if reply.get("data") != Some(&json!([])) {
+                assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"), "{reply}");
+            }
+        }
+        for aggregate in [
+            json!({"status":"completed","jobs":[{"id":"B","status":"ok"}]}),
+            json!({"job_id":"B","status":"success","jobs":[{"id":"B"}]}),
+        ] {
+            let mut job = RemoteJob::default();
+            job.inspect(&aggregate, false);
+            assert!(job.completed_ids.is_empty());
+        }
+        let mixed = json!({"jobs":[
+            {"id":"A","status":"running"},
+            {"id":"B","status":"archived","asset_id":"asset_preview_B"}
+        ]});
+        let mut job = RemoteJob::default();
+        job.inspect(&mixed, false);
+        assert_eq!(job.submission_pending_ids(&HashSet::new(), &mut Vec::new()), ["A", "B"]);
+        assert!(job.completed_payloads.is_empty());
+    }
+
+    #[test]
+    fn wave30_caption_selection_is_owner_specific_and_visits_each_child_once() {
+        let mut reply = json!({"id":"B","job":{"id":"B","text":"Queued"},
+            "jobs":[{"id":"B","status":"done","output_text":"Final"}],"result":{"status":"success"}});
+        let mut job = RemoteJob::default();
+        job.inspect(&reply, true);
+        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"));
+        reply["output_text"] = json!("Parent");
+        reply["jobs"] = json!([{"id":"B","text":"Preview"}]);
+        assert_eq!(completed_job_text(&reply), Some("Parent"));
+        let mut leaf = json!({"id":"B","status":"done"});
+        for _ in 0..32 {
+            leaf = json!({"id":"B","status":"done","jobs":[leaf]});
+        }
+        assert_eq!(completed_job_text(&leaf), None);
+    }
+
+    #[test]
+    fn wave30_fragment_ownership_and_incomplete_json_are_not_prose() {
+        let mut poll = json!({"content":[
+            {"type":"text","text":"{\"job_id\":\"B"},
+            {"type":"text","job_id":"X","text":"[1]"},
+            {"type":"text","text":"\",\"status\":\"completed\",\"asset_id\":\"asset_wrong_X\"}"}
+        ]});
+        scope_poll_reply(&mut poll, "B");
+        assert_eq!(poll["content"], json!([]));
+
+        for broken in ["{", r#"{"job_id":"X","image_url":"https://example.invalid/x.png",}"#] {
+            let mut poll = json!({"state":"running","content":[
+                {"type":"text","text":json!({"job_id":"B","asset_id":"asset_preview_B"}).to_string()},
+                {"type":"text","text":broken},
+                {"type":"image","data":SAMPLE_PNG_B64}
+            ]});
+            scope_poll_reply(&mut poll, "B");
+            assert_eq!(poll["state"], "running");
+            assert_eq!(poll["content"].as_array().unwrap().len(), 1);
+            assert!(!poll.to_string().contains("x.png"));
+        }
+
+        for end in ["", "]"] {
+            let mut reply = json!({"content":[
+                {"type":"text","text":"{\"job_id\":\"X\",\"image_url\":"},
+                {"type":"text","text":"\"https://example.invalid/foreign.png\""},
+                {"type":"text","text":end}
+            ]});
+            let server: McpServerConfig = serde_json::from_value(json!({
+                "id":"s","name":"Studio","transport":"stdio","command":"python3"
+            })).unwrap();
+            let mut slots = Vec::new();
+            collect_ordered_slots(&reply, &[], Path::new("."), &server, &HashSet::new(),
+                &mut Vec::new(), &mut HashSet::new(), true, &mut McpToolOutput::default(),
+                &mut slots, &mut 0, 8);
+            assert!(slots.is_empty(), "{reply}");
+            scope_poll_reply(&mut reply, "B");
+            assert_eq!(reply["content"], json!([]));
+        }
+    }
+
+    #[test]
+    fn wave30_mixed_text_ownership_strips_only_aggregate_lifecycle() {
+        for mixed in [
+            json!({"jobs":[{"id":"B","status":"completed"},{"id":"X"}]}),
+            json!({"errors":[{"job_id":"B"},{"job_id":"X"}],"result":{"job_id":"B","state":"done"}}),
+        ] {
+            let mut poll = json!({"status":"failed","content":[{"type":"text","text":mixed.to_string()}]});
+            scope_poll_reply(&mut poll, "B");
+            assert!(poll.get("status").is_none(), "{poll}");
+            let mut job = RemoteJob::default();
+            let payloads = extract_json_payloads(&poll);
+            job.inspect(&poll, false);
+            for value in &payloads { job.inspect(value, false); }
+            assert_eq!(job.completed_ids, [Some("B")]);
+            assert!(job.failed_jobs.is_empty());
+        }
+        let mut poll = json!({"status":"running","content":[{"type":"text",
+            "text":json!({"job_id":"B","related":{"job_id":"X"}}).to_string()}]});
+        scope_poll_reply(&mut poll, "B");
+        assert_eq!(poll["status"], "running");
+        poll["content"].as_array_mut().unwrap().push(json!({"type":"image","job_id":"X"}));
+        poll["structuredContent"] = json!({"job_id":"B","related":{"job_id":"Y"}});
+        scope_poll_reply(&mut poll, "B");
+        assert!(poll.get("status").is_none(), "{poll}");
+    }
+
+    #[test]
+    fn wave30_wave29_audit_regressions_typed_jobs_string_syntax_uncontained_errors_and_linear_ids() {
+        let fullres_png = || -> Vec<u8> {
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 210, 140, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            png
+        };
+        let full_bytes = fullres_png();
+        let full_b64 = base64_encode(&full_bytes);
+        let forbid_download = |url: &str, _: &McpServerConfig, _: Instant| -> Result<Vec<u8>, String> {
+            panic!("unexpected remote image download: {url}")
+        };
+
+        // M29-01: typed jobs with unfamiliar statuses and untyped non-readiness statuses are scoped out
+        for foreign_payload in [
+            json!({"type":"job","id":"X","status":"finished","asset_id":"asset_wrong_X"}),
+            json!({"type":"job","id":"X","status":"archived","asset_id":"asset_wrong_X"}),
+            json!({"id":"X","status":"halted","asset_id":"asset_wrong_X"}),
+        ] {
+            let mut reply = json!({"structuredContent": foreign_payload});
+            scope_poll_reply(&mut reply, "B");
+            assert!(reply["structuredContent"].is_null(), "{reply}");
+        }
+        // Non-job readiness metadata (model/image ready) remains non-foreign
+        assert_eq!(job_owner(&json!({"id":"sdxl","status":"ready"}), false), None);
+        assert_eq!(job_owner(&json!({"id":"img_1","status":"ready","url":"https://cdn.example/a.png"}), false), None);
+
+        // M29-02: valid mid-string JSON fragments `[1]` and `{}` stay in the string and never rewrite `B[1]` into `B`
+        for mid in ["[1]", "{}"] {
+            let mut reply = json!({"content":[
+                {"type":"text","text":"{\"job_id\":\"B"},
+                {"type":"text","text":mid},
+                {"type":"text","text":"\",\"status\":\"completed\",\"asset_id\":\"asset_wrong_X\"}"}
+            ]});
+            scope_poll_reply(&mut reply, "B");
+            assert!(reply["content"].as_array().unwrap().is_empty(), "mid={mid} reply={reply}");
+        }
+
+        // M29-03: interleaved quoted scalar `"ok"` inside an open string is isolated so foreign job X's PNG is dropped
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m03"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+png_b64, full_b64 = sys.argv[1], sys.argv[2]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({'id':'B','status':'running'})}]}
+        elif name == 'jobs_wait':
+            result = {'content':[
+                {'type':'text','text':'{"job_id":"X","status":"comp'},
+                {'type':'text','text':'"ok"'},
+                {'type':'text','text':'leted","image_url":"data:image/png;base64,' + png_b64 + '"}'},
+            ]}
+        elif name == 'job_get':
+            result = {'structuredContent':{'job_id':'B','status':'completed','asset_id':'asset_final_B'}}
+        elif name == 'asset_download':
+            assert req['params']['arguments']['asset_id'] == 'asset_final_B'
+            result = {'content':[{'type':'image','mimeType':'image/png','data':full_b64}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,SAMPLE_PNG_B64,full_b64],
+                "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M29-04: singular-job `metadata: {job_id: A}` prunes metadata without stripping `status: "running"`
+        {
+            let mut reply = json!({
+                "structuredContent": {
+                    "status": "running",
+                    "metadata": {"job_id": "A", "role": "input"},
+                    "job": {"id": "B", "asset_id": "asset_preview_B"}
+                }
+            });
+            scope_poll_reply(&mut reply, "B");
+            assert_eq!(reply["structuredContent"]["status"], "running");
+            assert!(reply["structuredContent"].get("metadata").is_none());
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert!(job.completed_ids.is_empty());
+        }
+
+        // M29-05: mixed `errors: [B, X]` next to `result: {job_id: B, status: completed}` strips aggregate `failed`
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m05"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+full = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({'id':'B','status':'running'})}]}
+        elif name == 'job_get':
+            result = {'structuredContent':{
+                'status':'failed',
+                'errors':[{'job_id':'B','warning':'slow'},{'job_id':'X','status':'failed'}],
+                'result':{'job_id':'B','status':'completed','asset_id':'asset_final_B'},
+            }}
+        elif name == 'asset_download':
+            assert req['params']['arguments']['asset_id'] == 'asset_final_B'
+            result = {'content':[{'type':'image','mimeType':'image/png','data':full}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,full_b64],
+                "cachedTools":[{"name":"job_get"},{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M29-06: unknown `status: "ok"` never masks explicit `state: "completed"`
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m06"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        result = {'structuredContent':{'job_id':'B','status':'ok','state':'completed','output_text':'Caption'}}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock],"cachedTools":[]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.text_output, "Caption");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M29-07: prefix collision `asset_final_B_preview` in stale running submit never hides final `asset_final_B`
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m07"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({
+                'job_id':'B','status':'running','asset_id':'asset_final_B_preview'
+            })}]}
+        elif name == 'job_get':
+            result = {'structuredContent':{
+                'job_id':'B','status':'completed','asset_ids':['asset_final_B']
+            }}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock],"cachedTools":[{"name":"job_get"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(out.assets.is_empty());
+            assert_eq!(out.text_output, "asset_final_B");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M29-08: structured `asset_ids` without `asset_download` preserves legitimate `content` caption too
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m08"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        result = {
+            'structuredContent':{'job_id':'B','status':'completed','asset_ids':['asset_final_B']},
+            'content':[{'type':'text','text':'A blue car'}],
+        }
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock],"cachedTools":[]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(out.assets.is_empty());
+            assert_eq!(out.text_output, "A blue car\nasset_final_B");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // L29-01: `completed_job_text` preserves `job_object` context for bare `id` inside `job`
+        {
+            let reply = json!({
+                "job": {
+                    "id": "B",
+                    "jobs": [{"id": "B", "status": "completed", "output_text": "Caption"}],
+                    "result": {"status": "success"}
+                }
+            });
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Caption"));
+        }
+
+        // L29-02: `completed_job_text` prefers explicitly completed items & parent scalar over non-completed `jobs[]`
+        {
+            let reply = json!({
+                "job_id": "B",
+                "status": "completed",
+                "output_text": "Final",
+                "jobs": [
+                    {"id": "B", "text": "Queued"},
+                    {"id": "B", "status": "completed", "output_text": "Final"}
+                ]
+            });
+            assert_eq!(completed_job_text(&reply), Some("Final"));
+            let parent_wins = json!({
+                "job_id": "B",
+                "status": "completed",
+                "output_text": "Final",
+                "jobs": [{"id": "B", "text": "Queued"}]
+            });
+            assert_eq!(completed_job_text(&parent_wins), Some("Final"));
+        }
+
+        // L29-03: successful text-JSON reply with 5,001 distinct asset_ids completes in linear time without duplication
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-l03"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        ids = [f'asset_{i:05d}' for i in range(5001)]
+        payload = {'job_id':'B','status':'completed','asset_ids':ids}
+        result = {'content':[{'type':'text','text':json.dumps(payload)}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock],"cachedTools":[]})).unwrap();
+            let started = Instant::now();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(3), "linear scan took {:?}", started.elapsed());
+            let parsed: Value = serde_json::from_str(&out.text_output).expect("text_output must stay clean JSON without duplicate appends");
+            assert_eq!(parsed["asset_ids"].as_array().unwrap().len(), 5001);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // Section 5 M27-03 mixed-job branch: submitted caption+image block alongside failed sibling C
+        {
+            NEXT_IMAGE_DOWNLOAD.set(Some(forbid_download));
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave30-m27-03-mixed"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        result = {'content':[
+            {
+                'type':'text',
+                'asset_id':'asset_input_123',
+                'text':json.dumps({
+                    'job_id':'B','status':'completed','output_text':'Caption B',
+                    'image_url':'https://example.invalid/source.png',
+                }),
+            },
+            {
+                'type':'text',
+                'text':json.dumps({'job_id':'C','status':'failed','error':'boom'}),
+            },
+        ]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock],"cachedTools":[]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({"image_asset_id":"asset_input_123"}),
+                &dir, &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(NEXT_IMAGE_DOWNLOAD.take().is_some(), "source.png inside submitted mixed block must not download");
+            assert_eq!(out.text_output, "Caption B");
+            assert!(out.warnings.iter().any(|w| w.contains("job C")));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn wave29_wave28_audit_regressions_metadata_interleave_split_input_singular_job_and_structured_ids() {
         let fullres_png = || -> Vec<u8> {
             let mut png = Vec::new();
@@ -8190,17 +8856,31 @@ for line in sys.stdin:
                 "data": {
                     "job_id": "B",
                     "asset_id": "asset_preview_B",
-                    "metadata": {"job_id": "X"}
+                    "related": {"job_id": "X"}
                 }
             });
             let owners = scope_polled_jobs(&mut reply, "B");
-            assert!(owners.requested && owners.foreign);
+            assert!(owners.requested && owners.foreign && !owners.foreign_uncontained);
             assert_eq!(reply[key], "running");
-            assert!(reply["data"].get("metadata").is_none());
+            assert!(reply["data"].get("related").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
             assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
             assert!(job.completed_ids.is_empty());
+
+            // And `metadata` inside an owned descendant is pruned cleanly as non-sibling metadata
+            let mut meta_reply = json!({
+                (key): "running",
+                "data": {
+                    "job_id": "B",
+                    "asset_id": "asset_preview_B",
+                    "metadata": {"job_id": "X"}
+                }
+            });
+            let meta_owners = scope_polled_jobs(&mut meta_reply, "B");
+            assert!(meta_owners.requested && !meta_owners.foreign);
+            assert_eq!(meta_reply[key], "running");
+            assert!(meta_reply["data"].get("metadata").is_none());
         }
 
         // M-05: preserved running wrapper beats an anonymous completed preview inside B.data[]
