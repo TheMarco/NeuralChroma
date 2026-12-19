@@ -3662,6 +3662,9 @@ fn output_field(key: &str) -> OutputField {
         "metadata" | "meta" | "debug" | "info" | "stats" | "usage" | "billing"
         | "account" | "user" | "author" | "provider" | "model" | "server"
         | "error" | "errors" | "brand" | "branding" | "logo" => OutputField::Metadata,
+        "input" | "inputs" | "param" | "params" | "parameter" | "parameters"
+        | "request" | "requests" | "source" | "sources" | "prompt" | "prompts"
+        | "args" | "arguments" | "config" => OutputField::Metadata,
         "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
         | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
         | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
@@ -3707,7 +3710,8 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                     // Re-evaluate explicit download keys without promoting every href.
                     OutputField::Links | OutputField::Other => false,
                     OutputField::Image => true,
-                    OutputField::Url => image_object || v.as_str().is_some_and(has_image_extension),
+                    OutputField::Url => image_object || v.as_str().is_some_and(|s|
+                        has_image_extension(s) || s.starts_with("data:image/")),
                     OutputField::Container => image_object,
                 };
                 collect_urls_from_json(v, image, visit);
@@ -4832,6 +4836,8 @@ for line in sys.stdin:
         name = req['params']['name']
         if name == 'generate':
             result = {'content':[{'type':'text','text':json.dumps({'job_id':'job_42','metadata':{'asset_id':'asset_logo_123'}})}]}
+        elif name == 'generate_echo':
+            result = {'structuredContent':{'job_id':'j1','status':'queued','inputs':{'asset_id':'asset_source_123'}}}
         elif name == sys.argv[1]:
             result = {'structuredContent':{'status':'completed','images':[{'download_url':sys.argv[2]}]}}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -4842,9 +4848,11 @@ for line in sys.stdin:
                 "args":["-c",mock,poll,format!("file://{}", src.display())],
                 "cachedTools":[{"name":poll}]
             })).unwrap();
-            let (assets, _) = invoke_mcp_tool(&server, "generate", json!({}), &dir).unwrap();
-            assert_eq!(assets.len(), 1, "{poll}");
-            assert_eq!(fs::read(&assets[0].path).unwrap(), png);
+            for tool in ["generate", "generate_echo"] {
+                let (assets, _) = invoke_mcp_tool(&server, tool, json!({}), &dir).unwrap();
+                assert_eq!(assets.len(), 1, "{poll} for {tool}");
+                assert_eq!(fs::read(&assets[0].path).unwrap(), png);
+            }
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -4923,6 +4931,23 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn output_context_ignores_echoed_inputs_while_polling() {
+        let result = json!({"structuredContent":{"job_id":"j1","status":"queued",
+            "inputs":{"asset_id":"asset_source_123"}}});
+        let mut ids = Vec::new();
+        collect_asset_ids_from_json(&result["structuredContent"], &mut ids);
+        assert!(ids.is_empty());
+        for field in ["input", "inputs", "param", "params", "parameter", "parameters",
+                      "request", "requests", "source", "sources", "prompt", "prompts",
+                      "args", "arguments", "config"] {
+            let payload = json!({(field):{"asset_id":"asset_source_123","url":"https://cdn.example/source.png"}});
+            collect_asset_ids_from_json(&payload, &mut ids);
+            assert!(ids.is_empty(), "{field}");
+            collect_urls_from_json(&payload, false, &mut |_, _| panic!("echoed URL in {field}"));
+        }
+    }
+
+    #[test]
     fn output_context_decodes_only_image_data_uris_in_json_text() {
         let server: McpServerConfig = serde_json::from_value(json!({
             "id":"image", "name":"Image", "url":"https://studio.example/mcp"
@@ -4932,6 +4957,8 @@ for line in sys.stdin:
         let uri = format!("data:image/png;base64,{SAMPLE_PNG_B64}");
         for (text, expected) in [
             (json!({"job_id":"j1","metadata":{"logo":uri}}).to_string(), 0),
+            (json!({"inputs":{"url":uri}}).to_string(), 0),
+            (json!({"url":uri}).to_string(), 1),
             (json!({"outputs":[{"metadata":{"image_url":uri},"description":uri}]}).to_string(), 0),
             (json!({"images":[{"url":uri}]}).to_string(), 1),
             (format!("Rendered image ({uri})"), 1),

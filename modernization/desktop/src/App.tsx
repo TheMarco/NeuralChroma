@@ -183,8 +183,9 @@ import {
 import {
   BlendPreviewQueue, SessionCheckpoints, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
-  finalizeExternalImport, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
+  finishRasterImport, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
+  type HistoryAction, runHistoryCommand, textHistoryAction,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
@@ -3866,7 +3867,7 @@ export const App: React.FC = () => {
       const nextTab = nextDocId
         ? tabsRef.current.find((t) => t.snapshot.document === nextDocId)
         : null;
-      if (nextTab?.importWarning) setBanner(nextTab.importWarning);
+      if (nextTab?.importWarning) setBanner((current) => nextBannerOnTabSwitch(current, nextTab.importWarning));
       if (nextTab?.viewport) {
         setViewRotationDeg(nextTab.viewport.viewRotationDeg);
         setViewMirroredX(nextTab.viewport.viewMirroredX);
@@ -3917,7 +3918,7 @@ export const App: React.FC = () => {
       onImportWarning?: (warning: ImportWarning) => void;
       recovery?: { entry: RecoveryEntry; suggestedSavePath?: string; displayName?: string };
     }): Promise<boolean> => {
-      if (!opts?.onImportWarning) setBanner(null);
+      if (!opts?.onImportWarning) setBanner((current) => nextBannerOnTabSwitch(current, null));
       // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
       const existingTab = tabsRef.current.find(
         (t) =>
@@ -3927,7 +3928,10 @@ export const App: React.FC = () => {
       );
       if (existingTab) {
         switchActiveTab(existingTab.snapshot.document);
-        if (existingTab.importWarning) (opts?.onImportWarning ?? setBanner)(existingTab.importWarning);
+        if (existingTab.importWarning) {
+          if (opts?.onImportWarning) opts.onImportWarning(existingTab.importWarning);
+          else setBanner((current) => nextBannerOnTabSwitch(current, existingTab.importWarning));
+        }
         announce(`Switched to open document ${existingTab.snapshot.name}`);
         return true;
       }
@@ -3967,6 +3971,7 @@ export const App: React.FC = () => {
         let importPath = path;
         let importedFormatLabel = "";
         let externalWarnings: string[] = [];
+        let importWarning: ImportWarning | undefined;
         let extResForRaster: ExternalImportResult | null = null;
 
         if (isExternal) {
@@ -4031,7 +4036,7 @@ export const App: React.FC = () => {
             if (!isInternalRecoveryPath(path)) {
               addRecentFile(path, latestSnap.name);
             }
-            if (!opts?.onImportWarning) setBanner(banner);
+            if (!opts?.onImportWarning) setBanner((current) => nextBannerOnTabSwitch(current, banner));
             else if (banner.severity === "warning") opts.onImportWarning(banner);
             announce(`Imported multi-layer PSD ${latestSnap.name} with ${extRes.layers.length} layers`);
             return true;
@@ -4053,38 +4058,14 @@ export const App: React.FC = () => {
         }
         let snap = env.data.snapshot;
         if (extResForRaster) {
-          if (
-            typeof extResForRaster.dpiX === "number" &&
-            typeof extResForRaster.dpiY === "number" &&
-            extResForRaster.dpiX >= 1 &&
-            extResForRaster.dpiX <= 2400 &&
-            extResForRaster.dpiY >= 1 &&
-            extResForRaster.dpiY <= 2400
-          ) {
-            const resEnv = await docCommand<{ snapshot: DocumentSnapshot }>("image.setResolution", {
-              document: snap.document,
-              incarnation: snap.incarnation,
-              arguments: {
-                resolutionX: extResForRaster.dpiX,
-                resolutionY: extResForRaster.dpiY,
-              },
-            });
-            if (resEnv.ok && resEnv.data?.snapshot) snap = resEnv.data.snapshot;
-          }
-          if (extResForRaster.iccPath) {
-            const iccEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
-              document: snap.document,
-              incarnation: snap.incarnation,
-              arguments: { action: "assign", iccPath: extResForRaster.iccPath },
-            });
-            if (iccEnv.ok && iccEnv.data?.snapshot) snap = iccEnv.data.snapshot;
-          }
-          snap = await finalizeExternalImport(
+          const imported = await finishRasterImport(
             (command, args) => docCommand<PlacementResult>(command, {
               expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation, arguments: args,
             }),
-            path, extResForRaster, externalWarnings
-          ) ?? snap;
+            snap, path, extResForRaster, externalWarnings
+          );
+          snap = imported.snapshot;
+          importWarning = imported.importWarning;
         } else if (opts?.fromClipboard) {
           const target = { expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation };
           const detached = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
@@ -4106,12 +4087,6 @@ export const App: React.FC = () => {
         const openedFromRecovery = !!recovery || isInternalRecoveryPath(snap.path);
         const displayName = recovery?.entry.displayName || recovery?.displayName || undefined;
         if (recovery) snap = { ...snap, name: displayName || snap.name, dirty: true };
-        const importWarning: ImportWarning | undefined = externalWarnings.length ? {
-          severity: "warning",
-          message: `Imported ${importedFormatLabel || snap.name} with notes: ${externalWarnings.slice(0, 3).join(" · ")}` +
-            (externalWarnings.length > 3 ? ` (+${externalWarnings.length - 3} more)` : ""),
-          details: externalWarnings.join("\n"),
-        } : undefined;
         const newTab: OpenTab = {
           snapshot: snap,
           importWarning,
@@ -4137,7 +4112,10 @@ export const App: React.FC = () => {
         if (snap.warnings.length > 0) {
           setCompatOpen(true);
         }
-        if (importWarning) (opts?.onImportWarning ?? setBanner)(importWarning);
+        if (importWarning) {
+          if (opts?.onImportWarning) opts.onImportWarning(importWarning);
+          else setBanner((current) => nextBannerOnTabSwitch(current, importWarning));
+        }
         announce(
           `${isRaster ? "Imported" : "Opened"} ${snap.name}${
             importedFormatLabel ? ` (${importedFormatLabel})` : ""
@@ -4166,15 +4144,15 @@ export const App: React.FC = () => {
   );
 
   const openPaths = useCallback(async (paths: string[]) => {
-    if (paths.length > 1) setBanner(null);
+    if (paths.length > 1) setBanner((current) => nextBannerOnTabSwitch(current, null));
     const summary = await openMultiplePaths(paths, openAnyPath);
     if (summary) {
-      setBanner((current) => current?.severity === "error" ? {
+      setBanner((current) => nextBannerOnTabSwitch(current, current?.severity === "error" ? {
         ...current,
         message: `${current.message} · ${summary.message}`,
         details: [current.details ?? current.message, summary.details].join("\n\n"),
         importWarnings: summary.importWarnings,
-      } : summary);
+      } : summary));
     }
   }, [openAnyPath]);
 
@@ -8870,6 +8848,20 @@ export const App: React.FC = () => {
     };
   }, [announce, applySnapshot, switchActiveTab]);
 
+  const runHistory = useCallback(
+    (target: DocumentSnapshot, action: HistoryAction, prepare?: () => Promise<boolean>) =>
+      runHistoryCommand<OpenTab>(target, action, {
+        cancelBlendModePreview, prepare, recordCommandTiming, handleProtocolFailure,
+        checkpointTab, discardTabCheckpoint,
+        applyHistorySnapshot(snap, regions) {
+          applySnapshot(snap, regions);
+          if (latestSnapshotByDocRef.current.get(snap.document) !== snap) return;
+          return tabsRef.current.find((tab) => checkpointKey(tab.snapshot) === checkpointKey(snap));
+        },
+      }),
+    [applySnapshot, cancelBlendModePreview, checkpointTab, discardTabCheckpoint, handleProtocolFailure, recordCommandTiming]
+  );
+
   // ⌘K `>` Deterministic Command-Line Script Power Strip executor
   const handleRunCliScript = useCallback(
     async (script: string): Promise<{ ok: boolean; summary: string }> => {
@@ -9140,27 +9132,11 @@ export const App: React.FC = () => {
             ran += 1;
             continue;
           }
-          if (lower === "undo") {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "history.undo",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
-            ran += 1;
-            continue;
-          }
-          if (lower === "redo") {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "history.redo",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+          const history = textHistoryAction(lower, "palette");
+          if (history) {
+            const next = await runHistory(curSnap, history);
+            if (!next) return { ok: false, summary: "Could not " + history + "." };
+            curSnap = next;
             ran += 1;
             continue;
           }
@@ -9181,7 +9157,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [activeLayer?.id, announce, applySnapshot, doc, handleRunCopilotPlan, handleSelectTarget]
+    [activeLayer?.id, announce, applySnapshot, doc, handleRunCopilotPlan, handleSelectTarget, runHistory]
   );
 
   // Push-to-Talk Voice Studio (⇧⌘V) using Web Speech API (macOS dictation / speech recognition)
@@ -9219,20 +9195,9 @@ export const App: React.FC = () => {
         announce("Voice: zoom out");
         return;
       }
-      if (/\bundo\b/.test(p) && doc) {
-        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-          "history.undo",
-          { document: doc.document, incarnation: doc.incarnation, arguments: {} }
-        );
-        if (env.ok && env.data?.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        return;
-      }
-      if (/\bredo\b/.test(p) && doc) {
-        const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-          "history.redo",
-          { document: doc.document, incarnation: doc.incarnation, arguments: {} }
-        );
-        if (env.ok && env.data?.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      const history = textHistoryAction(p, "voice");
+      if (history && doc) {
+        await runHistory(doc, history);
         return;
       }
       if (/mirror\s+view|flip\s+view/.test(p)) {
@@ -9252,7 +9217,7 @@ export const App: React.FC = () => {
         announce(`Voice heard: "${raw.trim()}"`);
       }
     },
-    [announce, applySnapshot, doc, handleRunCopilotPlan]
+    [announce, doc, handleRunCopilotPlan, runHistory]
   );
 
   const handleToggleVoiceStudio = useCallback(() => {
@@ -10503,119 +10468,37 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
-  const applyHistorySnapshot = useCallback((snap: DocumentSnapshot, regions?: DirtyRect[]) => {
-    applySnapshot(snap, regions);
-    if (snap.dirty || latestSnapshotByDocRef.current.get(snap.document) !== snap) return;
-    const tab = tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(snap));
-    if (!tab) return;
-    if (tab.recoveredFromCheckpoint) checkpointTab({ ...tab, snapshot: snap });
-    else void discardTabCheckpoint({ ...tab, snapshot: snap });
-  }, [applySnapshot, checkpointTab, discardTabCheckpoint]);
-
-  // Undo / Redo
+  // Undo consumes an active gesture before it consumes a history entry.
   const handleUndo = useCallback(async () => {
     if (!doc) return;
-    await cancelBlendModePreview();
-    if (await controllerRef.current?.cancelActiveStroke()) return;
-    if (await cancelOpacityGesture()) return;
-    if (await handleAbortBlurPreview()) return;
-    if (!doc.history.canUndo) return;
-
-    const env = await docCommand<{
-      snapshot: DocumentSnapshot;
-      dirtyRegions?: DirtyRect[];
-    }>("history.undo", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+    const snapshot = await runHistory(doc, "undo", async () => {
+      if (await controllerRef.current?.cancelActiveStroke()) return false;
+      if (await cancelOpacityGesture()) return false;
+      if (await handleAbortBlurPreview()) return false;
+      return doc.history.canUndo;
     });
-    recordCommandTiming("history.undo", env);
-    if (env.ok && env.data?.snapshot) {
-      applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
-      announce("Undid last action");
-    } else {
-      handleProtocolFailure("history.undo", env);
-    }
-  }, [
-    announce,
-    applyHistorySnapshot,
-    cancelBlendModePreview,
-    cancelOpacityGesture,
-    doc,
-    handleAbortBlurPreview,
-    handleProtocolFailure,
-    recordCommandTiming,
-  ]);
+    if (snapshot) announce("Undid last action");
+  }, [announce, cancelOpacityGesture, doc, handleAbortBlurPreview, runHistory]);
+
+  const prepareHistoryNavigation = useCallback(async () => {
+    if (blurPreviewRef.current) await handleAbortBlurPreview();
+    if (opacityGestureRef.current) await cancelOpacityGesture();
+    return true;
+  }, [cancelOpacityGesture, handleAbortBlurPreview]);
 
   const handleRedo = useCallback(async () => {
-    if (!doc || !doc.history.canRedo) return;
-    await cancelBlendModePreview();
-    if (blurPreviewRef.current) {
-      await handleAbortBlurPreview();
-    }
-    if (opacityGestureRef.current) {
-      await cancelOpacityGesture();
-    }
-    const env = await docCommand<{
-      snapshot: DocumentSnapshot;
-      dirtyRegions?: DirtyRect[];
-    }>("history.redo", {
-      document: doc.document,
-      incarnation: doc.incarnation,
-    });
-    recordCommandTiming("history.redo", env);
-    if (env.ok && env.data?.snapshot) {
-      applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
-      announce("Redid action");
-    } else {
-      handleProtocolFailure("history.redo", env);
-    }
-  }, [
-    announce,
-    applyHistorySnapshot,
-    cancelBlendModePreview,
-    cancelOpacityGesture,
-    doc,
-    handleAbortBlurPreview,
-    handleProtocolFailure,
-    recordCommandTiming,
-  ]);
+    if (!doc?.history.canRedo) return;
+    if (await runHistory(doc, "redo", prepareHistoryNavigation)) announce("Redid action");
+  }, [announce, doc, prepareHistoryNavigation, runHistory]);
 
   const handleHistoryJump = useCallback(
     async (direction: "undo" | "redo", steps: number) => {
       if (!doc || steps <= 0) return;
-      await cancelBlendModePreview();
-      if (blurPreviewRef.current) {
-        await handleAbortBlurPreview();
-      }
-      if (opacityGestureRef.current) {
-        await cancelOpacityGesture();
-      }
-      const env = await docCommand<{
-        snapshot: DocumentSnapshot;
-        dirtyRegions?: DirtyRect[];
-      }>("history.jump", {
-        document: doc.document,
-        incarnation: doc.incarnation,
-        arguments: { direction, steps },
-      });
-      recordCommandTiming("history.jump", env);
-      if (env.ok && env.data?.snapshot) {
-        applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      if (await runHistory(doc, { direction, steps }, prepareHistoryNavigation)) {
         announce(`${direction === "undo" ? "Rewound" : "Redid"} ${steps} history steps`);
-      } else {
-        handleProtocolFailure("history.jump", env);
       }
     },
-    [
-      announce,
-      applyHistorySnapshot,
-      cancelBlendModePreview,
-      cancelOpacityGesture,
-      doc,
-      handleAbortBlurPreview,
-      handleProtocolFailure,
-      recordCommandTiming,
-    ]
+    [announce, doc, prepareHistoryNavigation, runHistory]
   );
 
   const handleToggleSplitCompare = useCallback(() => {

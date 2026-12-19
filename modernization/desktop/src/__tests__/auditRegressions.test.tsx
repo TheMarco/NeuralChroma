@@ -7,7 +7,11 @@ import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../proto
 import {
   SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
   placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
+  finishRasterImport, nextBannerOnTabSwitch, runHistoryCommand, textHistoryAction,
 } from "../utils/documentEdits";
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const snapshot = {
   session: "worker", document: "doc-1", incarnation: 1, revision: 7,
@@ -24,6 +28,55 @@ function entry(docKey: string): RecoveryEntry {
 }
 
 describe("tab-owned recovery", () => {
+  it.each([
+    ["palette", "undo", "history.undo"], ["palette", "REDO", "history.redo"],
+    ["voice", "please undo that", "history.undo"], ["voice", "redo please", "history.redo"],
+  ] as const)("%s '%s' waits for hover restoration and reconciles clean history", async (source, text, command) => {
+    const action = textHistoryAction(text, source);
+    if (!action) throw new Error("history action was not recognized");
+    for (const recoveredFromCheckpoint of [true, false]) {
+      const checkpoints = new SessionCheckpoints();
+      const prior = entry("rec-art");
+      const tab = { snapshot: { ...snapshot, dirty: true, revision: prior.revision },
+        recoveryKey: prior.docKey, recoveredFromCheckpoint };
+      const key = checkpointKey(snapshot);
+      checkpoints.written.set(key, prior);
+      const dirtyRegions = [{ x: 0, y: 0, width: 4, height: 4 }];
+      const apply = vi.fn(() => tab);
+      const remove = vi.fn().mockResolvedValue(undefined);
+      const publish = vi.fn(async () => ({ ...prior, revision: snapshot.revision, generation: prior.generation + 1 }));
+      let restored!: () => void;
+      const pending = new Promise<void>((resolve) => { restored = resolve; });
+      invoke.mockReset().mockResolvedValue({ ok: true, data: { snapshot, dirtyRegions } });
+      const result = runHistoryCommand(tab.snapshot, action, {
+        cancelBlendModePreview: () => pending,
+        recordCommandTiming: vi.fn(),
+        handleProtocolFailure: vi.fn(),
+        applyHistorySnapshot: apply,
+        checkpointTab: (clean) => checkpoints.publish(clean, publish),
+        discardTabCheckpoint: (clean) => checkpoints.discard(clean, remove),
+      });
+      await Promise.resolve();
+      expect(invoke).not.toHaveBeenCalled();
+      restored();
+      expect(await result).toBe(snapshot);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("doc_command", expect.objectContaining({
+        command, document: snapshot.document, incarnation: snapshot.incarnation, expectedSession: snapshot.session,
+      }));
+      expect(apply).toHaveBeenCalledExactlyOnceWith(snapshot, dirtyRegions);
+      await checkpoints.pending.get(key);
+      if (recoveredFromCheckpoint) {
+        expect(publish).toHaveBeenCalledExactlyOnceWith(prior);
+        expect(checkpoints.written.get(key)?.revision).toBe(snapshot.revision);
+        expect(remove).not.toHaveBeenCalled();
+      } else {
+        expect(remove).toHaveBeenCalledExactlyOnceWith(prior);
+        expect(checkpoints.written.has(key)).toBe(false);
+        expect(publish).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it.each([true, false])("republishes recovered layers on clean undo (edit already published: %s)", async (published) => {
     const session = new SessionCheckpoints();
     const openedCheckpoint = entry("rec-art");
@@ -196,6 +249,45 @@ describe("mixed-opacity pointer tracking without native capture", () => {
 });
 
 describe("partial Photoshop placement", () => {
+  it.each(["visionConflict", "mcpStalePlacement"])("keeps %s actionable when switching to an import", (key) => {
+    const current = { severity: "warning", message: "Recover result", [key]: { document: "doc-1" } };
+    const warning = { severity: "warning" as const, message: "Profile rejected" };
+    expect(nextBannerOnTabSwitch(current, warning)).toBe(current);
+    expect(nextBannerOnTabSwitch(current, null)).toBe(current);
+    expect(nextBannerOnTabSwitch({ message: "Saved" }, warning)).toBe(warning);
+    expect(nextBannerOnTabSwitch(null, warning)).toBe(warning);
+  });
+
+  it.each(["Invalid ICC header", ""])("reports flattened ICC rejection on single and batch Open (%s)", async (message) => {
+    const expected = message || "Could not assign the embedded color profile.";
+    const show = vi.fn();
+    const open: Parameters<typeof openMultiplePaths>[1] = async (path, options) => {
+      if (path.endsWith(".xcf")) return true;
+      const finalized = { ...snapshot, importedPath: path };
+      const run = vi.fn(async (command: string) => command === "image.colorProfile"
+        ? { ok: false, error: { message } }
+        : { ok: true, data: { snapshot: finalized } });
+      const result = await finishRasterImport(run, snapshot, path, {
+        kind: "raster", name: path, formatLabel: "PSD", width: 64, height: 32, layers: [],
+        iccPath: "/tmp/embedded.icc",
+      }, ["Flattened composite"]);
+      expect(run).toHaveBeenNthCalledWith(1, "image.colorProfile", { action: "assign", iccPath: "/tmp/embedded.icc" });
+      expect(run).toHaveBeenNthCalledWith(2, "document.finalizeImport", { sourcePath: path });
+      expect(result.snapshot).toBe(finalized);
+      if (result.importWarning) (options?.onImportWarning ?? show)(result.importWarning);
+      return true;
+    };
+    await openMultiplePaths(["Flat.psd"], open);
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      severity: "warning", message: expect.stringContaining(expected), details: "Flattened composite\n" + expected,
+    }));
+    const summary = await openMultiplePaths(["Flat.psd", "Clean.xcf"], open);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(summary?.message).toContain("Flat.psd");
+    expect(summary?.details).toContain(expected);
+    expect(summary?.importWarnings).toHaveLength(1);
+  });
+
   const layer: ImportedPsdLayer = {
     kind: "layer", id: "p", name: "Clouds", pngPath: "clouds.png", x: 0, y: 0, width: 4, height: 4,
     opacity: 0.5, mode: "multiply", visible: false, clipped: true, maskPngPath: "mask.png", maskDisabled: true,

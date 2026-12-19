@@ -11015,7 +11015,7 @@ typedef enum
 {
   RUN_SESSION,   /* No document or revision required. */
   RUN_QUERY,     /* Reads are also valid during an interaction. */
-  RUN_IDLE,      /* Requires an idle document, no damage tracking. */
+  RUN_IDLE,      /* Tracks damage only when restoring a preview. */
   RUN_EDIT,      /* Requires an idle document and tracks damage. */
   RUN_ACTIVE     /* Tracks damage and may finish an interaction. */
 } CommandMode;
@@ -11199,6 +11199,45 @@ session_commands (Request *r)
 }
 
 static gboolean
+run_with_damage (Request           *r,
+                 const CommandSpec *spec,
+                 gboolean           restore_preview)
+{
+  guint64  before_revision = r->doc->revision;
+  gboolean ok;
+  GArray  *damage = gimp_next_damage_start (r->doc->image);
+  /* Restore before even the first composite read of an edit or gesture. Include
+   * the restoration in the damage regions returned to the renderer. */
+  if (restore_preview)
+    {
+      clear_mode_preview_baselines (r->doc, TRUE);
+      flush_projection (r->doc->image);
+    }
+  ok = spec->run (r);
+  /* A failed history jump can still have moved through part of the stack. */
+  if (spec->mode != RUN_IDLE && spec->run != close_document && r->doc && r->doc->image &&
+      (ok || r->doc->revision != before_revision))
+    sync_clipping_masks (r->doc->image);
+  finish_damage (r, damage);
+  if (! ok && restore_preview)
+    {
+      /* The edit failed, but the projection changed. Error envelopes omit
+       * data, so carry just the restoration damage in error.details. */
+      JsonObject *details = json_object_new ();
+      JsonArray  *rects = json_object_get_array_member (r->data, "dirtyRegions");
+
+      r->doc->revision++;
+      json_object_set_boolean_member (details, "restoredPreview", TRUE);
+      json_object_set_string_member (details, "document", r->doc->id);
+      json_object_set_int_member (details, "incarnation", r->doc->incarnation);
+      json_object_set_int_member (details, "revision", r->doc->revision);
+      json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
+      json_object_set_object_member (r->error, "details", details);
+    }
+  return ok;
+}
+
+static gboolean
 dispatch (Request    *r,
           JsonObject *envelope)
 {
@@ -11207,13 +11246,10 @@ dispatch (Request    *r,
   const gchar       *session = get_string (envelope, "session");
   JsonNode          *args = json_object_get_member (envelope, "arguments");
   gint64             protocol, incarnation, revision = -1;
-  guint64            before_revision;
   guint64            before_undo = 0;
   const CommandSpec *spec = NULL;
   guint              i;
-  GArray            *damage;
-  gboolean           ok;
-  gboolean           restored_preview = FALSE;
+  gboolean           has_preview;
 
   if (! get_int (envelope, "protocol", &protocol) || protocol != 1)
     return fail (r, "UNSUPPORTED_PROTOCOL", "Expected protocol version 1", "protocol");
@@ -11260,58 +11296,27 @@ dispatch (Request    *r,
     return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
   if (! spec)
     return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
+  has_preview = r->doc->mode_preview_baselines && g_hash_table_size (r->doc->mode_preview_baselines);
   if (spec->mode == RUN_IDLE)
     {
-      if (r->doc->mode_preview_baselines && g_hash_table_size (r->doc->mode_preview_baselines))
+      if (has_preview)
         {
           if (spec->run == save_document || spec->run == save_copy ||
               spec->run == export_image || spec->run == export_recipe ||
               spec->run == capture_patch || spec->run == layer_command)
             return fail (r, "BUSY_INTERACTION", "Finish the blend mode preview first", id);
           if ((spec->effects & MUTATES) || spec->run == finalize_import_document)
-            clear_mode_preview_baselines (r->doc, TRUE);
+            return run_with_damage (r, spec, TRUE);
         }
       return spec->run (r);
     }
 
-  before_revision = r->doc->revision;
   if (spec->effects & PUSH_UNDO)
     before_undo = undo_entry_id (gimp_undo_stack_peek (gimp_image_get_undo_stack (r->doc->image)));
-  damage = gimp_next_damage_start (r->doc->image);
-  /* Restore before even the first composite read of an edit or gesture. Include
-   * the restoration in the damage regions returned to the renderer. */
-  if ((spec->effects & (MUTATES | PREVIEW)) && ! str_eq (r->command, "layer.setMode") &&
-      r->doc->mode_preview_baselines && g_hash_table_size (r->doc->mode_preview_baselines))
-    {
-      clear_mode_preview_baselines (r->doc, TRUE);
-      flush_projection (r->doc->image);
-      restored_preview = TRUE;
-    }
-  ok = spec->run (r);
-  /* A failed history jump can still have moved through part of the stack. */
-  if (spec->run != close_document && r->doc && r->doc->image &&
-      (ok || r->doc->revision != before_revision))
-    sync_clipping_masks (r->doc->image);
-  finish_damage (r, damage);
-  if (! ok)
-    {
-      if (restored_preview)
-        {
-          /* The edit failed, but the projection changed. Error envelopes omit
-           * data, so carry just the restoration damage in error.details. */
-          JsonObject *details = json_object_new ();
-          JsonArray  *rects = json_object_get_array_member (r->data, "dirtyRegions");
-
-          r->doc->revision++;
-          json_object_set_boolean_member (details, "restoredPreview", TRUE);
-          json_object_set_string_member (details, "document", r->doc->id);
-          json_object_set_int_member (details, "incarnation", r->doc->incarnation);
-          json_object_set_int_member (details, "revision", r->doc->revision);
-          json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
-          json_object_set_object_member (r->error, "details", details);
-        }
-      return FALSE;
-    }
+  if (! run_with_damage (r, spec, has_preview &&
+                         (spec->effects & (MUTATES | PREVIEW)) &&
+                         ! str_eq (r->command, "layer.setMode")))
+    return FALSE;
   if (spec->run == close_document)
     {
       g_hash_table_remove (worker->documents, id);

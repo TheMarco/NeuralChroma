@@ -878,6 +878,20 @@ impl WorkerHost {
         self.session_id.as_deref()
     }
 
+    /// Pair a session-level response (e.g. the document list) with the worker
+    /// that produced it, before the caller releases the worker lock.
+    pub fn request_in_live_session(
+        &mut self,
+        command: &str,
+        arguments: Value,
+    ) -> Result<(String, Value), HostError> {
+        self.ensure_started()?;
+        let session = self.session_id().ok_or_else(||
+            HostError::new("STALE_SESSION", "Worker session is unavailable"))?.to_owned();
+        let (env, _, _) = self.request_bound(command, Some(&session), None, None, None, arguments)?;
+        Ok((session, env))
+    }
+
     pub fn request(
         &mut self,
         command: &str,

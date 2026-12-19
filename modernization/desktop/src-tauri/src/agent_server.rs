@@ -202,6 +202,13 @@ pub fn resolve_default_config_dir_no_tauri() -> PathBuf {
     crate::prefs::resolve_channel_config_dir(base, channel_env.as_deref(), dir_env.as_deref()).0
 }
 
+#[derive(Clone, Debug)]
+pub struct AgentSessionBinding {
+    pub worker_session: String,
+    pub document: String,
+    pub incarnation: u64,
+}
+
 pub struct AgentServerManager {
     pub config_dir: Mutex<PathBuf>,
     pub port: Mutex<u16>,
@@ -210,7 +217,8 @@ pub struct AgentServerManager {
     pub running: Arc<AtomicBool>,
     pub request_count: Arc<Mutex<u64>>,
     pub active_doc: Arc<Mutex<Option<ActiveDocPointer>>>,
-    pub session_docs: Mutex<HashMap<String, (String, u64)>>,
+    // None marks a previously bound client that must explicitly rebind after restart.
+    session_docs: Mutex<HashMap<String, Option<AgentSessionBinding>>>,
     // Worker session, document, incarnation, MCP session. Never pool different clients' edits.
     agent_undos: Mutex<HashMap<(String, String, u64, String), HashSet<u64>>>,
     pub active_layer_id: Arc<Mutex<Option<String>>>,
@@ -365,16 +373,37 @@ impl AgentServerManager {
         }
     }
 
-    pub fn bind_document(&self, session: Option<&str>, doc: &str, inc: u64) {
+    pub fn bind_document(&self, session: Option<&str>, binding: &AgentSessionBinding) {
         if let Some(id) = session {
             self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_owned(), (doc.to_owned(), inc));
+                .insert(id.to_owned(), Some(binding.clone()));
         }
+    }
+
+    pub fn bound_document(&self, session: Option<&str>, worker_session: &str)
+        -> Result<Option<AgentSessionBinding>, String>
+    {
+        let Some(id) = session else { return Ok(None) };
+        let mut bindings = self.session_docs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = bindings.get_mut(id) else { return Ok(None) };
+        if entry.as_ref().is_none_or(|binding| binding.worker_session != worker_session) {
+            *entry = None;
+            return Err("STALE_SESSION: Worker session has changed".into());
+        }
+        Ok(entry.clone())
+    }
+
+    pub fn invalidate_worker_session(&self) {
+        for entry in self.session_docs.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            *entry = None;
+        }
+        self.agent_undos.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.set_active_doc(None, None, None);
     }
 
     pub fn forget_document(&self, doc: &str, inc: u64) {
         self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
-            .retain(|_, (id, generation)| id != doc || *generation != inc);
+            .retain(|_, entry| entry.as_ref().is_none_or(|b| b.document != doc || b.incarnation != inc));
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
             .retain(|(_, id, generation, _), _| id != doc || *generation != inc);
         let cleared = if let Ok(mut g) = self.active_doc.lock() {

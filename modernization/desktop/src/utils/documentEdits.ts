@@ -1,5 +1,8 @@
 import type { TextUpdatePayload } from "../components/TextInspector";
-import type { DocumentSnapshot, ExternalImportResult, ImportedPsdLayer, LayerNode, RecoveryEntry } from "../protocol";
+import {
+  docCommand, type DirtyRect, type DocumentSnapshot, type Envelope, type ExternalImportResult,
+  type ImportedPsdLayer, type LayerNode, type RecoveryEntry,
+} from "../protocol";
 
 type Identity = Pick<DocumentSnapshot, "document" | "incarnation" | "session" | "revision">;
 
@@ -115,6 +118,51 @@ interface CheckpointTab {
   recoveredFromCheckpoint?: boolean;
   uncertainDirty?: boolean;
   openedCheckpoint?: RecoveryEntry;
+}
+
+type HistoryDirection = "undo" | "redo";
+export type HistoryAction = HistoryDirection | { direction: HistoryDirection; steps: number };
+
+export function textHistoryAction(text: string, source: "palette" | "voice"): HistoryDirection | undefined {
+  const normalized = text.trim().toLowerCase();
+  if (source === "palette") return normalized === "undo" || normalized === "redo" ? normalized : undefined;
+  if (/\bundo\b/.test(normalized)) return "undo";
+  if (/\bredo\b/.test(normalized)) return "redo";
+}
+
+/** Apply the response before reconciling recovery. A late response can invalidate
+ * tiles, but only an accepted clean snapshot can replace or discard a checkpoint. */
+export async function runHistoryCommand<T extends CheckpointTab>(
+  target: DocumentTarget, action: HistoryAction, hooks: {
+    cancelBlendModePreview: () => Promise<void>;
+    prepare?: () => Promise<boolean>;
+    recordCommandTiming: (command: string, env: Envelope<unknown>) => void;
+    handleProtocolFailure: (command: string, env: Envelope<unknown>) => void;
+    applyHistorySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => T | undefined;
+    checkpointTab: (tab: T) => void;
+    discardTabCheckpoint: (tab: T) => Promise<void>;
+  }
+) {
+  await hooks.cancelBlendModePreview();
+  if (hooks.prepare && !await hooks.prepare()) return;
+  const command = typeof action === "string" ? `history.${action}` : "history.jump";
+  const env = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(command, {
+    expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+    arguments: typeof action === "string" ? {} : action,
+  });
+  hooks.recordCommandTiming(command, env);
+  if (!env.ok || !env.data?.snapshot) {
+    hooks.handleProtocolFailure(command, env);
+    return;
+  }
+  const { snapshot, dirtyRegions } = env.data;
+  const tab = hooks.applyHistorySnapshot(snapshot, dirtyRegions);
+  if (tab && !snapshot.dirty) {
+    const clean = { ...tab, snapshot };
+    if (tab.recoveredFromCheckpoint) hooks.checkpointTab(clean);
+    else void hooks.discardTabCheckpoint(clean);
+  }
+  return snapshot;
 }
 
 /** Ownership starts when the host publishes a verified checkpoint, never on open.
@@ -341,6 +389,43 @@ export interface ImportWarning {
   details?: string;
 }
 
+type RecoveryBanner = { message: string; visionConflict?: unknown; mcpStalePlacement?: unknown };
+
+export function nextBannerOnTabSwitch<T extends RecoveryBanner, U extends RecoveryBanner | null>(
+  current: T | null, nextTabWarning?: U
+) {
+  if (current?.visionConflict || current?.mcpStalePlacement || nextTabWarning === undefined) return current;
+  return nextTabWarning;
+}
+
+async function assignImportedProfile(run: PlacementCommand, iccPath: string, warnings: string[]) {
+  const profile = await run("image.colorProfile", { action: "assign", iccPath });
+  if (profile.ok && profile.data?.snapshot) return profile.data.snapshot;
+  warnings.push(profile.error?.message || "Could not assign the embedded color profile.");
+}
+
+export async function finishRasterImport(
+  run: PlacementCommand, snapshot: DocumentSnapshot, source: string, result: ExternalImportResult,
+  externalWarnings: readonly string[]
+) {
+  const warnings = [...externalWarnings];
+  const { dpiX, dpiY, iccPath } = result;
+  if (typeof dpiX === "number" && dpiX >= 1 && dpiX <= 2400 &&
+      typeof dpiY === "number" && dpiY >= 1 && dpiY <= 2400) {
+    const resolution = await run("image.setResolution", { resolutionX: dpiX, resolutionY: dpiY });
+    if (resolution.ok && resolution.data?.snapshot) snapshot = resolution.data.snapshot;
+  }
+  if (iccPath) snapshot = await assignImportedProfile(run, iccPath, warnings) ?? snapshot;
+  snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
+  const importWarning: ImportWarning | undefined = warnings.length ? {
+    severity: "warning",
+    message: `Imported ${result.formatLabel || snapshot.name} with notes: ${warnings.slice(0, 3).join(" · ")}` +
+      (warnings.length > 3 ? ` (+${warnings.length - 3} more)` : ""),
+    details: warnings.join("\n"),
+  } : undefined;
+  return { snapshot, importWarning };
+}
+
 /** One accumulator per Open operation. Only batch callers defer their banners. */
 export async function openMultiplePaths(
   paths: string[],
@@ -394,11 +479,7 @@ export async function openPsdLayers(
     if (del.ok && del.data?.snapshot) snapshot = del.data.snapshot;
     else warnings.push(del.error?.message || "Could not remove the initial background.");
   }
-  if (result.iccPath) {
-    const profile = await run("image.colorProfile", { action: "assign", iccPath: result.iccPath });
-    if (profile.ok && profile.data?.snapshot) snapshot = profile.data.snapshot;
-    else warnings.push(profile.error?.message || "Could not assign the embedded color profile.");
-  }
+  if (result.iccPath) snapshot = await assignImportedProfile(run, result.iccPath, warnings) ?? snapshot;
   snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
   warnings.push(...(result.warnings ?? []));
   const title = "Imported " + result.formatLabel + " (" + result.layers.length + " layers)";
