@@ -197,15 +197,8 @@ impl McpOAuthManager {
 
 // Only a deliberately configured local MCP service may discover loopback endpoints.
 fn validate_oauth_url(url: &str, server: &str) -> Result<(), String> {
-    validate_http_url(url, false)?;
-    // Use URL-standard host normalization (including alternate IPv4 spellings)
-    // before applying the shared IP and DNS checks.
-    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("OAuth URL must not contain credentials".into());
-    }
-    let local = crate::mcp::is_loopback_url(server) && crate::mcp::is_loopback_url(url);
-    crate::mcp::validate_outbound_fetch_url(parsed.as_str(), local)
+    // The shared agent resolves and checks DNS when it opens each connection.
+    crate::mcp::validate_outbound_fetch_url(url, crate::mcp::is_loopback_url(server)).map(|_| ())
 }
 
 /// Discovers OAuth 2.1 authorization server metadata via RFC 9728 + RFC 8414 + OIDC fallback.
@@ -331,7 +324,9 @@ pub fn discover_oauth_metadata(
                             .get("authorization_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| validate_oauth_url(u, url).is_ok());
+                            .filter(|u| crate::mcp::validate_browser_destination(
+                                u, crate::mcp::is_loopback_url(url),
+                            ).is_ok());
                         let tok_ep = val
                             .get("token_endpoint")
                             .and_then(Value::as_str)
@@ -1268,6 +1263,9 @@ mod tests {
         let local = "http://127.0.0.1:8181/mcp";
         assert!(validate_oauth_url("http://localhost:8181/token", local).is_ok());
         assert!(validate_oauth_url(local, "https://example.com").is_err());
+        assert!(validate_oauth_url("https://localhost/token", "https://example.com").is_err());
+        assert!(crate::mcp::validate_browser_destination(local, true).is_ok());
+        assert!(crate::mcp::validate_browser_destination(local, false).is_err());
         for url in ["https://169.254.169.254/metadata", "https://10.0.0.1/token",
             "https://[::ffff:192.168.1.1]/register", "https://[fd00::1]/oauth", "https://0x0a000001/token"] {
             assert!(validate_oauth_url(url, local).is_err());

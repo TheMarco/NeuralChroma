@@ -679,13 +679,15 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
         );
       }
       if (cmd === "layer_export_png_bytes") {
-        return {
-          width: DOC_W,
-          height: DOC_H,
-          offsetX: 0,
-          offsetY: 0,
-          png: fullPngBytes,
-        };
+        return packBinaryFrame(
+          {
+            width: DOC_W,
+            height: DOC_H,
+            offsetX: 0,
+            offsetY: 0,
+          },
+          new Uint8Array(fullPngBytes)
+        );
       }
       if (cmd === "doc_command") {
         const command = String(args.command ?? "");

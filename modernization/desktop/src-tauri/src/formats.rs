@@ -938,6 +938,7 @@ fn decode_psd_channel(
     height: usize,
     depth: u16,
     is_psb: bool,
+    channel_id: i16,
 ) -> Result<Vec<u8>, String> {
     let max_dim = if is_psb { MAX_PSB_DIM } else { MAX_PSD_DIM } as usize;
     if width > max_dim || height > max_dim {
@@ -1059,12 +1060,14 @@ fn decode_psd_channel(
     match depth {
         8 | 16 => Ok(raw),
         32 => {
+            // Transparency and both kinds of layer mask store linear coverage.
+            let coverage = matches!(channel_id, -3..=-1);
             let mut out = Vec::with_capacity(npix);
             for chunk in raw.chunks_exact(4).take(npix) {
                 let f = f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let clamped = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
-                let srgb = clamped.powf(1.0 / 2.2);
-                out.push((srgb * 255.0).round().clamp(0.0, 255.0) as u8);
+                let sample = if coverage { clamped } else { clamped.powf(1.0 / 2.2) };
+                out.push((sample * 255.0).round() as u8);
             }
             Ok(out)
         }
@@ -1207,7 +1210,7 @@ fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<Importe
 /// - 8-bit, 16-bit, and 32-bit float depths
 /// - RGB, Grayscale, and CMYK color modes
 /// - Raw (0), PackBits RLE (1), ZIP (2), and ZIP with horizontal prediction (3)
-/// - Nested layer groups (`lsct` / `lsdk`), layer masks (channel `-2`), clipping masks,
+/// - Nested layer groups (`lsct` / `lsdk`), layer masks (channels `-2` / `-3`), clipping masks,
 ///   and UTF-16BE Unicode layer names (`luni`)
 /// Returns nodes in creation order (groups emitted before children, siblings bottom-to-top).
 fn read_psd_layers(
@@ -1272,6 +1275,7 @@ fn read_psd_layers(
 
     #[derive(Clone, Copy)]
     struct RawMaskInfo {
+        channel_id: i16,
         top: i32,
         left: i32,
         bottom: i32,
@@ -1344,6 +1348,8 @@ fn read_psd_layers(
             let default_color = data[mp];
             let mflags = data[mp + 1];
             Some(RawMaskInfo {
+                // Prefer the rendered mask when both it and the real user mask exist.
+                channel_id: if channels.iter().any(|&(id, _)| id == -2) { -2 } else { -3 },
                 top: mtop,
                 left: mleft,
                 bottom: mbottom,
@@ -1498,11 +1504,11 @@ fn read_psd_layers(
             let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
             let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
             for &(cid, len) in &rec.channels {
-                if cid == -2 && len >= 2 {
+                if cid == mi.channel_id && len >= 2 {
                     charge_psd_pixels(&mut remaining, mw, mh)?;
                 }
             }
-            if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == -2) {
+            if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == mi.channel_id) {
                 projected = charge_psd_pixels(&mut remaining, tw, th)?;
             }
         }
@@ -1529,12 +1535,12 @@ fn read_psd_layers(
             let ch_slice = &data[pos..end_pos];
             pos = end_pos;
 
-            if cid == -2 {
-                if let Some(mi) = rec.mask_info {
+            if matches!(cid, -2 | -3) {
+                if let Some(mi) = rec.mask_info.filter(|mi| mi.channel_id == cid) {
                     let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
                     let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
                     if mw > 0 && mh > 0 && clen >= 2 {
-                        mask_raw = Some(decode_psd_channel(ch_slice, mw, mh, effective_depth, is_psb)?);
+                        mask_raw = Some(decode_psd_channel(ch_slice, mw, mh, effective_depth, is_psb, cid)?);
                     }
                 }
                 continue;
@@ -1542,7 +1548,7 @@ fn read_psd_layers(
             if npix == 0 || clen < 2 {
                 continue;
             }
-            let plane = decode_psd_channel(ch_slice, lw, lh, effective_depth, is_psb)?;
+            let plane = decode_psd_channel(ch_slice, lw, lh, effective_depth, is_psb, cid)?;
             match cid {
                 0 => ch0 = Some(plane),
                 1 => ch1 = Some(plane),
@@ -1853,7 +1859,8 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         let mut ch_blob = Vec::with_capacity(2 + slice.len());
         ch_blob.extend_from_slice(&0u16.to_be_bytes());
         ch_blob.extend_from_slice(slice);
-        planes.push(decode_psd_channel(&ch_blob, w, h, depth, is_psb)?);
+        let cid = if c == colors { -1 } else { c as i16 };
+        planes.push(decode_psd_channel(&ch_blob, w, h, depth, is_psb, cid)?);
     }
 
     write_psd_pixels(dst_png, width, height, depth, color_mode, [
@@ -2764,7 +2771,7 @@ mod tests {
         let mut ch8 = Vec::with_capacity(2 + z8.len());
         ch8.extend_from_slice(&3u16.to_be_bytes());
         ch8.extend_from_slice(&z8);
-        let dec8 = decode_psd_channel(&ch8, 4, 2, 8, false).expect("decode comp=3 8-bit");
+        let dec8 = decode_psd_channel(&ch8, 4, 2, 8, false, 0).expect("decode comp=3 8-bit");
         assert_eq!(dec8, orig8);
 
         // 2. Raw 16-bit samples retain both bytes, in PSD byte order.
@@ -2772,12 +2779,61 @@ mod tests {
         for v in [0xFFFFu16, 0x8000u16, 0x0000u16, 0x4000u16] {
             ch16.extend_from_slice(&v.to_be_bytes());
         }
-        let dec16 = decode_psd_channel(&ch16, 2, 2, 16, false).expect("decode 16-bit");
+        let dec16 = decode_psd_channel(&ch16, 2, 2, 16, false, 0).expect("decode 16-bit");
         assert_eq!(dec16, ch16[2..]);
 
         // 3. Test CMYK inverted channel conversion (pure cyan C=100% -> ch0=0, ch1=255, ch2=255, ch3=255 -> RGB(0,255,255))
         let rgba = channels_to_rgba(1, 4, Some(&[0]), Some(&[255]), Some(&[255]), Some(&[255]), Some(&[255]));
         assert_eq!(rgba, vec![0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn float_psd_alpha_and_masks_keep_linear_coverage() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-coverage"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("coverage.psd");
+        let composite = dir.join("merged.png");
+        let bounds = [0i32, 0, 1, 1].map(i32::to_be_bytes).concat();
+        for mask in [-2i16, -3] {
+            let mut info = (-1i16).to_be_bytes().to_vec(); // one layer, merged transparency
+            info.extend_from_slice(&bounds);
+            let channels = [0, 1, 2, -1, mask];
+            info.extend_from_slice(&(channels.len() as u16).to_be_bytes());
+            for id in channels {
+                info.extend_from_slice(&id.to_be_bytes());
+                info.extend_from_slice(&6u32.to_be_bytes()); // compression + one float
+            }
+            info.extend_from_slice(b"8BIMnorm");
+            info.extend_from_slice(&[255, 0, 0, 0]);
+            info.extend_from_slice(&32u32.to_be_bytes());
+            info.extend_from_slice(&20u32.to_be_bytes());
+            info.extend_from_slice(&bounds);
+            info.extend_from_slice(&[255, 0, 0, 0]);
+            info.extend_from_slice(&[0; 8]); // empty blend ranges and name
+            for _ in channels {
+                info.extend_from_slice(&[0, 0]);
+                info.extend_from_slice(&0.5f32.to_be_bytes());
+            }
+            let mut data = b"8BPS".to_vec();
+            data.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 4]);
+            data.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 32, 0, 3]);
+            data.extend_from_slice(&[0; 8]);
+            push_len_ver(&mut data, info.len() + 8, false);
+            push_len_ver(&mut data, info.len(), false);
+            data.extend_from_slice(&info);
+            data.extend_from_slice(&[0; 6]); // no global mask, uncompressed composite
+            data.extend_from_slice(&0.5f32.to_be_bytes().repeat(4));
+            fs::write(&path, data).unwrap();
+
+            let (_, _, layers) = read_psd_multilayer(&path, &dir).unwrap();
+            decode_psd_composite_to_png(&path, &composite).unwrap();
+            for png in [Path::new(&layers[0].png_path), &composite] {
+                assert_eq!(decode_png_to_rgba(png).unwrap().2, [186, 186, 186, 128]);
+            }
+            let mask_path = layers[0].mask_png_path.as_deref().unwrap();
+            assert_eq!(decode_png_to_rgba(Path::new(mask_path)).unwrap().2, [128, 128, 128, 255]);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

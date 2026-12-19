@@ -4750,15 +4750,23 @@ struct StudioCommit {
     place_at_origin: Option<bool>,
 }
 
+fn unpack_studio_frame(bytes: &[u8]) -> Result<(StudioCommit, Vec<u8>), String> {
+    let (prefix, rest) = bytes.split_first_chunk::<4>().ok_or("Missing frame length")?;
+    let (header, data) = rest.split_at_checked(u32::from_le_bytes(*prefix) as usize)
+        .ok_or("Truncated frame metadata")?;
+    let meta = serde_json::from_slice(header).map_err(|e| format!("Invalid frame metadata: {e}"))?;
+    Ok((meta, data.to_vec()))
+}
+
 fn unpack_studio_commit(body: &tauri::ipc::InvokeBody) -> Result<(StudioCommit, Vec<u8>), String> {
     use tauri::ipc::InvokeBody;
     let (meta, rgba): (StudioCommit, Vec<u8>) = match body {
-        InvokeBody::Raw(bytes) => {
-            let (prefix, rest) = bytes.split_first_chunk::<4>().ok_or("Missing frame length")?;
-            let (header, data) = rest.split_at_checked(u32::from_le_bytes(*prefix) as usize)
-                .ok_or("Truncated frame metadata")?;
-            (serde_json::from_slice(header).map_err(|e| format!("Invalid frame metadata: {e}"))?,
-             data.to_vec())
+        InvokeBody::Raw(bytes) => unpack_studio_frame(bytes)?,
+        // Tauri's postMessage fallback serializes the entire packed frame as JSON bytes.
+        InvokeBody::Json(val @ Value::Array(_)) => {
+            let bytes: Vec<u8> = serde::Deserialize::deserialize(val)
+                .map_err(|e| format!("Invalid frame byte array: {e}"))?;
+            unpack_studio_frame(&bytes)?
         }
         InvokeBody::Json(val) => (
             serde::Deserialize::deserialize(val).map_err(|e| format!("Invalid commit metadata: {e}"))?,
@@ -11324,6 +11332,24 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn studio_commit_post_message_decodes_packed_bytes() {
+        use tauri::ipc::InvokeBody;
+        let header = json!({"document":"doc-1", "incarnation":7, "layerId":"layer-2",
+            "width":1, "height":1});
+        let pixels = [0, 127, 128, 255];
+        let frame = worker::pack_binary_frame(&header, &pixels).unwrap();
+        let mut bytes = json!(frame);
+        let (meta, rgba) = unpack_studio_commit(&InvokeBody::Json(bytes.clone())).unwrap();
+        assert_eq!(meta.layer_id.as_deref(), Some("layer-2"));
+        assert_eq!(meta.incarnation, 7);
+        assert_eq!(rgba, pixels);
+        for invalid in [json!(-1), json!(256), json!(0.5), json!("0")] {
+            bytes[frame.len() - 1] = invalid;
+            assert!(unpack_studio_commit(&InvokeBody::Json(bytes.clone())).is_err());
+        }
+    }
+
+    #[test]
     fn wave2_studio_frames_legacy_and_generator_offsets() {
         use tauri::ipc::InvokeBody;
         let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
@@ -11465,6 +11491,24 @@ mod real_worker_tests {
                 snap["incarnation"].as_u64(), None, json!({"alignment":"left","layerIds":[{}]})).unwrap().0;
             assert_eq!(env["error"]["code"], "INVALID_ARGUMENT", "{env}");
         }
+    }
+
+    #[test]
+    fn duplicate_lut_size_rejected_without_losing_worker() {
+        let (worker, snap) = wave2_document(json!({"width":8,"height":8}));
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "nc-duplicate-size", "cube");
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(&path, format!("LUT_3D_SIZE 2\n{cube}")).unwrap();
+        let args = json!({"layerId":snap["layers"][0]["id"], "cubePath":path});
+        let env = worker.lock().unwrap().request("layer.applyLut", snap["document"].as_str(),
+            snap["incarnation"].as_u64(), None, args.clone()).unwrap().0;
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT", "{env}");
+        assert_eq!(env["error"]["message"], "Could not parse .cube 3D LUT file", "{env}");
+        let after = protected_test_request(&worker, &snap, "document.snapshot", json!({}));
+        assert_eq!(after["snapshot"]["revision"], snap["revision"]);
+        std::fs::write(&path, cube).unwrap();
+        protected_test_request(&worker, &snap, "layer.applyLut", args);
     }
 
     #[test]

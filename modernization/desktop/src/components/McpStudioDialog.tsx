@@ -360,7 +360,11 @@ interface EditorDraft {
 
 function formatShellArgs(args: string[]): string {
   return args
-    .map((a) => (/[\s"']/.test(a) ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : a))
+    .map((a) =>
+      a.length === 0 || /[\s"'\\]/.test(a)
+        ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+        : a
+    )
     .join(" ");
 }
 
@@ -379,7 +383,20 @@ function parseShellArgs(text: string): string[] {
       continue;
     }
     if (ch === "\\" && quote !== "'") {
-      escaping = true;
+      // Only treat backslash as an escape inside double quotes (for \" or \\) or when escaping
+      // whitespace/quotes outside quotes, so unquoted Windows paths like C:\Tools\server.js stay intact!
+      const next = text[i + 1];
+      if (quote === '"' && (next === '"' || next === "\\")) {
+        escaping = true;
+        hasToken = true;
+        continue;
+      }
+      if (!quote && (next === '"' || next === "'" || next === "\\" || (next !== undefined && /\s/.test(next)))) {
+        escaping = true;
+        hasToken = true;
+        continue;
+      }
+      cur += ch;
       hasToken = true;
       continue;
     }
@@ -404,6 +421,7 @@ function parseShellArgs(text: string): string[] {
     cur += ch;
     hasToken = true;
   }
+  if (escaping) cur += "\\";
   if (hasToken) out.push(cur);
   return out;
 }

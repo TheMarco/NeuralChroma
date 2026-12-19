@@ -283,7 +283,12 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
       drawQuadWarp(ctx, artRef.current, corners, outW, outH, bend, sheen, "source-over", opacity);
     }
     const data = ctx.getImageData(0, 0, outW, outH).data;
-    const gimpBlend = blend === "source-over" ? "normal" : blend;
+    const gimpBlend =
+      blend === "source-over"
+        ? "normal"
+        : blend === "hard-light"
+        ? "hardlight"
+        : blend;
     await onCommitLayer(new Uint8Array(data.buffer), outW, outH, `Smart Mockup (${sourceFileLabel})`, gimpBlend);
     onClose();
   };

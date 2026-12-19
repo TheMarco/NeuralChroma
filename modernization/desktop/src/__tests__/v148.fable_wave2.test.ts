@@ -14,6 +14,9 @@ import smartMockupSrc from "../components/SmartMockupDialog.tsx?raw";
 import welcomeStudioSrc from "../components/WelcomeStudio.tsx?raw";
 import mcpStudioSrc from "../components/McpStudioDialog.tsx?raw";
 import automationSrc from "../components/AutomationDialog.tsx?raw";
+import studioSliderSrc from "../components/StudioSlider.tsx?raw";
+import showcaseBridgeSrc from "../utils/showcaseBridge.ts?raw";
+import tccSrc from "../canvas/TileCanvasController.ts?raw";
 import appSrc from "../App.tsx?raw";
 
 describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
@@ -30,7 +33,8 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(textWarpSrc).toContain("8192 / Math.max(rawW, rawH)");
     expect(vectorPathfinderSrc).toContain("8192 / Math.max(rawW, rawH)");
     expect(smartMockupSrc).toContain("8192 / Math.max(rawW, rawH)");
-    expect(smartMockupSrc).toContain('const gimpBlend = blend === "source-over" ? "normal" : blend;');
+    expect(smartMockupSrc).toContain('blend === "hard-light"');
+    expect(smartMockupSrc).toContain('"hardlight"');
     expect(appSrc).toContain("if (!asNewLayerName && !activeLayer) return;");
     expect(appSrc).toContain("placeAtOrigin: true");
     expect(appSrc).toContain("const fittedUnmaskedPath = await fitMcpCandidate");
@@ -75,5 +79,56 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(welcomeStudioSrc).toContain("Confirm Discard?");
     expect(mcpStudioSrc).toContain("function parseShellArgs(");
     expect(automationSrc).toContain('busyMode === "run"');
+  });
+
+  it("Wave 2b cross-audit polish: opacity cancel loop fix, late-begin tab-switch guards, recovery regex, PSD pixel mask cropToLayer=false, Command Palette gestureId, DepthStudio loadedKey, showcaseBridge binary frame, and TCC paintCommitting queue", () => {
+    // BLOCKER fix: switchActiveTab marks prevOp.canceling = true & commitOpacityGesture checks opacityGestureRef.current === g && !g.canceling
+    expect(appSrc).toContain("prevOp.canceling = true;");
+    expect(appSrc).toContain("opacityGestureRef.current === g &&\n      !g.canceling &&\n      (g.flushPromise || g.pendingValue !== null)");
+
+    // Late paint.begin / opacity.begin / filter.previewBegin tab-switch epoch guards
+    expect(appSrc).toContain("const tabSwitchGenRef = useRef<number>(0);");
+    expect(appSrc).toContain("tabSwitchGenRef.current += 1;");
+    expect(appSrc).toContain("activeStrokeOriginRef");
+
+    // Recovery PID/seq checkpoint regex matches -gen1.xcf, -gen1-1234.xcf, and -gen1-1234-2.xcf
+    expect(appSrc).toContain("/-gen\\d+(?:-\\d+)*\\.xcf$/");
+    const recRegex = /-gen\d+(?:-\d+)*\.xcf$/;
+    expect(recRegex.test("/users/me/recovery/rec-1-gen1.xcf")).toBe(true);
+    expect(recRegex.test("/users/me/recovery/rec-1-gen1-99421.xcf")).toBe(true);
+    expect(recRegex.test("/users/me/recovery/rec-1-gen2-99421-3.xcf")).toBe(true);
+    expect(recRegex.test("/users/me/recovery/project.xcf")).toBe(false);
+
+    // PSD pixel layer mask passes cropToLayer: false; group mask keeps cropToLayer: true
+    expect(appSrc).toContain("path: pl.maskPngPath, cropToLayer: false");
+    expect(appSrc).toContain("path: gm.maskPngPath, cropToLayer: true");
+
+    // Command Palette opacity passes gestureId & cancels on error
+    expect(appSrc).toContain("arguments: { gestureId: gid, opacity: opVal }");
+
+    // H14 multi-layer drag includes explicitLayerId when it is part of selectedIds
+    expect(appSrc).toContain("st.selectedIds.length > 1 && (!explicitLayerId || st.selectedIds.includes(explicitLayerId))");
+
+    // H15 wrap+symmetry replica budget caps total points under 4 MiB frame limit & cancels on commit failure
+    expect(appSrc).toContain("MAX_TOTAL_REPLICA_POINTS = 18000");
+
+    // H1 close checks active tab AFTER await; raster external warnings surfaced
+    expect(appSrc).toContain("const closingActiveNow = activeDocIdRef.current === targetDocId;");
+    expect(appSrc).toContain("externalWarnings = extRes.warnings ?? []");
+
+    // Component-level Wave 2b fixes
+    expect(studioSliderSrc).toContain("rangeDragCanceledRef");
+    expect(depthStudioSrc).toContain("loadedKey !== targetKey");
+    expect(protocolSrc).toContain("function findRecorderEntry<T>(");
+    expect(showcaseBridgeSrc).toContain("packBinaryFrame");
+    expect(tccSrc).toContain("!this.queuedStroke.finished");
+    // paintCommitting check must precede isPainting/paintStarting early return in paint pointerdown
+    const ptrDownStart = tccSrc.indexOf("if (this.isPaintTool() && ev.button === 0)");
+    const ptrDownSlice = tccSrc.slice(ptrDownStart);
+    const commitIdx = ptrDownSlice.indexOf("if (this.paintCommitting) {");
+    const paintingIdx = ptrDownSlice.indexOf("if (this.isPainting || this.paintStarting) return;");
+    expect(ptrDownStart).toBeGreaterThan(-1);
+    expect(commitIdx).toBeGreaterThan(-1);
+    expect(paintingIdx).toBeGreaterThan(commitIdx);
   });
 });

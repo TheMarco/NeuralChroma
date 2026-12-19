@@ -8178,7 +8178,7 @@ load_cube_lut (const gchar *path,
       if (g_str_has_prefix (line, "LUT_3D_SIZE"))
         {
           size = atoi (line + 11);
-          if (size < 2 || size > 129)
+          if (table || size < 2 || size > 129)
             {
               g_strfreev (lines);
               g_free (table);

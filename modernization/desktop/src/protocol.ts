@@ -916,6 +916,23 @@ function makePreviewKey(
   return `${opts.expectedSession ?? ""}::${opts.document ?? ""}::${opts.incarnation ?? ""}::${previewId}`;
 }
 
+function findRecorderEntry<T>(
+  map: Map<string, T>,
+  opts: { expectedSession?: string; document?: string; incarnation?: number },
+  id: string
+): { key: string; value: T } | null {
+  const exactKey = makePreviewKey(opts, id);
+  const exact = map.get(exactKey);
+  if (exact !== undefined) return { key: exactKey, value: exact };
+  if (!opts.expectedSession) {
+    const suffix = `::${opts.document ?? ""}::${opts.incarnation ?? ""}::${id}`;
+    for (const [k, v] of map.entries()) {
+      if (k.endsWith(suffix)) return { key: k, value: v };
+    }
+  }
+  return null;
+}
+
 function stripPreviewId(args: Record<string, unknown>): Record<string, unknown> {
   const { previewId: _ignored, ...clean } = args;
   return clean;
@@ -979,11 +996,11 @@ export async function docCommand<T = Record<string, unknown>>(
     typeof args.gestureId === "string" ? args.gestureId : null;
   const commitPreviewSnapshot =
     command === "filter.commitLive" && dispatchPreviewId
-      ? activePreviewFilterArgs.get(makePreviewKey(opts, dispatchPreviewId)) ?? null
+      ? findRecorderEntry(activePreviewFilterArgs, opts, dispatchPreviewId)?.value ?? null
       : null;
   const commitOpacitySnapshot =
     command === "opacity.commit" && dispatchGestureId
-      ? activeOpacityGestureArgs.get(makePreviewKey(opts, dispatchGestureId)) ?? null
+      ? findRecorderEntry(activeOpacityGestureArgs, opts, dispatchGestureId)?.value ?? null
       : null;
 
   const env = await invoke<Envelope<T>>("doc_command", {
@@ -1007,9 +1024,9 @@ export async function docCommand<T = Record<string, unknown>>(
         activePreviewFilterArgs.set(makePreviewKey(opts, pid), stripPreviewId(args));
       }
     } else if (command === "filter.previewUpdate" && dispatchPreviewId) {
-      const key = makePreviewKey(opts, dispatchPreviewId);
-      const existing = activePreviewFilterArgs.get(key);
-      if (existing) {
+      const hit = findRecorderEntry(activePreviewFilterArgs, opts, dispatchPreviewId);
+      if (hit) {
+        const existing = hit.value;
         const prevProps =
           existing.properties && typeof existing.properties === "object"
             ? (existing.properties as Record<string, unknown>)
@@ -1018,16 +1035,18 @@ export async function docCommand<T = Record<string, unknown>>(
           args.properties && typeof args.properties === "object"
             ? (args.properties as Record<string, unknown>)
             : null;
-        activePreviewFilterArgs.set(key, {
+        activePreviewFilterArgs.set(hit.key, {
           ...existing,
           ...stripPreviewId(args),
           ...(nextProps ? { properties: { ...prevProps, ...nextProps } } : {}),
         });
       }
     } else if (command === "filter.previewAbort" && dispatchPreviewId) {
-      activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
+      const hit = findRecorderEntry(activePreviewFilterArgs, opts, dispatchPreviewId);
+      if (hit) activePreviewFilterArgs.delete(hit.key);
     } else if (command === "filter.commitLive" && dispatchPreviewId) {
-      activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
+      const hit = findRecorderEntry(activePreviewFilterArgs, opts, dispatchPreviewId);
+      if (hit) activePreviewFilterArgs.delete(hit.key);
     } else if (command === "opacity.begin") {
       const gid =
         env.data &&
@@ -1041,13 +1060,13 @@ export async function docCommand<T = Record<string, unknown>>(
         });
       }
     } else if (command === "opacity.update" && dispatchGestureId) {
-      const key = makePreviewKey(opts, dispatchGestureId);
-      const existing = activeOpacityGestureArgs.get(key);
-      if (existing && typeof args.opacity === "number") {
-        activeOpacityGestureArgs.set(key, { ...existing, opacity: args.opacity });
+      const hit = findRecorderEntry(activeOpacityGestureArgs, opts, dispatchGestureId);
+      if (hit && typeof args.opacity === "number") {
+        activeOpacityGestureArgs.set(hit.key, { ...hit.value, opacity: args.opacity });
       }
     } else if ((command === "opacity.cancel" || command === "opacity.commit") && dispatchGestureId) {
-      activeOpacityGestureArgs.delete(makePreviewKey(opts, dispatchGestureId));
+      const hit = findRecorderEntry(activeOpacityGestureArgs, opts, dispatchGestureId);
+      if (hit) activeOpacityGestureArgs.delete(hit.key);
     }
   }
 

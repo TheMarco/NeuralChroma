@@ -54,6 +54,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
   const rangeDragActiveRef = useRef(false);
+  const rangeDragCanceledRef = useRef(false);
   const latestValRef = useRef(value);
   const scrubRef = useRef<{
     startX: number;
@@ -280,22 +281,28 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
         }
         onPointerDown={(e) => {
           if (disabled || e.button !== 0) return;
+          rangeDragCanceledRef.current = false;
           rangeDragActiveRef.current = true;
           onStart?.();
           const finishRangeDrag = () => {
             window.removeEventListener("pointerup", finishRangeDrag);
             window.removeEventListener("pointercancel", finishRangeDrag);
+            rangeDragCanceledRef.current = false;
             if (!rangeDragActiveRef.current) return;
             rangeDragActiveRef.current = false;
             const raw = rangeInputRef.current
               ? parseFloat(rangeInputRef.current.value)
               : latestValRef.current;
-            onEnd?.(Number.isFinite(raw) ? raw : latestValRef.current);
+            onEndRef.current?.(Number.isFinite(raw) ? raw : latestValRef.current);
           };
           window.addEventListener("pointerup", finishRangeDrag);
           window.addEventListener("pointercancel", finishRangeDrag);
         }}
+        onBlur={() => {
+          rangeDragCanceledRef.current = false;
+        }}
         onChange={(e) => {
+          if (rangeDragCanceledRef.current) return;
           const next = parseFloat(e.target.value);
           latestValRef.current = next;
           onChange(next);
@@ -304,7 +311,10 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
-            if (rangeDragActiveRef.current) rangeDragActiveRef.current = false;
+            if (rangeDragActiveRef.current) {
+              rangeDragActiveRef.current = false;
+              rangeDragCanceledRef.current = true;
+            }
             onCancel?.();
             return;
           }

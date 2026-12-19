@@ -125,6 +125,8 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   } | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}` : null;
   const [focusDepth, setFocusDepth] = useState(0.82);
   const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
   const [aperture, setAperture] = useState(14);
@@ -255,7 +257,11 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   };
 
   useEffect(() => {
-    if (!open || !documentId || !layer) return;
+    srcImgRef.current = null;
+    depthImgRef.current = null;
+    depthDataRef.current = null;
+    setLoadedKey(null);
+    if (!open || !documentId || !layer || !targetKey) return;
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
@@ -267,7 +273,10 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       layerId: layer.id,
     })
       .then((res) => {
-        if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) return;
+        if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) {
+          if (alive) setLoading(false);
+          return;
+        }
         const sArr = res.sourcePng;
         const dArr = res.depthPng;
         const sUrl = URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
@@ -305,23 +314,43 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
               drawDepthGl(previewGlRef.current, cv, sImg, false);
             }
           }
+          setLoadedKey(targetKey);
+          setLoading(false);
+        };
+        const fail = () => {
+          if (!alive) return;
+          srcImgRef.current = null;
+          depthImgRef.current = null;
+          depthDataRef.current = null;
+          setLoadedKey(null);
           setLoading(false);
         };
         sImg.onload = done;
         dImg.onload = done;
+        sImg.onerror = fail;
+        dImg.onerror = fail;
         sImg.src = sUrl;
         dImg.src = dUrl;
       })
       .catch(() => {
-        if (alive) setLoading(false);
+        if (alive) {
+          srcImgRef.current = null;
+          depthImgRef.current = null;
+          depthDataRef.current = null;
+          setLoadedKey(null);
+          setLoading(false);
+        }
       });
     return () => {
       alive = false;
+      srcImgRef.current = null;
+      depthImgRef.current = null;
+      depthDataRef.current = null;
       for (const u of urls) URL.revokeObjectURL(u);
       disposeDepthGl(previewGlRef.current, true);
       previewGlRef.current = null;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, documentId, incarnation, layer?.id, targetKey]);
 
   useEffect(() => {
     if (!open || !canvasRef.current || !srcImgRef.current || !previewGlRef.current) return;
@@ -345,6 +374,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   };
 
   const handleCommit = async () => {
+    if (!targetKey || loadedKey !== targetKey) return;
     const sImg = srcImgRef.current;
     const dImg = depthImgRef.current;
     if (!sImg || !dImg) return;
@@ -486,7 +516,12 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         <button type="button" className="btn btn-secondary" onClick={onClose}>
           Cancel
         </button>
-        <button type="button" className="btn btn-primary" disabled={busy || loading} onClick={() => void handleCommit()}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy || loading || !targetKey || loadedKey !== targetKey}
+          onClick={() => void handleCommit()}
+        >
           {busy ? "Rendering…" : "Commit 3D Depth FX as New Layer"}
         </button>
       </div>

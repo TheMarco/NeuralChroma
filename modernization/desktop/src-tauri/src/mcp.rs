@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1835,16 +1835,16 @@ pub fn upload_scenario_asset(
         }
         // S1 + SSRF fix: strictly require https:// (or loopback only if MCP server itself is loopback)
         // and reject private/link-local/metadata IP ranges!
-        validate_outbound_fetch_url(put_url, is_loopback_url(&server.url))?;
+        let allow_loopback = is_loopback_url(&server.url);
+        validate_outbound_fetch_url(put_url, allow_loopback)?;
 
         let start = idx * part_size;
         let end = ((idx + 1) * part_size).min(bytes.len());
         if start >= bytes.len() {
             break;
         }
-        let agent = ureq::AgentBuilder::new()
+        let agent = outbound_agent(allow_loopback)
             .timeout(Duration::from_secs(120))
-            .redirects(0)
             .build();
         let resp = agent
             .put(put_url)
@@ -1941,37 +1941,6 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
     is_loopback_authority(authority)
 }
 
-fn parse_url_host_port(url: &str) -> Result<(bool, String, u16), String> {
-    let trimmed = url.trim();
-    let (is_https, after) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("Only http:// and https:// URLs are permitted".to_string());
-    };
-    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("Malformed URL authority".to_string());
-    }
-    let default_port = if is_https { 443 } else { 80 };
-    if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest.find(']').ok_or_else(|| "Malformed IPv6 authority".to_string())?;
-        let host = rest[..end].to_string();
-        let port = if let Some(p_str) = rest[end + 1..].strip_prefix(':') {
-            p_str.parse::<u16>().map_err(|_| "Invalid port in URL".to_string())?
-        } else {
-            default_port
-        };
-        Ok((is_https, host, port))
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let port = p_str.parse::<u16>().map_err(|_| "Invalid port in URL".to_string())?;
-        Ok((is_https, h.to_string(), port))
-    } else {
-        Ok((is_https, authority.to_string(), default_port))
-    }
-}
-
 pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     let v4 = match ip {
         IpAddr::V4(v4) => Some(v4),
@@ -2017,47 +1986,70 @@ pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     false
 }
 
-/// Validates an outbound HTTP/HTTPS URL against SSRF (blocks plain HTTP for non-loopback hosts,
-/// and resolves host IPs to reject private, link-local, cloud-metadata, and disallowed loopback targets).
-pub(crate) fn validate_outbound_fetch_url(url: &str, allow_loopback: bool) -> Result<(), String> {
+/// Check schemes and normalized literals here. DNS belongs exclusively to the socket resolver.
+pub(crate) fn validate_outbound_fetch_url(url: &str, allow_loopback: bool) -> Result<tauri::Url, String> {
     validate_http_url(url, false)?;
-    let (is_https, host, port) = parse_url_host_port(url)?;
-    let host_lower = host.to_ascii_lowercase();
-    let literal_loopback = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if !is_https && (!allow_loopback || !literal_loopback) {
-        return Err(format!(
-            "Plain HTTP fetch blocked for non-loopback target: {url}"
-        ));
+    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Outbound URL must not contain credentials".into());
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ssrf_ip(ip, allow_loopback) {
+    let host = parsed.host_str().ok_or("Missing outbound host")?;
+    let local = allow_loopback && is_loopback_url(url);
+    if !local && (parsed.scheme() == "http" || host == "localhost") {
+        return Err("Only explicitly local services may use HTTP or localhost".into());
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_blocked_ssrf_ip(ip, local) {
             return Err(format!("Blocked SSRF fetch to private/internal IP {ip}"));
         }
-        return Ok(());
     }
-    if let Ok(ip6) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
-        if is_blocked_ssrf_ip(IpAddr::V6(ip6), allow_loopback) {
-            return Err(format!("Blocked SSRF fetch to private/internal IP {ip6}"));
+    Ok(parsed)
+}
+
+struct McpResolver {
+    allow_loopback: bool,
+}
+
+impl McpResolver {
+    fn checked_addrs(&self, netloc: &str, addrs: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+        if addrs.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "No destination addresses"));
         }
-        return Ok(());
-    }
-    // Resolve hostname via system DNS and reject if ANY returned address is private/internal/metadata
-    let addrs: Vec<_> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("Host {host} resolved to no IP addresses"));
-    }
-    for sock in addrs {
-        if is_blocked_ssrf_ip(sock.ip(), allow_loopback) {
-            return Err(format!(
-                "Blocked SSRF fetch: host '{host}' resolved to private/internal IP {}",
-                sock.ip()
-            ));
+        // A local server may also link to public services. Never grant their DNS names
+        // access to loopback, even if only one of several answers points there.
+        let local = self.allow_loopback && is_loopback_authority(netloc);
+        for addr in &addrs {
+            if is_blocked_ssrf_ip(addr.ip(), local) || (local && !addr.ip().to_canonical().is_loopback()) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                    format!("Blocked SSRF destination {netloc} at {}", addr.ip())));
+            }
         }
+        Ok(addrs)
     }
-    Ok(())
+}
+
+impl ureq::Resolver for McpResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        self.checked_addrs(netloc, netloc.to_socket_addrs()?.collect())
+    }
+}
+
+fn outbound_agent(allow_loopback: bool) -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .resolver(McpResolver { allow_loopback })
+        .redirects(0)
+}
+
+// The browser opens the authorization page itself. Retain a DNS check for this
+// handoff only, as it never goes through our HTTP agent.
+pub(crate) fn validate_browser_destination(url: &str, allow_loopback: bool) -> Result<(), String> {
+    use ureq::Resolver;
+    let parsed = validate_outbound_fetch_url(url, allow_loopback)?;
+    let host = parsed.host_str().ok_or("Missing authorization host")?;
+    let port = parsed.port_or_known_default().ok_or("Missing authorization port")?;
+    McpResolver { allow_loopback }.resolve(&format!("{host}:{port}"))
+        .map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
@@ -2808,11 +2800,9 @@ fn run_legacy_sse_exchange(
     timeout_secs: u64,
 ) -> Result<(String, Value), HttpExchangeError> {
     validate_http_url(sse_url, true).map_err(HttpExchangeError::Other)?;
-    let has_auth = headers.keys().any(|k| is_sensitive_header_key(k));
-    let agent = ureq::AgentBuilder::new()
+    let agent = outbound_agent(is_loopback_url(sse_url))
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
-        .redirects(if has_auth { 0 } else { 5 })
         .build();
     let mut req = agent.get(sse_url).set("Accept", "text/event-stream");
     for (k, v) in headers {
@@ -2824,6 +2814,9 @@ fn run_legacy_sse_exchange(
     }
 
     let response = match req.call() {
+        Ok(r) if (300..400).contains(&r.status()) => {
+            return Err(HttpExchangeError::Other("Refusing SSE stream redirect".into()));
+        }
         Ok(r) => r,
         Err(ureq::Error::Status(status, r)) if status == 401 || status == 403 => {
             let www_auth = r.header("www-authenticate").map(|s| s.to_string());
@@ -3141,9 +3134,8 @@ fn http_request_raw(
     // up to 5 hops while validating every redirect destination against SSRF!
     let allow_get_redirects = !has_sensitive && method.eq_ignore_ascii_case("GET");
     let allow_loopback = is_loopback_url(url);
-    let agent = ureq::AgentBuilder::new()
+    let agent = outbound_agent(allow_loopback)
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
-        .redirects(0)
         .build();
 
     let format_headers = |resp: &ureq::Response| -> String {
@@ -3627,9 +3619,8 @@ fn download_image_bytes(
     timeout_secs: u64,
     allow_loopback: bool,
 ) -> Result<Vec<u8>, String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = outbound_agent(allow_loopback)
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
-        .redirects(0)
         .build();
     let mut cur_url = url.to_string();
     let mut hops = 0usize;
@@ -4432,6 +4423,34 @@ for line in sys.stdin:
         let bad_res = http_request_raw("POST", &bad_url, &empty_headers, None, Some(("application/json", b"{}")), 10);
         bad_server.join().unwrap();
         assert!(bad_res.is_err(), "truncated response must return Err, not empty string");
+    }
+
+    #[test]
+    fn mcp_resolver_rejects_private_and_mixed_answers_before_connecting() {
+        use ureq::Resolver;
+        let remote = McpResolver { allow_loopback: false };
+        let local = McpResolver { allow_loopback: true };
+        for target in ["10.0.0.1:443", "169.254.169.254:80", "[fe80::1]:443",
+            "[fd00::1]:443", "[::ffff:192.168.1.1]:443"] {
+            for resolver in [&remote, &local] {
+                assert_eq!(resolver.resolve(target).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        for target in ["127.0.0.1:80", "[::1]:80"] {
+            assert!(remote.resolve(target).is_err());
+            assert_eq!(local.resolve(target).unwrap(), [target.parse::<SocketAddr>().unwrap()]);
+        }
+        let loopbacks = vec!["[::1]:80".parse().unwrap(), "127.0.0.1:80".parse().unwrap()];
+        assert!(remote.checked_addrs("localhost:80", loopbacks.clone()).is_err());
+        assert_eq!(local.checked_addrs("localhost:80", loopbacks.clone()).unwrap(), loopbacks);
+        let public = "8.8.8.8:443".parse().unwrap();
+        assert_eq!(remote.resolve("8.8.8.8:443").unwrap(), [public]);
+        for unsafe_addr in ["192.168.1.1:443", "127.0.0.1:443"] {
+            let mixed = vec![public, unsafe_addr.parse().unwrap()];
+            assert!(local.checked_addrs("public.example:443", mixed).is_err());
+        }
+        let err = outbound_agent(false).build().get("http://127.0.0.1:80").call().unwrap_err();
+        assert_eq!(err.kind(), ureq::ErrorKind::Dns);
     }
 
     #[test]
