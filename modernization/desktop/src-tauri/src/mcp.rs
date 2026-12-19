@@ -2455,44 +2455,6 @@ struct PollOwners {
 
 // Record ownership while scoping, before foreign evidence disappears.
 fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
-    fn has_requested(value: &Value, jid: &str, job_object: bool) -> bool {
-        if let Some(items) = value.as_array() {
-            return items.iter().any(|item| has_requested(item, jid, job_object));
-        }
-        let owner = job_owner(value, job_object).or_else(|| {
-            if value.get("jobs").is_some() { return None; }
-            value.get("job").and_then(|job| job_owner(job, true))
-        });
-        if owner == Some(jid) { return true; }
-        value.as_object().is_some_and(|map| {
-            map.iter().any(|(k, v)| has_requested(v, jid, matches!(k.as_str(), "job" | "jobs")))
-        })
-    }
-    // Once an unowned envelope drops a foreign job, recursively prune unowned
-    // siblings anywhere inside its retained unowned subtrees (including mixed arrays).
-    fn prune_unowned(value: &mut Value, jid: &str, job_object: bool) {
-        if let Some(items) = value.as_array_mut() {
-            items.retain_mut(|item| {
-                if !has_requested(item, jid, job_object) { return false; }
-                prune_unowned(item, jid, job_object);
-                true
-            });
-            return;
-        }
-        let owner = job_owner(value, job_object).or_else(|| {
-            if value.get("jobs").is_some() { return None; }
-            value.get("job").and_then(|job| job_owner(job, true))
-        });
-        if owner == Some(jid) { return; }
-        if let Some(map) = value.as_object_mut() {
-            map.retain(|key, child| {
-                let child_job = matches!(key.as_str(), "job" | "jobs");
-                if !has_requested(child, jid, child_job) { return false; }
-                prune_unowned(child, jid, child_job);
-                true
-            });
-        }
-    }
     fn keep(value: &mut Value, jid: &str, job_object: bool, owners: &mut PollOwners) -> bool {
         if let Some(items) = value.as_array_mut() {
             let mut item_requested = Vec::with_capacity(items.len());
@@ -2510,7 +2472,7 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
                 let mut req = item_requested.into_iter();
                 items.retain_mut(|item| {
                     let ok = req.next().unwrap_or(false);
-                    if ok { prune_unowned(item, jid, job_object); }
+                    if ok { prune_unowned_for_job(item, jid, job_object); }
                     ok
                 });
             }
@@ -2548,7 +2510,7 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
             if unowned && child_owners.foreign {
                 map.retain(|key, child| {
                     let ok = owned_keys.iter().any(|k| k == key);
-                    if ok { prune_unowned(child, jid, matches!(key.as_str(), "job" | "jobs")); }
+                    if ok { prune_unowned_for_job(child, jid, matches!(key.as_str(), "job" | "jobs")); }
                     ok
                 });
             }
@@ -2566,7 +2528,8 @@ fn scope_poll_reply(reply: &mut Value, jid: &str) {
     // Scope envelope fields (e.g. structuredContent) separately from content blocks
     // so raw content-array filtering never drops text blocks before JSON parsing.
     let content = reply.get_mut("content").filter(|v| v.is_array()).map(Value::take);
-    let mut foreign = scope_polled_jobs(reply, jid).foreign;
+    let envelope_owners = scope_polled_jobs(reply, jid);
+    let mut foreign = envelope_owners.foreign;
     if reply.is_null() { return; }
     if let Some(content) = content {
         reply["content"] = content;
@@ -2629,10 +2592,90 @@ fn scope_poll_reply(reply: &mut Value, jid: &str) {
         }
     }
     let mut owned = owned.into_iter();
-    blocks.retain(|item| {
+    blocks.retain_mut(|item| {
         let reports_jid = owned.next().unwrap();
-        !item.is_null() && (!foreign || reports_jid)
+        if item.is_null() || (foreign && !reports_jid) { return false; }
+        // Cross-block foreign evidence also requires pruning unowned siblings
+        // inside retained unowned JSON text blocks (e.g. anonymous assets next to jid).
+        if foreign && item["type"] == "text" && job_owner(item, false) != Some(jid) {
+            if let Some(mut payload) = item["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) {
+                prune_unowned_for_job(&mut payload, jid, false);
+                item["text"] = Value::String(payload.to_string());
+            }
+        }
+        true
     });
+    // If foreign evidence came from content blocks rather than the envelope,
+    // recursively prune any unowned envelope subtrees (such as structuredContent).
+    if foreign && !envelope_owners.foreign {
+        let content = reply.get_mut("content").map(Value::take);
+        prune_unowned_for_job(reply, jid, false);
+        if let Some(content) = content {
+            reply["content"] = content;
+        }
+    }
+}
+
+// Once a foreign job is seen anywhere in a poll reply, recursively prune unowned
+// siblings inside retained unowned subtrees (including mixed arrays), while
+// preserving scalar lifecycle status on single-job wrappers around `jid`.
+fn prune_unowned_for_job(value: &mut Value, jid: &str, job_object: bool) {
+    fn has_requested(value: &Value, jid: &str, job_object: bool) -> bool {
+        if let Some(items) = value.as_array() {
+            return items.iter().any(|item| has_requested(item, jid, job_object));
+        }
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if owner == Some(jid) { return true; }
+        value.as_object().is_some_and(|map| {
+            map.iter().any(|(k, v)| has_requested(v, jid, matches!(k.as_str(), "job" | "jobs")))
+        })
+    }
+    fn contains_list(value: &Value, jid: &str, job_object: bool) -> bool {
+        if value.is_array() { return true; }
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if owner == Some(jid) { return false; }
+        value.as_object().is_some_and(|map| {
+            map.iter().any(|(k, v)| {
+                k == "jobs"
+                    || (JOB_CONTAINERS.contains(&k.as_str())
+                        && contains_list(v, jid, matches!(k.as_str(), "job" | "jobs")))
+            })
+        })
+    }
+    fn prune(value: &mut Value, jid: &str, job_object: bool) {
+        if let Some(items) = value.as_array_mut() {
+            items.retain_mut(|item| {
+                if !has_requested(item, jid, job_object) { return false; }
+                prune(item, jid, job_object);
+                true
+            });
+            return;
+        }
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if owner == Some(jid) { return; }
+        let single_wrapper = !contains_list(value, jid, job_object) && has_requested(value, jid, job_object);
+        if let Some(map) = value.as_object_mut() {
+            map.retain(|key, child| {
+                if single_wrapper && matches!(key.as_str(), "status" | "state") && child.is_string() {
+                    return true;
+                }
+                let child_job = matches!(key.as_str(), "job" | "jobs");
+                if !has_requested(child, jid, child_job) { return false; }
+                prune(child, jid, child_job);
+                true
+            });
+        }
+    }
+    prune(value, jid, job_object);
 }
 
 const JOB_CONTAINERS: [&str; 6] = ["job", "jobs", "data", "result", "results", "structuredContent"];
@@ -2716,7 +2759,9 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
         child.id = child.id.or(owner);
         let owned = child.id.is_some();
         if anonymous && status.is_some()
-            && (owner.is_some() || (!child.from_jobs && (job_object || status.is_some_and(failed_status))))
+            && (owner.is_some()
+                || status.is_some_and(|s| pending_status(s) || failed_status(s))
+                || (!child.from_jobs && job_object))
             && (status.is_some_and(failed_status) || !child.status.is_some_and(|s| pending_status(s) || failed_status(s)))
         {
             child.status = status;
@@ -2734,14 +2779,19 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
         return;
     }
     // Multiple anonymous sub-objects (e.g. intermediate previews in `data: [...]`)
-    // belong to this named job rather than forming independent jobs.
-    if owner.is_some() && nested.len() > 1 && nested.iter().all(|rec| rec.id.is_none()) {
-        let effective = if status.is_some_and(|s| pending_status(s) || failed_status(s)) {
+    // belong to this named, nested `job`, or failed/pending container rather than
+    // forming independent jobs.
+    if (owner.is_some() || job_object || status.is_some_and(|s| pending_status(s) || failed_status(s)))
+        && nested.len() > 1 && nested.iter().all(|rec| rec.id.is_none())
+    {
+        let effective = if status.is_some_and(failed_status) {
+            status
+        } else if let Some(fail) = nested.iter().filter_map(|r| r.status).find(|s| failed_status(s)) {
+            Some(fail)
+        } else if status.is_some_and(pending_status) {
             status
         } else {
-            nested.iter().filter_map(|r| r.status).find(|s| failed_status(s))
-                .or_else(|| nested.iter().filter_map(|r| r.status).find(|s| pending_status(s)))
-                .or(status)
+            nested.iter().filter_map(|r| r.status).find(|s| pending_status(s)).or(status)
         };
         records.truncate(start);
         records.push(JobRecord { id: owner, status: effective, payload: value, from_jobs: false });
@@ -3104,31 +3154,33 @@ where
                     return Vec::new();
                 }
                 // Two-pass source-ordered extraction: save inline/local PNGs first
-                // so a trailing slow resource_link never discards a verified PNG.
-                let payloads = extract_json_payloads(&reply);
+                // so a trailing slow resource_link never discards a verified PNG,
+                // while checking only PRECEDING slots against the 4-asset cap so a
+                // trailing thumbnail never skips an earlier full-res URL.
+                let dl_cap = 4usize.saturating_sub(existing_assets);
                 let mut dl_slots = Vec::new();
-                let mut dl_seen = Vec::new();
-                collect_ordered_slots(&reply, &payloads, job_dir, server, &submitted_ids,
-                    &mut dl_seen, output, &mut dl_slots, next_file_idx, 4usize.saturating_sub(existing_assets));
+                let mut dl_seen_urls = Vec::new();
+                let mut dl_seen_ids = HashSet::new();
+                collect_ordered_slots(&reply, &[], job_dir, server, &submitted_ids,
+                    &mut dl_seen_urls, &mut dl_seen_ids, false, output, &mut dl_slots, next_file_idx, dl_cap);
                 let mut resolved: Vec<Option<McpOutputAsset>> = dl_slots.iter_mut().map(|slot| match slot {
                     OrderedSlot::Ready(asset) => asset.take(),
                     _ => None,
                 }).collect();
-                let mut ready_count = resolved.iter().filter(|a| a.is_some()).count();
                 let mut dl_timed_out = false;
                 for (slot_idx, slot) in dl_slots.into_iter().enumerate() {
+                    let preceding = resolved[..slot_idx].iter().filter(|a| a.is_some()).count();
+                    if preceding >= dl_cap { break; }
                     if let OrderedSlot::RemoteUrl(url) = slot {
-                        if existing_assets + ready_count >= 4 { break; }
                         if Instant::now() >= deadline { dl_timed_out = true; break; }
                         if let Some(asset) = download_remote_slot(&url, job_dir, server, output, Some(deadline), next_file_idx) {
                             resolved[slot_idx] = Some(asset);
-                            ready_count += 1;
                         }
                         if Instant::now() >= deadline { dl_timed_out = true; break; }
                     }
                 }
                 for asset in resolved.into_iter().flatten() {
-                    if existing_assets + added.len() >= 4 { break; }
+                    if added.len() >= dl_cap { break; }
                     added.push(asset);
                 }
                 if dl_timed_out {
@@ -3187,9 +3239,11 @@ where
         let before = (output.assets.len(), asset_ids.len());
         let (source, values) = if mixed { (&Value::Null, &completed) } else { (reply, &payloads) };
         let limit = (polling.is_some() || !pending_ids.is_empty()).then_some(deadline);
-        // Phase 1 (zero network, source order): save every instant local/inline PNG
-        // into its source-ordered slot BEFORE any slow HTTP/asset_download call.
+        // Phase 1 (zero network, exact source order): walk reply/completed records
+        // in true source order (interleaving JSON text blocks, native blocks, URLs,
+        // and asset IDs) and materialize every instant local/inline PNG immediately.
         let mut seen_urls = Vec::new();
+        let mut seen_ids = HashSet::new();
         let expired = || limit.is_some_and(|end| Instant::now() >= end);
         let timeout = "MCP remote job timed out during image retrieval";
         let mut slots: Vec<OrderedSlot> = Vec::new();
@@ -3198,42 +3252,35 @@ where
         if !timed_out {
             if !source.is_null() {
                 collect_ordered_slots(source, &[], job_dir, server, &submitted_ids,
-                    &mut seen_urls, &mut output, &mut slots, &mut next_file_idx, cap);
+                    &mut seen_urls, &mut seen_ids, true, &mut output, &mut slots, &mut next_file_idx, cap);
+            } else {
+                collect_ordered_slots(&Value::Null, values, job_dir, server, &submitted_ids,
+                    &mut seen_urls, &mut seen_ids, true, &mut output, &mut slots, &mut next_file_idx, cap);
             }
-            for value in values {
-                collect_ordered_slots(&Value::Null, std::slice::from_ref(value), job_dir, server, &submitted_ids,
-                    &mut seen_urls, &mut output, &mut slots, &mut next_file_idx, cap);
-                let mut ids = Vec::new();
-                collect_asset_ids_from_json(value, &submitted_ids, &mut ids);
-                for id in ids {
-                    slots.push(OrderedSlot::AssetId(id));
-                }
-            }
-            // Phase 2 (network, per-slot deadline guarded — preserves both local PNGs and source order):
+            // Phase 2 (network, per-slot deadline guarded — preserves both local PNGs and source order;
+            // only PRECEDING materialized slots count toward the output cap so earlier full-res URLs
+            // are never skipped by trailing thumbnails and trailing URLs past cap are never fetched):
             let mut resolved: Vec<Vec<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
                 OrderedSlot::Ready(asset) => asset.take().into_iter().collect(),
                 _ => Vec::new(),
             }).collect();
-            let mut current_count = output.assets.len() + resolved.iter().map(Vec::len).sum::<usize>();
-            let mut net_downloads = 0usize;
             for (slot_idx, slot) in slots.into_iter().enumerate() {
+                let preceding = resolved[..slot_idx].iter().map(Vec::len).sum::<usize>();
                 match slot {
                     OrderedSlot::Ready(_) => {}
                     OrderedSlot::RemoteUrl(url) => {
-                        if net_downloads >= cap { continue; }
+                        if preceding >= cap { continue; }
                         if expired() { timed_out = true; break; }
                         if let Some(asset) = download_remote_slot(&url, job_dir, server, &mut output, limit, &mut next_file_idx) {
                             resolved[slot_idx].push(asset);
-                            current_count += 1;
-                            net_downloads += 1;
                         }
                         if expired() { timed_out = true; break; }
                     }
                     OrderedSlot::AssetId(aid) => {
                         if expired() { timed_out = true; break; }
                         if !asset_ids.contains(&aid) { asset_ids.push(aid.clone()); }
-                        let dl = resolve_one_asset(&aid, current_count, &mut output, failures, on_stage, &mut next_file_idx);
-                        current_count += dl.len();
+                        if preceding >= cap { continue; }
+                        let dl = resolve_one_asset(&aid, output.assets.len() + preceding, &mut output, failures, on_stage, &mut next_file_idx);
                         resolved[slot_idx] = dl;
                         if expired() { timed_out = true; break; }
                     }
@@ -4350,8 +4397,7 @@ fn extract_result_assets(
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
-    let payloads = extract_json_payloads(result);
-    extract_payload_assets(result, &payloads, job_dir, server, submitted_ids, &mut Vec::new(), output, None);
+    extract_payload_assets(result, &[], job_dir, server, submitted_ids, &mut Vec::new(), output, None);
 }
 
 enum OrderedSlot {
@@ -4372,14 +4418,17 @@ fn extract_payload_assets(
     deadline: Option<Instant>,
 ) {
     let mut slots = Vec::new();
+    let mut seen_ids = HashSet::new();
     let mut next_idx = output.assets.len();
     let cap = 8usize.saturating_sub(output.assets.len());
-    collect_ordered_slots(result, payloads, job_dir, server, submitted_ids, seen_urls, output, &mut slots, &mut next_idx, cap);
+    collect_ordered_slots(result, payloads, job_dir, server, submitted_ids, seen_urls, &mut seen_ids, false, output, &mut slots, &mut next_idx, cap);
     let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
         OrderedSlot::Ready(asset) => asset.take(),
         _ => None,
     }).collect();
     for (idx, slot) in slots.into_iter().enumerate() {
+        let preceding = resolved[..idx].iter().filter(|a| a.is_some()).count();
+        if preceding >= cap { break; }
         if let OrderedSlot::RemoteUrl(url) = slot {
             resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
         }
@@ -4391,6 +4440,7 @@ fn extract_payload_assets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ordered_slots(
     result: &Value,
     payloads: &[Value],
@@ -4398,12 +4448,17 @@ fn collect_ordered_slots(
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
     seen_urls: &mut Vec<String>,
+    seen_ids: &mut HashSet<String>,
+    include_ids: bool,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
     next_file_idx: &mut usize,
     local_cap: usize,
 ) {
     let mut local_saved = slots.iter().filter(|s| matches!(s, OrderedSlot::Ready(_))).count();
+    if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        collect_json_slots(sc, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+    }
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
         // Never rescan fragments of split JSON as prose: that bypasses
         // input ownership checks on the reconstructed object.
@@ -4411,6 +4466,7 @@ fn collect_ordered_slots(
             && !arr.iter().filter_map(|block| block["text"].as_str())
                 .any(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok())
             && serde_json::from_str::<serde::de::IgnoredAny>(&extract_plain_text(result)).is_ok();
+        let mut split_emitted = false;
         for item in arr {
             if submitted_object(item, submitted_ids) { continue; }
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -4456,26 +4512,40 @@ fn collect_ordered_slots(
                         collect_uri_slot(uri, image, job_dir, server, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
-            } else if kind == "text" && !split_json {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-                        collect_text_slots(text, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+            } else if kind == "text" {
+                if split_json {
+                    if !split_emitted {
+                        split_emitted = true;
+                        if let Ok(val) = serde_json::from_str::<Value>(&extract_plain_text(result)) {
+                            collect_json_slots(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+                        }
+                    }
+                } else if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
+                        collect_json_slots(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+                    } else {
+                        collect_text_slots(text, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
             }
         }
+    } else if result.get("structuredContent").is_none() && !result.is_null() {
+        collect_json_slots(result, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
 
     for payload in payloads {
-        collect_json_slots(payload, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+        collect_json_slots(payload, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_json_slots(
     val: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
+    seen_ids: &mut HashSet<String>,
+    include_ids: bool,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
@@ -4483,16 +4553,123 @@ fn collect_json_slots(
     local_saved: &mut usize,
     local_cap: usize,
 ) {
-    // A direct string output is an image candidate. Objects in mixed
-    // arrays still need their own image fields or type information.
+    // Walk JSON once in exact traversal order so interleaved asset IDs and
+    // image URLs/data URIs preserve their original relative order.
+    enum JsonSlot<'a> {
+        Uri(&'a str, bool),
+        AssetId(&'a str),
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        val: &Value,
+        image_context: bool,
+        output_object: bool,
+        scalar_id: bool,
+        include_ids: bool,
+        emit_uri: bool,
+        submitted_ids: &HashSet<String>,
+        visit: &mut impl FnMut(JsonSlot<'_>),
+    ) {
+        match val {
+            Value::String(s) => {
+                if include_ids && scalar_id && s.starts_with("asset_") && s.len() > 8
+                    && !s.contains(char::is_whitespace) && !submitted_ids.contains(s)
+                {
+                    visit(JsonSlot::AssetId(s));
+                }
+                if emit_uri
+                    && ((image_context && s.starts_with("data:image/"))
+                        || s.starts_with("https://")
+                        || s.starts_with("http://")
+                        || s.starts_with("file://")
+                        || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s)))
+                {
+                    visit(JsonSlot::Uri(s, image_context));
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, image_context, output_object, scalar_id, include_ids, emit_uri, submitted_ids, visit);
+                }
+            }
+            Value::Object(map) => {
+                if contains_pending_or_failed_job(val) { return; }
+                if submitted_object(val, submitted_ids) {
+                    for child in independent_outputs(val, submitted_ids) {
+                        walk(child, true, true, true, include_ids, emit_uri, submitted_ids, visit);
+                    }
+                    return;
+                }
+                let typed_output = matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
+                    || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
+                let img_obj = image_context || typed_output;
+                let out_obj = output_object || typed_output;
+                for (k, v) in map {
+                    if v.as_str().is_some_and(|id| submitted_ids.contains(id)) { continue; }
+                    let name = normalized_output_key(k);
+                    let field = output_field(&name, v);
+                    if matches!(field, OutputField::Metadata) { continue; }
+                    let child_image = match field {
+                        OutputField::Metadata => continue,
+                        OutputField::Links | OutputField::Other => false,
+                        OutputField::Image => true,
+                        OutputField::ImageUrlOnly => img_obj,
+                        OutputField::Url => img_obj || v.as_str().is_some_and(|s|
+                            has_image_extension(s) || s.starts_with("data:image/")),
+                        OutputField::Container => img_obj,
+                    };
+                    let skip_uri = !emit_uri
+                        || (matches!(field, OutputField::Links) && !image_context)
+                        || (matches!(field, OutputField::ImageUrlOnly) && !img_obj);
+                    let skip_id = matches!(field, OutputField::Links);
+                    if skip_uri && (!include_ids || skip_id) { continue; }
+                    let child_scalar_id = !skip_id && (matches!(name.as_str(), "imageassetid" | "imageassetids"
+                        | "assetid" | "assetids" | "outputassetid"
+                        | "outputassetids" | "resultassetid" | "resultassetids"
+                        | "generatedassetid" | "generatedassetids") || (out_obj && name == "id"));
+                    let child_out_obj = !skip_id && (matches!(name.as_str(), "output" | "outputs" | "image" | "images"
+                        | "asset" | "assets" | "result" | "results" | "items" | "generated")
+                        || (name == "data" && out_obj));
+                    let child_scalar = child_scalar_id || (child_out_obj && v.is_array());
+                    walk(
+                        v,
+                        if skip_uri { false } else { child_image },
+                        child_out_obj,
+                        child_scalar,
+                        include_ids && !skip_id,
+                        !skip_uri,
+                        submitted_ids,
+                        visit,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     let roots = val.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(val));
     for root in roots {
         let image = root.as_str().is_some_and(|s| s.starts_with("data:image/"));
-        collect_urls_from_json(root, image, submitted_ids, &mut |uri, image| {
-            if image {
-                collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
-            }
-        });
+        walk(
+            root,
+            image,
+            false,
+            false,
+            include_ids,
+            true,
+            submitted_ids,
+            &mut |event| match event {
+                JsonSlot::Uri(uri, is_image) => {
+                    if is_image {
+                        collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                    }
+                }
+                JsonSlot::AssetId(id) => {
+                    if seen_ids.insert(id.to_owned()) {
+                        slots.push(OrderedSlot::AssetId(id.to_owned()));
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -4507,15 +4684,18 @@ fn extract_assets_from_text(
     deadline: Option<Instant>,
 ) {
     let mut slots = Vec::new();
+    let mut seen_ids = HashSet::new();
     let mut next_idx = output.assets.len();
     let mut local_saved = 0usize;
     let cap = 8usize.saturating_sub(output.assets.len());
-    collect_text_slots(text, job_dir, server, seen_urls, submitted_ids, output, &mut slots, &mut next_idx, &mut local_saved, cap);
+    collect_text_slots(text, job_dir, server, seen_urls, &mut seen_ids, false, submitted_ids, output, &mut slots, &mut next_idx, &mut local_saved, cap);
     let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
         OrderedSlot::Ready(asset) => asset.take(),
         _ => None,
     }).collect();
     for (idx, slot) in slots.into_iter().enumerate() {
+        let preceding = resolved[..idx].iter().filter(|a| a.is_some()).count();
+        if preceding >= cap { break; }
         if let OrderedSlot::RemoteUrl(url) = slot {
             resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
         }
@@ -4527,11 +4707,14 @@ fn extract_assets_from_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_text_slots(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
+    seen_ids: &mut HashSet<String>,
+    include_ids: bool,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
@@ -4541,7 +4724,7 @@ fn collect_text_slots(
 ) {
     // Parse first: a raw scan would also decode metadata such as a provider logo.
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-        collect_json_slots(&val, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, local_saved, local_cap);
+        collect_json_slots(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, local_saved, local_cap);
         return;
     }
 
@@ -6322,6 +6505,333 @@ for line in sys.stdin:
         }
         fs::remove_dir_all(dir).unwrap();
         result
+    }
+
+    #[test]
+    fn wave24_wave23_audit_regressions_mixed_order_pruning_nesting_and_caps() {
+        let fullres_png = || -> Vec<u8> {
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([16, 200, 90, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            png
+        };
+        let thumb_bytes = base64_decode(SAMPLE_PNG_B64).unwrap();
+        let full_bytes = fullres_png();
+        assert_ne!(full_bytes, thumb_bytes);
+        let full_b64 = base64_encode(&full_bytes);
+
+        let fetch_fullres = |url: &str, _: &McpServerConfig, _: Instant| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://example.invalid/fullres.png");
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([16, 200, 90, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            Ok(png)
+        };
+        let forbid_download = |url: &str, _: &McpServerConfig, _: Instant| -> Result<Vec<u8>, String> {
+            panic!("unexpected remote image download: {url}")
+        };
+
+        // M-01a: JSON text block URL BEFORE native base64 thumbnail preserves full-res first
+        {
+            NEXT_IMAGE_DOWNLOAD.set(Some(fetch_fullres));
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-m01a"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+png = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        result = {'content':[
+            {'type':'text','text':json.dumps({'image_url':'https://example.invalid/fullres.png'})},
+            {'type':'image','mimeType':'image/png','data':png}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,SAMPLE_PNG_B64],"cachedTools":[]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 2);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            assert_eq!(fs::read(&out.assets[1].path).unwrap(), thumb_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M-01b: interleaved asset_id BEFORE data-URI thumbnail preserves full-res first
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-m01b"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+thumb, full = sys.argv[1], sys.argv[2]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            payload = {'outputs':[
+                {'asset_id':'asset_full_123'},
+                {'image_url':'data:image/png;base64,' + thumb}]}
+            result = {'content':[{'type':'text','text':json.dumps(payload)}]}
+        elif name == 'asset_download':
+            assert req['params']['arguments']['asset_id'] == 'asset_full_123'
+            result = {'content':[{'type':'image','mimeType':'image/png','data':full}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,SAMPLE_PNG_B64,full_b64],
+                "cachedTools":[{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 2);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            assert_eq!(fs::read(&out.assets[1].path).unwrap(), thumb_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M-02: recursive pruning keeps scalar lifecycle on single-job wrapper around B
+        for mut reply in [
+            json!({
+                "results":[
+                    {"status":"running","data":{"job_id":"B","asset_id":"asset_preview_B"}},
+                    {"job_id":"X"}
+                ]
+            }),
+            json!({
+                "results":[
+                    {"status":"running","image_url":"https://example.invalid/unowned.png",
+                     "data":{"job_id":"B","data":[{"asset_id":"asset_preview_B"}]}},
+                    {"job_id":"X"}
+                ]
+            }),
+        ] {
+            let owners = scope_polled_jobs(&mut reply, "B");
+            assert!(owners.requested && owners.foreign);
+            assert_eq!(reply["results"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["results"][0]["status"], "running");
+            assert!(reply["results"][0].get("image_url").is_none());
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert!(job.completed_ids.is_empty());
+        }
+        // End-to-end M-02 stdio poll: running wrapper keeps polling and never downloads preview
+        {
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-m02"));
+            fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("calls");
+            let mock = r#"import json, sys
+log, full = sys.argv[1], sys.argv[2]
+def record(m):
+    with open(log, 'a') as f: print(m, file=f)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name, args = req['params']['name'], req['params']['arguments']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({'id':'B','status':'running'})}]}
+        elif name == 'jobs_wait':
+            record(f'wait {args["job_ids"][0]}')
+            payload = {'results':[
+                {'status':'running','data':{'job_id':'B','asset_id':'asset_preview_B'}},
+                {'job_id':'X'}]}
+            result = {'content':[{'type':'text','text':json.dumps(payload)}]}
+        elif name == 'job_get':
+            record(f'get {args["job_id"]}')
+            payload = {'job_id':'B','status':'completed','asset_id':'asset_final_B'}
+            result = {'content':[{'type':'text','text':json.dumps(payload)}]}
+        elif name == 'asset_download':
+            record(args['asset_id'])
+            result = {'content':[{'type':'image','mimeType':'image/png','data':full}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,log,full_b64],
+                "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            assert_eq!(fs::read_to_string(&log).unwrap(), "wait B\nget B\nasset_final_B\n");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M-03: cross-block foreign ownership prunes anonymous siblings in retained text & structuredContent
+        {
+            let mut cross = json!({"content":[
+                {"type":"resource_link","job_id":"X","mimeType":"image/png","uri":"https://example.invalid/x.png"},
+                {"type":"text","text":json!({"results":[
+                    {"image_url":"https://example.invalid/x.png"},
+                    {"job_id":"B"}
+                ]}).to_string()}
+            ]});
+            scope_poll_reply(&mut cross, "B");
+            let blocks = cross["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 1);
+            let parsed: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed, json!({"results":[{"job_id":"B"}]}));
+
+            // Same cross-block guarantee when the mixed results live in structuredContent
+            let mut sc_cross = json!({
+                "structuredContent":{"results":[
+                    {"image_url":"https://example.invalid/x.png"},
+                    {"job_id":"B"}
+                ]},
+                "content":[
+                    {"type":"resource_link","job_id":"X","mimeType":"image/png","uri":"https://example.invalid/x.png"}
+                ]
+            });
+            scope_poll_reply(&mut sc_cross, "B");
+            assert_eq!(sc_cross["structuredContent"], json!({"results":[{"job_id":"B"}]}));
+            assert_eq!(sc_cross["content"], json!([]));
+
+            // Explicitly owned text block keeps its own inner payload intact across foreign siblings
+            let mut owned_block = json!({"content":[
+                {"type":"resource_link","job_id":"X","mimeType":"image/png","uri":"https://example.invalid/x.png"},
+                {"type":"text","job_id":"B","text":json!({"image_url":"https://example.invalid/b.png"}).to_string()}
+            ]});
+            scope_poll_reply(&mut owned_block, "B");
+            assert_eq!(owned_block["content"].as_array().unwrap().len(), 1);
+            assert!(owned_block["content"][0]["text"].as_str().unwrap().contains("b.png"));
+
+            // End-to-end M-03 stdio poll: cross-block foreign image is never downloaded
+            NEXT_IMAGE_DOWNLOAD.set(Some(forbid_download));
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-m03"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+full = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({'id':'B','status':'running'})}]}
+        elif name == 'jobs_wait':
+            result = {'content':[
+                {'type':'resource_link','job_id':'X','mimeType':'image/png','uri':'https://example.invalid/x.png'},
+                {'type':'text','text':json.dumps({'results':[
+                    {'image_url':'https://example.invalid/x.png'},{'job_id':'B'}]})},
+            ]}
+        elif name == 'job_get':
+            result = {'content':[{'type':'text','text':json.dumps({'job_id':'B','status':'completed','asset_id':'asset_final_B'})}]}
+        elif name == 'asset_download':
+            result = {'content':[{'type':'image','mimeType':'image/png','data':full}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,full_b64],
+                "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(NEXT_IMAGE_DOWNLOAD.take().is_some(), "foreign URL should never have been downloaded");
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), full_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // M-04: anonymous nested job/data failure or running overrides completed previews under outer success
+        for status in ["failed", "running"] {
+            for previews in [
+                json!([{"status":"completed","asset_id":"asset_preview_1"}]),
+                json!([
+                    {"status":"completed","asset_id":"asset_preview_1"},
+                    {"status":"completed","asset_id":"asset_preview_2"}
+                ]),
+            ] {
+                for reply in [
+                    json!({"jobs":[
+                        {"id":"B","status":"success","job":{"status":status,"data":previews}},
+                        {"id":"C","status":"running"}
+                    ]}),
+                    json!({"jobs":[
+                        {"id":"B","status":"success","data":{"status":status,"results":previews}},
+                        {"id":"C","status":"running"}
+                    ]}),
+                ] {
+                    let mut job = RemoteJob::default();
+                    job.inspect(&reply, false);
+                    assert!(job.completed_ids.is_empty(), "{reply}");
+                    assert!(job.completed_payloads.is_empty(), "{reply}");
+                    if status == "failed" {
+                        assert_eq!(job.failed_jobs, [(Some("B"), "failed")], "{reply}");
+                        assert_eq!(job.pending_jobs, [(Some("C"), "running")], "{reply}");
+                    } else {
+                        assert_eq!(job.pending_jobs, [(Some("B"), "running"), (Some("C"), "running")], "{reply}");
+                    }
+                }
+            }
+        }
+
+        // M-05: nested 4-image cutoff in asset_download keeps earlier full-res URL over trailing thumbnail
+        {
+            NEXT_IMAGE_DOWNLOAD.set(Some(fetch_fullres));
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-m05"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+thumb = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[
+                {'type':'image','mimeType':'image/png','data':thumb},
+                {'type':'image','mimeType':'image/png','data':thumb},
+                {'type':'image','mimeType':'image/png','data':thumb},
+                {'type':'text','text':json.dumps({'asset_id':'asset_fourth_123'})},
+            ]}
+        elif name == 'asset_download':
+            result = {'content':[
+                {'type':'resource_link','mimeType':'image/png','uri':'https://example.invalid/fullres.png'},
+                {'type':'image','mimeType':'image/png','data':thumb},
+            ]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,SAMPLE_PNG_B64],
+                "cachedTools":[{"name":"asset_download"}]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert_eq!(out.assets.len(), 4);
+            assert_eq!(fs::read(&out.assets[3].path).unwrap(), full_bytes);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // L-01: eight preceding native PNGs stop trailing HTTP URL downloads completely
+        {
+            NEXT_IMAGE_DOWNLOAD.set(Some(forbid_download));
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("wave24-l01"));
+            fs::create_dir_all(&dir).unwrap();
+            let mock = r#"import json, sys
+thumb = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        blocks = [{'type':'image','mimeType':'image/png','data':thumb} for _ in range(8)]
+        blocks.append({'type':'resource_link','mimeType':'image/png','uri':'https://example.invalid/extra1.png'})
+        blocks.append({'type':'text','text':json.dumps({'image_url':'https://example.invalid/extra2.png'})})
+        result = {'content':blocks}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+                "command":"python3","args":["-c",mock,SAMPLE_PNG_B64],"cachedTools":[]})).unwrap();
+            let out = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+                &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+            assert!(NEXT_IMAGE_DOWNLOAD.take().is_some(), "trailing URLs past 8-asset cap must not be fetched");
+            assert_eq!(out.assets.len(), 8);
+            assert_eq!(out.download_attempts, 0);
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
