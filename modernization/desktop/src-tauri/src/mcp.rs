@@ -1849,9 +1849,12 @@ fn upload_fields(payloads: &[Value]) -> Result<Value, String> {
                 if child.is_null() { continue; }
                 let key = match name.as_str() {
                     "asset" => {
-                        // An asset can report failure, but its metadata (id/urls)
-                        // is never multipart transfer instructions.
+                        // An asset can report failure or wrap an explicit `upload` transfer,
+                        // but its own metadata (id, urls) is never transfer instructions.
                         check_failure(child)?;
+                        if let Some(up) = child.get("upload") {
+                            visit(fields, up, true)?;
+                        }
                         continue;
                     }
                     "upload" | "data" | "result" | "structuredContent" => {
@@ -2452,6 +2455,44 @@ struct PollOwners {
 
 // Record ownership while scoping, before foreign evidence disappears.
 fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
+    fn has_requested(value: &Value, jid: &str, job_object: bool) -> bool {
+        if let Some(items) = value.as_array() {
+            return items.iter().any(|item| has_requested(item, jid, job_object));
+        }
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if owner == Some(jid) { return true; }
+        value.as_object().is_some_and(|map| {
+            map.iter().any(|(k, v)| has_requested(v, jid, matches!(k.as_str(), "job" | "jobs")))
+        })
+    }
+    // Once an unowned envelope drops a foreign job, recursively prune unowned
+    // siblings anywhere inside its retained unowned subtrees (including mixed arrays).
+    fn prune_unowned(value: &mut Value, jid: &str, job_object: bool) {
+        if let Some(items) = value.as_array_mut() {
+            items.retain_mut(|item| {
+                if !has_requested(item, jid, job_object) { return false; }
+                prune_unowned(item, jid, job_object);
+                true
+            });
+            return;
+        }
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if owner == Some(jid) { return; }
+        if let Some(map) = value.as_object_mut() {
+            map.retain(|key, child| {
+                let child_job = matches!(key.as_str(), "job" | "jobs");
+                if !has_requested(child, jid, child_job) { return false; }
+                prune_unowned(child, jid, child_job);
+                true
+            });
+        }
+    }
     fn keep(value: &mut Value, jid: &str, job_object: bool, owners: &mut PollOwners) -> bool {
         if let Some(items) = value.as_array_mut() {
             let mut item_requested = Vec::with_capacity(items.len());
@@ -2467,7 +2508,11 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
             });
             if any_foreign {
                 let mut req = item_requested.into_iter();
-                items.retain(|_| req.next().unwrap_or(false));
+                items.retain_mut(|item| {
+                    let ok = req.next().unwrap_or(false);
+                    if ok { prune_unowned(item, jid, job_object); }
+                    ok
+                });
             }
             return true;
         }
@@ -2498,9 +2543,14 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
             owners.foreign |= child_owners.foreign;
             owners.requested |= child_owners.requested;
             // On an unowned mixed envelope where a foreign job was dropped,
-            // retain ONLY subtrees that positively reported the requested job.
+            // retain ONLY subtrees that positively reported the requested job,
+            // and recursively prune unowned items inside retained containers.
             if unowned && child_owners.foreign {
-                map.retain(|key, _| owned_keys.iter().any(|k| k == key));
+                map.retain(|key, child| {
+                    let ok = owned_keys.iter().any(|k| k == key);
+                    if ok { prune_unowned(child, jid, matches!(key.as_str(), "job" | "jobs")); }
+                    ok
+                });
             }
         }
         true
@@ -2513,13 +2563,12 @@ fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
 // Text can be split even when other blocks contain complete JSON. Join
 // fragments before classifying any unowned content as safe to publish.
 fn scope_poll_reply(reply: &mut Value, jid: &str) {
-    // A transport block may carry its own job ID even if structuredContent
-    // reports another job. Scope those blocks separately from the envelope.
+    // Scope envelope fields (e.g. structuredContent) separately from content blocks
+    // so raw content-array filtering never drops text blocks before JSON parsing.
     let content = reply.get_mut("content").filter(|v| v.is_array()).map(Value::take);
     let mut foreign = scope_polled_jobs(reply, jid).foreign;
     if reply.is_null() { return; }
-    if let Some(mut content) = content {
-        foreign |= scope_polled_jobs(&mut content, jid).foreign;
+    if let Some(content) = content {
         reply["content"] = content;
     }
     let Some(blocks) = reply.get_mut("content").and_then(Value::as_array_mut) else { return };
@@ -2529,7 +2578,20 @@ fn scope_poll_reply(reply: &mut Value, jid: &str) {
     for idx in 0..blocks.len() {
         let (previous, rest) = blocks.split_at_mut(idx);
         let item = &mut rest[0];
-        if item["type"] != "text" { continue; }
+        if item["type"] != "text" {
+            let owners = scope_polled_jobs(item, jid);
+            foreign |= owners.foreign;
+            owned[idx] = owners.requested;
+            continue;
+        }
+        if let Some(block_owner) = job_owner(item, false) {
+            if block_owner != jid {
+                foreign = true;
+                *item = Value::Null;
+                continue;
+            }
+            owned[idx] = true;
+        }
         let Some(text) = item["text"].as_str() else { continue };
         let mut parsed = serde_json::from_str::<Value>(text);
         if !partial.is_empty() {
@@ -2552,7 +2614,7 @@ fn scope_poll_reply(reply: &mut Value, jid: &str) {
             Ok(mut payload) => {
                 let owners = scope_polled_jobs(&mut payload, jid);
                 foreign |= owners.foreign;
-                owned[idx] = owners.requested;
+                owned[idx] |= owners.requested;
                 if payload.is_null() {
                     *item = Value::Null;
                 } else {
@@ -2661,7 +2723,7 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
             if !empty_job_list(value, job_object, owned) { child.payload = value; }
         }
         if child.status.is_none() {
-            if status.is_some_and(pending_status) || !child.from_jobs {
+            if status.is_some_and(|s| pending_status(s) || failed_status(s)) || !child.from_jobs {
                 child.status = status;
                 child.payload = value;
             }
@@ -2669,6 +2731,20 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
             && !child.status.is_some_and(|s| pending_status(s) || failed_status(s)) {
             child.payload = value;
         }
+        return;
+    }
+    // Multiple anonymous sub-objects (e.g. intermediate previews in `data: [...]`)
+    // belong to this named job rather than forming independent jobs.
+    if owner.is_some() && nested.len() > 1 && nested.iter().all(|rec| rec.id.is_none()) {
+        let effective = if status.is_some_and(|s| pending_status(s) || failed_status(s)) {
+            status
+        } else {
+            nested.iter().filter_map(|r| r.status).find(|s| failed_status(s))
+                .or_else(|| nested.iter().filter_map(|r| r.status).find(|s| pending_status(s)))
+                .or(status)
+        };
+        records.truncate(start);
+        records.push(JobRecord { id: owner, status: effective, payload: value, from_jobs: false });
         return;
     }
     if let Some(status) = status {
@@ -2997,41 +3073,80 @@ where
     let mut failures = Vec::new();
     let mut completed_text = Vec::new();
     let mut downloaded_asset_ids = HashSet::new();
-    let mut resolve_assets = |ids: &[String], output: &mut McpToolOutput, failures: &mut Vec<String>, on_stage: &mut F| {
-        if ids.is_empty() || !has_tool("asset_download") { return; }
+    let mut next_file_idx = 0usize;
+    let mut resolve_one_asset = |aid: &str,
+                                 existing_assets: usize,
+                                 output: &mut McpToolOutput,
+                                 failures: &mut Vec<String>,
+                                 on_stage: &mut F,
+                                 next_file_idx: &mut usize| -> Vec<McpOutputAsset> {
+        if !has_tool("asset_download") || existing_assets >= 4 || downloaded_asset_ids.len() >= 4
+            || cancel_flag.load(Ordering::SeqCst)
+        {
+            return Vec::new();
+        }
+        if !downloaded_asset_ids.insert(aid.to_owned()) { return Vec::new(); }
         output.image_expected = true;
         on_stage("Downloading generated image…".to_string());
-        for aid in ids {
-            if output.assets.len() >= 4 || downloaded_asset_ids.len() >= 4 || cancel_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            if !downloaded_asset_ids.insert(aid.clone()) { continue; }
-            if Instant::now() >= deadline {
-                failures.push("MCP remote job timed out before asset download".into());
-                break;
-            }
-            let mut args = json!({"asset_id":aid, "format":"png", "response_format":"json"});
-            if let Some(team) = team_id.filter(|s| !s.trim().is_empty()) { args["team_id"] = json!(team); }
-            if let Some(project) = project_id.filter(|s| !s.trim().is_empty()) { args["project_id"] = json!(project); }
-            let before = (output.assets.len(), output.warnings.len());
-            match call(json!({"name":"asset_download", "arguments":args}), deadline) {
-                Ok((_, reply)) if reply["isError"] != true => {
-                    extract_payload_assets(&reply, &extract_json_payloads(&reply), job_dir, server,
-                        &submitted_ids, &mut Vec::new(), output, Some(deadline));
-                    output.assets.truncate(4);
-                    if before == (output.assets.len(), output.warnings.len()) {
-                        output.warnings.push("Image download failed: asset_download returned no image".into());
+        if Instant::now() >= deadline {
+            failures.push("MCP remote job timed out before asset download".into());
+            return Vec::new();
+        }
+        let mut args = json!({"asset_id":aid, "format":"png", "response_format":"json"});
+        if let Some(team) = team_id.filter(|s| !s.trim().is_empty()) { args["team_id"] = json!(team); }
+        if let Some(project) = project_id.filter(|s| !s.trim().is_empty()) { args["project_id"] = json!(project); }
+        let warn_before = output.warnings.len();
+        let mut added = Vec::new();
+        match call(json!({"name":"asset_download", "arguments":args}), deadline) {
+            Ok((_, reply)) if reply["isError"] != true => {
+                if Instant::now() >= deadline {
+                    failures.push("MCP remote job timed out during asset download".into());
+                    return Vec::new();
+                }
+                // Two-pass source-ordered extraction: save inline/local PNGs first
+                // so a trailing slow resource_link never discards a verified PNG.
+                let payloads = extract_json_payloads(&reply);
+                let mut dl_slots = Vec::new();
+                let mut dl_seen = Vec::new();
+                collect_ordered_slots(&reply, &payloads, job_dir, server, &submitted_ids,
+                    &mut dl_seen, output, &mut dl_slots, next_file_idx, 4usize.saturating_sub(existing_assets));
+                let mut resolved: Vec<Option<McpOutputAsset>> = dl_slots.iter_mut().map(|slot| match slot {
+                    OrderedSlot::Ready(asset) => asset.take(),
+                    _ => None,
+                }).collect();
+                let mut ready_count = resolved.iter().filter(|a| a.is_some()).count();
+                let mut dl_timed_out = false;
+                for (slot_idx, slot) in dl_slots.into_iter().enumerate() {
+                    if let OrderedSlot::RemoteUrl(url) = slot {
+                        if existing_assets + ready_count >= 4 { break; }
+                        if Instant::now() >= deadline { dl_timed_out = true; break; }
+                        if let Some(asset) = download_remote_slot(&url, job_dir, server, output, Some(deadline), next_file_idx) {
+                            resolved[slot_idx] = Some(asset);
+                            ready_count += 1;
+                        }
+                        if Instant::now() >= deadline { dl_timed_out = true; break; }
                     }
                 }
-                Ok(_) => output.warnings.push("Image download failed: asset_download reported an error".into()),
-                Err(e) => output.warnings.push(format!("Image download failed: asset_download: {e}")),
+                for asset in resolved.into_iter().flatten() {
+                    if existing_assets + added.len() >= 4 { break; }
+                    added.push(asset);
+                }
+                if dl_timed_out {
+                    failures.push("MCP remote job timed out during asset download".into());
+                } else if added.is_empty() && warn_before == output.warnings.len() {
+                    output.warnings.push("Image download failed: asset_download returned no image".into());
+                }
             }
-            if Instant::now() >= deadline {
-                output.assets.truncate(before.0);
-                failures.push("MCP remote job timed out during asset download".into());
-                break;
+            Ok(_) => output.warnings.push("Image download failed: asset_download reported an error".into()),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    failures.push("MCP remote job timed out during asset download".into());
+                } else {
+                    output.warnings.push(format!("Image download failed: asset_download: {e}"));
+                }
             }
         }
+        added
     };
 
     let mut inspect = |reply: &Value, text: &str, polling: Option<&str>,
@@ -3072,50 +3187,63 @@ where
         let before = (output.assets.len(), asset_ids.len());
         let (source, values) = if mixed { (&Value::Null, &completed) } else { (reply, &payloads) };
         let limit = (polling.is_some() || !pending_ids.is_empty()).then_some(deadline);
-        // Phase 1 (zero network): materialize every local/inline image across
-        // native blocks and all completed records first so no slow download can
-        // preempt an already-present PNG.
+        // Phase 1 (zero network, source order): save every instant local/inline PNG
+        // into its source-ordered slot BEFORE any slow HTTP/asset_download call.
         let mut seen_urls = Vec::new();
         let expired = || limit.is_some_and(|end| Instant::now() >= end);
         let timeout = "MCP remote job timed out during image retrieval";
-        let native = (!source.is_null()).then_some((source, &[][..]));
-        let items: Vec<_> = values.iter().map(|value| (&Value::Null, std::slice::from_ref(value))).collect();
-        let mut per_item_ids: Vec<Vec<String>> = Vec::with_capacity(items.len());
+        let mut slots: Vec<OrderedSlot> = Vec::new();
         let mut timed_out = expired();
+        let cap = 8usize.saturating_sub(output.assets.len());
         if !timed_out {
-            if let Some((blocks, item)) = native {
-                extract_payload_assets_pass(blocks, item, job_dir, server, &submitted_ids,
-                    &mut seen_urls, &mut output, limit, AssetPass::LocalOnly);
+            if !source.is_null() {
+                collect_ordered_slots(source, &[], job_dir, server, &submitted_ids,
+                    &mut seen_urls, &mut output, &mut slots, &mut next_file_idx, cap);
             }
-            for &(_, item) in &items {
+            for value in values {
+                collect_ordered_slots(&Value::Null, std::slice::from_ref(value), job_dir, server, &submitted_ids,
+                    &mut seen_urls, &mut output, &mut slots, &mut next_file_idx, cap);
                 let mut ids = Vec::new();
-                if let [value] = item {
-                    collect_asset_ids_from_json(value, &submitted_ids, &mut ids);
+                collect_asset_ids_from_json(value, &submitted_ids, &mut ids);
+                for id in ids {
+                    slots.push(OrderedSlot::AssetId(id));
                 }
-                per_item_ids.push(ids);
-                extract_payload_assets_pass(&Value::Null, item, job_dir, server, &submitted_ids,
-                    &mut seen_urls, &mut output, limit, AssetPass::LocalOnly);
             }
-            // Phase 2 (network, per-download deadline guarded — never truncates earlier verified PNGs):
-            if let Some((blocks, item)) = native {
-                extract_payload_assets_pass(blocks, item, job_dir, server, &submitted_ids,
-                    &mut seen_urls, &mut output, limit, AssetPass::NetworkOnly);
-                if expired() { timed_out = true; }
-            }
-            if !timed_out {
-                for (&(_, item), item_ids) in items.iter().zip(per_item_ids) {
-                    if expired() { timed_out = true; break; }
-                    extract_payload_assets_pass(&Value::Null, item, job_dir, server, &submitted_ids,
-                        &mut seen_urls, &mut output, limit, AssetPass::NetworkOnly);
-                    if expired() { timed_out = true; break; }
-                    let start_ids = asset_ids.len();
-                    for id in item_ids {
-                        if !asset_ids.contains(&id) { asset_ids.push(id); }
+            // Phase 2 (network, per-slot deadline guarded — preserves both local PNGs and source order):
+            let mut resolved: Vec<Vec<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
+                OrderedSlot::Ready(asset) => asset.take().into_iter().collect(),
+                _ => Vec::new(),
+            }).collect();
+            let mut current_count = output.assets.len() + resolved.iter().map(Vec::len).sum::<usize>();
+            let mut net_downloads = 0usize;
+            for (slot_idx, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    OrderedSlot::Ready(_) => {}
+                    OrderedSlot::RemoteUrl(url) => {
+                        if net_downloads >= cap { continue; }
+                        if expired() { timed_out = true; break; }
+                        if let Some(asset) = download_remote_slot(&url, job_dir, server, &mut output, limit, &mut next_file_idx) {
+                            resolved[slot_idx].push(asset);
+                            current_count += 1;
+                            net_downloads += 1;
+                        }
+                        if expired() { timed_out = true; break; }
                     }
-                    // Finish this record's downloads before a later sibling can stall.
-                    resolve_assets(&asset_ids[start_ids..], &mut output, failures, on_stage);
-                    if expired() { timed_out = true; break; }
+                    OrderedSlot::AssetId(aid) => {
+                        if expired() { timed_out = true; break; }
+                        if !asset_ids.contains(&aid) { asset_ids.push(aid.clone()); }
+                        let dl = resolve_one_asset(&aid, current_count, &mut output, failures, on_stage, &mut next_file_idx);
+                        current_count += dl.len();
+                        resolved[slot_idx] = dl;
+                        if expired() { timed_out = true; break; }
+                    }
                 }
+            }
+            // Phase 3: emit materialized assets in exact original source order.
+            for mut asset in resolved.into_iter().flatten() {
+                if output.assets.len() >= 8 { break; }
+                asset.index = output.assets.len();
+                output.assets.push(asset);
             }
         }
         if timed_out && !failures.iter().any(|f| f.contains("timed out")) {
@@ -4226,13 +4354,13 @@ fn extract_result_assets(
     extract_payload_assets(result, &payloads, job_dir, server, submitted_ids, &mut Vec::new(), output, None);
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum AssetPass {
-    All,
-    LocalOnly,
-    NetworkOnly,
+enum OrderedSlot {
+    Ready(Option<McpOutputAsset>),
+    RemoteUrl(String),
+    AssetId(String),
 }
 
+#[cfg(test)]
 fn extract_payload_assets(
     result: &Value,
     payloads: &[Value],
@@ -4243,10 +4371,27 @@ fn extract_payload_assets(
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
-    extract_payload_assets_pass(result, payloads, job_dir, server, submitted_ids, seen_urls, output, deadline, AssetPass::All);
+    let mut slots = Vec::new();
+    let mut next_idx = output.assets.len();
+    let cap = 8usize.saturating_sub(output.assets.len());
+    collect_ordered_slots(result, payloads, job_dir, server, submitted_ids, seen_urls, output, &mut slots, &mut next_idx, cap);
+    let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
+        OrderedSlot::Ready(asset) => asset.take(),
+        _ => None,
+    }).collect();
+    for (idx, slot) in slots.into_iter().enumerate() {
+        if let OrderedSlot::RemoteUrl(url) = slot {
+            resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
+        }
+    }
+    for mut asset in resolved.into_iter().flatten() {
+        if output.assets.len() >= 8 { break; }
+        asset.index = output.assets.len();
+        output.assets.push(asset);
+    }
 }
 
-fn extract_payload_assets_pass(
+fn collect_ordered_slots(
     result: &Value,
     payloads: &[Value],
     job_dir: &Path,
@@ -4254,9 +4399,11 @@ fn extract_payload_assets_pass(
     submitted_ids: &HashSet<String>,
     seen_urls: &mut Vec<String>,
     output: &mut McpToolOutput,
-    deadline: Option<Instant>,
-    pass: AssetPass,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_cap: usize,
 ) {
+    let mut local_saved = slots.iter().filter(|s| matches!(s, OrderedSlot::Ready(_))).count();
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
         // Never rescan fragments of split JSON as prose: that bypasses
         // input ownership checks on the reconstructed object.
@@ -4269,46 +4416,50 @@ fn extract_payload_assets_pass(
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             if kind == "image" {
                 if let Some(b64) = item.get("data").and_then(Value::as_str) {
-                    if pass != AssetPass::NetworkOnly {
+                    if local_saved < local_cap {
                         let mime = item
                             .get("mimeType")
                             .and_then(Value::as_str)
                             .unwrap_or("image/png");
                         if let Ok(bytes) = base64_decode(b64) {
                             if let Some(asset) =
-                                save_verified_image(&bytes, mime, "MCP image block", job_dir, output.assets.len())
+                                save_verified_image(&bytes, mime, "MCP image block", job_dir, *next_file_idx)
                             {
-                                output.assets.push(asset);
+                                *next_file_idx += 1;
+                                local_saved += 1;
+                                slots.push(OrderedSlot::Ready(Some(asset)));
                             }
                         }
                     }
                 } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
-                    collect_uri_asset_pass(uri, true, job_dir, server, seen_urls, output, deadline, pass);
+                    collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
                 if submitted_object(res, submitted_ids) { continue; }
                 let mime = res.get("mimeType").or_else(|| item.get("mimeType")).and_then(Value::as_str);
                 if let Some(b64) = res.get("blob").and_then(Value::as_str) {
-                    if pass != AssetPass::NetworkOnly {
+                    if local_saved < local_cap {
                         if let Ok(bytes) = base64_decode(b64) {
                             if let Some(asset) = save_verified_image(&bytes, mime.unwrap_or("image/png"),
-                                "MCP resource", job_dir, output.assets.len())
+                                "MCP resource", job_dir, *next_file_idx)
                             {
-                                output.assets.push(asset);
+                                *next_file_idx += 1;
+                                local_saved += 1;
+                                slots.push(OrderedSlot::Ready(Some(asset)));
                             }
                         }
                     }
                 } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
                     let image = mime.is_some_and(|mime| mime.starts_with("image/"));
                     if image || kind == "resource" {
-                        collect_uri_asset_pass(uri, image, job_dir, server, seen_urls, output, deadline, pass);
+                        collect_uri_slot(uri, image, job_dir, server, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
             } else if kind == "text" && !split_json {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-                        extract_assets_from_text_pass(text, job_dir, server, seen_urls, submitted_ids, output, deadline, pass);
+                        collect_text_slots(text, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
             }
@@ -4316,19 +4467,21 @@ fn extract_payload_assets_pass(
     }
 
     for payload in payloads {
-        extract_assets_from_json_pass(payload, job_dir, server, seen_urls, submitted_ids, output, deadline, pass);
+        collect_json_slots(payload, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
 }
 
-fn extract_assets_from_json_pass(
+fn collect_json_slots(
     val: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
-    deadline: Option<Instant>,
-    pass: AssetPass,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_saved: &mut usize,
+    local_cap: usize,
 ) {
     // A direct string output is an image candidate. Objects in mixed
     // arrays still need their own image fields or type information.
@@ -4337,7 +4490,7 @@ fn extract_assets_from_json_pass(
         let image = root.as_str().is_some_and(|s| s.starts_with("data:image/"));
         collect_urls_from_json(root, image, submitted_ids, &mut |uri, image| {
             if image {
-                collect_uri_asset_pass(uri, true, job_dir, server, seen_urls, output, deadline, pass);
+                collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         });
     }
@@ -4353,28 +4506,52 @@ fn extract_assets_from_text(
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
-    extract_assets_from_text_pass(text, job_dir, server, seen_urls, submitted_ids, output, deadline, AssetPass::All);
+    let mut slots = Vec::new();
+    let mut next_idx = output.assets.len();
+    let mut local_saved = 0usize;
+    let cap = 8usize.saturating_sub(output.assets.len());
+    collect_text_slots(text, job_dir, server, seen_urls, submitted_ids, output, &mut slots, &mut next_idx, &mut local_saved, cap);
+    let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
+        OrderedSlot::Ready(asset) => asset.take(),
+        _ => None,
+    }).collect();
+    for (idx, slot) in slots.into_iter().enumerate() {
+        if let OrderedSlot::RemoteUrl(url) = slot {
+            resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
+        }
+    }
+    for mut asset in resolved.into_iter().flatten() {
+        if output.assets.len() >= 8 { break; }
+        asset.index = output.assets.len();
+        output.assets.push(asset);
+    }
 }
 
-fn extract_assets_from_text_pass(
+fn collect_text_slots(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
-    deadline: Option<Instant>,
-    pass: AssetPass,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_saved: &mut usize,
+    local_cap: usize,
 ) {
     // Parse first: a raw scan would also decode metadata such as a provider logo.
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-        extract_assets_from_json_pass(&val, job_dir, server, seen_urls, submitted_ids, output, deadline, pass);
+        collect_json_slots(&val, job_dir, server, seen_urls, submitted_ids, output, slots, next_file_idx, local_saved, local_cap);
         return;
     }
 
-    if pass != AssetPass::NetworkOnly {
+    if *local_saved < local_cap {
         if let Some(pos) = text.find("data:image/") {
-            extract_data_image(&text[pos..], job_dir, output);
+            if let Some(asset) = decode_data_image(&text[pos..], job_dir, *next_file_idx) {
+                *next_file_idx += 1;
+                *local_saved += 1;
+                slots.push(OrderedSlot::Ready(Some(asset)));
+            }
         }
     }
 
@@ -4395,7 +4572,7 @@ fn extract_assets_from_text_pass(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_asset_pass(tok, false, job_dir, server, seen_urls, output, deadline, pass);
+                collect_uri_slot(tok, false, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         } else if server.transport == "stdio" && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
@@ -4404,23 +4581,18 @@ fn extract_assets_from_text_pass(
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_asset_pass(tok, false, job_dir, server, seen_urls, output, deadline, pass);
+                collect_uri_slot(tok, false, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         }
     }
 }
 
-fn extract_data_image(uri: &str, job_dir: &Path, output: &mut McpToolOutput) {
-    let Some((mime, b64)) = uri.strip_prefix("data:").and_then(|s| s.split_once(";base64,")) else {
-        return;
-    };
+fn decode_data_image(uri: &str, job_dir: &Path, file_idx: usize) -> Option<McpOutputAsset> {
+    let (mime, b64) = uri.strip_prefix("data:").and_then(|s| s.split_once(";base64,"))?;
     let end = b64.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
         .unwrap_or(b64.len());
-    if let Ok(bytes) = base64_decode(&b64[..end]) {
-        if let Some(asset) = save_verified_image(&bytes, mime, "Data URI", job_dir, output.assets.len()) {
-            output.assets.push(asset);
-        }
-    }
+    let bytes = base64_decode(&b64[..end]).ok()?;
+    save_verified_image(&bytes, mime, "Data URI", job_dir, file_idx)
 }
 
 fn is_windows_drive_path(s: &str) -> bool {
@@ -4533,30 +4705,36 @@ fn collect_urls_from_json(
     }
 }
 
-fn collect_uri_asset_pass(
+fn collect_uri_slot(
     uri: &str,
     image_expected: bool,
     job_dir: &Path,
     server: &McpServerConfig,
     seen: &mut Vec<String>,
     output: &mut McpToolOutput,
-    deadline: Option<Instant>,
-    pass: AssetPass,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_saved: &mut usize,
+    local_cap: usize,
 ) {
     let is_http = uri.starts_with("https://") || uri.starts_with("http://");
-    if is_http && pass == AssetPass::LocalOnly { return; }
-    if !is_http && pass == AssetPass::NetworkOnly { return; }
     // A URL previously seen in prose may be identified as an image later.
     if image_expected && is_http {
         output.image_expected = true;
     }
-    if output.assets.len() >= 8 || seen.iter().any(|u| u == uri) {
+    if seen.iter().any(|u| u == uri) {
         return;
     }
     seen.push(uri.to_string());
 
     if image_expected && uri.starts_with("data:image/") {
-        extract_data_image(uri, job_dir, output);
+        if *local_saved < local_cap {
+            if let Some(asset) = decode_data_image(uri, job_dir, *next_file_idx) {
+                *next_file_idx += 1;
+                *local_saved += 1;
+                slots.push(OrderedSlot::Ready(Some(asset)));
+            }
+        }
         return;
     }
 
@@ -4573,14 +4751,16 @@ fn collect_uri_asset_pass(
         }
     }) {
         // Security: remote HTTP MCP servers must NEVER be able to read arbitrary local image files!
-        if server.transport != "stdio" {
+        if server.transport != "stdio" || *local_saved >= local_cap {
             return;
         }
         if let Ok(bytes) = fs::read(local_path) {
             if let Some(asset) =
-                save_verified_image(&bytes, "", "Local file output", job_dir, output.assets.len())
+                save_verified_image(&bytes, "", "Local file output", job_dir, *next_file_idx)
             {
-                output.assets.push(asset);
+                *next_file_idx += 1;
+                *local_saved += 1;
+                slots.push(OrderedSlot::Ready(Some(asset)));
             }
         }
         return;
@@ -4590,18 +4770,35 @@ fn collect_uri_asset_pass(
         if has_image_extension(uri) {
             output.image_expected = true;
         }
-        #[cfg(test)]
-        { output.download_attempts += 1; }
-        let result = download_image_bytes(uri, server, deadline).and_then(|bytes| {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err("MCP HTTP deadline expired".into());
-            }
-            save_verified_image(&bytes, "", "Remote image URL", job_dir, output.assets.len())
-                .ok_or_else(|| "invalid, unsupported or unwritable image".to_owned())
-        });
-        match result {
-            Ok(asset) => output.assets.push(asset),
-            Err(e) => output.warnings.push(format!("Image download failed: {e}")),
+        slots.push(OrderedSlot::RemoteUrl(uri.to_string()));
+    }
+}
+
+fn download_remote_slot(
+    uri: &str,
+    job_dir: &Path,
+    server: &McpServerConfig,
+    output: &mut McpToolOutput,
+    deadline: Option<Instant>,
+    next_file_idx: &mut usize,
+) -> Option<McpOutputAsset> {
+    #[cfg(test)]
+    { output.download_attempts += 1; }
+    let result = download_image_bytes(uri, server, deadline).and_then(|bytes| {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("MCP HTTP deadline expired".into());
+        }
+        save_verified_image(&bytes, "", "Remote image URL", job_dir, *next_file_idx)
+            .ok_or_else(|| "invalid, unsupported or unwritable image".to_owned())
+    });
+    match result {
+        Ok(asset) => {
+            *next_file_idx += 1;
+            Some(asset)
+        }
+        Err(e) => {
+            output.warnings.push(format!("Image download failed: {e}"));
+            None
         }
     }
 }
@@ -6041,8 +6238,10 @@ for line in sys.stdin:
         if name == 'generate':
             payload = {'jobs':[{'id':'A','status':'completed','asset_id':'asset_render_A'}, {'id':'B'}]}
             if mode == 'timeout': payload['jobs'][1]['status'] = 'running'
-            if mode in ('foreign', 'mixed', 'nested-mixed', 'mixed-results', 'ack', 'text', 'inherited-text', 'native-slow'):
+            if mode in ('foreign', 'mixed', 'nested-mixed', 'mixed-results', 'ack', 'text', 'inherited-text', 'native-slow', 'mixed-partial-results', 'dl-native-slow'):
                 payload = {'id':'B','status':'running'}
+            if mode == 'single-failed-result':
+                payload = {'status':'failed','results':[{'job_id':'B','asset_id':'asset_bad_B'}]}
             if mode in ('success', 'running'): payload = {'status':mode,'data':payload}
             if mode == 'results-siblings':
                 payload = {'status':'success','results':[
@@ -6073,12 +6272,17 @@ for line in sys.stdin:
             if mode == 'foreign':
                 result = {'content':[text({'id':'X','status':'completed'}),
                     {'type':'image','mimeType':'image/png','data':png}]}
-            elif mode in ('mixed', 'nested-mixed', 'mixed-results'):
+            elif mode in ('mixed', 'nested-mixed', 'mixed-results', 'mixed-partial-results'):
                 payload = {'jobs':[{'id':'X','status':'completed','asset_id':'asset_foreign_X'}, {'id':'B'}]}
                 if mode == 'nested-mixed': payload = {'status':'success','data':payload}
-                key = 'results' if mode == 'mixed-results' else 'assets'
-                payload[key] = [{'asset_id':'asset_foreign_X'} if mode == 'mixed-results' else {'id':'asset_foreign_X'}]
+                if mode == 'mixed-partial-results':
+                    payload['results'] = [{'asset_id':'asset_foreign_X'}, {'job_id':'B'}]
+                else:
+                    key = 'results' if mode == 'mixed-results' else 'assets'
+                    payload[key] = [{'asset_id':'asset_foreign_X'} if mode == 'mixed-results' else {'id':'asset_foreign_X'}]
                 result = {'content':[text(payload)]}
+            elif mode == 'dl-native-slow':
+                result = {'structuredContent':{'id':'B','status':'completed','asset_id':'asset_dl_slow'}}
             elif mode == 'text':
                 result = {'content':[text({'status':'success','job':{'id':'B','status':'completed',
                     'data':[],'output':'Generation complete'}})]}
@@ -6097,7 +6301,12 @@ for line in sys.stdin:
         elif name == 'asset_download':
             record(args['asset_id'])
             if mode == 'slow-dl-first' and args['asset_id'] == 'asset_slow_A': time.sleep(6)
-            result = {'content':[{'type':'image','mimeType':'image/png','data':png}]}
+            if mode == 'dl-native-slow':
+                result = {'content':[
+                    {'type':'image','mimeType':'image/png','data':png},
+                    {'type':'resource_link','mimeType':'image/png','uri':'https://example.invalid/slow.png'}]}
+            else:
+                result = {'content':[{'type':'image','mimeType':'image/png','data':png}]}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 "#;
         let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
@@ -6113,6 +6322,114 @@ for line in sys.stdin:
         }
         fs::remove_dir_all(dir).unwrap();
         result
+    }
+
+    #[test]
+    fn wave23_wave22_audit_regressions_order_failure_pruning_and_nested_dl() {
+        // M-01: preserve exact source order (full-res remote resource_link BEFORE base64 thumbnail)
+        let fullres_png = || -> Vec<u8> {
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 128, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            png
+        };
+        let fetch_fullres = |url: &str, _: &McpServerConfig, _: Instant| -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://example.invalid/fullres.png");
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 128, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            Ok(png)
+        };
+        NEXT_IMAGE_DOWNLOAD.set(Some(fetch_fullres));
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave23-order"));
+        fs::create_dir_all(&dir).unwrap();
+        let mock = r#"import json, sys
+png = sys.argv[1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        result = {'content':[
+            {'type':'resource_link','mimeType':'image/png','uri':'https://example.invalid/fullres.png'},
+            {'type':'image','mimeType':'image/png','data':png}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+            "command":"python3","args":["-c",mock,SAMPLE_PNG_B64],"cachedTools":[]})).unwrap();
+        let ordered = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+            &AtomicBool::new(false), |_| {}, Duration::from_secs(5)).unwrap();
+        assert_eq!(ordered.assets.len(), 2);
+        assert_eq!(ordered.assets[0].index, 0);
+        assert_eq!(ordered.assets[1].index, 1);
+        assert_eq!(fs::read(&ordered.assets[0].path).unwrap(), fullres_png());
+        assert_eq!(fs::read(&ordered.assets[1].path).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+
+        // M-02: single-item failed results[] wrapper propagates failure and never downloads asset_bad_B
+        let failed = run_stdio_jobs("single-failed-result", Duration::from_secs(5), "");
+        assert!(failed.is_err_and(|e| e.contains("job B ended with status 'failed'")));
+
+        // M-03: mixed envelope with partially attributed `results` drops anonymous foreign asset
+        let mut partial = json!({
+            "jobs":[{"id":"X","status":"completed","asset_id":"asset_foreign_X"},{"id":"B"}],
+            "results":[{"asset_id":"asset_foreign_X"},{"job_id":"B"}]
+        });
+        let owners = scope_polled_jobs(&mut partial, "B");
+        assert!(owners.requested && owners.foreign);
+        assert_eq!(partial, json!({"jobs":[{"id":"B"}],"results":[{"job_id":"B"}]}));
+        let partial_out = run_stdio_jobs("mixed-partial-results", Duration::from_secs(5),
+            "wait B\nget B\nasset_render_B\n").unwrap();
+        assert_eq!(partial_out.assets.len(), 1);
+        assert!(!partial_out.text_output.contains("asset_foreign_X"));
+
+        // M-04: multiple anonymous data records inside a running/failed named job preserve job lifecycle
+        for status in ["running", "failed"] {
+            let reply = json!({"jobs":[{
+                "id":"B","status":status,"data":[
+                    {"status":"completed","asset_id":"asset_preview_1"},
+                    {"status":"completed","asset_id":"asset_preview_2"}
+                ]
+            }]});
+            let mut job = RemoteJob::default();
+            job.inspect(&reply, false);
+            assert!(job.completed_ids.is_empty(), "{reply}");
+            if status == "running" {
+                assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            } else {
+                assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+            }
+        }
+
+        // M-05: nested asset_download preserves native base64 PNG when trailing resource_link stalls
+        let stall = |url: &str, _: &McpServerConfig, deadline: Instant| {
+            assert_eq!(url, "https://example.invalid/slow.png");
+            thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+            base64_decode(SAMPLE_PNG_B64)
+        };
+        NEXT_IMAGE_DOWNLOAD.set(Some(stall));
+        let dl_out = run_stdio_jobs("dl-native-slow", Duration::from_millis(900),
+            "wait B\nasset_dl_slow\n").unwrap();
+        assert_eq!(dl_out.assets.len(), 1);
+        assert!(dl_out.warnings.iter().any(|w| w.contains("timed out")));
+
+        // L-01: foreign native block does NOT drop a sibling text JSON block reporting B
+        let mut mixed_reply = json!({"content":[
+            {"type":"image","job_id":"X","mimeType":"image/png","data":SAMPLE_PNG_B64},
+            {"type":"text","text":json!({"id":"B","status":"completed","asset_id":"asset_render_B"}).to_string()}
+        ]});
+        scope_poll_reply(&mut mixed_reply, "B");
+        let blocks = mixed_reply["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0]["text"].as_str().unwrap().contains("asset_render_B"));
+
+        // L-02: explicit upload wrapper beneath `asset` still extracts transfer fields while asset.urls does not
+        let nested_up = json!({"asset":{"id":"asset_reserved_123",
+            "upload":{"id":"u1","upload_url":"https://example.test/part"}}});
+        let fields = upload_fields(&[nested_up]).unwrap();
+        assert_eq!(fields["asset_id"], "asset_reserved_123");
+        assert_eq!(fields["upload_id"], "u1");
+        assert_eq!(fields["upload_url"], "https://example.test/part");
     }
 
     #[test]
