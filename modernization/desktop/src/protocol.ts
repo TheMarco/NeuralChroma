@@ -1513,6 +1513,8 @@ export interface ExternalImportResult {
   rasterPath?: string | null;
   layers: ImportedPsdLayer[];
   formatLabel: string;
+  bitDepth?: number;
+  warnings?: string[];
 }
 
 export async function importExternalImage(path: string): Promise<ExternalImportResult> {

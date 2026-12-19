@@ -293,7 +293,8 @@ def check_document_create(client, directory):
 def check_nested_rename(client, copy):
     def rename(name, expected):
         data = edit(client, "layer.rename", layerId=copy, name=name)
-        assert set(data) == {"dirtyRegions", "snapshot"}, data.keys()
+        assert set(data) == {"dirtyRegions", "snapshot", "createdUndoId"}, data.keys()
+        assert isinstance(data["createdUndoId"], int) and data["createdUndoId"] > 0, data
         child = layer(data["snapshot"], "Group")["children"][0]
         assert (child["id"], child["name"]) == (copy, expected), child
 

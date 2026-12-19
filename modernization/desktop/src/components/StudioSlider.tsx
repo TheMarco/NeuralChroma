@@ -74,15 +74,18 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
     formatValue && !parseEditValue && min >= 0 && max <= 1 && formatted.trim().endsWith("%")
   );
 
-  // Ensure any range drag cleans up if component unmounts mid-drag
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
+
+  // B1: Ensure any range drag cleans up ONLY on true unmount (never on inline onEnd re-renders!)
   useEffect(() => {
     return () => {
       if (rangeDragActiveRef.current) {
         rangeDragActiveRef.current = false;
-        onEnd?.(latestValRef.current);
+        onEndRef.current?.(latestValRef.current);
       }
     };
-  }, [onEnd]);
+  }, []);
 
   const snapValue = (raw: number): number => {
     const snapped = Math.round(raw / step) * step;

@@ -1042,8 +1042,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "mask.fromPng", "mask", true, true, false,
-            "Load a local image as a layer mask, optionally inverting it (desktop only).",
-            json!({ "layerId": "string", "path": "string", "invert": "bool?" }),
+            "Load a layer mask. Document-sized images are cropped at the layer offset by default.",
+            json!({ "layerId": "string", "path": "string", "invert": "bool?", "cropToLayer": "bool?" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/matte.png", "invert": false }),
         ),

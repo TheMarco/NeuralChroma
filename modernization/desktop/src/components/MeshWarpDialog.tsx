@@ -162,15 +162,21 @@ function drawCachedWarp(
   height: number,
   mode: WarpMode,
   corners: Array<[number, number]>,
-  mesh: Array<[number, number]>
+  mesh: Array<[number, number]>,
+  blend = true
 ): void {
   const { gl, prog, vao, buf, tex, texLoc } = ctx;
   const verts = buildWarpVerts(mode, corners, mesh);
   gl.viewport(0, 0, width, height);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  // H12: Disable blending when baking to straight RGBA readPixels so alpha is never squared!
+  if (blend) {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  } else {
+    gl.disable(gl.BLEND);
+  }
   gl.useProgram(prog);
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -325,7 +331,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     off.height = dims.h;
     const ctx = initCachedWarpGl(off, img);
     if (!ctx) return;
-    drawCachedWarp(ctx, dims.w, dims.h, mode, corners, mesh);
+    drawCachedWarp(ctx, dims.w, dims.h, mode, corners, mesh, false);
     const flipped = new Uint8Array(dims.w * dims.h * 4);
     ctx.gl.readPixels(0, 0, dims.w, dims.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
     disposeCachedWarp(ctx, true);

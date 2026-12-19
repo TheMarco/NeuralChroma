@@ -72,7 +72,12 @@ export function isDiscreteMouseWheelDetent(ev: WheelZoomInput): boolean {
   if (ev.deltaMode !== 0) return true;
   const absY = Math.abs(ev.deltaY);
   const absX = Math.abs(ev.deltaX);
-  return absY >= 48 && absX < 1;
+  // Continuous trackpad swipes (Cmd/Alt + two-finger scroll on macOS) emit rapid
+  // arbitrary pixel deltas (e.g. 52, 63, 78, 114.5). Real notched mouse wheels on
+  // Windows/Linux Chromium/WebView2 emit exact integer multiples of 100 or 120 with
+  // zero horizontal delta.
+  if (absX !== 0 || absY < 100 || !Number.isInteger(ev.deltaY)) return false;
+  return absY % 100 === 0 || absY % 120 === 0;
 }
 
 /**

@@ -2487,6 +2487,31 @@ const STDIO_SAFE_ENV_KEYS: &[&str] = &[
     "XDG_DATA_HOME",
 ];
 
+#[cfg(windows)]
+fn resolve_stdio_program(command: &str, path: &std::ffi::OsStr) -> PathBuf {
+    let cmd = Path::new(command);
+    if cmd.extension().is_some() {
+        return cmd.to_owned();
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
+    let dirs = if cmd.components().count() > 1 {
+        vec![PathBuf::new()]
+    } else {
+        std::env::split_paths(path).filter(|dir| dir.is_absolute()).collect()
+    };
+    for dir in dirs {
+        for ext in pathext.split(';').map(|s| s.trim().to_ascii_lowercase()) {
+            if matches!(ext.as_str(), ".exe" | ".cmd" | ".bat" | ".com") {
+                let candidate = dir.join(cmd).with_extension(&ext[1..]);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    cmd.to_owned()
+}
+
 fn run_stdio_exchange(
     server: &McpServerConfig,
     method: &str,
@@ -2496,6 +2521,15 @@ fn run_stdio_exchange(
         return Err("stdio MCP server requires a non-empty command".to_string());
     }
 
+    let path = augmented_path();
+    #[cfg(windows)]
+    let mut cmd = {
+        let search = server.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| std::ffi::OsStr::new(v)).unwrap_or(path.as_os_str());
+        // Give Command the actual extension so Rust handles batch argument escaping.
+        Command::new(resolve_stdio_program(&server.command, search))
+    };
+    #[cfg(not(windows))]
     let mut cmd = Command::new(&server.command);
     cmd.env_clear();
     for key in STDIO_SAFE_ENV_KEYS {
@@ -2504,7 +2538,7 @@ fn run_stdio_exchange(
         }
     }
     cmd.args(&server.args)
-        .env("PATH", augmented_path())
+        .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -256,12 +256,12 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
           : channel === "a"
           ? src.rgba[o + 3]
           : channel === "c"
-          ? Math.round((1 - r - k) * inv * 255)
+          ? Math.round((1 - (1 - r - k) * inv) * 255)
           : channel === "m"
-          ? Math.round((1 - g - k) * inv * 255)
+          ? Math.round((1 - (1 - g - k) * inv) * 255)
           : channel === "y"
-          ? Math.round((1 - b - k) * inv * 255)
-          : Math.round(k * 255);
+          ? Math.round((1 - (1 - b - k) * inv) * 255)
+          : Math.round((1 - k) * 255);
       out[o] = v;
       out[o + 1] = v;
       out[o + 2] = v;

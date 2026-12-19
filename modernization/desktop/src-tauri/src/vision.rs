@@ -997,8 +997,10 @@ pub fn apply_portrait_retouch_rgba(
 pub struct PlatformCapabilities {
     pub os: String,
     pub arch: String,
-    pub has_apple_neural: bool,
-    pub has_colorsync: bool,
+    pub has_macos_helper: bool,
+    pub has_sips: bool,
+    pub layered_window_capture_available: bool,
+    pub notes: Vec<String>,
     pub has_tesseract: bool,
     pub engine_label: String,
 }
@@ -1015,8 +1017,12 @@ pub fn detect_platform_capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        has_apple_neural: has_apple,
-        has_colorsync,
+        has_macos_helper: has_apple,
+        has_sips: has_colorsync,
+        layered_window_capture_available: has_apple,
+        notes: if has_apple { Vec::new() } else {
+            vec!["Using offline Rust processing. Layered window capture requires the macOS helper.".into()]
+        },
         has_tesseract,
         engine_label,
     }

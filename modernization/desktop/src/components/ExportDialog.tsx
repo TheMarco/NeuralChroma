@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { DocumentSnapshot } from "../protocol";
+import { DocumentSnapshot, PlatformCapabilities } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
@@ -12,10 +12,11 @@ export interface ExportRequest {
 interface ExportDialogProps {
   open: boolean;
   doc: DocumentSnapshot;
+  platformCaps?: PlatformCapabilities | null;
   onClose: () => void;
-  onExport: (req: ExportRequest) => void;
+  onExport: (req: ExportRequest) => Promise<boolean | void> | boolean | void;
   onEstimateSize?: (req: ExportRequest) => Promise<number | null>;
-  onOverwriteOriginal?: (req: ExportRequest) => void;
+  onOverwriteOriginal?: (req: ExportRequest) => Promise<boolean | void> | boolean | void;
 }
 
 function formatBytes(bytes: number): string {
@@ -27,6 +28,7 @@ function formatBytes(bytes: number): string {
 export const ExportDialog: React.FC<ExportDialogProps> = ({
   open,
   doc,
+  platformCaps,
   onClose,
   onExport,
   onEstimateSize,
@@ -39,11 +41,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const [bitDepth, setBitDepth] = useState<8 | 16 | 32>(8);
   const [estimatedBytes, setEstimatedBytes] = useState<number | null>(null);
   const [estimating, setEstimating] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const supportsSips = platformCaps ? platformCaps.hasSips : true;
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
+      setConfirmOverwrite(false);
+      setSubmitting(false);
       setBitDepth(
         doc.precision.startsWith("float") || doc.precision.startsWith("half")
           ? 32
@@ -51,12 +58,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           ? 16
           : 8
       );
-      setFormat(doc.colorProfile?.isCmykProof ? "cmyk-tiff" : "png");
+      setFormat(doc.colorProfile?.isCmykProof && supportsSips ? "cmyk-tiff" : "png");
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [doc.document, doc.precision, doc.colorProfile?.isCmykProof, open]);
+  }, [doc.document, doc.precision, doc.colorProfile?.isCmykProof, open, supportsSips]);
 
   useEffect(() => {
     if (
@@ -118,10 +125,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       }}
     >
       <form
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
-          onExport({ format, quality, matteHex, bitDepth });
-          onClose();
+          if (submitting) return;
+          setSubmitting(true);
+          try {
+            const ok = await onExport({ format, quality, matteHex, bitDepth });
+            if (ok !== false) onClose();
+          } finally {
+            setSubmitting(false);
+          }
         }}
       >
         <div className="dialog-header">
@@ -148,21 +161,30 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               id="exp-format"
               className="select-input"
               value={format}
-              onChange={(e) =>
-                setFormat(e.target.value as ExportRequest["format"])
-              }
+              onChange={(e) => {
+                setConfirmOverwrite(false);
+                setFormat(e.target.value as ExportRequest["format"]);
+              }}
             >
               <option value="png">PNG (Lossless · 8/16-bit Alpha)</option>
               <option value="psd">PSD (Adobe Photoshop Layered · 8/16-bit · Groups &amp; Masks)</option>
               <option value="psb">PSB (Photoshop Large Document · 8/16-bit · &gt;30,000px / 64-bit)</option>
-              <option value="cmyk-tiff">CMYK TIFF (4-Channel Print Press · ColorSync ICC)</option>
-              <option value="cmyk-jpeg">CMYK JPEG (4-Channel Print Proof · Matte)</option>
+              <option value="cmyk-tiff" disabled={!supportsSips}>
+                CMYK TIFF (4-Channel Print Press · ColorSync ICC{!supportsSips ? " · macOS only" : ""})
+              </option>
+              <option value="cmyk-jpeg" disabled={!supportsSips}>
+                CMYK JPEG (4-Channel Print Proof · Matte{!supportsSips ? " · macOS only" : ""})
+              </option>
               <option value="tiff">TIFF (8 / 16 / 32-bit Float HDR · Lossless)</option>
               <option value="hdr">Radiance HDR (.hdr · 32-bit Linear Float)</option>
-              <option value="heic">HEIC (Apple High-Efficiency Photo)</option>
+              <option value="heic" disabled={!supportsSips}>
+                HEIC (Apple High-Efficiency Photo{!supportsSips ? " · macOS only" : ""})
+              </option>
               <option value="jpeg">JPEG (Lossy · Matte Flattened)</option>
               <option value="webp">WebP (Alpha Supported)</option>
-              <option value="pdf">PDF (Print-Ready Document)</option>
+              <option value="pdf" disabled={!supportsSips}>
+                PDF (Print-Ready Document{!supportsSips ? " · macOS only" : ""})
+              </option>
             </select>
 
             {(format === "png" || format === "tiff" || format === "psd" || format === "psb") && (
@@ -260,18 +282,29 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           {canOverwriteSource && (
             <button
               type="button"
-              className="btn btn-secondary"
-              onClick={() => {
-                onOverwriteOriginal?.({ format, quality, matteHex, bitDepth });
-                onClose();
+              className={confirmOverwrite ? "btn btn-danger" : "btn btn-secondary"}
+              disabled={submitting}
+              onClick={async () => {
+                if (!confirmOverwrite) {
+                  setConfirmOverwrite(true);
+                  return;
+                }
+                setSubmitting(true);
+                try {
+                  const ok = await onOverwriteOriginal?.({ format, quality, matteHex, bitDepth });
+                  if (ok !== false) onClose();
+                } finally {
+                  setSubmitting(false);
+                  setConfirmOverwrite(false);
+                }
               }}
               title={`Overwrite ${doc.path}`}
             >
-              Overwrite Source
+              {confirmOverwrite ? "Confirm Overwrite Source?" : "Overwrite Source"}
             </button>
           )}
-          <button type="submit" className="btn btn-primary">
-            Choose Destination &amp; Export…
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? "Exporting…" : "Choose Destination & Export…"}
           </button>
         </div>
       </form>

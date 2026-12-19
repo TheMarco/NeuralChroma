@@ -706,6 +706,8 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
+                  e.stopPropagation();
+                  if (running || e.repeat) return;
                   if (mode === "offline") void runOfflinePlan();
                   else void runVisionArtDirectorPlan();
                 }

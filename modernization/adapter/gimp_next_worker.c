@@ -238,8 +238,19 @@ enum_by_nick (GType        type,
               gint        *value)
 {
   GEnumClass *klass = g_type_class_ref (type);
-  GEnumValue *entry = nick ? g_enum_get_value_by_nick (klass, nick) : NULL;
-  gboolean    found = entry != NULL;
+  GEnumValue *entry;
+  gboolean    found;
+
+  /* Compatibility with PSD imports from earlier desktop versions. */
+  if (type == GIMP_TYPE_LAYER_MODE)
+    {
+      if (g_strcmp0 (nick, "hsl-hue") == 0)
+        nick = "hsv-hue";
+      else if (g_strcmp0 (nick, "hsl-saturation") == 0)
+        nick = "hsv-saturation";
+    }
+  entry = nick ? g_enum_get_value_by_nick (klass, nick) : NULL;
+  found = entry != NULL;
 
   if (found)
     *value = entry->value;
@@ -812,6 +823,8 @@ snapshot_link (GimpLinkLayer *layer)
 #define SHAPE_PARASITE_NAME "gimp-next-shape-v1"
 #define ADJUSTMENT_PARASITE_NAME "aimp-adjustment-v1"
 #define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
+#define LAYER_UID_PARASITE_NAME "nc-layer-uid"
+#define FX_OWNER_PARASITE_NAME "nc-fx-owner-uid"
 #define FX_HOST_PARASITE_NAME "aimp-fx-host-id"
 #define AI_RECIPE_PARASITE_NAME "neuralchroma-ai-recipe-v1"
 
@@ -883,7 +896,7 @@ snapshot_layers (GimpContainer *layers)
       GimpItem      *item = GIMP_ITEM (layer);
       GimpLayerMask *mask = gimp_layer_get_mask (layer);
       GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (layer));
-      const gchar   *kind = children ? "group" : GIMP_IS_TEXT_LAYER (layer) ? "text" : "layer";
+      const gchar   *kind = children ? "group" : gimp_item_is_text_layer (item) ? "text" : "layer";
       const gchar   *mode = NULL;
       JsonObject    *entry = json_object_new ();
       gint           x, y;
@@ -899,7 +912,7 @@ snapshot_layers (GimpContainer *layers)
           json_object_set_object_member (entry, "link", snapshot_link (GIMP_LINK_LAYER (layer)));
         }
       json_object_set_string_member (entry, "kind", kind);
-      if (GIMP_IS_TEXT_LAYER (layer))
+      if (gimp_item_is_text_layer (item))
         json_object_set_object_member (entry, "text", snapshot_text (GIMP_TEXT_LAYER (layer)));
       else
         {
@@ -2364,6 +2377,9 @@ add_layer (Request   *r,
       if (has_shift)
         gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Duplicate & move layer");
       layer = gimp_next_duplicate_layer (original);
+      /* A copy must never take ownership of the original's companion. */
+      if (layer && gimp_item_parasite_find (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME))
+        gimp_item_parasite_detach (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, FALSE);
       if (layer && has_shift)
         gimp_item_translate (GIMP_ITEM (layer), (gint) dx, (gint) dy, TRUE);
       if (has_shift)
@@ -2567,7 +2583,11 @@ change_layer (Request   *r,
   if (str_eq (r->command, "layer.duplicate"))
     return add_layer (r, layer);
   if (str_eq (r->command, "layer.delete"))
-    gimp_image_remove_layer (r->doc->image, layer, TRUE, NULL);
+    {
+      if (gimp_item_is_content_locked (target, NULL))
+        return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+      gimp_image_remove_layer (r->doc->image, layer, TRUE, NULL);
+    }
   else if (str_eq (r->command, "layer.addAlpha"))
     {
       if (GIMP_IS_GROUP_LAYER (layer))
@@ -2743,6 +2763,16 @@ change_mask (Request   *r,
   GimpLayerMask *mask = gimp_layer_get_mask (layer);
   gboolean       value = FALSE;
 
+  if (str_eq (r->command, "mask.add") || str_eq (r->command, "mask.delete") ||
+      str_eq (r->command, "mask.invert"))
+    {
+      if (mask && gimp_item_get_lock_content (GIMP_ITEM (mask)))
+        return fail (r, "TARGET_LOCKED", "Mask content is locked", "layerId");
+      if (! str_eq (r->command, "mask.invert") &&
+          gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+        return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+    }
+
   if (str_eq (r->command, "mask.add"))
     {
       const gchar    *init = optional_string (r->args, "init", "white");
@@ -2856,6 +2886,7 @@ history_list (Request *r)
       GimpObject *obj = gimp_container_get_child_by_index (undo_stack->undos, i);
       JsonObject *entry = json_object_new ();
 
+      json_object_set_int_member (entry, "undoId", undo_entry_id (GIMP_UNDO (obj)));
       json_object_set_int_member (entry, "steps", i + 1);
       json_object_set_string_member (entry, "label",
                                      obj && gimp_object_get_name (obj) ? gimp_object_get_name (obj) : "Edit");
@@ -2868,6 +2899,7 @@ history_list (Request *r)
       GimpObject *obj = gimp_container_get_child_by_index (redo_stack->undos, i);
       JsonObject *entry = json_object_new ();
 
+      json_object_set_int_member (entry, "undoId", undo_entry_id (GIMP_UNDO (obj)));
       json_object_set_int_member (entry, "steps", i + 1);
       json_object_set_string_member (entry, "label",
                                      obj && gimp_object_get_name (obj) ? gimp_object_get_name (obj) : "Edit");
@@ -5811,7 +5843,7 @@ pick_layer_in_container (GimpContainer *layers,
       if (x < ox || x >= ox + w || y < oy || y >= oy + h)
         continue;
       /* Text layers always hit across full bounding box so clicking between letters works. */
-      if (GIMP_IS_TEXT_LAYER (layer))
+      if (gimp_item_is_text_layer (item))
         return layer;
       {
         gint    lx = CLAMP ((gint) floor (x) - ox, 0, w - 1);
@@ -7169,6 +7201,13 @@ set_clipping_cmd (Request   *r,
   return TRUE;
 }
 
+static void
+rasterize_layer_content (GimpLayer *layer)
+{
+  if (GIMP_IS_RASTERIZABLE (layer) && ! gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer)))
+    gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
+}
+
 static gboolean
 replace_layer_pixels_cmd (Request   *r,
                           GimpLayer *layer)
@@ -7185,6 +7224,8 @@ replace_layer_pixels_cmd (Request   *r,
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
   if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
@@ -7231,6 +7272,8 @@ replace_layer_pixels_cmd (Request   *r,
     }
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer pixels");
+  if (GIMP_IS_TEXT_LAYER (layer))
+    rasterize_layer_content (layer);
   if (! gimp_drawable_has_alpha (drawable))
     gimp_layer_add_alpha (layer);
   cur_w = gimp_item_get_width (GIMP_ITEM (layer));
@@ -7293,7 +7336,17 @@ mask_from_png_cmd (Request   *r,
   gint          n_ch, stride, x, y;
   const guchar *pixels;
   gboolean      use_alpha = FALSE;
+  gboolean      crop = FALSE;
+  gint          ox = 0, oy = 0, pw, ph;
   guchar       *gray;
+
+  mask = gimp_layer_get_mask (layer);
+  if ((mask && gimp_item_get_lock_content (GIMP_ITEM (mask))) ||
+      gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer or mask content is locked", "layerId");
+  if (json_object_has_member (r->args, "cropToLayer") &&
+      ! get_bool (r->args, "cropToLayer", &crop))
+    return invalid (r, "cropToLayer");
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
@@ -7303,12 +7356,27 @@ mask_from_png_cmd (Request   *r,
   pb = gdk_pixbuf_new_from_file (path, &error);
   if (! pb)
     return native_error (r, error, "path");
-  if (gdk_pixbuf_get_width (pb) != lw || gdk_pixbuf_get_height (pb) != lh)
+  pw = gdk_pixbuf_get_width (pb);
+  ph = gdk_pixbuf_get_height (pb);
+  /* Explicit FALSE keeps layer-local mattes aligned even if a translated
+   * layer happens to have the same dimensions as the canvas. */
+  if (! json_object_has_member (r->args, "cropToLayer"))
+    crop = pw == gimp_image_get_width (image) && ph == gimp_image_get_height (image);
+  if (crop)
+    {
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+      scaled = g_object_ref (pb);
+    }
+  else if (pw != lw || ph != lh)
     scaled = gdk_pixbuf_scale_simple (pb, lw, lh, GDK_INTERP_BILINEAR);
   else
     scaled = g_object_ref (pb);
   g_object_unref (pb);
 
+  if (! scaled)
+    return fail (r, "FAILED", "Cannot scale mask", "path");
+  pw = gdk_pixbuf_get_width (scaled);
+  ph = gdk_pixbuf_get_height (scaled);
   n_ch = gdk_pixbuf_get_n_channels (scaled);
   stride = gdk_pixbuf_get_rowstride (scaled);
   pixels = gdk_pixbuf_get_pixels (scaled);
@@ -7316,10 +7384,10 @@ mask_from_png_cmd (Request   *r,
   /* Detect whether alpha carries matte data (not solid 255 everywhere). */
   if (n_ch >= 4)
     {
-      for (y = 0; y < lh && ! use_alpha; y += MAX (1, lh / 64))
+      for (y = 0; y < ph && ! use_alpha; y++)
         {
           const guchar *row = pixels + (gsize) y * stride;
-          for (x = 0; x < lw; x += MAX (1, lw / 64))
+          for (x = 0; x < pw; x++)
             if (row[x * n_ch + 3] < 250)
               {
                 use_alpha = TRUE;
@@ -7331,27 +7399,28 @@ mask_from_png_cmd (Request   *r,
   gray = g_malloc ((gsize) lw * (gsize) lh);
   for (y = 0; y < lh; y++)
     {
-      const guchar *row = pixels + (gsize) y * stride;
+      gint64        sy = (gint64) oy + y;
+      const guchar *row = sy >= 0 && sy < ph ? pixels + (gsize) sy * stride : NULL;
       guchar       *out = gray + (gsize) y * lw;
 
       for (x = 0; x < lw; x++)
         {
-          guchar v;
-          if (use_alpha)
-            v = row[x * n_ch + 3];
-          else if (n_ch >= 3)
-            v = (guchar) CLAMP ((gint) round (0.299 * row[x * n_ch] +
-                                              0.587 * row[x * n_ch + 1] +
-                                              0.114 * row[x * n_ch + 2]), 0, 255);
-          else
-            v = row[x * n_ch];
+          gint64 sx = (gint64) ox + x;
+          guchar v = 0;
+
+          if (row && sx >= 0 && sx < pw)
+            {
+              const guchar *px = row + sx * n_ch;
+
+              v = use_alpha ? px[3] :
+                  (guchar) CLAMP ((gint) round (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]), 0, 255);
+            }
           out[x] = invert ? (guchar) (255 - v) : v;
         }
     }
   g_object_unref (scaled);
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, "Apply mask from matte");
-  mask = gimp_layer_get_mask (layer);
   if (! mask)
     {
       mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_WHITE, NULL);
@@ -8102,6 +8171,10 @@ apply_lut_cmd (Request   *r,
   if (json_object_has_member (r->args, "asNewLayer") &&
       ! get_bool (r->args, "asNewLayer", &as_new))
     return invalid (r, "asNewLayer");
+  if (! as_new && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! as_new && GIMP_IS_GROUP_LAYER (layer))
+    return fail (r, "INVALID_TARGET", "Cannot grade a group in place", "layerId");
 
   if (cube_path)
     {
@@ -8187,6 +8260,9 @@ apply_lut_cmd (Request   *r,
   else
     {
       GimpDrawable *drawable = GIMP_DRAWABLE (layer);
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Apply 3D LUT");
+      if (GIMP_IS_TEXT_LAYER (layer))
+        rasterize_layer_content (layer);
       gimp_drawable_push_undo (drawable, "Apply 3D LUT", NULL, 0, 0, w, h);
       {
         GeglRectangle rect = { 0, 0, w, h };
@@ -8194,6 +8270,7 @@ apply_lut_cmd (Request   *r,
                          &rect, 0, babl_format ("R'G'B'A u8"), rgba, GEGL_AUTO_ROWSTRIDE);
       }
       gimp_drawable_update (drawable, 0, 0, w, h);
+      gimp_image_undo_group_end (image);
       set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
     }
 
@@ -8204,28 +8281,49 @@ apply_lut_cmd (Request   *r,
   return TRUE;
 }
 
+static const gchar *
+parasite_string (GimpItem    *item,
+                 const gchar *name)
+{
+  const GimpParasite *p = gimp_item_parasite_find (item, name);
+  guint32             size = 0;
+  const gchar        *data = p ? gimp_parasite_get_data (p, &size) : NULL;
+
+  return data && size > 1 && data[size - 1] == 0 && strlen (data) == size - 1 ? data : NULL;
+}
+
+static void
+attach_uid (GimpItem    *item,
+            const gchar *name,
+            const gchar *uid,
+            gboolean     undo)
+{
+  GimpParasite *p = gimp_parasite_new (name, GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                                       strlen (uid) + 1, uid);
+
+  gimp_item_parasite_attach (item, p, undo);
+  gimp_parasite_free (p);
+}
+
 static GimpLayer *
 find_fx_companion (GimpContainer *layers,
-                   const gchar   *host_id_str)
+                   const gchar   *uid,
+                   const gchar   *legacy_id)
 {
   gint i;
 
   for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
     {
-      GimpLayer          *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
-      const GimpParasite *p = gimp_item_parasite_find (GIMP_ITEM (cand), FX_HOST_PARASITE_NAME);
-      GimpContainer      *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
+      GimpLayer     *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
+      const gchar   *owner = parasite_string (GIMP_ITEM (cand), FX_OWNER_PARASITE_NAME);
 
-      if (p)
-        {
-          guint32      sz = 0;
-          const gchar *data = gimp_parasite_get_data (p, &sz);
-          if (data && sz > 0 && g_strcmp0 (data, host_id_str) == 0)
-            return cand;
-        }
+      if (owner ? str_eq (owner, uid) :
+          (legacy_id && str_eq (parasite_string (GIMP_ITEM (cand), FX_HOST_PARASITE_NAME), legacy_id)))
+        return cand;
       if (children)
         {
-          GimpLayer *found = find_fx_companion (children, host_id_str);
+          GimpLayer *found = find_fx_companion (children, uid, legacy_id);
           if (found)
             return found;
         }
@@ -8273,6 +8371,8 @@ apply_style_cmd (Request   *r,
   gboolean     has_stroke = FALSE, has_oglow = FALSE, has_iglow = FALSE, has_ishadow = FALSE;
   gboolean     has_dshadow = FALSE, has_bevel = FALSE, has_col = FALSE, has_grad = FALSE;
   g_autofree gchar *host_id_str = g_strdup_printf ("layer-%d", gimp_item_get_id (GIMP_ITEM (layer)));
+  const gchar *uid = parasite_string (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME);
+  g_autofree gchar *new_uid = NULL;
   GimpLayer   *existing_fx;
 
   if (! styles_node || ! JSON_NODE_HOLDS_OBJECT (styles_node))
@@ -8302,7 +8402,13 @@ apply_style_cmd (Request   *r,
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update Layer Styles");
   attach_parasite_json (GIMP_ITEM (layer), STYLES_PARASITE_NAME, styles, TRUE);
-  existing_fx = find_fx_companion (gimp_image_get_layers (image), host_id_str);
+  if (! uid)
+    {
+      new_uid = g_uuid_string_random ();
+      uid = new_uid;
+      attach_uid (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, uid, TRUE);
+    }
+  existing_fx = find_fx_companion (gimp_image_get_layers (image), uid, new_uid ? host_id_str : NULL);
 
   if (! any_enabled)
     {
@@ -8601,7 +8707,6 @@ apply_style_cmd (Request   *r,
     GimpItem         *pitem = gimp_item_get_parent (GIMP_ITEM (layer));
     GimpLayer        *parent = (pitem && GIMP_IS_LAYER (pitem)) ? GIMP_LAYER (pitem) : NULL;
     gint              pos = MAX (0, gimp_item_get_index (GIMP_ITEM (layer)));
-    GimpParasite     *hp;
 
     {
       GeglRectangle rect = { 0, 0, ow, oh };
@@ -8609,11 +8714,7 @@ apply_style_cmd (Request   *r,
                        &rect, 0, babl_format ("R'G'B'A u8"), out_rgba, GEGL_AUTO_ROWSTRIDE);
     }
     gimp_item_set_offset (GIMP_ITEM (fx_layer), ox - pad, oy - pad);
-    hp = gimp_parasite_new (FX_HOST_PARASITE_NAME,
-                            GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
-                            (guint32) strlen (host_id_str) + 1, host_id_str);
-    gimp_item_parasite_attach (GIMP_ITEM (fx_layer), hp, FALSE);
-    gimp_parasite_free (hp);
+    attach_uid (GIMP_ITEM (fx_layer), FX_OWNER_PARASITE_NAME, uid, FALSE);
     gimp_image_add_layer (image, fx_layer, parent, pos, TRUE);
     set_id (r->data, "fxLayerId", "layer", gimp_item_get_id (GIMP_ITEM (fx_layer)));
   }
@@ -8911,8 +9012,7 @@ rasterize_layer_cmd (Request   *r,
     return merge_down_cmd (r, layer);
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Rasterize layer");
-  if (GIMP_IS_RASTERIZABLE (layer) && ! gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer)))
-    gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
+  rasterize_layer_content (layer);
   if (gimp_container_get_n_children (gimp_drawable_get_filters (GIMP_DRAWABLE (layer))) > 0)
     gimp_drawable_merge_filters (GIMP_DRAWABLE (layer));
   gimp_image_undo_group_end (image);
@@ -9938,6 +10038,7 @@ dispatch (Request    *r,
   JsonNode          *args = json_object_get_member (envelope, "arguments");
   gint64             protocol, incarnation, revision = -1;
   guint64            before_revision;
+  guint64            before_undo = 0;
   const CommandSpec *spec = NULL;
   guint              i;
   GArray            *damage;
@@ -9989,6 +10090,8 @@ dispatch (Request    *r,
     return spec->run (r);
 
   before_revision = r->doc->revision;
+  if (spec->effects & PUSH_UNDO)
+    before_undo = undo_entry_id (gimp_undo_stack_peek (gimp_image_get_undo_stack (r->doc->image)));
   damage = gimp_next_damage_start (r->doc->image);
   ok = spec->run (r);
   /* A failed history jump can still have moved through part of the stack. */
@@ -10004,7 +10107,16 @@ dispatch (Request    *r,
       r->doc = NULL;
     }
   else if (! r->doc->interaction)
-    snapshot (r);
+    {
+      if (spec->effects & PUSH_UNDO)
+        {
+          guint64 top = undo_entry_id (gimp_undo_stack_peek (gimp_image_get_undo_stack (r->doc->image)));
+
+          if (top && top != before_undo)
+            json_object_set_int_member (r->data, "createdUndoId", top);
+        }
+      snapshot (r);
+    }
   return TRUE;
 }
 

@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,6 +83,22 @@ where
     Ok(format!("nc_{hex}"))
 }
 
+// Only an absent credential service permits first-run file storage. Ambiguous
+// failures (including locked collections) must not replace a stored credential.
+fn missing_credential_service(reason: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    let reason = reason.to_ascii_lowercase();
+    if ["locked", "denied", "permission", "unauthorized"].iter().any(|s| reason.contains(s)) {
+        return false;
+    }
+    ["keychain disabled", "unsupported", "not supported", "serviceunknown",
+     "no such file or directory", "cannot autolaunch", "no secret service",
+     "org.freedesktop.secrets was not provided", "error_no_such_logon_session"]
+        .iter().any(|s| reason.contains(s))
+}
+
 fn persist_token_to_storage(config_dir: &Path, token: &str, previous: Option<&str>) -> bool {
     if crate::mcp::os_keychain_write(KEYCHAIN_AGENT_TOKEN_ACCOUNT, token) {
         let _ = std::fs::remove_file(config_dir.join(FALLBACK_TOKEN_FILE));
@@ -90,6 +107,7 @@ fn persist_token_to_storage(config_dir: &Path, token: &str, previous: Option<&st
     // A failed Keychain update must not leave an older token shadowing a new file.
     match crate::mcp::os_keychain_read(KEYCHAIN_AGENT_TOKEN_ACCOUNT) {
         crate::mcp::KeychainRead::Found(_) => return false,
+        crate::mcp::KeychainRead::Unavailable(reason) if missing_credential_service(&reason) => {}
         crate::mcp::KeychainRead::Unavailable(_) => {
             // If the active credential was in a now-locked Keychain, a file
             // write would appear to rotate it only until the next unlock.
@@ -138,6 +156,7 @@ fn load_token_with(config_dir: &Path, read: crate::mcp::KeychainRead) -> Result<
             }
         }
         KeychainRead::NotFound => {}
+        KeychainRead::Unavailable(reason) if missing_credential_service(&reason) => {}
         KeychainRead::Unavailable(_) => {
             return load_fallback_token(config_dir).map(Some).ok_or_else(||
                 "System keychain is locked or unavailable; unlock Keychain before starting the local MCP server".into()
@@ -191,6 +210,9 @@ pub struct AgentServerManager {
     pub running: Arc<AtomicBool>,
     pub request_count: Arc<Mutex<u64>>,
     pub active_doc: Arc<Mutex<Option<ActiveDocPointer>>>,
+    pub session_docs: Mutex<HashMap<String, (String, u64)>>,
+    // Worker session, document, incarnation. IDs survive undo/redo but not a worker restart.
+    agent_undos: Mutex<HashMap<(String, String, u64), HashSet<u64>>>,
     pub active_layer_id: Arc<Mutex<Option<String>>>,
     pub provenance: Arc<Mutex<Vec<ProvenanceEntry>>>,
 }
@@ -205,6 +227,8 @@ impl AgentServerManager {
             running: Arc::new(AtomicBool::new(false)),
             request_count: Arc::new(Mutex::new(0)),
             active_doc: Arc::new(Mutex::new(None)),
+            session_docs: Mutex::new(HashMap::new()),
+            agent_undos: Mutex::new(HashMap::new()),
             active_layer_id: Arc::new(Mutex::new(None)),
             provenance: Arc::new(Mutex::new(Vec::new())),
         }
@@ -308,6 +332,44 @@ impl AgentServerManager {
         if let Ok(mut lg) = self.active_layer_id.lock() {
             *lg = layer_id;
         }
+    }
+
+    pub fn bind_document(&self, session: Option<&str>, doc: &str, inc: u64) {
+        if let Some(id) = session {
+            self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_owned(), (doc.to_owned(), inc));
+        }
+    }
+
+    pub fn forget_document(&self, doc: &str, inc: u64) {
+        self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (id, generation)| id != doc || *generation != inc);
+        self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, id, generation), _| id != doc || *generation != inc);
+    }
+
+    pub fn record_undo(&self, env: &Value) {
+        let data = &env["data"];
+        let snap = &data["snapshot"];
+        if let (Some(session), Some(doc), Some(inc), Some(id)) = (
+            snap["session"].as_str(), snap["document"].as_str(),
+            snap["incarnation"].as_u64(), data["createdUndoId"].as_u64(),
+        ) {
+            if env["ok"] == true && id != 0 && snap["history"]["undoTopId"] == id {
+                self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
+                    .entry((session.into(), doc.into(), inc)).or_default().insert(id);
+            }
+        }
+    }
+
+    pub fn check_undo(&self, session: &str, doc: &str, inc: u64, entries: &[Value]) -> Result<(), String> {
+        let undos = self.agent_undos.lock().map_err(|_| "Agent history unavailable")?;
+        let known = undos.get(&(session.to_owned(), doc.to_owned(), inc));
+        if !entries.iter().all(|entry| entry["undoId"].as_u64()
+            .is_some_and(|id| known.is_some_and(|ids| ids.contains(&id)))) {
+            return Err("Refusing to undo a user edit. Set allowUserUndo: true to include user history.".into());
+        }
+        Ok(())
     }
 
     pub fn active_layer(&self) -> Option<String> {
@@ -916,6 +978,7 @@ pub fn resolve_target_layer_id(
 
 pub fn mcp_server_instructions() -> &'static str {
     "NeuralChroma Local MCP Server controls the live NeuralChroma image editor (GNU GIMP 3.2.8 engine, live GUI sync, full undo).\n\
+     Creating or activating a document binds it to your MCP session. Pass document and incarnation to target a specific open document. Undo stops at user edits unless you explicitly pass allowUserUndo.\n\
      QUICKSTART FOR AGENTS:\n\
      1. Start with `neuralchroma_scene_graph` (fast JSON), `neuralchroma_list_documents` / `neuralchroma_activate_document`, or `neuralchroma_render_annotated` (Set-of-Mark PNG), OR call `neuralchroma_create_document` if no canvas is open.\n\
      2. Build native layered PSD/XCF artwork (NOT flat PNG cutouts!) using the full Photoshop/Illustrator toolset:\n\
@@ -1567,6 +1630,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["undo", "redo"] },
+                    "allowUserUndo": { "type": "boolean", "default": false, "description": "Permit undoing edits made by the designer." },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
                     "returnPreview": { "type": "boolean", "default": false }
                 }
@@ -1709,6 +1773,18 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": { "returnPreview": { "type": "boolean", "default": false } } }
         }));
     }
+    for tool in &mut tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if matches!(name, "neuralchroma_create_document" | "neuralchroma_list_documents"
+            | "neuralchroma_list_fonts" | "neuralchroma_describe_command" | "neuralchroma_list_commands") {
+            continue;
+        }
+        let props = &mut tool["inputSchema"]["properties"];
+        if props.get("document").is_none() {
+            props["document"] = json!({"type":"string","description":"Open document ID. Defaults to this MCP session’s document."});
+        }
+        props["incarnation"] = json!({"type":"integer","minimum":1,"description":"Reject stale document incarnations."});
+    }
     tools
 }
 
@@ -1799,7 +1875,7 @@ pub fn spawn_mcp_http_server<F>(
     handler: Arc<F>,
 ) -> Result<(), String>
 where
-    F: Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
+    F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String) + Send + Sync + 'static,
 {
     if expected_token.lock().map_err(|_| "MCP token lock poisoned")?
         .as_deref().unwrap_or_default().is_empty()
@@ -1834,16 +1910,28 @@ where
 }
 
 fn handle_http_conn<F>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     expected_token: &Mutex<Option<String>>,
     handler: &F,
 ) -> std::io::Result<()>
 where
-    F: Fn(&str, &str, &str) -> (u16, String, String),
+    F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String),
 {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let reader = BufReader::new(stream.try_clone()?);
+    serve_http_request(reader, stream, expected_token, handler)
+}
+
+fn serve_http_request<F>(
+    mut reader: impl BufRead,
+    mut stream: impl Write,
+    expected_token: &Mutex<Option<String>>,
+    handler: &F,
+) -> std::io::Result<()>
+where
+    F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String),
+{
     let mut req_line = String::new();
     if reader.read_line(&mut req_line)? == 0 {
         return Ok(());
@@ -1858,6 +1946,7 @@ where
     let mut auth_header: Option<String> = None;
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
+    let mut session_id = None;
     let mut header_count = 0usize;
     loop {
         header_count += 1;
@@ -1877,6 +1966,7 @@ where
             match k.as_str() {
                 "content-length" => content_len = v.parse().unwrap_or(0),
                 "authorization" => auth_header = Some(v),
+                "mcp-session-id" => session_id = Some(v),
                 "host" => host_header = Some(v),
                 "origin" => origin_header = Some(v),
                 _ => {}
@@ -1884,7 +1974,7 @@ where
         }
     }
 
-    let write_resp = |stream: &mut TcpStream, code: u16, ctype: &str, resp_body: &str, extra_hdr: &str| -> std::io::Result<()> {
+    let write_resp = |stream: &mut dyn Write, code: u16, ctype: &str, resp_body: &str, extra_hdr: &str| -> std::io::Result<()> {
         let status_text = match code {
             200 => "OK",
             204 => "No Content",
@@ -1892,6 +1982,7 @@ where
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
+            413 => "Payload Too Large",
             _ => "Internal Server Error",
         };
         let header = format!(
@@ -1938,7 +2029,7 @@ where
         .as_deref()
         .and_then(|h| {
             let trimmed = h.trim();
-            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer ")) {
                 Some(trimmed[7..].trim())
             } else {
                 None
@@ -1962,13 +2053,27 @@ where
         );
     }
 
-    let mut body_buf = vec![0u8; content_len.min(8 * 1024 * 1024)];
+    if content_len > 25 * 1024 * 1024 {
+        return write_resp(&mut stream, 413, "application/json", r#"{"error":"Request exceeds 25 MiB"}"#, "");
+    }
+    if session_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic())) {
+        return write_resp(&mut stream, 400, "application/json", r#"{"error":"Invalid Mcp-Session-Id"}"#, "");
+    }
+    let mut body_buf = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body_buf)?;
     }
     let body = String::from_utf8_lossy(&body_buf);
-    let (code, ctype, resp_body) = handler(method, path, &body);
-    write_resp(&mut stream, code, &ctype, &resp_body, "")
+    #[derive(Deserialize)]
+    struct RpcMethod<'a> { method: &'a str }
+    let mut headers = String::new();
+    if session_id.is_none() && serde_json::from_str::<RpcMethod>(&body).is_ok_and(|rpc| rpc.method == "initialize") {
+        let id = generate_mcp_bearer_token().map_err(std::io::Error::other)?;
+        headers = format!("Mcp-Session-Id: {id}\r\n");
+        session_id = Some(id);
+    }
+    let (code, ctype, resp_body) = handler(method, path, &body, session_id.as_deref());
+    write_resp(&mut stream, code, &ctype, &resp_body, &headers)
 }
 
 /// Applies a normalized Vision-LLM bounding box [nx, ny, nw, nh] onto a foreground matte
@@ -2055,11 +2160,13 @@ pub(crate) fn forward_stdio_jsonrpc_request(
     token: &str,
     req_id: Value,
     trimmed_body: &str,
+    session_id: &str,
 ) -> String {
     let resp_res = agent
         .post(endpoint)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
+        .set("Mcp-Session-Id", session_id)
         .send_string(trimmed_body);
 
     match resp_res {
@@ -2127,6 +2234,11 @@ pub fn run_stdio_mcp_bridge() {
         .timeout_read(std::time::Duration::from_secs(180))
         .build();
 
+    // One stdio bridge process represents one MCP client session.
+    let Ok(session_id) = generate_mcp_bearer_token() else {
+        eprintln!("Unable to initialize MCP bridge session");
+        return;
+    };
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
             break;
@@ -2178,11 +2290,12 @@ pub fn run_stdio_mcp_bridge() {
                 .post(&endpoint)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/json")
+                .set("Mcp-Session-Id", &session_id)
                 .send_string(trimmed);
             continue;
         }
 
-        let single_line = forward_stdio_jsonrpc_request(&agent, &endpoint, &token, req_id, trimmed);
+        let single_line = forward_stdio_jsonrpc_request(&agent, &endpoint, &token, req_id, trimmed, &session_id);
         let _ = writeln!(out, "{single_line}");
         let _ = out.flush();
     }
@@ -2364,6 +2477,7 @@ pub fn install_mcp_client_config_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn renders_annotated_som_png_and_computes_visual_diff() {
@@ -2393,11 +2507,31 @@ mod tests {
     }
 
     #[test]
+    fn wave1_http_session_headers_and_body_limit() {
+        let request = |header: &str, body: &str, len: usize| {
+            let raw = format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\n{header}Content-Length: {len}\r\n\r\n{body}");
+            let mut response = Vec::new();
+            serve_http_request(raw.as_bytes(), &mut response, &Mutex::new(Some("test".into())),
+                &|_, _, body, session| (200, "text/plain".into(), format!("{} {}", session.unwrap(), body.len())))
+                .unwrap();
+            String::from_utf8(response).unwrap()
+        };
+        let init = r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#;
+        let response = request("", init, init.len());
+        let id = response.lines().find_map(|line| line.strip_prefix("Mcp-Session-Id: ")).unwrap();
+        let header = format!("mCp-SeSsIoN-Id: {id}\r\n");
+        let body = "x".repeat(8 * 1024 * 1024 + 1);
+        let large = request(&header, &body, body.len());
+        assert!(large.ends_with(&format!("{id} {}", body.len())));
+        assert!(request(&header, "", 25 * 1024 * 1024 + 1).starts_with("HTTP/1.1 413"));
+    }
+
+    #[test]
     fn mcp_http_server_enforces_bearer_auth_host_origin_and_no_wildcard_cors() {
         let running = Arc::new(AtomicBool::new(false));
         let port = 47491u16;
         let expected_token = "nc_test_secret_token_0123456789abcdef".to_string();
-        let handler = Arc::new(|method: &str, path: &str, body: &str| -> (u16, String, String) {
+        let handler = Arc::new(|method: &str, path: &str, body: &str, _session: Option<&str>| -> (u16, String, String) {
             if method == "GET" && path == "/health" {
                 return (200, "application/json".into(), "{\"ok\":true}".into());
             }
@@ -2582,7 +2716,7 @@ mod tests {
             0,
             mgr.running.clone(),
             mgr.token.clone(),
-            Arc::new(|_: &str, _: &str, _: &str| unreachable!()),
+            Arc::new(|_: &str, _: &str, _: &str, _: Option<&str>| unreachable!()),
         );
         assert!(result.unwrap_err().contains("token unavailable"));
         assert!(!mgr.running.load(Ordering::SeqCst));
@@ -2651,7 +2785,7 @@ mod tests {
         let running = Arc::new(AtomicBool::new(false));
         let port = 47493u16;
         let tok_arc = Arc::new(Mutex::new(Some(first_tok.clone())));
-        let handler = Arc::new(|_m: &str, _p: &str, _b: &str| {
+        let handler = Arc::new(|_m: &str, _p: &str, _b: &str, _session: Option<&str>| {
             (200, "application/json".into(), r#"{"ok":true}"#.into())
         });
         spawn_mcp_http_server(port, Arc::clone(&running), Arc::clone(&tok_arc), handler)
@@ -2803,6 +2937,7 @@ mod tests {
             "nc_valid",
             json!(1),
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+            "bridge-test",
         );
         let parsed1: Value = serde_json::from_str(&line1).expect("parse 11.2MB jsonrpc");
         assert!(parsed1["result"]["blob"].as_str().unwrap().len() > 11 * 1024 * 1024);
@@ -2814,6 +2949,7 @@ mod tests {
             "nc_wrong_token",
             json!(2),
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "bridge-test",
         );
         let parsed2: Value = serde_json::from_str(&line2).expect("parse 401 jsonrpc");
         assert_eq!(parsed2["error"]["code"], json!(-32003));
@@ -2830,6 +2966,7 @@ mod tests {
             "nc_valid",
             json!(3),
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            "bridge-test",
         );
         let parsed3: Value = serde_json::from_str(&line3).expect("parse transport err");
         assert_eq!(parsed3["error"]["code"], json!(-32001));

@@ -341,12 +341,20 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
             id="rec-format"
             className="select-input"
             value={draft.format}
-            onChange={(e) =>
-              setDraft({
-                ...draft,
-                format: e.target.value as "png" | "jpeg" | "webp" | "tiff",
-              })
-            }
+            onChange={(e) => {
+              const nextFmt = e.target.value as "png" | "jpeg" | "webp" | "tiff";
+              const nextExt = nextFmt === "jpeg" ? "jpg" : nextFmt === "tiff" ? "tif" : nextFmt;
+              setDraft((prev) => ({
+                ...prev,
+                format: nextFmt,
+                outputs: prev.outputs.map((o) => ({
+                  ...o,
+                  filename: /\.(png|jpe?g|webp|tiff?)$/i.test(o.filename)
+                    ? o.filename.replace(/\.(png|jpe?g|webp|tiff?)$/i, `.${nextExt}`)
+                    : `${o.filename}.${nextExt}`,
+                })),
+              }));
+            }}
           >
             <option value="png">PNG (Alpha)</option>
             <option value="webp">WebP (Alpha)</option>

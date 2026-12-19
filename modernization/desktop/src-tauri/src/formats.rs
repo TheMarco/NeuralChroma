@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PSD_DIM: u32 = 30_000;
 const MAX_PSB_DIM: u32 = 300_000;
@@ -13,6 +14,37 @@ const MAX_PSD_CHANNELS: usize = 56;
 const MAX_PSD_LAYERS: usize = 4096;
 const MAX_PSD_GROUP_DEPTH: usize = 64;
 const MAX_PSD_PIXEL_BUDGET: usize = 256_000_000; // 256 MP safety cap against malformed DoS files
+
+const MAX_PSD_TOTAL_PIXELS: usize = 256_000_000;
+static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// A resource limit is terminal. Never retry an over-budget document through
+// another decoder just because a composite preview is available.
+#[derive(Debug)]
+enum PsdLayerError {
+    Decode(String),
+    Limit(&'static str),
+}
+
+impl From<String> for PsdLayerError {
+    fn from(message: String) -> Self {
+        Self::Decode(message)
+    }
+}
+
+impl From<&str> for PsdLayerError {
+    fn from(message: &str) -> Self {
+        Self::Decode(message.to_owned())
+    }
+}
+
+fn charge_psd_pixels(remaining: &mut usize, w: usize, h: usize) -> Result<usize, PsdLayerError> {
+    let pixels = w.checked_mul(h).filter(|&n| n <= MAX_PSD_PIXEL_BUDGET)
+        .ok_or(PsdLayerError::Limit("PSD pixel budget exceeded"))?;
+    *remaining = remaining.checked_sub(pixels)
+        .ok_or(PsdLayerError::Limit("PSD cumulative pixel budget exceeded"))?;
+    Ok(pixels)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +76,8 @@ pub struct ExternalImportResult {
     pub raster_path: Option<String>,
     pub layers: Vec<ImportedPsdLayer>,
     pub format_label: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,58 +300,51 @@ fn packbits_decode(src: &[u8], expected: usize) -> Vec<u8> {
     out
 }
 
+// Canonical GimpLayerMode nicknames, shared by both directions and the live worker test.
+pub(crate) const PSD_MODES: &[([u8; 4], &str)] = &[
+    (*b"norm", "normal"),
+    (*b"pass", "pass-through"),
+    (*b"mul ", "multiply"),
+    (*b"scrn", "screen"),
+    (*b"over", "overlay"),
+    (*b"dark", "darken-only"),
+    (*b"lite", "lighten-only"),
+    (*b"diff", "difference"),
+    (*b"smud", "exclusion"),
+    (*b"sLit", "softlight"),
+    (*b"hLit", "hardlight"),
+    (*b"vLit", "vivid-light"),
+    (*b"lLit", "linear-light"),
+    (*b"pLit", "pin-light"),
+    (*b"div ", "dodge"),
+    (*b"idiv", "burn"),
+    (*b"lbrn", "linear-burn"),
+    (*b"hue ", "hsv-hue"),
+    (*b"sat ", "hsv-saturation"),
+    (*b"colr", "hsl-color"),
+    (*b"lum ", "lch-lightness"),
+    (*b"diss", "dissolve"),
+    (*b"lddg", "addition"),
+    (*b"dkCl", "luma-darken-only"),
+    (*b"lgCl", "luma-lighten-only"),
+    (*b"hMix", "hard-mix"),
+    (*b"fsub", "subtract"),
+    (*b"fdiv", "divide"),
+];
+
 fn gimp_mode_to_psd_key(mode: &str) -> [u8; 4] {
-    match mode {
-        "pass-through" => *b"pass",
-        "multiply" | "multiply-legacy" => *b"mul ",
-        "screen" | "screen-legacy" => *b"scrn",
-        "overlay" | "overlay-legacy" => *b"over",
-        "darken-only" | "darken-only-legacy" => *b"dark",
-        "lighten-only" | "lighten-only-legacy" => *b"lite",
-        "difference" | "difference-legacy" => *b"diff",
-        "exclusion" => *b"smud",
-        "softlight" | "softlight-legacy" => *b"sLit",
-        "hardlight" | "hardlight-legacy" => *b"hLit",
-        "vivid-light" => *b"vLit",
-        "linear-light" => *b"lLit",
-        "pin-light" => *b"pLit",
-        "dodge" | "dodge-legacy" => *b"div ",
-        "burn" | "burn-legacy" => *b"idiv",
-        "linear-burn" => *b"lbrn",
-        "hsl-hue" | "hsv-hue-legacy" => *b"hue ",
-        "hsl-saturation" | "hsv-saturation-legacy" => *b"sat ",
-        "hsl-color" | "hsl-color-legacy" => *b"colr",
-        "lch-lightness" | "hsv-value-legacy" => *b"lum ",
-        "dissolve" => *b"diss",
-        _ => *b"norm",
-    }
+    let mode = match mode.strip_suffix("-legacy").unwrap_or(mode) {
+        "hsl-hue" | "lch-hue" => "hsv-hue",
+        "hsl-saturation" | "lch-chroma" => "hsv-saturation",
+        "lch-color" => "hsl-color",
+        "hsv-value" | "luminance" => "lch-lightness",
+        nick => nick,
+    };
+    PSD_MODES.iter().find(|(_, nick)| *nick == mode).map_or(*b"norm", |(key, _)| *key)
 }
 
 fn psd_key_to_gimp_mode(key: &[u8]) -> &'static str {
-    match key {
-        b"pass" => "pass-through",
-        b"mul " => "multiply",
-        b"scrn" => "screen",
-        b"over" => "overlay",
-        b"dark" => "darken-only",
-        b"lite" => "lighten-only",
-        b"diff" => "difference",
-        b"smud" => "exclusion",
-        b"sLit" => "softlight",
-        b"hLit" => "hardlight",
-        b"vLit" => "vivid-light",
-        b"lLit" => "linear-light",
-        b"pLit" => "pin-light",
-        b"div " => "dodge",
-        b"idiv" => "burn",
-        b"lbrn" => "linear-burn",
-        b"hue " => "hsl-hue",
-        b"sat " => "hsl-saturation",
-        b"colr" => "hsl-color",
-        b"lum " => "lch-lightness",
-        b"diss" => "dissolve",
-        _ => "normal",
-    }
+    PSD_MODES.iter().find(|(k, _)| k == key).map_or("normal", |(_, nick)| *nick)
 }
 
 fn push_len_ver(dst: &mut Vec<u8>, val: usize, is_psb: bool) {
@@ -1103,6 +1130,54 @@ fn channels_to_rgba(
     rgba
 }
 
+// The signed layer count also indicates whether the merged image has transparency.
+// High-depth Photoshop documents can put that count in a tagged layer-info block.
+fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, u16)>, String> {
+    if lm.is_empty() {
+        return Ok(None);
+    }
+    let mut pos = 0;
+    let len = read_len_ver(lm, &mut pos, is_psb)?;
+    if len != 0 {
+        if len < 2 || len > lm.len() - pos {
+            return Err("Invalid PSD layer info length".into());
+        }
+        return Ok(Some((pos, depth)));
+    }
+    if pos == lm.len() {
+        return Ok(None);
+    }
+    let mask_len = read_u32_be(lm, &mut pos)? as usize;
+    pos = pos.saturating_add(mask_len);
+    while pos.saturating_add(12) <= lm.len() && matches!(&lm[pos..pos + 4], b"8BIM" | b"8B64") {
+        let key = &lm[pos + 4..pos + 8];
+        pos += 8;
+        let len = read_len_ver(lm, &mut pos, is_psb && is_psb_long_block(key))?;
+        if len > lm.len() - pos {
+            return Err("Truncated PSD global layer block".into());
+        }
+        let bits = match key {
+            b"Lr16" => 16,
+            b"Lr32" => 32,
+            b"Layr" => 8,
+            _ => 0,
+        };
+        if bits != 0 && len >= 2 {
+            return Ok(Some((pos, bits)));
+        }
+        pos += (len + 3) & !3;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
+    read_psd_layers(path, dir, &mut Vec::new()).map_err(|err| match err {
+        PsdLayerError::Limit(reason) => reason.to_owned(),
+        PsdLayerError::Decode(reason) => reason,
+    })
+}
+
 /// Pure-Rust Adobe PSD v1 + PSB v2 multi-layer parser.
 /// Supports:
 /// - 8-bit, 16-bit, and 32-bit float depths
@@ -1111,10 +1186,11 @@ fn channels_to_rgba(
 /// - Nested layer groups (`lsct` / `lsdk`), layer masks (channel `-2`), clipping masks,
 ///   and UTF-16BE Unicode layer names (`luni`)
 /// Returns nodes in creation order (groups emitted before children, siblings bottom-to-top).
-pub fn read_psd_multilayer(
+fn read_psd_layers(
     psd_path: &Path,
     out_dir: &Path,
-) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
+    warnings: &mut Vec<String>,
+) -> Result<(u32, u32, Vec<ImportedPsdLayer>), PsdLayerError> {
     let data = fs::read(psd_path).map_err(|e| format!("Failed to read PSD: {e}"))?;
     if data.len() < 26 || &data[0..4] != b"8BPS" {
         return Err("Not a valid PSD/PSB file (missing 8BPS header)".into());
@@ -1124,7 +1200,7 @@ pub fn read_psd_multilayer(
     let is_psb = match version {
         1 => false,
         2 => true,
-        _ => return Err(format!("Unsupported PSD/PSB version {version}")),
+        _ => return Err(format!("Unsupported PSD/PSB version {version}").into()),
     };
     pos += 6; // reserved
     let channels = read_u16_be(&data, &mut pos)?;
@@ -1134,19 +1210,20 @@ pub fn read_psd_multilayer(
     let color_mode = read_u16_be(&data, &mut pos)?;
     let max_dim = if is_psb { MAX_PSB_DIM } else { MAX_PSD_DIM };
     if doc_width == 0 || doc_height == 0 || doc_width > max_dim || doc_height > max_dim {
-        return Err(format!(
-            "Invalid PSD/PSB dimensions {doc_width}x{doc_height} (limit {max_dim}x{max_dim})"
-        ));
+        return Err(PsdLayerError::Limit("Invalid PSD/PSB document dimensions"));
+    }
+    if depth > 8 {
+        warnings.push(format!("{depth}-bit PSD/PSB data is converted to 8 bits per channel on import."));
     }
     if channels == 0 || (channels as usize) > MAX_PSD_CHANNELS {
         return Err(format!(
             "Invalid PSD/PSB channel count {channels} (limit {MAX_PSD_CHANNELS})"
-        ));
+        ).into());
     }
     if !matches!(depth, 8 | 16 | 32) || !matches!(color_mode, 1 | 3 | 4) {
         return Err(format!(
             "PSD uses depth={depth}, color_mode={color_mode}; using composite fallback"
-        ));
+        ).into());
     }
 
     // Skip Color Mode Data
@@ -1157,61 +1234,16 @@ pub fn read_psd_multilayer(
     pos = pos.checked_add(res_len).ok_or("PSD resource overflow")?;
     // Layer and Mask Information Section
     let lm_len = read_len_ver(&data, &mut pos, is_psb)?;
-    if lm_len == 0 || pos + lm_len > data.len() {
+    let lm_end = pos.checked_add(lm_len).ok_or("PSD layer section overflow")?;
+    let lm = data.get(pos..lm_end).ok_or("PSD layer section truncated")?;
+    let Some((offset, effective_depth)) = psd_layer_info(lm, is_psb, depth)? else {
         return Ok((doc_width, doc_height, Vec::new()));
-    }
-    let lm_end = pos + lm_len;
-    let layer_info_len = read_len_ver(&data, &mut pos, is_psb)?;
-    let mut effective_depth = depth;
-    if layer_info_len == 0 {
-        // Adobe Photoshop 16-bit & 32-bit PSD/PSB files leave Layer Info len = 0
-        // and store layers inside Section 4 Global Additional Layer Info (`Lr16` / `Lr32` / `Layr`).
-        if pos + 4 > lm_end {
-            return Ok((doc_width, doc_height, Vec::new()));
-        }
-        let global_mask_len = read_u32_be(&data, &mut pos)? as usize;
-        pos = pos.saturating_add(global_mask_len).min(lm_end);
-        let mut found_layers_pos: Option<usize> = None;
-        while pos + 12 <= lm_end {
-            let sig = &data[pos..pos + 4];
-            if sig != b"8BIM" && sig != b"8B64" {
-                break;
-            }
-            let key = &data[pos + 4..pos + 8];
-            pos += 8;
-            let block_len = if is_psb && is_psb_long_block(key) {
-                if pos + 8 > lm_end {
-                    break;
-                }
-                read_u64_be(&data, &mut pos)? as usize
-            } else {
-                read_u32_be(&data, &mut pos)? as usize
-            };
-            if matches!(key, b"Lr16" | b"Lr32" | b"Layr") && block_len > 2 && pos + block_len <= lm_end {
-                if key == b"Lr16" {
-                    effective_depth = 16;
-                } else if key == b"Lr32" {
-                    effective_depth = 32;
-                } else {
-                    effective_depth = 8;
-                }
-                found_layers_pos = Some(pos);
-                break;
-            }
-            let padded = (block_len + 3) & !3;
-            pos = pos.saturating_add(padded).min(lm_end);
-        }
-        match found_layers_pos {
-            Some(lp) => pos = lp,
-            None => return Ok((doc_width, doc_height, Vec::new())),
-        }
-    } else if pos + layer_info_len > lm_end {
-        return Ok((doc_width, doc_height, Vec::new()));
-    }
+    };
+    pos += offset;
     let raw_count = read_i16_be(&data, &mut pos)?;
     let count = raw_count.unsigned_abs() as usize;
     if count > MAX_PSD_LAYERS {
-        return Err(format!("PSD layer count ({count}) exceeds safety limit ({MAX_PSD_LAYERS})"));
+        return Err(format!("PSD layer count ({count}) exceeds safety limit ({MAX_PSD_LAYERS})").into());
     }
 
     #[derive(Clone, Copy)]
@@ -1247,7 +1279,7 @@ pub fn read_psd_multilayer(
         let right = read_i32_be(&data, &mut pos)?;
         let ch_count = read_u16_be(&data, &mut pos)? as usize;
         if ch_count > MAX_PSD_CHANNELS {
-            return Err(format!("PSD layer {idx} channel count ({ch_count}) exceeds limit ({MAX_PSD_CHANNELS})"));
+            return Err(format!("PSD layer {idx} channel count ({ch_count}) exceeds limit ({MAX_PSD_CHANNELS})").into());
         }
         let mut channels = Vec::with_capacity(ch_count);
         for _ in 0..ch_count {
@@ -1341,6 +1373,20 @@ pub fn read_psd_multilayer(
             let block_end = pos.saturating_add(block_len).min(extra_end);
             let block = &data[pos..block_end];
 
+            let feature = match key {
+                b"SoCo" | b"GdFl" | b"PtFl" => Some("fill"),
+                b"vmsk" | b"vsms" | b"vscg" | b"vstk" | b"vogk" => Some("shape/vector"),
+                b"brit" | b"levl" | b"curv" | b"expA" | b"vibA" | b"hue2" | b"hue "
+                | b"blnc" | b"blwh" | b"phfl" | b"mixr" | b"clrL" | b"nvrt" | b"post"
+                | b"thrs" | b"grdm" | b"selc" | b"CgEd" => Some("adjustment"),
+                _ => None,
+            };
+            if let Some(feature) = feature {
+                let warning = format!("PSD {feature} layers lose editability and may be missing if no raster preview is stored.");
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
             if key == b"luni" && block.len() >= 4 {
                 let mut bp = 0;
                 if let Ok(char_cnt) = read_u32_be(block, &mut bp) {
@@ -1369,7 +1415,7 @@ pub fn read_psd_multilayer(
             }
 
             // Tagged blocks in layers are padded to even (or 4-byte) boundary; advance past padded end
-            let padded = if block_len % 2 != 0 { block_len + 1 } else { block_len };
+            let padded = block_len.saturating_add(block_len % 2);
             pos = pos.saturating_add(padded).min(extra_end);
         }
 
@@ -1410,21 +1456,38 @@ pub fn read_psd_multilayer(
         mask_disabled: bool,
     }
 
-    let mut decoded_recs: Vec<DecodedRec> = Vec::with_capacity(recs.len());
-    for (idx, rec) in recs.iter().enumerate() {
+    // Preflight every record before decoding even the first layer. A group with
+    // empty bounds still needs a document-sized projection for its mask.
+    let mut remaining = MAX_PSD_TOTAL_PIXELS;
+    let mut sizes = Vec::with_capacity(recs.len());
+    for rec in &recs {
         let lw = rec.right.saturating_sub(rec.left).max(0) as usize;
         let lh = rec.bottom.saturating_sub(rec.top).max(0) as usize;
-        let max_dim = if is_psb { MAX_PSB_DIM } else { MAX_PSD_DIM } as usize;
-        if lw > max_dim || lh > max_dim {
-            return Err(format!("PSD layer {idx} dimensions {lw}x{lh} exceed limit"));
+        if lw > max_dim as usize || lh > max_dim as usize {
+            return Err(PsdLayerError::Limit("PSD layer dimensions exceed format limit"));
         }
-        let npix = lw
-            .checked_mul(lh)
-            .ok_or_else(|| "PSD layer pixel count overflow".to_string())?;
-        if npix > MAX_PSD_PIXEL_BUDGET {
-            return Err(format!("PSD layer {idx} pixel budget exceeded"));
+        let npix = charge_psd_pixels(&mut remaining, lw, lh)?;
+        let tw = if lw == 0 { doc_width as usize } else { lw };
+        let th = if lh == 0 { doc_height as usize } else { lh };
+        let mut projected = 0;
+        if let Some(mi) = rec.mask_info {
+            let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
+            let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
+            for &(cid, len) in &rec.channels {
+                if cid == -2 && len >= 2 {
+                    charge_psd_pixels(&mut remaining, mw, mh)?;
+                }
+            }
+            if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == -2) {
+                projected = charge_psd_pixels(&mut remaining, tw, th)?;
+            }
         }
+        sizes.push((lw, lh, npix, tw, th, projected));
+    }
 
+    let mut decoded_recs: Vec<DecodedRec> = Vec::with_capacity(recs.len());
+    for (idx, rec) in recs.iter().enumerate() {
+        let (lw, lh, npix, target_w, target_h, projected) = sizes[idx];
         let mut ch0: Option<Vec<u8>> = None;
         let mut ch1: Option<Vec<u8>> = None;
         let mut ch2: Option<Vec<u8>> = None;
@@ -1447,9 +1510,7 @@ pub fn read_psd_multilayer(
                     let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
                     let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
                     if mw > 0 && mh > 0 && clen >= 2 {
-                        if let Ok(mbytes) = decode_psd_channel_to_u8(ch_slice, mw, mh, effective_depth, is_psb) {
-                            mask_raw = Some(mbytes);
-                        }
+                        mask_raw = Some(decode_psd_channel_to_u8(ch_slice, mw, mh, effective_depth, is_psb)?);
                     }
                 }
                 continue;
@@ -1490,23 +1551,21 @@ pub fn read_psd_multilayer(
             mask_disabled = (mi.flags & 2) != 0;
             let mask_inverted = (mi.flags & 4) != 0;
             let relative = (mi.flags & 1) != 0;
-            let target_w = if lw > 0 { lw } else { doc_width as usize };
-            let target_h = if lh > 0 { lh } else { doc_height as usize };
             if target_w > 0 && target_h > 0 && (mask_raw.is_some() || mi.default_color != 255) {
-                let mut proj = vec![mi.default_color; target_w * target_h];
+                let mut proj = vec![mi.default_color; projected];
                 if let Some(ref mbytes) = mask_raw {
                     let mw = (mi.right - mi.left).max(0) as usize;
                     let mh = (mi.bottom - mi.top).max(0) as usize;
                     let base_x = if relative || lw == 0 { 0 } else { rec.left };
                     let base_y = if relative || lh == 0 { 0 } else { rec.top };
                     for my in 0..mh {
-                        let dy = (mi.top - base_y) + my as i32;
-                        if dy < 0 || dy >= target_h as i32 {
+                        let dy = i64::from(mi.top) - i64::from(base_y) + my as i64;
+                        if dy < 0 || dy >= target_h as i64 {
                             continue;
                         }
                         for mx in 0..mw {
-                            let dx = (mi.left - base_x) + mx as i32;
-                            if dx < 0 || dx >= target_w as i32 {
+                            let dx = i64::from(mi.left) - i64::from(base_x) + mx as i64;
+                            if dx < 0 || dx >= target_w as i64 {
                                 continue;
                             }
                             proj[(dy as usize) * target_w + (dx as usize)] = mbytes[my * mw + mx];
@@ -1518,7 +1577,7 @@ pub fn read_psd_multilayer(
                         *v = 255u8.saturating_sub(*v);
                     }
                 }
-                let mut m_rgba = vec![255u8; target_w * target_h * 4];
+                let mut m_rgba = vec![255u8; projected.checked_mul(4).ok_or("PSD mask byte overflow")?];
                 for (i, &g) in proj.iter().enumerate() {
                     let o = i * 4;
                     m_rgba[o] = g;
@@ -1579,7 +1638,7 @@ pub fn read_psd_multilayer(
                 if index_stack.len() >= MAX_PSD_GROUP_DEPTH {
                     return Err(format!(
                         "PSD group nesting depth exceeds limit ({MAX_PSD_GROUP_DEPTH})"
-                    ));
+                    ).into());
                 }
                 // Group header (open or closed folder)
                 let gid = format!("psd-g-{}", rec.idx);
@@ -1661,6 +1720,9 @@ pub fn read_psd_multilayer(
             stack.push(child);
         }
     }
+    if count != 0 && ordered.is_empty() {
+        return Err("PSD had no usable layer previews".into());
+    }
     Ok((doc_width, doc_height, ordered))
 }
 
@@ -1710,10 +1772,14 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         return Err("PSD image resources truncated".into());
     }
     let lm_len = read_len_ver(&data, &mut pos, is_psb)?;
+    let start = pos;
     pos = pos.checked_add(lm_len).ok_or("PSD layer section overflow")?;
-    if pos + 2 > data.len() {
+    if pos.saturating_add(2) > data.len() {
         return Err("PSD missing composite image data".into());
     }
+    let lm = &data[start..pos];
+    let transparency = psd_layer_info(lm, is_psb, depth).ok().flatten()
+        .is_some_and(|(offset, _)| lm[offset] & 0x80 != 0);
     let comp = read_u16_be(&data, &mut pos)?;
     let bps = (depth / 8) as usize;
     let w = width as usize;
@@ -1727,17 +1793,17 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
     let plane_bytes = npix
         .checked_mul(bps)
         .ok_or_else(|| "PSD composite plane byte overflow".to_string())?;
+    // Saved selection channels after the color planes are not merged alpha.
+    let colors = match color_mode { 1 => 1, 3 => 3, _ => 4 };
+    let needed = channels.min(colors + usize::from(transparency));
     let total_all = plane_bytes
-        .checked_mul(channels)
+        .checked_mul(needed)
+        .filter(|&bytes| bytes <= MAX_PSD_PIXEL_BUDGET * 4)
         .ok_or_else(|| "PSD composite total byte overflow".to_string())?;
 
     let raw_all: Vec<u8> = match comp {
         0 => {
-            let take = data[pos..].len().min(total_all);
-            let mut v = Vec::with_capacity(total_all);
-            v.extend_from_slice(&data[pos..pos + take]);
-            v.resize(total_all, 0);
-            v
+            data[pos..].get(..total_all).ok_or("PSD composite pixels truncated")?.to_vec()
         }
         1 => {
             let entry_bytes: usize = if is_psb { 4 } else { 2 };
@@ -1768,8 +1834,8 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         _ => return Err(format!("Unsupported PSD composite compression {comp}")),
     };
 
-    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(channels);
-    for c in 0..channels {
+    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(needed);
+    for c in 0..needed {
         let slice = &raw_all[c * plane_bytes..(c + 1) * plane_bytes];
         let mut ch_blob = Vec::with_capacity(2 + slice.len());
         ch_blob.extend_from_slice(&0u16.to_be_bytes());
@@ -1777,12 +1843,7 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         planes.push(decode_psd_channel_to_u8(&ch_blob, w, h, depth, is_psb)?);
     }
 
-    let alpha = match color_mode {
-        1 => planes.get(1).map(|v| v.as_slice()),
-        3 => planes.get(3).map(|v| v.as_slice()),
-        4 => planes.get(4).map(|v| v.as_slice()),
-        _ => None,
-    };
+    let alpha = planes.get(colors).map(Vec::as_slice);
     let rgba = channels_to_rgba(
         npix,
         color_mode,
@@ -1855,12 +1916,14 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let job_dir = work_root.join(format!("import-{ts}"));
+    let seq = IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let job_dir = work_root.join(format!("import-{ts}-{}-{seq}", std::process::id()));
+    let mut warnings = Vec::new();
     fs::create_dir_all(&job_dir).map_err(|e| format!("Failed creating import dir: {e}"))?;
 
     if ext == "psd" || ext == "psb" {
-        if let Ok((w, h, layers)) = read_psd_multilayer(src, &job_dir) {
-            if !layers.is_empty() && w > 0 && h > 0 {
+        match read_psd_layers(src, &job_dir, &mut warnings) {
+            Ok((w, h, layers)) if !layers.is_empty() => {
                 let label = if ext == "psb" {
                     "Photoshop PSB (Multi-Layer)"
                 } else {
@@ -1873,9 +1936,13 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     height: h,
                     raster_path: None,
                     layers,
+                    warnings,
                     format_label: label.into(),
                 });
             }
+            Ok(_) => {}
+            Err(PsdLayerError::Limit(reason)) => return Err(reason.into()),
+            Err(PsdLayerError::Decode(err)) => warnings.push(format!("PSD layers could not be imported. Using the flat composite. {err}")),
         }
         // Pure-Rust merged composite fallback for flattened PSD/PSB (works on macOS, Linux, Windows!)
         let out_png = job_dir.join(format!("{stem}.png"));
@@ -1892,6 +1959,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             height: 0,
             raster_path: Some(out_png.to_string_lossy().to_string()),
             layers: Vec::new(),
+            warnings,
             format_label: if ext == "psb" {
                 "Photoshop PSB (Composite)".into()
             } else {
@@ -1929,6 +1997,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     height: 0,
                     raster_path: Some(out_png.to_string_lossy().to_string()),
                     layers: Vec::new(),
+                    warnings,
                     format_label: "SVG Vector (2048px)".into(),
                 });
             }
@@ -1941,6 +2010,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             height: 0,
             raster_path: Some(out_png.to_string_lossy().to_string()),
             layers: Vec::new(),
+            warnings,
             format_label: "SVG Vector".into(),
         });
     }
@@ -1979,6 +2049,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     height: 0,
                     raster_path: Some(out_png.to_string_lossy().to_string()),
                     layers: Vec::new(),
+                    warnings,
                     format_label: "PDF Page 1 (300 DPI)".into(),
                 });
             }
@@ -1991,6 +2062,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             height: 0,
             raster_path: Some(out_png.to_string_lossy().to_string()),
             layers: Vec::new(),
+            warnings,
             format_label: "PDF Document".into(),
         });
     }
@@ -2008,6 +2080,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         height: 0,
         raster_path: Some(out_png.to_string_lossy().to_string()),
         layers: Vec::new(),
+        warnings,
         format_label: ext.to_uppercase(),
     })
 }
@@ -2346,6 +2419,104 @@ pub fn write_animated_gif89a(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_layer_mask_cannot_allocate_a_giant_document_projection() {
+        let dir = std::env::temp_dir().join(format!("nc-mask-budget-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for psb in [false, true] {
+            let mut data = b"8BPS".to_vec();
+            data.extend_from_slice(&(if psb { 2u16 } else { 1 }).to_be_bytes());
+            data.extend_from_slice(&[0; 6]);
+            data.extend_from_slice(&3u16.to_be_bytes());
+            let dim = if psb { MAX_PSB_DIM } else { MAX_PSD_DIM };
+            data.extend_from_slice(&dim.to_be_bytes());
+            data.extend_from_slice(&dim.to_be_bytes());
+            data.extend_from_slice(&[0, 8, 0, 3]);
+            data.extend_from_slice(&[0; 8]);
+            push_len_ver(&mut data, if psb { 76 } else { 72 }, psb);
+            push_len_ver(&mut data, 68, psb);
+            data.extend_from_slice(&1i16.to_be_bytes());
+            data.extend_from_slice(&[0; 18]); // empty bounds, no channels
+            data.extend_from_slice(b"8BIMnorm");
+            data.extend_from_slice(&[255, 0, 0, 0]);
+            data.extend_from_slice(&32u32.to_be_bytes());
+            data.extend_from_slice(&20u32.to_be_bytes());
+            data.extend_from_slice(&[0; 28]); // black mask, empty blend ranges and name
+            assert_eq!(data.len(), if psb { 118 } else { 110 });
+            let path = dir.join(if psb { "empty.psb" } else { "empty.psd" });
+            fs::write(&path, data).unwrap();
+            let err = prepare_external_import(&path, &dir).unwrap_err();
+            assert!(err.contains("pixel budget"), "{err}");
+        }
+        let mut remaining = MAX_PSD_TOTAL_PIXELS;
+        charge_psd_pixels(&mut remaining, 16_000, 10_000).unwrap();
+        assert!(charge_psd_pixels(&mut remaining, 16_000, 10_000).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flat_saved_alpha_is_not_transparency_and_failed_layers_warn() {
+        let dir = std::env::temp_dir().join(format!("nc-flat-alpha-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("selection.psd");
+        let mut data = b"8BPS".to_vec();
+        data.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 4]);
+        data.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 3]);
+        data.extend_from_slice(&[0; 8]);
+        for lm in [&[][..], &[0, 0, 0, 9][..]] {
+            let mut flat = data.clone();
+            push_len_ver(&mut flat, lm.len(), false);
+            flat.extend_from_slice(lm);
+            flat.extend_from_slice(&[0, 0, 10, 20, 30, 0]);
+            fs::write(&path, flat).unwrap();
+            let result = prepare_external_import(&path, &dir).unwrap();
+            assert_eq!(result.warnings.is_empty(), lm.is_empty());
+            let (_, _, pixels) = decode_png_to_rgba(Path::new(&result.raster_path.unwrap())).unwrap();
+            assert_eq!(pixels, [10, 20, 30, 255]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn psd_import_warns_for_high_depth_and_non_pixel_features() {
+        let dir = std::env::temp_dir().join(format!("nc-features-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("features.psd");
+        let mut data = b"8BPS".to_vec();
+        data.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 3]);
+        data.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 16, 0, 3]);
+        data.extend_from_slice(&[0; 8]);
+        let mut info = vec![0, 1]; // one 1x1 layer
+        info.extend_from_slice(&[0; 8]);
+        info.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 0]);
+        info.extend_from_slice(b"8BIMnorm");
+        info.extend_from_slice(&[255, 0, 0, 0]);
+        info.extend_from_slice(&48u32.to_be_bytes());
+        info.extend_from_slice(&[0; 12]);
+        for key in [b"curv", b"SoCo", b"vmsk"] {
+            info.extend_from_slice(b"8BIM");
+            info.extend_from_slice(key);
+            info.extend_from_slice(&[0; 4]);
+        }
+        push_len_ver(&mut data, info.len() + 4, false);
+        push_len_ver(&mut data, info.len(), false);
+        data.extend_from_slice(&info);
+        fs::write(&path, data).unwrap();
+        let imported = prepare_external_import(&path, &dir).unwrap();
+        for feature in ["16-bit", "adjustment", "fill", "shape"] {
+            assert!(imported.warnings.iter().any(|w| w.contains(feature)), "{imported:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn psd_blend_modes_round_trip() {
+        for (key, mode) in PSD_MODES {
+            assert_eq!(psd_key_to_gimp_mode(key), *mode);
+            assert_eq!(gimp_mode_to_psd_key(mode), *key);
+        }
+    }
 
     #[test]
     fn encodes_valid_animated_gif89a_frames() {

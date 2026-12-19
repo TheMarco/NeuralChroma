@@ -680,6 +680,43 @@ gimp_next_open_xcf (GimpNextSession  *session,
   return image;
 }
 
+/* Skip length-delimited segments, including any embedded EXIF thumbnails.
+ * EOI terminates the image, but a motion photo may append a video after it.
+ */
+static gboolean
+jpeg_has_eoi (const guchar *data,
+              gsize         size)
+{
+  gsize pos = 2;
+
+  if (size < 4 || data[0] != 0xff || data[1] != 0xd8)
+    return FALSE;
+  while (pos < size)
+    {
+      guchar marker;
+      gsize  len;
+
+      if (data[pos++] != 0xff)
+        continue;
+      while (pos < size && data[pos] == 0xff)
+        pos++;
+      if (pos == size)
+        break;
+      marker = data[pos++];
+      if (marker == 0xd9)
+        return TRUE;
+      if (marker == 0 || marker == 1 || (marker >= 0xd0 && marker <= 0xd7))
+        continue;
+      if (size - pos < 2)
+        break;
+      len = ((gsize) data[pos] << 8) | data[pos + 1];
+      if (len < 2 || len > size - pos)
+        break;
+      pos += len;
+    }
+  return FALSE;
+}
+
 /* GEGL file operations don't return an I/O status. Reject obvious bad inputs
  * before invoking a decoder, and never publish incomplete encoder output.
  */
@@ -726,8 +763,7 @@ check_raster (GFile               *file,
         }
     }
   else if (g_str_equal (format, "jpeg"))
-    valid = size >= 4 && data[0] == 0xff && data[1] == 0xd8 &&
-            data[size - 2] == 0xff && data[size - 1] == 0xd9;
+    valid = jpeg_has_eoi (data, size);
   else if (g_str_equal (format, "hdr"))
     valid = size >= 16 && (! memcmp (data, "#?RADIANCE", 10) || ! memcmp (data, "#?RGBE", 6));
   else

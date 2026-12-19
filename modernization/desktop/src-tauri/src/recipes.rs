@@ -95,14 +95,23 @@ pub fn validate_recipe(recipe: &ExportRecipe) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_recipes(config_dir: &Path) -> Vec<ExportRecipe> {
-    let path = store_path(config_dir);
-    let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
+fn read_recipes(config_dir: &Path) -> Result<Vec<ExportRecipe>, String> {
+    let bytes = match fs::read(store_path(config_dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Cannot read export recipes: {e}")),
     };
-    serde_json::from_slice::<RecipesStore>(&bytes)
-        .map(|s| s.recipes)
-        .unwrap_or_default()
+    let store: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Cannot parse export recipes: {e}"))?;
+    let entries = store["recipes"].as_array().ok_or("Invalid export recipe store")?;
+    Ok(entries.iter()
+        .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+        .filter(|recipe| validate_recipe(recipe).is_ok())
+        .collect())
+}
+
+pub fn load_recipes(config_dir: &Path) -> Vec<ExportRecipe> {
+    read_recipes(config_dir).unwrap_or_default()
 }
 
 fn write_store_atomic(config_dir: &Path, recipes: &[ExportRecipe]) -> Result<(), String> {
@@ -123,7 +132,7 @@ fn write_store_atomic(config_dir: &Path, recipes: &[ExportRecipe]) -> Result<(),
 pub fn upsert_recipe(config_dir: &Path, mut recipe: ExportRecipe) -> Result<Vec<ExportRecipe>, String> {
     recipe.schema = 1;
     validate_recipe(&recipe)?;
-    let mut recipes = load_recipes(config_dir);
+    let mut recipes = read_recipes(config_dir)?;
     if let Some(slot) = recipes.iter_mut().find(|r| r.id == recipe.id) {
         *slot = recipe;
     } else {
@@ -134,7 +143,7 @@ pub fn upsert_recipe(config_dir: &Path, mut recipe: ExportRecipe) -> Result<Vec<
 }
 
 pub fn delete_recipe(config_dir: &Path, recipe_id: &str) -> Result<Vec<ExportRecipe>, String> {
-    let mut recipes = load_recipes(config_dir);
+    let mut recipes = read_recipes(config_dir)?;
     recipes.retain(|r| r.id != recipe_id);
     write_store_atomic(config_dir, &recipes)?;
     Ok(recipes)
@@ -199,6 +208,20 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn malformed_recipe_does_not_erase_valid_siblings_on_save() {
+        let dir = std::env::temp_dir().join(format!("nc-recipes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let good = sample_icon_recipe();
+        let store = serde_json::json!({"schema":1,"recipes":[{"id":false}, good]});
+        fs::write(store_path(&dir), store.to_string()).unwrap();
+        let mut other = good.clone();
+        other.id = "other".into();
+        upsert_recipe(&dir, other.clone()).unwrap();
+        assert_eq!(load_recipes(&dir), vec![other, good]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

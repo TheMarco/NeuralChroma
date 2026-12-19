@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { SplitHorizontal } from "@phosphor-icons/react";
 import {
   FilterNode,
@@ -661,30 +661,47 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
     ],
   });
 
+  const onRefreshHistogramRef = useRef(onRefreshHistogram);
+  onRefreshHistogramRef.current = onRefreshHistogram;
+  const comparingRef = useRef(false);
+  const savedComparePropsRef = useRef<FilterProperties | null>(null);
+
+  // H21: Trigger histogram refresh ONLY when a new Curves/Levels preview starts
+  // (never on inline callback identity changes!).
+  useEffect(() => {
+    if (
+      activePreviewId &&
+      (previewOperation === "gimp:curves" || previewOperation === "gegl:levels")
+    ) {
+      onRefreshHistogramRef.current();
+    }
+  }, [activePreviewId, previewOperation]);
+
   // Sync inspector to externally started live previews (⌘L / ⌘M / ⌘U / Menu) and direct handle drags
   useEffect(() => {
     if (activePreviewId && previewOperation && isSupportedOp(previewOperation)) {
       setOp(previewOperation);
       setCategory(OP_META[previewOperation].category);
-      if (previewProperties) {
+      // H22: Never overwrite the user's tuned slider props with identity props while Holding Compare!
+      if (previewProperties && !comparingRef.current) {
         setProps((prev) => ({
           ...OP_META[previewOperation].defaults,
           ...prev,
           ...previewProperties,
         }));
       }
-      if (previewOperation === "gimp:curves" || previewOperation === "gegl:levels") {
-        onRefreshHistogram();
-      }
     }
-  }, [activePreviewId, previewOperation, previewProperties, onRefreshHistogram]);
+  }, [activePreviewId, previewOperation, previewProperties]);
 
   // Ensure Hold Compare never gets stuck ON if pointer is released outside or window blurs
   useEffect(() => {
     if (!comparing) return;
     const finish = () => {
+      comparingRef.current = false;
       setComparing(false);
-      if (activePreviewId !== null) onUpdatePreview(props);
+      const restore = savedComparePropsRef.current ?? props;
+      savedComparePropsRef.current = null;
+      if (activePreviewId !== null) onUpdatePreview(restore);
     };
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
@@ -814,14 +831,19 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
 
   const startCompare = () => {
     if (!isPreviewing || !holdCompareSupported) return;
+    savedComparePropsRef.current = { ...props };
+    comparingRef.current = true;
     setComparing(true);
     onUpdatePreview(identityPropsForCompare());
   };
 
   const endCompare = () => {
-    if (!comparing) return;
+    if (!comparing && !comparingRef.current) return;
+    comparingRef.current = false;
     setComparing(false);
-    if (isPreviewing) onUpdatePreview(props);
+    const restore = savedComparePropsRef.current ?? props;
+    savedComparePropsRef.current = null;
+    if (isPreviewing) onUpdatePreview(restore);
   };
 
   const visibleOps =

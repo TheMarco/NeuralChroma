@@ -927,8 +927,15 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       const newest =
         updated.find((s) => !beforeIds.has(s.id)) ?? updated[updated.length - 1];
       if (newest) {
-        const res = await connectMcpServer(newest.id);
-        await handleConnectOutcome(res, updated);
+        if (newest.transport === "stdio") {
+          setStatusMsg({
+            tone: "info",
+            text: `Saved stdio MCP server "${newest.name}". Review the command in Saved Servers and click Connect when ready.`,
+          });
+        } else {
+          const res = await connectMcpServer(newest.id);
+          await handleConnectOutcome(res, updated);
+        }
       }
     } catch (err) {
       setStatusMsg({ tone: "err", text: String(err) });

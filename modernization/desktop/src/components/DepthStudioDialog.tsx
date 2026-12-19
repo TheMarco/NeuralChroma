@@ -113,6 +113,16 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const srcImgRef = useRef<HTMLImageElement | null>(null);
   const depthImgRef = useRef<HTMLImageElement | null>(null);
   const depthDataRef = useRef<{ w: number; h: number; data: Uint8ClampedArray } | null>(null);
+  const previewGlRef = useRef<{
+    gl: WebGL2RenderingContext;
+    prog: WebGLProgram;
+    vsh: WebGLShader;
+    fsh: WebGLShader;
+    vao: WebGLVertexArrayObject;
+    buf: WebGLBuffer;
+    tImg: WebGLTexture;
+    tDepth: WebGLTexture;
+  } | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [focusDepth, setFocusDepth] = useState(0.82);
@@ -136,7 +146,38 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     }
   }, [open]);
 
-  const renderToCanvas = (cv: HTMLCanvasElement, srcImg: HTMLImageElement, depthImg: HTMLImageElement, forceFinal = false) => {
+  const disposeDepthGl = (
+    ctx: {
+      gl: WebGL2RenderingContext;
+      prog: WebGLProgram;
+      vsh: WebGLShader;
+      fsh: WebGLShader;
+      vao: WebGLVertexArrayObject;
+      buf: WebGLBuffer;
+      tImg: WebGLTexture;
+      tDepth: WebGLTexture;
+    } | null,
+    loseContext = false
+  ) => {
+    if (!ctx) return;
+    const { gl, prog, vsh, fsh, vao, buf, tImg, tDepth } = ctx;
+    gl.deleteTexture(tImg);
+    gl.deleteTexture(tDepth);
+    gl.deleteBuffer(buf);
+    gl.deleteVertexArray(vao);
+    gl.deleteShader(vsh);
+    gl.deleteShader(fsh);
+    gl.deleteProgram(prog);
+    if (loseContext) {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+  };
+
+  const initDepthGl = (
+    cv: HTMLCanvasElement,
+    srcImg: HTMLImageElement,
+    depthImg: HTMLImageElement
+  ) => {
     const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
     if (!gl) return null;
     const mk = (type: number, src: string) => {
@@ -145,9 +186,11 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       gl.compileShader(sh);
       return sh;
     };
+    const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
+    const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
     const prog = gl.createProgram()!;
-    gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT_SRC));
-    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG_SRC));
+    gl.attachShader(prog, vsh);
+    gl.attachShader(prog, fsh);
     gl.linkProgram(prog);
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
@@ -169,9 +212,19 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     };
     const tImg = mkTex(srcImg);
     const tDepth = mkTex(depthImg);
+    return { gl, prog, vsh, fsh, vao, buf, tImg, tDepth };
+  };
 
+  const drawDepthGl = (
+    ctx: NonNullable<typeof previewGlRef.current>,
+    cv: HTMLCanvasElement,
+    srcImg: HTMLImageElement,
+    forceFinal = false
+  ) => {
+    const { gl, prog, vao, tImg, tDepth } = ctx;
     gl.viewport(0, 0, cv.width, cv.height);
     gl.useProgram(prog);
+    gl.bindVertexArray(vao);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tImg);
     gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
@@ -179,10 +232,15 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     gl.bindTexture(gl.TEXTURE_2D, tDepth);
     gl.uniform1i(gl.getUniformLocation(prog, "u_depth"), 1);
 
-    const scaleRatio = cv.width / Math.max(1, srcImg.width);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_texel"), 1 / Math.max(1, cv.width), 1 / Math.max(1, cv.height));
+    // H20: Compute texel step in source-image UV space so preview and full-res
+    // commit produce identical optical bokeh radii!
+    gl.uniform2f(
+      gl.getUniformLocation(prog, "u_texel"),
+      1 / Math.max(1, srcImg.width),
+      1 / Math.max(1, srcImg.height)
+    );
     gl.uniform1f(gl.getUniformLocation(prog, "u_focusDepth"), focusDepth);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture * (forceFinal ? 1 : Math.max(0.5, scaleRatio)));
+    gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture);
     gl.uniform1f(gl.getUniformLocation(prog, "u_fogDensity"), fogDensity);
     const [fr, fg, fb] = hexToRgb01(fogColor);
     gl.uniform3f(gl.getUniformLocation(prog, "u_fogColor"), fr, fg, fb);
@@ -192,6 +250,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
     gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), !forceFinal && showDepth ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
     return gl;
   };
 
@@ -241,7 +300,11 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
             const s = Math.min(680 / Math.max(1, sImg.width), 440 / Math.max(1, sImg.height), 1);
             cv.width = Math.max(120, Math.round(sImg.width * s));
             cv.height = Math.max(120, Math.round(sImg.height * s));
-            renderToCanvas(cv, sImg, dImg, false);
+            disposeDepthGl(previewGlRef.current, false);
+            previewGlRef.current = initDepthGl(cv, sImg, dImg);
+            if (previewGlRef.current) {
+              drawDepthGl(previewGlRef.current, cv, sImg, false);
+            }
           }
           setLoading(false);
         };
@@ -256,12 +319,14 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     return () => {
       alive = false;
       for (const u of urls) URL.revokeObjectURL(u);
+      disposeDepthGl(previewGlRef.current, true);
+      previewGlRef.current = null;
     };
   }, [open, documentId, incarnation, layer?.id]);
 
   useEffect(() => {
-    if (!open || !canvasRef.current || !srcImgRef.current || !depthImgRef.current) return;
-    renderToCanvas(canvasRef.current, srcImgRef.current, depthImgRef.current, false);
+    if (!open || !canvasRef.current || !srcImgRef.current || !previewGlRef.current) return;
+    drawDepthGl(previewGlRef.current, canvasRef.current, srcImgRef.current, false);
   }, [open, focusDepth, aperture, fogDensity, fogColor, lightIntensity, lightX, lightY, lightColor, showDepth]);
 
   if (!open || !layer) return null;
@@ -287,10 +352,12 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     const off = document.createElement("canvas");
     off.width = sImg.width;
     off.height = sImg.height;
-    const gl = renderToCanvas(off, sImg, dImg, true);
-    if (!gl) return;
+    const ctx = initDepthGl(off, sImg, dImg);
+    if (!ctx) return;
+    drawDepthGl(ctx, off, sImg, true);
     const flipped = new Uint8Array(sImg.width * sImg.height * 4);
-    gl.readPixels(0, 0, sImg.width, sImg.height, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
+    disposeDepthGl(ctx, true);
     const out = new Uint8Array(sImg.width * sImg.height * 4);
     const stride = sImg.width * 4;
     for (let y = 0; y < sImg.height; y++) {

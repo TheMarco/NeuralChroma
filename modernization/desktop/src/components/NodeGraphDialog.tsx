@@ -271,7 +271,13 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
             layerId: layer.id,
             action: node.kind === "auto-enhance" ? "auto-enhance" : "lift-subject",
           });
-          if (res.envelope?.ok && res.envelope.data?.snapshot) {
+          if (res.staleConflict) {
+            throw new Error(res.staleConflict.message);
+          }
+          if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message ?? `${node.title} failed`);
+          }
+          if (res.envelope.data?.snapshot) {
             onSnapshotUpdated(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
           }
           executed++;
@@ -284,7 +290,10 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
             eyeBrighten: node.params.eyeBrighten ?? 0.45,
             lipVibrance: 0.25,
           });
-          if (res.envelope?.ok && res.envelope.data?.snapshot) {
+          if (!res.envelope?.ok) {
+            throw new Error(res.envelope?.error?.message ?? "Portrait retouch failed");
+          }
+          if (res.envelope.data?.snapshot) {
             onSnapshotUpdated(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
           }
           executed++;
@@ -298,15 +307,30 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
           };
           const spec = opMap[node.kind];
           if (spec) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "filter.commitLive",
+            // H16: Begin a real preview session before filter.commitLive and verify env.ok!
+            const beg = await docCommand<{ previewId?: string }>(
+              "filter.previewBegin",
               {
                 document: documentId,
                 incarnation,
                 arguments: { layerId: layer.id, operation: spec.op, name: node.title, properties: spec.props },
               }
             );
-            if (env.ok && env.data?.snapshot) {
+            if (!beg.ok || !beg.data?.previewId) {
+              throw new Error(beg.error?.message ?? `Failed starting ${node.title}`);
+            }
+            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+              "filter.commitLive",
+              {
+                document: documentId,
+                incarnation,
+                arguments: { previewId: beg.data.previewId },
+              }
+            );
+            if (!env.ok) {
+              throw new Error(env.error?.message ?? `Failed committing ${node.title}`);
+            }
+            if (env.data?.snapshot) {
               onSnapshotUpdated(env.data.snapshot, env.data.dirtyRegions);
             }
             executed++;

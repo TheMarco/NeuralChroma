@@ -24,6 +24,7 @@ interface LutAndRangeDialogProps {
   initialTab?: "lut" | "range";
   busy: boolean;
   hasActiveLayer: boolean;
+  activeLayerIsGroup?: boolean;
   onClose: () => void;
   onApplyLut: (opts: {
     preset?: LutPresetId;
@@ -55,6 +56,7 @@ export const LutAndRangeDialog: React.FC<LutAndRangeDialogProps> = ({
   initialTab = "lut",
   busy,
   hasActiveLayer,
+  activeLayerIsGroup = false,
   onClose,
   onApplyLut,
   onApplyRangeMask,
@@ -168,9 +170,16 @@ export const LutAndRangeDialog: React.FC<LutAndRangeDialogProps> = ({
               <input type="range" min={0.05} max={1} step={0.01} value={strength} onChange={(e) => setStrength(Number(e.target.value))} />
             </div>
 
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-              <input type="checkbox" checked={asNewLayer} onChange={(e) => setAsNewLayer(e.target.checked)} />
-              Apply as new non-destructive LUT layer with mask (recommended)
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, opacity: activeLayerIsGroup ? 0.75 : 1 }}>
+              <input
+                type="checkbox"
+                checked={activeLayerIsGroup ? true : asNewLayer}
+                disabled={activeLayerIsGroup}
+                onChange={(e) => setAsNewLayer(e.target.checked)}
+              />
+              {activeLayerIsGroup
+                ? "Apply as new non-destructive LUT layer (required for layer groups)"
+                : "Apply as new non-destructive LUT layer with mask (recommended)"}
             </label>
           </>
         ) : (
@@ -247,7 +256,7 @@ export const LutAndRangeDialog: React.FC<LutAndRangeDialogProps> = ({
                 preset: cubePath ? undefined : selectedLut,
                 cubePath: cubePath || undefined,
                 strength,
-                asNewLayer,
+                asNewLayer: activeLayerIsGroup ? true : asNewLayer,
               });
               onClose();
             }}
