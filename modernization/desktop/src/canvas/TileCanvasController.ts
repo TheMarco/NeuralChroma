@@ -22,6 +22,7 @@ import {
   computeWheelZoomTarget,
   stepCanonicalZoom,
 } from "./zoomMath";
+import { computeAlignedCloneSource } from "../utils/aiPlacement";
 
 export type { ZoomToolMode };
 
@@ -3112,20 +3113,14 @@ export class TileCanvasController {
         let queuedCloneSource: { x: number; y: number } | null = null;
         if (this.tool === "clone" || this.tool === "heal") {
           this.cloneStrokeStartDoc = { x: qStart.x, y: qStart.y };
-          if (this.cloneSource) {
-            if (this.cloneAligned && this.cloneAlignedOffset) {
-              queuedCloneSource = {
-                x: qStart.x + this.cloneAlignedOffset.x,
-                y: qStart.y + this.cloneAlignedOffset.y,
-              };
-            } else {
-              this.cloneAlignedOffset = {
-                x: this.cloneSource.x - qStart.x,
-                y: this.cloneSource.y - qStart.y,
-              };
-              queuedCloneSource = { ...this.cloneSource };
-            }
-          }
+          const aligned = computeAlignedCloneSource({
+            cloneSource: this.cloneSource,
+            cloneAligned: this.cloneAligned,
+            existingOffset: this.cloneAlignedOffset,
+            strokeStart: qStart,
+          });
+          this.cloneAlignedOffset = aligned.nextOffset;
+          queuedCloneSource = aligned.effectiveSource;
         }
         this.queuedStrokes.push({
           pointerId: ev.pointerId,
@@ -3178,24 +3173,18 @@ export class TileCanvasController {
         timeMs,
       };
 
-      // Clone/Heal live offset crosshair tracking & aligned per-stroke source computation
+      // Clone/Heal live offset crosshair tracking & integer-aligned per-stroke source computation
       let directCloneSource: { x: number; y: number } | null = null;
       if (this.tool === "clone" || this.tool === "heal") {
         this.cloneStrokeStartDoc = { x: startPt.x, y: startPt.y };
-        if (this.cloneSource) {
-          if (this.cloneAligned && this.cloneAlignedOffset) {
-            directCloneSource = {
-              x: startPt.x + this.cloneAlignedOffset.x,
-              y: startPt.y + this.cloneAlignedOffset.y,
-            };
-          } else {
-            this.cloneAlignedOffset = {
-              x: this.cloneSource.x - startPt.x,
-              y: this.cloneSource.y - startPt.y,
-            };
-            directCloneSource = { ...this.cloneSource };
-          }
-        }
+        const aligned = computeAlignedCloneSource({
+          cloneSource: this.cloneSource,
+          cloneAligned: this.cloneAligned,
+          existingOffset: this.cloneAlignedOffset,
+          strokeStart: startPt,
+        });
+        this.cloneAlignedOffset = aligned.nextOffset;
+        directCloneSource = aligned.effectiveSource;
       }
 
       this.paintStarting = true;

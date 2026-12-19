@@ -4,6 +4,8 @@ import { LayerNode } from "../protocol";
 import {
   StudioCommitMeta,
   StudioSourceBuffer,
+  createCheckedWebGL2Program,
+  drainGlErrors,
   loadStudioSourceBuffer,
   premultiplyRgba8,
   premultiplyRgbaF32,
@@ -122,7 +124,7 @@ function initCachedWarpGl(
   img: TexImageSource | { width: number; height: number; rgba8: Uint8ClampedArray }
 ): CachedWarpGl | null {
   const gl = canvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
-  if (!gl) return null;
+  if (!gl || gl.isContextLost()) return null;
   const vs = `#version 300 es
   precision highp float;
   layout(location = 0) in vec2 a_pos;
@@ -143,18 +145,9 @@ function initCachedWarpGl(
     outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
   }`;
 
-  const mk = (type: number, src: string) => {
-    const sh = gl.createShader(type)!;
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    return sh;
-  };
-  const vsh = mk(gl.VERTEX_SHADER, vs);
-  const fsh = mk(gl.FRAGMENT_SHADER, fs);
-  const prog = gl.createProgram()!;
-  gl.attachShader(prog, vsh);
-  gl.attachShader(prog, fsh);
-  gl.linkProgram(prog);
+  const compiled = createCheckedWebGL2Program(gl, vs, fs);
+  if (!compiled) return null;
+  const { prog, vsh, fsh } = compiled;
 
   const vao = gl.createVertexArray()!;
   gl.bindVertexArray(vao);
@@ -375,49 +368,55 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
           vec4 c = texture(u_tex, v_uv);
           outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
         }`;
-        const mk = (type: number, s: string) => {
-          const sh = gl.createShader(type)!;
-          gl.shaderSource(sh, s);
-          gl.compileShader(sh);
-          return sh;
-        };
-        const vsh = mk(gl.VERTEX_SHADER, vs);
-        const fsh = mk(gl.FRAGMENT_SHADER, fs);
-        const prog = gl.createProgram()!;
-        gl.attachShader(prog, vsh);
-        gl.attachShader(prog, fsh);
-        gl.linkProgram(prog);
-        const vao = gl.createVertexArray()!;
-        gl.bindVertexArray(vao);
-        const buf = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-        gl.enableVertexAttribArray(1);
-        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
-        const tex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.disable(gl.BLEND);
-        gl.useProgram(prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
-        gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
-        gl.deleteTexture(tex);
-        gl.deleteBuffer(buf);
-        gl.deleteVertexArray(vao);
-        gl.deleteShader(vsh);
-        gl.deleteShader(fsh);
-        gl.deleteProgram(prog);
-        return true;
+        const compiled = createCheckedWebGL2Program(gl, vs, fs);
+        if (!compiled) return false;
+        const { prog, vsh, fsh } = compiled;
+        const vao = gl.createVertexArray();
+        const buf = gl.createBuffer();
+        const tex = gl.createTexture();
+        if (!vao || !buf || !tex) {
+          if (tex) gl.deleteTexture(tex);
+          if (buf) gl.deleteBuffer(buf);
+          if (vao) gl.deleteVertexArray(vao);
+          gl.deleteShader(vsh);
+          gl.deleteShader(fsh);
+          gl.deleteProgram(prog);
+          return false;
+        }
+        try {
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.disable(gl.BLEND);
+          gl.useProgram(prog);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+          gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
+          return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
+        } finally {
+          if (!gl.isContextLost()) {
+            gl.deleteTexture(tex);
+            gl.deleteBuffer(buf);
+            gl.deleteVertexArray(vao);
+            gl.deleteShader(vsh);
+            gl.deleteShader(fsh);
+            gl.deleteProgram(prog);
+          }
+        }
       });
       const outF32 = gpuF32 ?? rasterizeWarpTrianglesFloat32(src.rgbaF32, src.w, src.h, verts);
       await onCommit(outF32, src.w, src.h, commitMeta);
@@ -428,16 +427,23 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     off.width = src.w;
     off.height = src.h;
     const ctx = initCachedWarpGl(off, { width: src.w, height: src.h, rgba8: src.rgba8 });
-    if (!ctx) return;
+    if (!ctx || ctx.gl.isContextLost()) return;
+    drainGlErrors(ctx.gl);
     drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
-    const flipped = new Uint8Array(src.w * src.h * 4);
-    ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
-    disposeCachedWarp(ctx, true);
-    const out = new Uint8Array(src.w * src.h * 4);
-    const stride = src.w * 4;
-    for (let y = 0; y < src.h; y++) {
-      out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
+    let out: Uint8Array | null = null;
+    if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+      const flipped = new Uint8Array(src.w * src.h * 4);
+      ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
+      if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+        out = new Uint8Array(src.w * src.h * 4);
+        const stride = src.w * 4;
+        for (let y = 0; y < src.h; y++) {
+          out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
+        }
+      }
     }
+    disposeCachedWarp(ctx, true);
+    if (!out) return;
     await onCommit(out, src.w, src.h, commitMeta);
     onClose();
   };

@@ -2403,29 +2403,39 @@ fn mcp_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<Option<M
 }
 
 #[tauri::command]
-fn mcp_fit_candidate(
+async fn mcp_fit_candidate(
     app: AppHandle,
     asset_path: String,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<String, String> {
-    let info = mcp_fit_candidate_info(app, asset_path, width, height, mode)?;
+    let info = mcp_fit_candidate_info(app, asset_path, width, height, mode).await?;
     info["path"].as_str().map(str::to_owned).ok_or_else(|| "Invalid fitted path".into())
 }
 
 #[tauri::command]
-fn mcp_fit_candidate_info(
+async fn mcp_fit_candidate_info(
     app: AppHandle,
     asset_path: String,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<Value, String> {
-    let root = McpManager::jobs_root(&resolve_config_dir(&app));
-    let canon_root = std::fs::canonicalize(&root)
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = McpManager::jobs_root(&resolve_config_dir(&app));
+        fit_candidate_in_jobs(&root, &asset_path, width, height, mode.as_deref())
+    })
+    .await
+    .map_err(|e| format!("MCP image fitting task failed: {e}"))?
+}
+
+fn fit_candidate_in_jobs(
+    root: &Path, asset_path: &str, width: u32, height: u32, mode: Option<&str>,
+) -> Result<Value, String> {
+    let canon_root = std::fs::canonicalize(root)
         .map_err(|_| "MCP jobs root not initialized".to_string())?;
-    let canon_src = std::fs::canonicalize(&asset_path)
+    let canon_src = std::fs::canonicalize(asset_path)
         .map_err(|e| format!("Candidate asset not found: {e}"))?;
     if !canon_src.starts_with(&canon_root) {
         return Err("Refused to process image outside mcp-jobs directory".to_string());
@@ -2439,7 +2449,7 @@ fn mcp_fit_candidate_info(
         .unwrap_or("output");
     let mut temps = TempFileGuard::default();
     let tmp = temps.path(parent, "fit", "png");
-    let (dst, w, h) = if mode.as_deref() == Some("contain") {
+    let (dst, w, h) = if mode == Some("contain") {
         let (w, h) = mcp::fit_image_to_png_dimensions_with_mode(&canon_src, &tmp, width, height, true)?;
         (parent.join(format!("{stem}_contain_{w}x{h}.png")), w, h)
     } else {
@@ -10480,6 +10490,9 @@ mod m3_recovery_rehearsal {
             let mimg = image::open(mpath).expect("read reimported mask").to_rgba8();
             assert!(mimg.get_pixel(4, 4)[0] < 60, "top half of mask should remain dark");
             assert!(mimg.get_pixel(4, 40)[0] > 220, "bottom half of mask should remain white");
+            let loaded = host.request("mask.fromPng", Some(&doc), Some(inc), None,
+                json!({"layerId":child_id, "path":mpath})).unwrap().0;
+            assert_eq!(loaded["ok"], true, "worker must accept grayscale masks: {loaded}");
         }
 
         host.shutdown();
@@ -10490,6 +10503,28 @@ mod m3_recovery_rehearsal {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn wave4_fit_candidate_returns_the_saved_size_and_stays_in_jobs() {
+        let root = std::env::temp_dir().join(unique_work_stem("nc-fit-jobs"));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("candidate.png");
+        image::RgbImage::new(4, 3).save(&src).unwrap();
+        for (mode, expected) in [(Some("contain"), (12, 9)), (None, (16, 9))] {
+            let info = fit_candidate_in_jobs(&root, src.to_str().unwrap(), 16, 9, mode).unwrap();
+            let path = Path::new(info["path"].as_str().unwrap());
+            assert_eq!(path.parent().unwrap(), root.canonicalize().unwrap());
+            assert_eq!(image::image_dimensions(path).unwrap(), expected);
+            assert_eq!(info["width"], expected.0);
+            assert_eq!(info["height"], expected.1);
+        }
+        let mut temps = TempFileGuard::default();
+        let outside = temps.path(&std::env::temp_dir(), "outside-mcp-jobs", "png");
+        std::fs::copy(&src, &outside).unwrap();
+        assert!(fit_candidate_in_jobs(&root, outside.to_str().unwrap(), 16, 9, None)
+            .unwrap_err().contains("outside mcp-jobs"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn batch_jpeg_outputs_preserve_inputs_and_each_other() {
@@ -11692,7 +11727,10 @@ mod real_worker_tests {
         force_legacy_fx_collision(&path);
 
         // Reopen for every edit so even a direct disable sees the collision.
-        for action in ["restyle", "disable", "missing"] {
+        for (position, missing, restyle) in [
+            (3, false, true), (3, false, false), (0, true, false),
+            (1, true, true), (1, true, false), (1, false, true), (1, false, false),
+        ] {
             let opened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
             let snap = &opened["snapshot"];
             let request = |cmd, args| protected_test_request(&worker, snap, cmd, args);
@@ -11702,29 +11740,41 @@ mod real_worker_tests {
             assert_eq!(before[1]["name"], "Original");
             assert_eq!(before[3]["name"], "Duplicate");
             let id = &before[3]["id"];
-            if action == "missing" {
+            if missing {
                 request("layer.delete", json!({"layerId":before[2]["id"]}));
-                // Duplicate now borders Original's FX on its noncanonical side.
-                request("layer.reorder", json!({"layerId":id,"parentId":group["id"],"position":0}));
+            } else if position == 1 {
+                request("layer.reorder", json!({"layerId":before[2]["id"],"parentId":group["id"],"position":1}));
             }
-            let styles = if action == "restyle" {
+            if position != 3 {
+                let moved = request("layer.reorder", json!({"layerId":id,"parentId":group["id"],"position":position}));
+                let order = moved["snapshot"]["layers"][0]["children"].as_array().unwrap();
+                assert_eq!(order[position]["id"], *id);
+                if position == 1 {
+                    // [Original FX, Duplicate, (Duplicate FX), Original]
+                    assert_eq!(order[0], before[0]);
+                    assert_eq!(order.last().unwrap(), &before[1]);
+                }
+            }
+            let styles = if restyle {
                 json!({"dropShadow":{"enabled":true,"blur":7}})
             } else {
                 json!({})
             };
             let edited = request("layer.applyStyle", json!({"layerId":id,"styles":styles}));
             let after = edited["snapshot"]["layers"][0]["children"].as_array().unwrap();
-            let original_at = usize::from(action == "missing");
-            assert_eq!(&after[original_at..original_at + 2], &before[..2], "{action}");
-            if action == "restyle" {
-                assert_eq!(after.len(), 4);
-                assert_eq!(after[2]["id"], edited["fxLayerId"]);
-                assert_ne!(after[2]["id"], before[2]["id"]);
-                assert_eq!(after[3]["id"], *id);
-            } else {
-                assert_eq!(after.len(), 3);
-                assert_eq!(after[if action == "missing" { 0 } else { 2 }]["id"], *id);
+            assert_eq!(after.len(), 3 + usize::from(restyle));
+            assert!(after.contains(&before[0]) && after.contains(&before[1]));
+            assert!(after.iter().all(|item| item["id"] != before[2]["id"]));
+            let duplicate_at = after.iter().position(|item| item["id"] == *id).unwrap();
+            if restyle {
+                assert_eq!(after[duplicate_at - 1]["id"], edited["fxLayerId"]);
+                assert_ne!(edited["fxLayerId"], before[0]["id"]);
             }
+            // The original still owns its FX parasite, even when separated.
+            let disabled = request("layer.applyStyle", json!({"layerId":before[1]["id"],"styles":{}}));
+            let remaining = disabled["snapshot"]["layers"][0]["children"].as_array().unwrap();
+            assert_eq!(remaining.len(), after.len() - 1);
+            assert!(!remaining.iter().any(|item| item["id"] == before[0]["id"]));
             request("document.close", json!({}));
         }
     }

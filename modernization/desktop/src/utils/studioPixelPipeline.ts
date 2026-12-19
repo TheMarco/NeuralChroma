@@ -163,23 +163,88 @@ export async function loadStudioSourceBuffer(
 }
 
 /**
+ * Compiles and links a WebGL2 shader program with strict status checks.
+ * Returns null (cleaning up all partial GL objects) if compilation, linking, or context state fails.
+ */
+export function createCheckedWebGL2Program(
+  gl: WebGL2RenderingContext,
+  vertSrc: string,
+  fragSrc: string
+): { prog: WebGLProgram; vsh: WebGLShader; fsh: WebGLShader } | null {
+  if (gl.isContextLost()) return null;
+  const vsh = gl.createShader(gl.VERTEX_SHADER);
+  const fsh = gl.createShader(gl.FRAGMENT_SHADER);
+  const prog = gl.createProgram();
+  if (!vsh || !fsh || !prog) {
+    if (vsh) gl.deleteShader(vsh);
+    if (fsh) gl.deleteShader(fsh);
+    if (prog) gl.deleteProgram(prog);
+    return null;
+  }
+  gl.shaderSource(vsh, vertSrc);
+  gl.compileShader(vsh);
+  if (!gl.getShaderParameter(vsh, gl.COMPILE_STATUS)) {
+    gl.deleteShader(vsh);
+    gl.deleteShader(fsh);
+    gl.deleteProgram(prog);
+    return null;
+  }
+  gl.shaderSource(fsh, fragSrc);
+  gl.compileShader(fsh);
+  if (!gl.getShaderParameter(fsh, gl.COMPILE_STATUS)) {
+    gl.deleteShader(vsh);
+    gl.deleteShader(fsh);
+    gl.deleteProgram(prog);
+    return null;
+  }
+  gl.attachShader(prog, vsh);
+  gl.attachShader(prog, fsh);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteShader(vsh);
+    gl.deleteShader(fsh);
+    gl.deleteProgram(prog);
+    return null;
+  }
+  return { prog, vsh, fsh };
+}
+
+/** Drains any prior GL errors and returns whether an error was observed. */
+export function drainGlErrors(gl: WebGL2RenderingContext): number {
+  let first: number = gl.NO_ERROR;
+  for (let i = 0; i < 16; i++) {
+    const err = gl.getError();
+    if (err === gl.NO_ERROR) break;
+    if (first === gl.NO_ERROR) first = err;
+  }
+  return first;
+}
+
+/**
  * Helper to create an RGBA32F WebGL2 framebuffer render target when EXT_color_buffer_float
  * is supported, run a draw callback, and read back top-down Float32Array RGBA pixels.
- * Returns null if float render targets are unavailable on this GPU (caller uses pure-TS Float32 fallback).
+ * Strictly checks context loss, FBO completeness, shader/program status, and gl.getError()
+ * so a failed GPU upload or OOM returns null (triggering CPU Float32 fallback) instead of zeros.
  */
 export function renderWebGL2ToFloat32(
   w: number,
   h: number,
-  renderFn: (gl: WebGL2RenderingContext) => boolean
+  renderFn: (gl: WebGL2RenderingContext) => boolean,
+  getGl?: () => WebGL2RenderingContext | null
 ): Float32Array | null {
-  const off = document.createElement("canvas");
-  off.width = Math.max(1, Math.min(16, w));
-  off.height = Math.max(1, Math.min(16, h));
-  const gl = off.getContext("webgl2", {
-    premultipliedAlpha: false,
-    preserveDrawingBuffer: true,
-  });
-  if (!gl) return null;
+  let gl: WebGL2RenderingContext | null;
+  if (getGl) {
+    gl = getGl();
+  } else {
+    const off = document.createElement("canvas");
+    off.width = Math.max(1, Math.min(16, w));
+    off.height = Math.max(1, Math.min(16, h));
+    gl = off.getContext("webgl2", {
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
+    });
+  }
+  if (!gl || gl.isContextLost()) return null;
   if (!gl.getExtension("EXT_color_buffer_float")) {
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     return null;
@@ -189,20 +254,29 @@ export function renderWebGL2ToFloat32(
   const rtTex = gl.createTexture();
   const fbo = gl.createFramebuffer();
   if (!rtTex || !fbo) {
+    if (rtTex) gl.deleteTexture(rtTex);
+    if (fbo) gl.deleteFramebuffer(fbo);
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     return null;
   }
+  drainGlErrors(gl);
   gl.bindTexture(gl.TEXTURE_2D, rtTex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+  if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
+    gl.deleteFramebuffer(fbo);
+    gl.deleteTexture(rtTex);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return null;
+  }
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rtTex, 0);
   const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-  if (status !== gl.FRAMEBUFFER_COMPLETE) {
+  if (status !== gl.FRAMEBUFFER_COMPLETE || gl.isContextLost()) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.deleteFramebuffer(fbo);
     gl.deleteTexture(rtTex);
@@ -212,21 +286,26 @@ export function renderWebGL2ToFloat32(
 
   let out: Float32Array | null = null;
   try {
+    drainGlErrors(gl);
     gl.viewport(0, 0, w, h);
     const ok = renderFn(gl);
-    if (ok) {
+    if (ok && !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
       const flipped = new Float32Array(w * h * 4);
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, flipped);
-      out = new Float32Array(w * h * 4);
-      const stride = w * 4;
-      for (let y = 0; y < h; y++) {
-        out.set(flipped.subarray((h - 1 - y) * stride, (h - y) * stride), y * stride);
+      if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+        out = new Float32Array(w * h * 4);
+        const stride = w * 4;
+        for (let y = 0; y < h; y++) {
+          out.set(flipped.subarray((h - 1 - y) * stride, (h - y) * stride), y * stride);
+        }
       }
     }
   } finally {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.deleteFramebuffer(fbo);
-    gl.deleteTexture(rtTex);
+    if (!gl.isContextLost()) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(rtTex);
+    }
     gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
   return out;

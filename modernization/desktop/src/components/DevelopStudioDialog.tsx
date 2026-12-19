@@ -10,8 +10,7 @@ import {
 } from "../protocol";
 import {
   StudioCommitMeta,
-  extendedLinearToSrgb,
-  extendedSrgbToLinear,
+  float32ToRgba8,
   loadStudioSourceBuffer,
   processDevelopFloat32,
 } from "../utils/studioPixelPipeline";
@@ -38,43 +37,6 @@ const GRAD_MAP_PRESETS = [
   { id: "chrome", name: "Silver Chrome", shadow: "#090b10", mid: "#64748b", high: "#f8fafc" },
   { id: "sunset", name: "Editorial Coral", shadow: "#1f0c24", mid: "#f43f5e", high: "#fde68a" },
 ];
-
-function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace("#", "");
-  const n = parseInt(clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean, 16) || 0;
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-
-function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const l = (max + min) * 0.5;
-  if (max === min) return [0, 0, l];
-  const d = max - min;
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
-  else if (max === g) h = (b - r) / d + 2;
-  else h = (r - g) / d + 4;
-  return [h * 60, s, l];
-}
-
-function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] {
-  const h = (((hDeg % 360) + 360) % 360) / 360;
-  if (s <= 0.0001) return [l, l, l];
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  const hue2rgb = (t0: number) => {
-    let t = t0;
-    if (t < 0) t += 1;
-    if (t > 1) t -= 1;
-    if (t < 1 / 6) return p + (q - p) * 6 * t;
-    if (t < 1 / 2) return q;
-    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
-    return p;
-  };
-  return [hue2rgb(h + 1 / 3), hue2rgb(h), hue2rgb(h - 1 / 3)];
-}
 
 interface DevelopStudioDialogProps {
   open: boolean;
@@ -359,206 +321,36 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     };
   }, [open, documentId, incarnation, layer?.id]);
 
+  // Unified single-source-of-truth Develop pipeline: preview and commit execute the exact
+  // same float32 math (processDevelopFloat32) so highlights, contrast, and vibrance never diverge!
   const processBuffer = (src: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray => {
-    const out = new Uint8ClampedArray(src.length);
-    const hasExposure = Math.abs(exposure) > 1e-6;
-    const evMult = hasExposure ? Math.pow(2, exposure) : 1;
-    const applyExposure = (v: number) =>
-      hasExposure ? extendedLinearToSrgb(extendedSrgbToLinear(v) * evMult) : v;
-    const conFactor = 1 + contrast * 0.9;
-    const [shR, shG, shB] = hexToRgb(splitShadowHex);
-    const [hiR, hiG, hiB] = hexToRgb(splitHighHex);
-    const [gm0R, gm0G, gm0B] = hexToRgb(gradShadowHex);
-    const [gm1R, gm1G, gm1B] = hexToRgb(gradMidHex);
-    const [gm2R, gm2G, gm2B] = hexToRgb(gradHighHex);
-
-    const anyHsl = HSL_BANDS.some((b) => {
-      const a = hslAdj[b.id];
-      return Math.abs(a.h) > 0.5 || Math.abs(a.s) > 0.01 || Math.abs(a.l) > 0.01;
+    const f32 = new Float32Array(src.length);
+    for (let i = 0; i < src.length; i++) {
+      f32[i] = src[i] / 255;
+    }
+    const graded = processDevelopFloat32(f32, w, h, {
+      exposure,
+      contrast,
+      dehaze,
+      clarity,
+      vibrance,
+      temp,
+      tint,
+      hslBands: HSL_BANDS,
+      hslAdj,
+      splitShadowHex,
+      splitHighHex,
+      splitStrength,
+      gradMapEnabled,
+      gradShadowHex,
+      gradMidHex,
+      gradHighHex,
+      gradMix,
+      toneMode,
+      hdrGain,
+      hdrComp,
     });
-
-    // Real local midtone micro-contrast map for Clarity (separable box blur on luminance)
-    let localLumBlur: Float32Array | null = null;
-    if (Math.abs(clarity) > 0.005 && w > 2 && h > 2) {
-      const lum = new Float32Array(w * h);
-      const tmp = new Float32Array(w * h);
-      localLumBlur = new Float32Array(w * h);
-      for (let i = 0; i < w * h; i++) {
-        const o = i * 4;
-        const lr = applyExposure(src[o] / 255);
-        const lg = applyExposure(src[o + 1] / 255);
-        const lb = applyExposure(src[o + 2] / 255);
-        lum[i] = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
-      }
-      const rad = Math.max(2, Math.min(10, Math.round(Math.min(w, h) * 0.012)));
-      const win = rad * 2 + 1;
-      for (let y = 0; y < h; y++) {
-        const row = y * w;
-        let acc = lum[row] * (rad + 1);
-        for (let k = 1; k <= rad; k++) acc += lum[row + Math.min(w - 1, k)];
-        for (let x = 0; x < w; x++) {
-          tmp[row + x] = acc / win;
-          acc += lum[row + Math.min(w - 1, x + rad + 1)] - lum[row + Math.max(0, x - rad)];
-        }
-      }
-      for (let x = 0; x < w; x++) {
-        let acc = tmp[x] * (rad + 1);
-        for (let k = 1; k <= rad; k++) acc += tmp[Math.min(h - 1, k) * w + x];
-        for (let y = 0; y < h; y++) {
-          localLumBlur[y * w + x] = acc / win;
-          acc += tmp[Math.min(h - 1, y + rad + 1) * w + x] - tmp[Math.max(0, y - rad) * w + x];
-        }
-      }
-    }
-
-    for (let i = 0; i < w * h; i++) {
-      const o = i * 4;
-      const a = src[o + 3];
-      if (a === 0) {
-        out[o] = src[o];
-        out[o + 1] = src[o + 1];
-        out[o + 2] = src[o + 2];
-        out[o + 3] = 0;
-        continue;
-      }
-      let r = applyExposure(src[o] / 255);
-      let g = applyExposure(src[o + 1] / 255);
-      let b = applyExposure(src[o + 2] / 255);
-
-      // Temp & Tint
-      if (temp !== 0 || tint !== 0) {
-        r *= 1 + temp * 0.22;
-        b *= 1 - temp * 0.22;
-        g *= 1 - tint * 0.16;
-      }
-
-      // Dehaze (dark-channel black-point restoration + saturation recovery)
-      if (dehaze !== 0) {
-        const d = dehaze * 0.35;
-        const minC = Math.min(r, g, b);
-        const shift = minC * d;
-        const scale = 1 / Math.max(0.25, 1 - d);
-        r = (r - shift) * scale;
-        g = (g - shift) * scale;
-        b = (b - shift) * scale;
-      }
-
-      // Global Contrast
-      if (Math.abs(conFactor - 1) > 0.002) {
-        r = (r - 0.5) * conFactor + 0.5;
-        g = (g - 0.5) * conFactor + 0.5;
-        b = (b - 0.5) * conFactor + 0.5;
-      }
-
-      // Local Midtone Clarity (unsharp luminance detail weighted to midtones)
-      if (localLumBlur) {
-        const curLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const clampedL = Math.max(0, Math.min(1, curLum));
-        const midMask = 4 * clampedL * (1 - clampedL); // peaks at 0.5, tapers cleanly to 0 at blacks/whites
-        const detail = (curLum - localLumBlur[i]) * clarity * midMask * 1.15;
-        r += detail;
-        g += detail;
-        b += detail;
-      }
-
-      // HDR Tone Mapping (ACES Filmic / Reinhard / Drago)
-      if (toneMode !== "none") {
-        const mapVal = (v: number) => {
-          const x = Math.max(0, v * hdrGain);
-          if (toneMode === "aces") {
-            return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-          }
-          if (toneMode === "reinhard") {
-            return x / (1 + x * (0.4 + hdrComp));
-          }
-          // Drago logarithmic compression
-          return Math.log1p(x * (1 + hdrComp * 4)) / Math.log1p(1 + hdrComp * 4);
-        };
-        r = mapVal(r);
-        g = mapVal(g);
-        b = mapVal(b);
-      }
-
-      r = Math.max(0, Math.min(1, r));
-      g = Math.max(0, Math.min(1, g));
-      b = Math.max(0, Math.min(1, b));
-
-      // Vibrance (smart skin-protecting saturation boost)
-      if (Math.abs(vibrance) > 0.005) {
-        const maxC = Math.max(r, g, b);
-        const avg = (r + g + b) / 3;
-        const amt = vibrance * (1 - (maxC - avg)) * 1.3;
-        r = r + (maxC - r) * -amt;
-        g = g + (maxC - g) * -amt;
-        b = b + (maxC - b) * -amt;
-      }
-
-      // 8-Channel HSL Color Mixer
-      if (anyHsl) {
-        let [hDeg, s, l] = rgbToHsl(Math.max(0, Math.min(1, r)), Math.max(0, Math.min(1, g)), Math.max(0, Math.min(1, b)));
-        if (s > 0.04) {
-          let dh = 0;
-          let ds = 0;
-          let dl = 0;
-          for (const band of HSL_BANDS) {
-            const adj = hslAdj[band.id];
-            if (adj.h === 0 && adj.s === 0 && adj.l === 0) continue;
-            let dist = Math.abs(hDeg - band.centerHue);
-            if (dist > 180) dist = 360 - dist;
-            if (dist < 42) {
-              const wt = 1 - dist / 42;
-              dh += adj.h * wt;
-              ds += adj.s * wt;
-              dl += adj.l * wt;
-            }
-          }
-          hDeg += dh;
-          s = Math.max(0, Math.min(1, s * (1 + ds)));
-          l = Math.max(0, Math.min(1, l + dl * 0.35));
-          [r, g, b] = hslToRgb(hDeg, s, l);
-        }
-      }
-
-      // Split Toning
-      if (splitStrength > 0.005) {
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const wt = splitStrength * 0.35;
-        const tr = (shR * (1 - lum) + hiR * lum) / 255;
-        const tg = (shG * (1 - lum) + hiG * lum) / 255;
-        const tb = (shB * (1 - lum) + hiB * lum) / 255;
-        r = r * (1 - wt) + tr * wt;
-        g = g * (1 - wt) + tg * wt;
-        b = b * (1 - wt) + tb * wt;
-      }
-
-      // Gradient Map (3-stop Shadow -> Mid -> Highlight)
-      if (gradMapEnabled) {
-        const lum = Math.max(0, Math.min(1, 0.2126 * r + 0.7152 * g + 0.0722 * b));
-        let gr: number;
-        let gg: number;
-        let gb: number;
-        if (lum < 0.5) {
-          const t = lum * 2;
-          gr = (gm0R * (1 - t) + gm1R * t) / 255;
-          gg = (gm0G * (1 - t) + gm1G * t) / 255;
-          gb = (gm0B * (1 - t) + gm1B * t) / 255;
-        } else {
-          const t = (lum - 0.5) * 2;
-          gr = (gm1R * (1 - t) + gm2R * t) / 255;
-          gg = (gm1G * (1 - t) + gm2G * t) / 255;
-          gb = (gm1B * (1 - t) + gm2B * t) / 255;
-        }
-        r = r * (1 - gradMix) + gr * gradMix;
-        g = g * (1 - gradMix) + gg * gradMix;
-        b = b * (1 - gradMix) + gb * gradMix;
-      }
-
-      out[o] = Math.round(Math.max(0, Math.min(1, r)) * 255);
-      out[o + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
-      out[o + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
-      out[o + 3] = a;
-    }
-    return out;
+    return float32ToRgba8(graded);
   };
 
   useEffect(() => {

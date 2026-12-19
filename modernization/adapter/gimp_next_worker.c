@@ -8540,38 +8540,70 @@ find_adjacent_fx_companion (GimpContainer *siblings,
                             const gchar   *old_uid,
                             const gchar   *legacy_id)
 {
-  gint index = gimp_item_get_index (GIMP_ITEM (layer));
-  gint count = gimp_container_get_n_children (siblings);
-  gint offset;
+  gint              index = gimp_item_get_index (GIMP_ITEM (layer));
+  gint              count = gimp_container_get_n_children (siblings);
+  gint              owner_count = 0, fx_count = 0;
+  gint              named_owners = 0, named_fx = 0;
+  const gchar      *name = gimp_object_get_name (layer);
+  g_autofree gchar *fx_name = g_strdup_printf ("%s · fx", name);
+  GimpLayer        *match = NULL;
+  gint              i, offset;
 
   if (index < 0)
     return NULL;
 
-  /* apply_style_cmd inserts FX immediately above its owner (index - 1).
-   * A legacy FX below us may instead be in the next owner's canonical slot. */
+  /* Reordering can leave either neighbor in another owner's usual FX slot.
+   * Count only this parent's copies, since a duplicated group has its own
+   * complete set of owners and companions. */
+  for (i = 0; old_uid && i < count; i++)
+    {
+      GimpItem    *item = GIMP_ITEM (gimp_container_get_child_by_index (siblings, i));
+      const gchar *owner = parasite_string (item, FX_OWNER_PARASITE_NAME);
+
+      if (str_eq (owner, old_uid))
+        {
+          fx_count++;
+          if (str_eq (gimp_object_get_name (item), fx_name))
+            named_fx++;
+        }
+      else if (! owner && ! parasite_string (item, FX_HOST_PARASITE_NAME) &&
+               str_eq (parasite_string (item, LAYER_UID_PARASITE_NAME), old_uid))
+        {
+          owner_count++;
+          if (str_eq (gimp_object_get_name (item), name))
+            named_owners++;
+        }
+    }
+
   for (offset = -1; offset <= 1; offset += 2)
     {
       GimpItem    *candidate;
       const gchar *owner;
+      const gchar *host;
 
       if (index + offset < 0 || index + offset >= count)
         continue;
       candidate = GIMP_ITEM (gimp_container_get_child_by_index (siblings, index + offset));
       owner = parasite_string (candidate, FX_OWNER_PARASITE_NAME);
-      if (owner ? ! str_eq (owner, old_uid) :
-          ! str_eq (parasite_string (candidate, FX_HOST_PARASITE_NAME), legacy_id))
+      host = parasite_string (candidate, FX_HOST_PARASITE_NAME);
+      if (owner && ! str_eq (owner, old_uid))
+        continue;
+      /* A missing companion makes even canonical adjacency unsafe.
+       * Only an explicit legacy host ID can resolve an incomplete set. */
+      if (host ? ! str_eq (host, legacy_id) : (! owner || fx_count < owner_count))
         continue;
 
-      if (offset == 1 && owner && index + 2 < count)
-        {
-          GimpItem *below = GIMP_ITEM (gimp_container_get_child_by_index (siblings, index + 2));
-
-          if (str_eq (parasite_string (below, LAYER_UID_PARASITE_NAME), owner))
-            continue;
-        }
-      return GIMP_LAYER (candidate);
+      /* For complete but colliding sets require a unique named pair on
+       * either side. A stale legacy ID cannot override a conflicting name. */
+      if (fx_count >= owner_count && (owner_count > 1 || fx_count > 1) &&
+          (named_owners != 1 || named_fx != 1 ||
+           ! str_eq (gimp_object_get_name (candidate), fx_name)))
+        continue;
+      if (match)
+        return NULL;
+      match = GIMP_LAYER (candidate);
     }
-  return NULL;
+  return match;
 }
 
 static GimpLayer *

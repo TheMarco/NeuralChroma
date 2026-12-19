@@ -1312,16 +1312,40 @@ export const App: React.FC = () => {
       if (!initialDoc || (pinnedTarget && initialDoc.incarnation !== pinnedTarget.incarnation)) return;
       let curDoc: DocumentSnapshot = initialDoc;
       const primaryId = explicitLayerId ?? st.activeTarget?.layerId ?? null;
+      const hasSelectedAncestor = (
+        nodes: LayerNode[],
+        targetId: string,
+        selectedSet: Set<string>,
+        ancestorSelected = false
+      ): boolean => {
+        for (const n of nodes) {
+          if (n.id === targetId) return ancestorSelected;
+          if (n.children.length > 0) {
+            const found = hasSelectedAncestor(
+              n.children,
+              targetId,
+              selectedSet,
+              ancestorSelected || selectedSet.has(n.id)
+            );
+            if (found) return true;
+          }
+        }
+        return false;
+      };
       const ids =
         pinnedTarget?.layerIds && pinnedTarget.layerIds.length > 0
           ? pinnedTarget.layerIds
           : !primaryId
           ? []
           : st.selectedIds.length > 1 && (!explicitLayerId || st.selectedIds.includes(explicitLayerId))
-          ? st.selectedIds.filter((id) => {
-              const l = findLayerById(curDoc.layers, id);
-              return l && l.kind !== "group";
-            })
+          ? (() => {
+              const selSet = new Set(st.selectedIds);
+              return st.selectedIds.filter(
+                (id) =>
+                  Boolean(findLayerById(curDoc.layers, id)) &&
+                  !hasSelectedAncestor(curDoc.layers, id, selSet)
+              );
+            })()
           : [primaryId];
       if (ids.length === 0) return;
 
@@ -7548,9 +7572,11 @@ export const App: React.FC = () => {
           announce("Applied 3-Way Color Wheels grade");
         } else {
           handleProtocolFailure("layer.replacePixels", env);
+          throw new Error(env.error?.message ?? "Failed to apply Color Wheels grade");
         }
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
+        throw err;
       } finally {
         setBusyCmd(false);
       }

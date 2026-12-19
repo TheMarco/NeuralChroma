@@ -18,16 +18,51 @@ export function computeUnmaskedPlacement(params: {
   const iw = Math.max(1, Math.round(params.imageWidth));
   const ih = Math.max(1, Math.round(params.imageHeight));
 
-  let outW = iw;
-  let outH = ih;
-  if (iw > tw || ih > th) {
-    const scale = Math.min(tw / iw, th / ih);
-    outW = Math.max(1, Math.round(iw * scale));
-    outH = Math.max(1, Math.round(ih * scale));
-  }
+  // Scale proportionally both UP and DOWN to fit inside the target box without stretching
+  // (so e.g. a 1536x1024 AI result fills a 6000x4000 canvas instead of landing as a postage stamp).
+  const scale = Math.min(tw / iw, th / ih);
+  const outW = Math.max(1, Math.min(16384, Math.round(iw * scale)));
+  const outH = Math.max(1, Math.min(16384, Math.round(ih * scale)));
   const x = Math.round(params.targetX + (tw - outW) / 2);
   const y = Math.round(params.targetY + (th - outH) / 2);
   return { x, y, width: outW, height: outH };
+}
+
+/**
+ * Computes integer-aligned clone source coordinates matching GIMP's floored paint coordinates
+ * (gimp_next_worker.c:3153 / gimpsourcecore.c:238) so fractional destinations never drift by 1px.
+ */
+export function computeAlignedCloneSource(params: {
+  cloneSource: { x: number; y: number } | null;
+  cloneAligned: boolean;
+  existingOffset: { x: number; y: number } | null;
+  strokeStart: { x: number; y: number };
+}): {
+  effectiveSource: { x: number; y: number } | null;
+  nextOffset: { x: number; y: number } | null;
+} {
+  const { cloneSource, cloneAligned, existingOffset, strokeStart } = params;
+  if (!cloneSource) {
+    return { effectiveSource: null, nextOffset: existingOffset };
+  }
+  const destX = Math.floor(strokeStart.x);
+  const destY = Math.floor(strokeStart.y);
+  if (cloneAligned && existingOffset) {
+    return {
+      effectiveSource: {
+        x: destX + existingOffset.x,
+        y: destY + existingOffset.y,
+      },
+      nextOffset: existingOffset,
+    };
+  }
+  const srcX = Math.floor(cloneSource.x);
+  const srcY = Math.floor(cloneSource.y);
+  const offset = { x: srcX - destX, y: srcY - destY };
+  return {
+    effectiveSource: { x: srcX, y: srcY },
+    nextOffset: offset,
+  };
 }
 
 export interface CompactWirePaintPoint {

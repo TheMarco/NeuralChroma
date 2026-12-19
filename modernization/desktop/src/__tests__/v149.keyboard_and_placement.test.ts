@@ -8,6 +8,7 @@ import {
 import { matchLetterShortcut } from "../canvas/shortcuts";
 import {
   compactPaintPoint,
+  computeAlignedCloneSource,
   computeUnmaskedPlacement,
   simplifyStrokeDouglasPeucker,
 } from "../utils/aiPlacement";
@@ -67,8 +68,20 @@ describe("Round 2 Blocking #5: Escape works in <select>, number, and color input
 });
 
 describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placement & curvature-preserving stroke compaction", () => {
-  it("never stretches a square 1024x1024 AI image into a 1920x1080 canvas and centers it cleanly", () => {
-    const res = computeUnmaskedPlacement({
+  it("scales smaller AI results UP proportionally (contain) without stretching or postage-stamping", () => {
+    // Round 3 Blocking #1: 1536x1024 on 6000x4000 Full Canvas fills the entire 6000x4000 canvas!
+    const full = computeUnmaskedPlacement({
+      targetX: 0,
+      targetY: 0,
+      targetWidth: 6000,
+      targetHeight: 4000,
+      imageWidth: 1536,
+      imageHeight: 1024,
+    });
+    expect(full).toEqual({ x: 0, y: 0, width: 6000, height: 4000 });
+
+    // Square 1024x1024 on 1920x1080 scales proportionally to 1080x1080 centered at x=420, y=0!
+    const square = computeUnmaskedPlacement({
       targetX: 0,
       targetY: 0,
       targetWidth: 1920,
@@ -76,10 +89,7 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
       imageWidth: 1024,
       imageHeight: 1024,
     });
-    expect(res.width).toBe(1024);
-    expect(res.height).toBe(1024);
-    expect(res.x).toBe(448);
-    expect(res.y).toBe(28);
+    expect(square).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
   });
 
   it("scales oversized images proportionally (contain) without aspect distortion and respects non-zero Active Layer offsets", () => {
@@ -179,5 +189,30 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
         hasSelection: false,
       })
     ).rejects.toThrow(/Select a layer before running AI in Active Layer scope/i);
+  });
+
+  it("Wave 4 #15: computeAlignedCloneSource locks integer pixel offsets matching worker flooring with zero fractional drift", () => {
+    // Source at x=10, stroke 1 at dest x=20.75, stroke 2 at dest x=30.25
+    const s1 = computeAlignedCloneSource({
+      cloneSource: { x: 10, y: 10 },
+      cloneAligned: true,
+      existingOffset: null,
+      strokeStart: { x: 20.75, y: 5.2 },
+    });
+    expect(s1.effectiveSource).toEqual({ x: 10, y: 10 });
+    expect(s1.nextOffset).toEqual({ x: -10, y: 5 });
+
+    const s2 = computeAlignedCloneSource({
+      cloneSource: { x: 10, y: 10 },
+      cloneAligned: true,
+      existingOffset: s1.nextOffset,
+      strokeStart: { x: 30.25, y: 15.8 },
+    });
+    expect(s2.effectiveSource).toEqual({ x: 20, y: 20 });
+    // Worker floors both source and destination independently: offset MUST stay exact (-10, +5)
+    expect(Math.floor(s1.effectiveSource!.x) - Math.floor(20.75)).toBe(-10);
+    expect(Math.floor(s2.effectiveSource!.x) - Math.floor(30.25)).toBe(-10);
+    expect(Math.floor(s1.effectiveSource!.y) - Math.floor(5.2)).toBe(5);
+    expect(Math.floor(s2.effectiveSource!.y) - Math.floor(15.8)).toBe(5);
   });
 });

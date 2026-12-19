@@ -13,6 +13,8 @@ import { LayerNode } from "../protocol";
 import {
   StudioCommitMeta,
   StudioSourceBuffer,
+  createCheckedWebGL2Program,
+  drainGlErrors,
   loadStudioSourceBuffer,
   premultiplyRgba8,
   premultiplyRgbaF32,
@@ -336,62 +338,69 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
         const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
         if (!hasLin) return false;
-        const mk = (type: number, s: string) => {
-          const sh = gl.createShader(type)!;
-          gl.shaderSource(sh, s);
-          gl.compileShader(sh);
-          return sh;
-        };
-        const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
-        const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
-        const prog = gl.createProgram()!;
-        gl.attachShader(prog, vsh);
-        gl.attachShader(prog, fsh);
-        gl.linkProgram(prog);
-        const vao = gl.createVertexArray()!;
-        gl.bindVertexArray(vao);
-        const vbuf = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+        if (!compiled) return false;
+        const { prog, vsh, fsh } = compiled;
+        const vao = gl.createVertexArray();
+        const vbuf = gl.createBuffer();
+        const imgTex = gl.createTexture();
+        const dispTex = gl.createTexture();
+        if (!vao || !vbuf || !imgTex || !dispTex) {
+          if (imgTex) gl.deleteTexture(imgTex);
+          if (dispTex) gl.deleteTexture(dispTex);
+          if (vbuf) gl.deleteBuffer(vbuf);
+          if (vao) gl.deleteVertexArray(vao);
+          gl.deleteShader(vsh);
+          gl.deleteShader(fsh);
+          gl.deleteProgram(prog);
+          return false;
+        }
+        try {
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-        const imgTex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, imgTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+          gl.bindTexture(gl.TEXTURE_2D, imgTex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-        const dispTex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, dispTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+          gl.bindTexture(gl.TEXTURE_2D, dispTex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-        gl.useProgram(prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, imgTex);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, dispTex);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        gl.deleteTexture(imgTex);
-        gl.deleteTexture(dispTex);
-        gl.deleteBuffer(vbuf);
-        gl.deleteVertexArray(vao);
-        gl.deleteShader(vsh);
-        gl.deleteShader(fsh);
-        gl.deleteProgram(prog);
-        return true;
+          gl.useProgram(prog);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, imgTex);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, dispTex);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
+        } finally {
+          if (!gl.isContextLost()) {
+            gl.deleteTexture(imgTex);
+            gl.deleteTexture(dispTex);
+            gl.deleteBuffer(vbuf);
+            gl.deleteVertexArray(vao);
+            gl.deleteShader(vsh);
+            gl.deleteShader(fsh);
+            gl.deleteProgram(prog);
+          }
+        }
       });
       const outF32 =
         gpuF32 ?? warpLiquifyFloat32(src.rgbaF32, src.w, src.h, fieldRef.current, GRID_W, GRID_H);
@@ -404,18 +413,15 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     off.width = src.w;
     off.height = src.h;
     const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
-    if (!gl) return;
+    if (!gl || gl.isContextLost()) return;
     gl.getExtension("OES_texture_float_linear");
-    const mk = (type: number, s: string) => {
-      const sh = gl.createShader(type)!;
-      gl.shaderSource(sh, s);
-      gl.compileShader(sh);
-      return sh;
-    };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT_SRC));
-    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG_SRC));
-    gl.linkProgram(prog);
+    const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+    if (!compiled) {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      return;
+    }
+    const { prog, vsh, fsh } = compiled;
+    drainGlErrors(gl);
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
     const buf = gl.createBuffer()!;
@@ -454,20 +460,29 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // WebGL readPixels is bottom-to-top; flip rows cleanly into top-to-bottom RGBA8
-    const flipped = new Uint8Array(src.w * src.h * 4);
-    gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
-    gl.deleteTexture(imgTex);
-    gl.deleteTexture(dispTex);
-    gl.deleteBuffer(buf);
-    gl.deleteVertexArray(vao);
-    gl.deleteProgram(prog);
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
-    const out = new Uint8Array(src.w * src.h * 4);
-    const stride = src.w * 4;
-    for (let y = 0; y < src.h; y++) {
-      out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
+    let out: Uint8Array | null = null;
+    if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+      const flipped = new Uint8Array(src.w * src.h * 4);
+      gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+      if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+        out = new Uint8Array(src.w * src.h * 4);
+        const stride = src.w * 4;
+        for (let y = 0; y < src.h; y++) {
+          out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
+        }
+      }
     }
+    if (!gl.isContextLost()) {
+      gl.deleteTexture(imgTex);
+      gl.deleteTexture(dispTex);
+      gl.deleteBuffer(buf);
+      gl.deleteVertexArray(vao);
+      gl.deleteShader(vsh);
+      gl.deleteShader(fsh);
+      gl.deleteProgram(prog);
+    }
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (!out) return;
     await onCommit(out, src.w, src.h, commitMeta);
     onClose();
   };

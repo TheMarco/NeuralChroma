@@ -213,42 +213,46 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
     const [mr, mg, mb] = wheelVecToRgbShift(wheels.midtones);
     const [hr, hg, hb] = wheelVecToRgbShift(wheels.highlights);
-    if (rawImage.rgbaF32) {
-      const outF32 = processColorWheelsFloat32(rawImage.rgbaF32, {
-        shadowShift: [sr, sg, sb],
-        midShift: [mr, mg, mb],
-        highShift: [hr, hg, hb],
-        lift: wheels.shadows.lift,
-        gamma: wheels.midtones.gamma,
-        gain: wheels.highlights.gain,
-      });
-      await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
-      onClose();
-      return;
-    }
-    const d = new Uint8ClampedArray(rawImage.rgba8);
-    const lift = wheels.shadows.lift;
-    const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
-    const gain = 1 + wheels.highlights.gain;
+    try {
+      if (rawImage.rgbaF32) {
+        const outF32 = processColorWheelsFloat32(rawImage.rgbaF32, {
+          shadowShift: [sr, sg, sb],
+          midShift: [mr, mg, mb],
+          highShift: [hr, hg, hb],
+          lift: wheels.shadows.lift,
+          gamma: wheels.midtones.gamma,
+          gain: wheels.highlights.gain,
+        });
+        await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
+        onClose();
+        return;
+      }
+      const d = new Uint8ClampedArray(rawImage.rgba8);
+      const lift = wheels.shadows.lift;
+      const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
+      const gain = 1 + wheels.highlights.gain;
 
-    for (let i = 0; i < d.length; i += 4) {
-      if (d[i + 3] === 0) continue;
-      let r = d[i] / 255;
-      let g = d[i + 1] / 255;
-      let b = d[i + 2] / 255;
-      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const wSh = Math.pow(Math.max(0, 1 - lum * 1.6), 1.4);
-      const wHi = Math.pow(Math.max(0, lum * 1.6 - 0.6), 1.4);
-      const wMid = Math.max(0, 1 - wSh - wHi);
-      r = Math.pow(Math.max(0, Math.min(1, r * gain + lift + sr * wSh + mr * wMid + hr * wHi)), gamma);
-      g = Math.pow(Math.max(0, Math.min(1, g * gain + lift + sg * wSh + mg * wMid + hg * wHi)), gamma);
-      b = Math.pow(Math.max(0, Math.min(1, b * gain + lift + sb * wSh + mb * wMid + hb * wHi)), gamma);
-      d[i] = Math.round(r * 255);
-      d[i + 1] = Math.round(g * 255);
-      d[i + 2] = Math.round(b * 255);
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] === 0) continue;
+        let r = d[i] / 255;
+        let g = d[i + 1] / 255;
+        let b = d[i + 2] / 255;
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const wSh = Math.pow(Math.max(0, 1 - lum * 1.6), 1.4);
+        const wHi = Math.pow(Math.max(0, lum * 1.6 - 0.6), 1.4);
+        const wMid = Math.max(0, 1 - wSh - wHi);
+        r = Math.pow(Math.max(0, Math.min(1, r * gain + lift + sr * wSh + mr * wMid + hr * wHi)), gamma);
+        g = Math.pow(Math.max(0, Math.min(1, g * gain + lift + sg * wSh + mg * wMid + hg * wHi)), gamma);
+        b = Math.pow(Math.max(0, Math.min(1, b * gain + lift + sb * wSh + mb * wMid + hb * wHi)), gamma);
+        d[i] = Math.round(r * 255);
+        d[i + 1] = Math.round(g * 255);
+        d[i + 2] = Math.round(b * 255);
+      }
+      await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
+      onClose();
+    } catch {
+      // Keep dialog open with the user's grade intact when commit fails (error banner already shown by App)
     }
-    await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
-    onClose();
   };
 
   return (

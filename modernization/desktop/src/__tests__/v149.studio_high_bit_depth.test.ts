@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compilePixelKernel } from "../utils/safeKernel";
 import {
+  createCheckedWebGL2Program,
   extendedLinearToSrgb,
   extendedSrgbToLinear,
   extractChannelPlateFloat32,
@@ -14,6 +15,7 @@ import {
   processRelightFloat32,
   rasterizeWarpTrianglesFloat32,
   renderDepthStudioFloat32,
+  renderWebGL2ToFloat32,
   warpLiquifyFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -365,5 +367,118 @@ describe("Round 2 Blocking #6: All 8 pixel studios preserve >8-bit (16-bit & 32-
     expect(depthOut[0]).toBeCloseTo(-0.25, 5);
     expect(depthOut[2]).toBeCloseTo(1.75, 5);
     expect(depthOut[4]).toBeCloseTo(0.8, 5);
+  });
+
+  it("Wave 4 Blocking #4: WebGL2 GPU failure checks detect shader/link errors, OOM, and context loss instead of returning zeros", () => {
+    const makeMockGl = (opts: {
+      compileOk?: boolean;
+      linkOk?: boolean;
+      glErrorAfterDraw?: number;
+      glErrorAfterAlloc?: number;
+      contextLostDuringDraw?: boolean;
+    }) => {
+      let pendingErr = 0;
+      let lost = false;
+      let deletedShaders = 0;
+      let deletedProgs = 0;
+      const gl = {
+        NO_ERROR: 0,
+        VERTEX_SHADER: 0x8b31,
+        FRAGMENT_SHADER: 0x8b30,
+        COMPILE_STATUS: 0x8b81,
+        LINK_STATUS: 0x8b82,
+        TEXTURE_2D: 0x0de1,
+        TEXTURE_WRAP_S: 0x2802,
+        TEXTURE_WRAP_T: 0x2803,
+        TEXTURE_MIN_FILTER: 0x2801,
+        TEXTURE_MAG_FILTER: 0x2800,
+        CLAMP_TO_EDGE: 0x812f,
+        NEAREST: 0x2600,
+        RGBA32F: 0x8814,
+        RGBA: 0x1908,
+        FLOAT: 0x1406,
+        FRAMEBUFFER: 0x8d40,
+        COLOR_ATTACHMENT0: 0x8ce0,
+        FRAMEBUFFER_COMPLETE: 0x8cd5,
+        isContextLost: () => lost,
+        getError: () => {
+          const e = pendingErr;
+          pendingErr = 0;
+          return e;
+        },
+        getExtension: (name: string) => (name === "WEBGL_lose_context" ? { loseContext: () => {} } : {}),
+        createShader: () => ({}),
+        shaderSource: () => {},
+        compileShader: () => {},
+        getShaderParameter: () => opts.compileOk ?? true,
+        createProgram: () => ({}),
+        attachShader: () => {},
+        linkProgram: () => {},
+        getProgramParameter: () => opts.linkOk ?? true,
+        deleteShader: () => { deletedShaders += 1; },
+        deleteProgram: () => { deletedProgs += 1; },
+        createTexture: () => ({}),
+        deleteTexture: () => {},
+        createFramebuffer: () => ({}),
+        deleteFramebuffer: () => {},
+        bindTexture: () => {},
+        texParameteri: () => {},
+        texImage2D: () => {
+          if (opts.glErrorAfterAlloc) pendingErr = opts.glErrorAfterAlloc;
+        },
+        bindFramebuffer: () => {},
+        framebufferTexture2D: () => {},
+        checkFramebufferStatus: () => 0x8cd5,
+        viewport: () => {},
+        readPixels: (_x: number, _y: number, _w: number, _h: number, _fmt: number, _t: number, dst: Float32Array) => {
+          // Write distinct bottom-up rows: row 0 (bottom) = 0.25, row 1 (top) = 0.75
+          dst.set([0.25, 0.25, 0.25, 1, 0.75, 0.75, 0.75, 1]);
+        },
+        _triggerDraw: () => {
+          if (opts.glErrorAfterDraw) pendingErr = opts.glErrorAfterDraw;
+          if (opts.contextLostDuringDraw) lost = true;
+        },
+        _deleted: () => ({ deletedShaders, deletedProgs }),
+      };
+      return gl;
+    };
+
+    // 1. Shader compile failure cleans up and returns null
+    const badCompile = makeMockGl({ compileOk: false });
+    expect(createCheckedWebGL2Program(badCompile as unknown as WebGL2RenderingContext, "v", "f")).toBeNull();
+    expect(badCompile._deleted()).toEqual({ deletedShaders: 2, deletedProgs: 1 });
+
+    // 2. Program link failure cleans up and returns null
+    const badLink = makeMockGl({ linkOk: false });
+    expect(createCheckedWebGL2Program(badLink as unknown as WebGL2RenderingContext, "v", "f")).toBeNull();
+    expect(badLink._deleted()).toEqual({ deletedShaders: 2, deletedProgs: 1 });
+
+    // 3. OOM on RGBA32F render-target texImage2D returns null (forces CPU fallback instead of zeros)
+    const oomAlloc = makeMockGl({ glErrorAfterAlloc: 0x0505 });
+    expect(renderWebGL2ToFloat32(1, 2, () => true, () => oomAlloc as unknown as WebGL2RenderingContext)).toBeNull();
+
+    // 4. GL error during draw returns null
+    const drawErr = makeMockGl({ glErrorAfterDraw: 0x0505 });
+    expect(
+      renderWebGL2ToFloat32(1, 2, () => {
+        drawErr._triggerDraw();
+        return true;
+      }, () => drawErr as unknown as WebGL2RenderingContext)
+    ).toBeNull();
+
+    // 5. Context loss during draw returns null
+    const lostCtx = makeMockGl({ contextLostDuringDraw: true });
+    expect(
+      renderWebGL2ToFloat32(1, 2, () => {
+        lostCtx._triggerDraw();
+        return true;
+      }, () => lostCtx as unknown as WebGL2RenderingContext)
+    ).toBeNull();
+
+    // 6. Healthy GPU path succeeds and flips bottom-up rows to top-down Float32Array
+    const okGl = makeMockGl({});
+    const pixels = renderWebGL2ToFloat32(1, 2, () => true, () => okGl as unknown as WebGL2RenderingContext);
+    expect(pixels).not.toBeNull();
+    expect(Array.from(pixels!)).toEqual([0.75, 0.75, 0.75, 1, 0.25, 0.25, 0.25, 1]);
   });
 });

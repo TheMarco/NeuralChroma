@@ -4,6 +4,8 @@ import { LayerNode, localDepthMapBytes } from "../protocol";
 import {
   StudioCommitMeta,
   StudioSourceBuffer,
+  createCheckedWebGL2Program,
+  drainGlErrors,
   loadStudioSourceBuffer,
   premultiplyRgbaF32,
   renderDepthStudioFloat32,
@@ -217,19 +219,10 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     depthImg: HTMLImageElement
   ) => {
     const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
-    if (!gl) return null;
-    const mk = (type: number, src: string) => {
-      const sh = gl.createShader(type)!;
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      return sh;
-    };
-    const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
-    const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, vsh);
-    gl.attachShader(prog, fsh);
-    gl.linkProgram(prog);
+    if (!gl || gl.isContextLost()) return null;
+    const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+    if (!compiled) return null;
+    const { prog, vsh, fsh } = compiled;
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
     const buf = gl.createBuffer()!;
@@ -337,13 +330,17 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           setLoading(false);
           return;
         }
-        if (
+        const revMismatch =
           depthRev !== undefined &&
           studioRes.buf?.revision !== undefined &&
-          depthRev !== studioRes.buf.revision
-        ) {
+          depthRev !== studioRes.buf.revision;
+        const sessionMismatch =
+          depthSess !== undefined &&
+          studioRes.buf?.session !== undefined &&
+          depthSess !== studioRes.buf.session;
+        if (revMismatch || sessionMismatch) {
           setLoadError(
-            "Layer changed while computing depth map — close and reopen 3D Depth Studio to stay synchronized."
+            "Layer or worker session changed while computing depth map — close and reopen 3D Depth Studio to stay synchronized."
           );
           setLoadedKey(null);
           setLoading(false);
@@ -481,72 +478,79 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       const uploadF32 = usePremul ? premultiplyRgbaF32(studioBuf.rgbaF32) : studioBuf.rgbaF32;
       const gpuF32 = renderWebGL2ToFloat32(sw, sh, (gl) => {
         if (!gl.getExtension("OES_texture_float_linear")) return false;
-        const mk = (type: number, s: string) => {
-          const shObj = gl.createShader(type)!;
-          gl.shaderSource(shObj, s);
-          gl.compileShader(shObj);
-          return shObj;
-        };
-        const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
-        const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
-        const prog = gl.createProgram()!;
-        gl.attachShader(prog, vsh);
-        gl.attachShader(prog, fsh);
-        gl.linkProgram(prog);
-        const vao = gl.createVertexArray()!;
-        gl.bindVertexArray(vao);
-        const buf = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+        if (!compiled) return false;
+        const { prog, vsh, fsh } = compiled;
+        const vao = gl.createVertexArray();
+        const buf = gl.createBuffer();
+        const tImg = gl.createTexture();
+        const tDepth = gl.createTexture();
+        if (!vao || !buf || !tImg || !tDepth) {
+          if (tImg) gl.deleteTexture(tImg);
+          if (tDepth) gl.deleteTexture(tDepth);
+          if (buf) gl.deleteBuffer(buf);
+          if (vao) gl.deleteVertexArray(vao);
+          gl.deleteShader(vsh);
+          gl.deleteShader(fsh);
+          gl.deleteProgram(prog);
+          return false;
+        }
+        try {
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-        const tImg = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, tImg);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, uploadF32);
+          gl.bindTexture(gl.TEXTURE_2D, tImg);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, uploadF32);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-        const tDepth = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, tDepth);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, dImg);
+          gl.bindTexture(gl.TEXTURE_2D, tDepth);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, dImg);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-        gl.useProgram(prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tImg);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, tDepth);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_depth"), 1);
-        gl.uniform2f(gl.getUniformLocation(prog, "u_texel"), 1 / Math.max(1, sw), 1 / Math.max(1, sh));
-        gl.uniform1f(gl.getUniformLocation(prog, "u_focusDepth"), focusDepth);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_fogDensity"), fogDensity);
-        const [fr, fg, fb] = hexToRgb01(fogColor);
-        gl.uniform3f(gl.getUniformLocation(prog, "u_fogColor"), fr, fg, fb);
-        gl.uniform1f(gl.getUniformLocation(prog, "u_lightIntensity"), lightIntensity);
-        gl.uniform3f(gl.getUniformLocation(prog, "u_lightPos"), lightX, lightY, 0.85);
-        const [lr, lg, lb] = hexToRgb01(lightColor);
-        gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), 0);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), usePremul ? 1 : 0);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_preserveHdr"), 1);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        gl.deleteTexture(tImg);
-        gl.deleteTexture(tDepth);
-        gl.deleteBuffer(buf);
-        gl.deleteVertexArray(vao);
-        gl.deleteShader(vsh);
-        gl.deleteShader(fsh);
-        gl.deleteProgram(prog);
-        return true;
+          gl.useProgram(prog);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tImg);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, tDepth);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_depth"), 1);
+          gl.uniform2f(gl.getUniformLocation(prog, "u_texel"), 1 / Math.max(1, sw), 1 / Math.max(1, sh));
+          gl.uniform1f(gl.getUniformLocation(prog, "u_focusDepth"), focusDepth);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_fogDensity"), fogDensity);
+          const [fr, fg, fb] = hexToRgb01(fogColor);
+          gl.uniform3f(gl.getUniformLocation(prog, "u_fogColor"), fr, fg, fb);
+          gl.uniform1f(gl.getUniformLocation(prog, "u_lightIntensity"), lightIntensity);
+          gl.uniform3f(gl.getUniformLocation(prog, "u_lightPos"), lightX, lightY, 0.85);
+          const [lr, lg, lb] = hexToRgb01(lightColor);
+          gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), 0);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), usePremul ? 1 : 0);
+          gl.uniform1i(gl.getUniformLocation(prog, "u_preserveHdr"), 1);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
+        } finally {
+          if (!gl.isContextLost()) {
+            gl.deleteTexture(tImg);
+            gl.deleteTexture(tDepth);
+            gl.deleteBuffer(buf);
+            gl.deleteVertexArray(vao);
+            gl.deleteShader(vsh);
+            gl.deleteShader(fsh);
+            gl.deleteProgram(prog);
+          }
+        }
       });
       let outF32 = gpuF32;
       if (!outF32) {
@@ -571,19 +575,42 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       onClose();
       return;
     }
+    // U8 neutral pass-through: preserve hidden RGB on alpha=0 pixels identically!
+    if (aperture <= 0.01 && fogDensity <= 0.005 && lightIntensity <= 0.01 && studioBuf?.rgba8) {
+      await onCommit(
+        new Uint8Array(studioBuf.rgba8),
+        studioBuf.w,
+        studioBuf.h,
+        `${layer.name} · 3D Depth FX`,
+        commitMeta
+      );
+      onClose();
+      return;
+    }
     const off = document.createElement("canvas");
     off.width = sImg.width;
     off.height = sImg.height;
     const ctx = initDepthGl(off, sImg, dImg);
-    if (!ctx) return;
-    drawDepthGl(ctx, off, sImg, true);
-    const flipped = new Uint8Array(sImg.width * sImg.height * 4);
-    ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
-    disposeDepthGl(ctx, true);
-    const out = new Uint8Array(sImg.width * sImg.height * 4);
-    const stride = sImg.width * 4;
-    for (let y = 0; y < sImg.height; y++) {
-      out.set(flipped.subarray((sImg.height - 1 - y) * stride, (sImg.height - y) * stride), y * stride);
+    let out: Uint8Array | null = null;
+    if (ctx && !ctx.gl.isContextLost()) {
+      drainGlErrors(ctx.gl);
+      drawDepthGl(ctx, off, sImg, true);
+      if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+        const flipped = new Uint8Array(sImg.width * sImg.height * 4);
+        ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
+        if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+          out = new Uint8Array(sImg.width * sImg.height * 4);
+          const stride = sImg.width * 4;
+          for (let y = 0; y < sImg.height; y++) {
+            out.set(flipped.subarray((sImg.height - 1 - y) * stride, (sImg.height - y) * stride), y * stride);
+          }
+        }
+      }
+      disposeDepthGl(ctx, true);
+    }
+    if (!out) {
+      setLoadError("WebGL2 depth render failed (context lost or out of GPU memory).");
+      return;
     }
     await onCommit(out, sImg.width, sImg.height, `${layer.name} · 3D Depth FX`, commitMeta);
     onClose();

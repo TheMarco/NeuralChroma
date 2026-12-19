@@ -1862,7 +1862,7 @@ pub fn upload_scenario_asset(
         if start >= bytes.len() {
             break;
         }
-        let agent = outbound_agent(put_url, (server.transport != "stdio").then_some(server.url.as_str()), 0)?
+        let agent = outbound_agent(put_url, (server.transport != "stdio").then_some(server.url.as_str()))?
             .timeout(Duration::from_secs(120))
             .build();
         let resp = agent
@@ -2035,8 +2035,20 @@ impl ureq::Resolver for McpResolver {
     }
 }
 
-/// Only the original configuration confers trust. Pass None on every redirect
-/// and for stdio output. Check DNS at connect time to avoid a second lookup.
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+        || !host.contains('.')
+        || [".local", ".lan", ".internal", ".home.arpa", ".ts.net", ".localdomain"]
+            .iter().any(|suffix| host.ends_with(suffix))
+}
+
+fn same_origin(url: &tauri::Url, server: &str) -> bool {
+    tauri::Url::parse(server.trim()).is_ok_and(|s| s.origin() == url.origin())
+}
+
+/// Check every address at connect time. Configuring a public HTTPS name
+/// does not authorize that name to resolve to internal services.
 pub(crate) fn validate_outbound_fetch_url(
     url: &str, server: Option<&str>,
 ) -> Result<(tauri::Url, McpResolver), String> {
@@ -2047,14 +2059,14 @@ pub(crate) fn validate_outbound_fetch_url(
     }
     let host = parsed.host_str().ok_or("Missing outbound host")?;
     let authority = normalized_authority(&parsed)?;
-    let configured = server.and_then(|s| tauri::Url::parse(s.trim()).ok())
-        .is_some_and(|s| s.origin() == parsed.origin());
+    let configured = server.is_some_and(|s| same_origin(&parsed, s));
     let require_lan = parsed.scheme() == "http";
     if !configured && (require_lan || host == "localhost") {
         return Err("Only the configured local service may use HTTP or localhost".into());
     }
     let resolver = McpResolver {
-        allowed_server_authority: configured.then(|| authority.clone()),
+        allowed_server_authority: (configured && (require_lan || is_local_host(host)))
+            .then(|| authority.clone()),
         require_lan,
     };
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -2063,12 +2075,60 @@ pub(crate) fn validate_outbound_fetch_url(
     Ok((parsed, resolver))
 }
 
-fn outbound_agent(url: &str, server: Option<&str>, hops: usize) -> Result<ureq::AgentBuilder, String> {
-    let (_, resolver) = validate_outbound_fetch_url(url, server.filter(|_| hops == 0))?;
+fn outbound_agent(url: &str, server: Option<&str>) -> Result<ureq::AgentBuilder, String> {
+    let (_, resolver) = validate_outbound_fetch_url(url, server)?;
     Ok(ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .resolver(resolver)
         .redirects(0))
+}
+
+/// Both privileges are monotonic. An explicitly local image service can
+/// receive a connection without ever receiving the MCP server's headers.
+struct OutboundChain<'a> {
+    target: tauri::Url,
+    configured: Option<&'a str>,
+    send_headers: bool,
+    hops: u8,
+}
+
+impl<'a> OutboundChain<'a> {
+    fn new(url: &str, server: Option<&'a str>) -> Result<Self, String> {
+        validate_http_url(url, true)?;
+        let target = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
+        let configured = server.filter(|s| same_origin(&target, s));
+        Ok(Self { target, configured, send_headers: configured.is_some(), hops: 0 })
+    }
+
+    fn image(url: &'a str, server: &'a McpServerConfig) -> Result<Self, String> {
+        let stdio = server.transport == "stdio";
+        let mut chain = Self::new(url, (!stdio).then_some(server.url.as_str()))?;
+        if (stdio || is_loopback_url(&server.url)) && is_loopback_url(chain.target.as_str()) {
+            chain.configured = Some(url);
+        }
+        Ok(chain)
+    }
+
+    fn agent(&self) -> Result<ureq::AgentBuilder, String> {
+        outbound_agent(self.target.as_str(), self.configured)
+    }
+
+    fn redirect(&mut self, location: &str, allow_cross_origin: bool) -> Result<(), String> {
+        if self.hops >= 5 {
+            return Err("Too many HTTP redirects".into());
+        }
+        let next = self.target.join(location.trim()).map_err(|e| format!("Invalid redirect URL: {e}"))?;
+        if next.origin() != self.target.origin() {
+            if !allow_cross_origin {
+                return Err("Blocked cross-origin HTTP redirect".into());
+            }
+            self.configured = None;
+            self.send_headers = false;
+        }
+        self.target = next;
+        self.hops += 1;
+        Ok(())
+    }
 }
 
 // The browser opens the authorization page itself, outside the HTTP agent.
@@ -2150,8 +2210,8 @@ pub fn fit_image_to_png_dimensions(
 pub fn fit_image_to_png_dimensions_with_mode(
     src: &Path, dst: &Path, target_w: u32, target_h: u32, contain: bool,
 ) -> Result<(u32, u32), String> {
-    let mut w = target_w.max(1);
-    let mut h = target_h.max(1);
+    let mut w = target_w.clamp(1, 16384);
+    let mut h = target_h.clamp(1, 16384);
     let img = match image::open(src) {
         Ok(img) => img,
         #[cfg(target_os = "macos")]
@@ -2172,12 +2232,9 @@ pub fn fit_image_to_png_dimensions_with_mode(
     };
     let (sw, sh) = (img.width(), img.height());
     if contain {
-        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64).min(1.0);
+        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
         w = (sw as f64 * scale).round().max(1.0) as u32;
         h = (sh as f64 * scale).round().max(1.0) as u32;
-    } else {
-        w = w.min(16384);
-        h = h.min(16384);
     }
     let pixels = if (sw, sh) == (w, h) {
         img.into_rgba8()
@@ -2252,11 +2309,11 @@ where
 
     if output.assets.is_empty()
         && asset_ids.is_empty()
-        && server.cached_tools.iter().any(|t| t.name == "jobs_wait")
+        && server.cached_tools.iter().any(|t| matches!(t.name.as_str(), "jobs_wait" | "job_get"))
     {
-        let pending_job_id = parsed_resp
-            .as_ref()
-            .and_then(|v| {
+        let pending_job_id = result.get("structuredContent").into_iter()
+            .chain(parsed_resp.as_ref())
+            .find_map(|v| {
                 v.get("job_id")
                     .or_else(|| v.get("jobId"))
                     .or_else(|| v.pointer("/job/id"))
@@ -2315,26 +2372,27 @@ where
                         run_http_exchange_detailed(server, "tools/call", g_params).ok()
                     };
                     if let Some((_, pval)) = poll_res {
-                        if let Some(sc) = pval.get("structuredContent") {
-                            collect_asset_ids_from_json(sc, &mut asset_ids);
-                        }
                         let pt = extract_plain_text(&pval);
-                        if let Ok(pp) = serde_json::from_str::<Value>(pt.trim()) {
-                            collect_asset_ids_from_json(&pp, &mut asset_ids);
-                            let st = pp
-                                .get("status")
-                                .or_else(|| pp.pointer("/job/status"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if !pt.is_empty() {
-                                text_output = pt;
-                            }
-                            if matches!(st.as_str(), "success" | "succeeded" | "completed" | "done") || !asset_ids.is_empty() {
+                        let parsed = serde_json::from_str::<Value>(pt.trim()).ok();
+                        let mut status = None;
+                        for value in pval.get("structuredContent").into_iter().chain(parsed.as_ref()) {
+                            collect_asset_ids_from_json(value, &mut asset_ids);
+                            status = status.or_else(|| value.get("status")
+                                .or_else(|| value.pointer("/job/status")).and_then(Value::as_str));
+                        }
+                        let st = status.unwrap_or("").to_ascii_lowercase();
+                        if !pt.is_empty() {
+                            text_output = pt;
+                        }
+                        if matches!(st.as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled") {
+                            return Err(format!("Remote AI job {jid} ended with status '{st}'"));
+                        }
+                        let done = matches!(st.as_str(), "success" | "succeeded" | "completed" | "done")
+                            || !asset_ids.is_empty();
+                        if done || st.is_empty() {
+                            extract_result_assets(&pval, job_dir, server, &mut output);
+                            if done || output.image_expected || !output.assets.is_empty() {
                                 break;
-                            }
-                            if matches!(st.as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled") {
-                                return Err(format!("Remote AI job {jid} ended with status '{st}'"));
                             }
                         }
                     }
@@ -2365,6 +2423,7 @@ where
                     run_http_exchange_detailed(server, "tools/call", wait_params).ok()
                 };
                 if let Some((_, wait_val)) = wait_res {
+                    extract_result_assets(&wait_val, job_dir, server, &mut output);
                     if let Some(sc) = wait_val.get("structuredContent") {
                         collect_asset_ids_from_json(sc, &mut asset_ids);
                     }
@@ -2814,20 +2873,25 @@ fn run_legacy_sse_exchange(
     params: Value,
     timeout_secs: u64,
 ) -> Result<(String, Value), HttpExchangeError> {
-    let agent = outbound_agent(sse_url, Some(sse_url), 0).map_err(HttpExchangeError::Other)?
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
-        .build();
-    let mut req = agent.get(sse_url).set("Accept", "text/event-stream");
-    for (k, v) in headers {
-        let clean_k = k.trim();
-        let clean_v = v.trim();
-        if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
-            req = req.set(clean_k, clean_v);
+    let mut chain = OutboundChain::new(sse_url, Some(sse_url)).map_err(HttpExchangeError::Other)?;
+    let stream = loop {
+        let agent = chain.agent().map_err(HttpExchangeError::Other)?
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
+            .build();
+        let req = agent.get(chain.target.as_str()).set("Accept", "text/event-stream");
+        match set_request_headers(req, headers).call() {
+            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+                let location = r.header("location")
+                    .ok_or_else(|| HttpExchangeError::Other("Missing SSE redirect location".into()))?;
+                chain.redirect(location, false).map_err(HttpExchangeError::Other)?;
+            }
+            result => break result,
         }
-    }
+    };
+    let sse_url = chain.target.as_str();
 
-    let response = match req.call() {
+    let response = match stream {
         Ok(r) if (300..400).contains(&r.status()) => {
             return Err(HttpExchangeError::Other("Refusing SSE stream redirect".into()));
         }
@@ -3070,7 +3134,7 @@ fn http_post_jsonrpc_detailed(
     Ok((parsed, next_session))
 }
 
-/// The separate LLM client has no configured MCP authority.
+/// The Vision client supplies its own explicitly configured endpoint.
 pub(crate) fn http_post_raw(
     url: &str,
     headers: &HashMap<String, String>,
@@ -3078,7 +3142,7 @@ pub(crate) fn http_post_raw(
     body_json: &str,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
-    http_post_for_server(url, is_loopback_url(url).then_some(url), headers, session_id, body_json, timeout_secs)
+    http_post_for_server(url, Some(url), headers, session_id, body_json, timeout_secs)
 }
 
 pub(crate) fn http_post_for_server(
@@ -3127,8 +3191,8 @@ pub(crate) fn http_post_form_raw(
     )
 }
 
-/// Pure-Rust HTTP client via `ureq` (zero curl subprocess, zero config injection, zero temp files,
-/// and zero redirects on authenticated or non-GET requests!).
+/// Validate each hop manually. POST bodies (including OAuth grants and
+/// Vision prompts) may only be replayed within their original origin.
 fn http_request_raw(
     method: &str,
     url: &str,
@@ -3143,10 +3207,7 @@ fn http_request_raw(
             return Err("Invalid control characters in Mcp-Session-Id".to_string());
         }
     }
-    let has_sensitive = headers.keys().any(|k| is_sensitive_header_key(k));
-    // S8 + SSRF fix: NEVER let ureq auto-follow redirects; for unauthenticated GETs, manually follow
-    // up to 5 hops while validating every redirect destination against SSRF!
-    let allow_get_redirects = !has_sensitive && method.eq_ignore_ascii_case("GET");
+    let mut chain = OutboundChain::new(url, server)?;
     let format_headers = |resp: &ureq::Response| -> String {
         let mut raw = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
         for name in resp.headers_names() {
@@ -3157,68 +3218,45 @@ fn http_request_raw(
         raw
     };
 
-    let mut cur_url = url.to_string();
-    let mut hops = 0usize;
     loop {
-        let agent = outbound_agent(&cur_url, server, hops)?
+        let agent = chain.agent()?
             .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
             .build();
         let mut req = agent
-            .request(method, &cur_url)
+            .request(method, chain.target.as_str())
             .set("Accept", "application/json, text/event-stream");
         if let Some((content_type, _)) = body {
             req = req.set("Content-Type", content_type);
         }
-        if let Some(sid) = session_id {
-            req = req.set("Mcp-Session-Id", sid);
-        }
-        for (k, v) in headers {
-            let clean_k = k.trim();
-            let clean_v = v.trim();
-            if !clean_k.is_empty() && !clean_k.chars().any(|c| c.is_control()) && !clean_v.chars().any(|c| c.is_control()) {
-                req = req.set(clean_k, clean_v);
+        if chain.send_headers {
+            if let Some(sid) = session_id {
+                req = req.set("Mcp-Session-Id", sid);
             }
+            req = set_request_headers(req, headers);
         }
 
         let result = match body {
             Some((_, bytes)) => req.send_bytes(bytes),
             None => req.call(),
         };
-
-        match result {
-            Ok(resp) => {
-                let status = resp.status();
-                if allow_get_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    if hops >= 5 {
-                        return Err("Too many HTTP redirects".to_string());
-                    }
-                    if let Some(loc) = resp.header("location") {
-                        cur_url = resolve_relative_url(&cur_url, loc);
-                        hops += 1;
-                        continue;
-                    }
-                }
-                let raw_headers = format_headers(&resp);
-                let body_text = read_ureq_response_string(resp, MAX_MCP_HTTP_BODY_BYTES)?;
-                return Ok((status, raw_headers, body_text));
-            }
-            Err(ureq::Error::Status(status, resp)) => {
-                if allow_get_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    if hops >= 5 {
-                        return Err("Too many HTTP redirects".to_string());
-                    }
-                    if let Some(loc) = resp.header("location") {
-                        cur_url = resolve_relative_url(&cur_url, loc);
-                        hops += 1;
-                        continue;
-                    }
-                }
-                let raw_headers = format_headers(&resp);
-                let body_text = read_ureq_response_string(resp, 16 * 1024 * 1024).unwrap_or_default();
-                return Ok((status, raw_headers, body_text));
-            }
+        let resp = match result {
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
             Err(ureq::Error::Transport(e)) => return Err(format!("MCP HTTP connection failed: {e}")),
+        };
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = resp.header("location") {
+                chain.redirect(location, method.eq_ignore_ascii_case("GET"))?;
+                continue;
+            }
         }
+        let raw_headers = format_headers(&resp);
+        let body_text = if status >= 400 {
+            read_ureq_response_string(resp, 16 * 1024 * 1024).unwrap_or_default()
+        } else {
+            read_ureq_response_string(resp, MAX_MCP_HTTP_BODY_BYTES)?
+        };
+        return Ok((status, raw_headers, body_text));
     }
 }
 
@@ -3510,15 +3548,16 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                // Inherit output intent through arrays and URL fields only.
-                // A documentation link inside an output is still just a link.
+                // Image descriptors may nest arbitrary provider-specific keys.
+                // Only explicit non-image metadata breaks the inherited intent.
                 let image = match k.to_ascii_lowercase().replace('_', "").as_str() {
                     "appurl" | "dashboardurl" | "weburl" => continue,
+                    "docs" | "documentation" | "help" | "website" | "homepage"
+                    | "terms" | "privacy" | "errorurl" => false,
                     "image" | "images" | "asset" | "assets" | "output" | "outputs"
                     | "imageurl" | "asseturl" | "outputurl" | "fileurl"
                     | "imageurls" | "asseturls" | "outputurls" | "fileurls" => true,
-                    "url" | "uri" => image_object,
-                    _ => false,
+                    _ => image_object,
                 };
                 collect_urls_from_json(v, image, visit);
             }
@@ -3586,40 +3625,36 @@ fn collect_uri_asset(
     }
 }
 
-// Once a request leaves the configured origin, no subsequent hop in this
-// chain may regain the server's OAuth token or any of its custom headers.
-fn image_download_request(
-    agent: &ureq::Agent,
-    credentials: &mut Option<&McpServerConfig>,
-    target: &tauri::Url,
-) -> ureq::Request {
-    *credentials = credentials.filter(|server| {
-        server.transport != "stdio" && tauri::Url::parse(server.url.trim())
-            .is_ok_and(|configured| configured.origin() == target.origin())
-    });
-    let mut request = agent.get(target.as_str());
-    if let Some(server) = credentials {
-        for (name, value) in effective_headers(server) {
-            let (name, value) = (name.trim(), value.trim());
-            if !name.is_empty() && !name.chars().any(char::is_control) && !value.chars().any(char::is_control) {
-                request = request.set(name, value);
-            }
+fn set_request_headers(mut request: ureq::Request, headers: &HashMap<String, String>) -> ureq::Request {
+    for (name, value) in headers {
+        let (name, value) = (name.trim(), value.trim());
+        if !name.is_empty() && !name.chars().any(char::is_control) && !value.chars().any(char::is_control) {
+            request = request.set(name, value);
         }
     }
     request
 }
 
+fn image_download_request(
+    agent: &ureq::Agent,
+    chain: &OutboundChain<'_>,
+    server: &McpServerConfig,
+) -> ureq::Request {
+    let request = agent.get(chain.target.as_str());
+    if chain.send_headers {
+        set_request_headers(request, &effective_headers(server))
+    } else {
+        request
+    }
+}
+
 fn download_image_bytes(url: &str, server: &McpServerConfig) -> Result<Vec<u8>, String> {
-    validate_http_url(url, true)?;
-    let mut target = tauri::Url::parse(url).map_err(|e| format!("Invalid image URL: {e}"))?;
-    let mut credentials = Some(server);
-    let configured = (server.transport != "stdio").then_some(server.url.as_str());
-    let mut hops = 0usize;
+    let mut chain = OutboundChain::image(url, server)?;
     let resp = loop {
-        let agent = outbound_agent(target.as_str(), configured, hops)?
+        let agent = chain.agent()?
             .timeout(Duration::from_secs(server.timeout_seconds.clamp(5, 60)))
             .build();
-        let request = image_download_request(&agent, &mut credentials, &target);
+        let request = image_download_request(&agent, &chain, server);
         // Do not put signed URLs, query parameters or response bodies into job warnings.
         let response = match request.call() {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
@@ -3628,12 +3663,8 @@ fn download_image_bytes(url: &str, server: &McpServerConfig) -> Result<Vec<u8>, 
         match response.status() {
             200..=299 => break response,
             301 | 302 | 303 | 307 | 308 => {
-                if hops >= 5 {
-                    return Err("Too many image download redirects".into());
-                }
                 let location = response.header("location").ok_or("Redirect missing Location header")?;
-                target = target.join(location.trim()).map_err(|e| format!("Invalid redirect URL: {e}"))?;
-                hops += 1;
+                chain.redirect(location, true)?;
             }
             status => return Err(format!("HTTP {status}")),
         }
@@ -4175,13 +4206,21 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn wave3_contain_preserves_aspect_without_upscaling() {
+    fn wave4_contain_scales_both_ways_within_clamped_bounds() {
         let mut temps = crate::TempFileGuard::default();
         let src = temps.path(&std::env::temp_dir(), "contain-input", "jpg");
         let dst = temps.path(&std::env::temp_dir(), "contain-output", "png");
-        for (w, h, expected) in [(100, 100, (100, 100)), (400, 400, (100, 100)), (301, 100, (200, 66))] {
+        for (w, h, tw, th, expected) in [
+            (100, 100, 200, 100, (100, 100)),
+            (301, 100, 200, 100, (200, 66)),
+            (1200, 1200, 600, 300, (300, 300)),
+            (1536, 1024, 6000, 4000, (6000, 4000)),
+            (1024, 1024, 1920, 1080, (1080, 1080)),
+            (4096, 1, u32::MAX, 10, (16384, 4)),
+            (1, 1, 0, 100, (1, 1)),
+        ] {
             image::RgbImage::new(w, h).save(&src).unwrap();
-            let size = fit_image_to_png_dimensions_with_mode(&src, &dst, 200, 100, true).unwrap();
+            let size = fit_image_to_png_dimensions_with_mode(&src, &dst, tw, th, true).unwrap();
             assert_eq!(size, expected);
             assert_eq!(image::image_dimensions(&dst).unwrap(), expected);
         }
@@ -4440,7 +4479,13 @@ for line in sys.stdin:
             let image = parsed.join("/image.png").unwrap();
             assert!(validate_outbound_fetch_url(image.as_str(), Some(url)).is_ok());
             assert!(validate_sse_post_endpoint(url, image.as_str()).is_ok());
-            assert!(outbound_agent(image.as_str(), Some(url), 1).is_err());
+            let mut chain = OutboundChain::new(url, Some(url)).unwrap();
+            chain.redirect("/mcp/", false).unwrap();
+            assert!(chain.agent().is_ok() && chain.send_headers);
+            chain.redirect("https://cdn.example/image", true).unwrap();
+            assert!(chain.agent().is_ok() && !chain.send_headers);
+            chain.redirect(url, true).unwrap();
+            assert!(chain.agent().is_err() && !chain.send_headers);
             let mut other = image;
             other.set_port(Some(9999)).unwrap();
             assert!(validate_outbound_fetch_url(other.as_str(), Some(url)).is_err());
@@ -4458,13 +4503,120 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave4_mcp_private_dns_and_vision_lan_are_origin_scoped() {
+        let llm = "http://192.168.1.50:11434/v1/chat/completions";
+        let mut chain = OutboundChain::new(llm, Some(llm)).unwrap();
+        assert!(chain.agent().is_ok());
+        chain.redirect("/v1/chat/completions/", false).unwrap();
+        assert!(chain.agent().is_ok() && chain.send_headers);
+        for other in ["http://192.168.1.50:80/", "https://other.example/", "http://169.254.169.254/"] {
+            assert!(chain.redirect(other, false).is_err());
+        }
+        let metadata = "http://169.254.169.254/latest/meta-data";
+        assert!(http_post_raw(metadata, &HashMap::new(), None, "{}", 5)
+            .unwrap_err().contains("Blocked SSRF destination"));
+
+        for host in ["evil.example.com", "studio.ts.net.example", "notlocal.example.org."] {
+            let url = format!("https://{host}/mcp");
+            let (_, dns) = validate_outbound_fetch_url(&url, Some(&url)).unwrap();
+            let authority = format!("{host}:443");
+            for ip in ["10.0.0.1", "192.168.1.50", "127.0.0.1", "::1", "fd00::1", "169.254.169.254"] {
+                let err = dns.check_ip(&authority, ip.parse().unwrap()).unwrap_err();
+                assert!(err.to_string().contains("Blocked SSRF destination"));
+            }
+            assert!(dns.check_ip(&authority, "8.8.8.8".parse().unwrap()).is_ok());
+        }
+        for host in ["192.168.1.50", "studio", "studio.local", "studio.lan", "studio.internal",
+            "studio.home.arpa", "studio.fleet.ts.net", "studio.localdomain"] {
+            let url = format!("https://{host}:8443/mcp");
+            let (_, dns) = validate_outbound_fetch_url(&url, Some(&url)).unwrap();
+            let authority = format!("{host}:8443");
+            for ip in ["192.168.1.50", "127.0.0.1", "::1"] {
+                assert!(dns.check_ip(&authority, ip.parse().unwrap()).is_ok());
+            }
+            assert!(dns.check_ip(&authority, "169.254.169.254".parse().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn wave4_mcp_local_image_authority_never_grants_headers_or_lan_access() {
+        for (transport, url, local) in [
+            ("stdio", "", true), ("http", "http://localhost:8000/mcp", true),
+            ("http", "https://api.example.com/mcp", false),
+        ] {
+            let server: McpServerConfig = serde_json::from_value(json!({
+                "id":"studio", "name":"Studio", "transport":transport, "url":url,
+                "headers":{"Authorization":"Bearer secret"}
+            })).unwrap();
+            for host in ["localhost", "127.0.0.1", "[::1]", "192.168.1.50", "10.0.0.1", "169.254.169.254"] {
+                for scheme in ["http", "https"] {
+                    let image = format!("{scheme}://{host}:8188/view?filename=out.png");
+                    let mut chain = OutboundChain::image(&image, &server).unwrap();
+                    assert!(!chain.send_headers);
+                    assert_eq!(chain.agent().is_ok(), local && is_loopback_url(&image), "{image}");
+                    chain.redirect("https://cdn.example/image", true).unwrap();
+                    chain.redirect(&image, true).unwrap();
+                    assert!(chain.agent().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_mcp_loopback_comfyui_download_uses_another_port_without_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/view?filename=out.png", listener.local_addr().unwrap());
+        let mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_full_http_req(&mut stream).to_ascii_lowercase();
+                assert!(req.starts_with("get /view?filename=out.png "));
+                assert!(!req.contains("authorization:") && !req.contains("x-token:"));
+                let png = base64_decode(SAMPLE_PNG_B64).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len()).unwrap();
+                stream.write_all(&png).unwrap();
+            }
+        });
+        for transport in ["stdio", "http"] {
+            let server = serde_json::from_value(json!({
+                "id":"studio", "name":"Studio", "transport":transport,
+                "url":format!("http://{}/mcp", mcp.local_addr().unwrap()),
+                "headers":{"Authorization":"Bearer secret","X-Token":"secret"}
+            })).unwrap();
+            assert_eq!(download_image_bytes(&url, &server).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
+        }
+        http.join().unwrap();
+    }
+
+    #[test]
+    fn wave4_mcp_post_redirect_keeps_session_only_on_same_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let http = thread::spawn(move || {
+            for (path, location) in [("/mcp", "/mcp/"), ("/mcp/", "https://other.example/")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_full_http_req(&mut stream).to_ascii_lowercase();
+                assert!(req.starts_with(&format!("post {path} ")));
+                assert!(req.contains("authorization: bearer secret\r\n"));
+                assert!(req.contains("mcp-session-id: session\r\n"));
+                assert!(req.ends_with("{}"));
+                write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let headers = HashMap::from([("Authorization".into(), "Bearer secret".into())]);
+        let err = http_post_raw(&url, &headers, Some("session"), "{}", 5).unwrap_err();
+        assert!(err.contains("Blocked cross-origin"), "{err}");
+        http.join().unwrap();
+    }
+
+    #[test]
     fn wave3b_mcp_image_headers_follow_only_unbroken_same_origin_redirects() {
         let mut server: McpServerConfig = serde_json::from_value(json!({
             "id":"image", "name":"Image", "url":"https://STUDIO.example:443/mcp",
             "headers":{"X-Studio":"project-a"}, "oauth":{"accessToken":"private-token"}
         })).unwrap();
-        let url = |s| tauri::Url::parse(s).unwrap();
-        let same = url("https://studio.example/assets/42.png");
+        let same = "https://studio.example/assets/42.png";
         let agent = ureq::AgentBuilder::new().redirects(0).build();
         let assert_uncredentialed = |request: ureq::Request| {
             assert_eq!(request.header("Authorization"), None);
@@ -4476,18 +4628,23 @@ for line in sys.stdin:
             "http://studio.example/image.png",
             "https://studio.example:8443/image.png",
         ] {
-            let mut allowed = Some(&server);
-            for hop in [&same, &url("https://studio.example:443/second")] {
-                let request = image_download_request(&agent, &mut allowed, hop);
+            let mut chain = OutboundChain::image(same, &server).unwrap();
+            for hop in [same, "https://studio.example:443/second"] {
+                chain.redirect(hop, true).unwrap();
+                let request = image_download_request(&agent, &chain, &server);
                 assert_eq!(request.header("Authorization"), Some("Bearer private-token"));
                 assert_eq!(request.header("X-Studio"), Some("project-a"));
             }
-            assert_uncredentialed(image_download_request(&agent, &mut allowed, &url(target)));
-            assert_uncredentialed(image_download_request(&agent, &mut allowed, &same));
-            assert_uncredentialed(image_download_request(&agent, &mut Some(&server), &url(target)));
+            chain.redirect(target, true).unwrap();
+            assert_uncredentialed(image_download_request(&agent, &chain, &server));
+            chain.redirect(same, true).unwrap();
+            assert_uncredentialed(image_download_request(&agent, &chain, &server));
+            let direct = OutboundChain::image(target, &server).unwrap();
+            assert_uncredentialed(image_download_request(&agent, &direct, &server));
         }
         server.transport = "stdio".into();
-        assert_uncredentialed(image_download_request(&agent, &mut Some(&server), &same));
+        let direct = OutboundChain::image(same, &server).unwrap();
+        assert_uncredentialed(image_download_request(&agent, &direct, &server));
     }
 
     fn running_image_job() -> McpRunJob {
@@ -4495,6 +4652,88 @@ for line in sys.stdin:
             "jobId":"job", "serverId":"image", "serverName":"Image", "toolName":"generate",
             "state":"running", "createdAtMs":0, "assets":[], "textOutput":""
         })).unwrap()
+    }
+
+    #[test]
+    fn wave4_mcp_stdio_polling_extracts_direct_image_uris() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-stdio-poll"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("result.png");
+        let png = base64_decode(SAMPLE_PNG_B64).unwrap();
+        fs::write(&src, &png).unwrap();
+        let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        if name == 'generate':
+            result = {'content':[{'type':'text','text':json.dumps({'job_id':'job_42'})}]}
+        elif name == sys.argv[1]:
+            result = {'structuredContent':{'status':'completed','images':[{'download_url':sys.argv[2]}]}}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        for poll in ["jobs_wait", "job_get"] {
+            let server = serde_json::from_value(json!({
+                "id":"studio","name":"Studio","transport":"stdio","command":"python3",
+                "args":["-c",mock,poll,format!("file://{}", src.display())],
+                "cachedTools":[{"name":poll}]
+            })).unwrap();
+            let (assets, _) = invoke_mcp_tool(&server, "generate", json!({}), &dir).unwrap();
+            assert_eq!(assets.len(), 1, "{poll}");
+            assert_eq!(fs::read(&assets[0].path).unwrap(), png);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave4_mcp_polling_downloads_direct_urls_without_asset_ids() {
+        for poll in ["jobs_wait", "job_get"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = serde_json::from_value(json!({
+                "id":"studio", "name":"Studio", "url":format!("{origin}/mcp"),
+                "cachedTools":[{"name":poll}]
+            })).unwrap();
+            let http = thread::spawn(move || {
+                // Each exchange initializes a new session before tools/call.
+                for expected in ["generate", poll] {
+                    for method in ["initialize", "notifications/initialized", "tools/call"] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let req = read_full_http_req(&mut stream);
+                        let rpc: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        assert_eq!(rpc["method"], method);
+                        let mut result = json!({});
+                        if method == "tools/call" {
+                            assert_eq!(rpc["params"]["name"], expected);
+                            result = match expected {
+                                "generate" => json!({"structuredContent":{"job_id":"job_abc"}}),
+                                "job_get" => json!({"structuredContent":{"job":{"status":"completed"},
+                                    "images":[{"download_url":format!("{origin}/result")}]}}),
+                                _ => json!({"content":[{"type":"text","text":json!({
+                                    "jobs":[{"status":"done","image_url":format!("{origin}/result")}]
+                                }).to_string()}]}),
+                            };
+                        }
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}).to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                }
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(read_full_http_req(&mut stream).starts_with("GET /result "));
+                let png = base64_decode(SAMPLE_PNG_B64).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len()).unwrap();
+                stream.write_all(&png).unwrap();
+            });
+            let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-poll"));
+            fs::create_dir_all(&dir).unwrap();
+            let (assets, _) = invoke_mcp_tool(&server, "generate", json!({}), &dir).unwrap();
+            assert_eq!(assets.len(), 1, "{poll}");
+            assert_eq!(fs::read(&assets[0].path).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
+            http.join().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -4510,7 +4749,7 @@ for line in sys.stdin:
             assert!(request.starts_with("GET /asset/abc?signature=private "));
             stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
-        let result = json!({"structuredContent":{"image_url":format!("{origin}/asset/abc?signature=private")}});
+        let result = json!({"structuredContent":{"images":[{"download_url":format!("{origin}/asset/abc?signature=private")}]}});
         let mut output = McpToolOutput::default();
         extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
         assert!(output.image_expected);
@@ -4536,6 +4775,9 @@ for line in sys.stdin:
             json!({"structuredContent":{"outputUrl":uri}}),
             json!({"structuredContent":{"file_url":uri}}),
             json!({"structuredContent":{"images":[uri]}}),
+            json!({"structuredContent":{"images":[{"download_url":uri}]}}),
+            json!({"structuredContent":{"images":[{"links":{"href":uri}}]}}),
+            json!({"structuredContent":{"outputs":[{"src":uri}]}}),
             json!({"structuredContent":{"outputs":[{"url":uri}]}}),
             json!({"content":[{"type":"resource","resource":{"uri":uri,"mimeType":"image/png"}}]}),
             json!({"content":[{"type":"resource_link","uri":uri,"mimeType":"image/png"}]}),
@@ -4553,7 +4795,8 @@ for line in sys.stdin:
         }
         let mut output = McpToolOutput::default();
         let result = json!({"content":[{"type":"text","text":"See https://docs.example.com/guide"}],
-            "structuredContent":{"documentation":{"url":uri}}});
+            "structuredContent":{"images":[{"documentation":{"url":uri},"docs":uri,"help":uri,
+                "website":uri,"homepage":uri,"terms":uri,"privacy":uri,"error_url":uri}]}});
         extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
         assert!(!output.image_expected);
         let mut job = running_image_job();
@@ -4610,7 +4853,7 @@ for line in sys.stdin:
             "[::ffff:127.0.0.1]", "[::1]", "[fd00::1]", "[fe80::1]",
         ] {
             let url = format!("https://{host}/image");
-            assert!(outbound_agent(&url, Some(&url), 1).is_err());
+            assert!(outbound_agent(&url, None).is_err());
             for server in [None, Some("https://studio.lan/mcp")] {
                 assert!(validate_outbound_fetch_url(&url, server).is_err(), "{url}");
                 let (_, dns) = validate_outbound_fetch_url("https://cdn.example/image", server).unwrap();
@@ -4650,7 +4893,7 @@ for line in sys.stdin:
             let mixed = vec![public, unsafe_addr.parse().unwrap()];
             assert!(local.checked_addrs("public.example:443", mixed).is_err());
         }
-        let err = outbound_agent("https://example.org", None, 0).unwrap().build().get("http://127.0.0.1:80").call().unwrap_err();
+        let err = outbound_agent("https://example.org", None).unwrap().build().get("http://127.0.0.1:80").call().unwrap_err();
         assert_eq!(err.kind(), ureq::ErrorKind::Dns);
     }
 
