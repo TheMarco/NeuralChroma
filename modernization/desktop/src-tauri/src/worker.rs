@@ -31,6 +31,7 @@ struct RunningOperation {
     started: Instant,
     depth: usize,
     cancelled: bool,
+    cleanup_depth: usize,
 }
 
 #[derive(Default)]
@@ -50,13 +51,25 @@ impl Operations {
             Some((id, _)) => self.running.iter().find(|op| op.id == id),
             None => self.running.iter().rev().find(|op| !op.cancelled),
         }?;
-        if op.cancelled { return None; }
+        self.target(op.id)
+    }
+
+    // A queued command can become the newest entry while the operation
+    // shown in the UI is still running. Never borrow another owner's PID.
+    pub(super) fn target(&self, id: u64) -> Option<ActiveRequestInfo> {
+        let op = self.running.iter().find(|op| op.id == id && !op.cancelled)?;
         Some(ActiveRequestInfo {
-            operation_id: op.id,
+            operation_id: id,
             command: op.command.clone(),
             elapsed_ms: op.started.elapsed().as_millis() as u64,
-            pid: self.exchange.map(|(_, pid)| pid),
+            pid: self.exchange.filter(|(owner, _)| *owner == id).map(|(_, pid)| pid),
         })
+    }
+
+    pub(super) fn cancel(&mut self, id: u64) {
+        if let Some(op) = self.running.iter_mut().find(|op| op.id == id) {
+            op.cancelled = true;
+        }
     }
 
     pub(super) fn cancel_all(&mut self) {
@@ -72,6 +85,22 @@ pub(super) struct Operation {
     id: u64,
 }
 
+// Scoped to the caller's existing operation. Keep its cancellation visible
+// to status, publication and all work after the recovery requests finish.
+pub(super) struct Cleanup {
+    docs: super::UncertainDocs,
+    id: u64,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let mut guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(op) = guard.operations.running.iter_mut().find(|op| op.id == self.id) {
+            op.cleanup_depth -= 1;
+        }
+    }
+}
+
 impl Operation {
     pub(super) fn begin(docs: &super::UncertainDocs, command: &str) -> Result<Self, HostError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -85,15 +114,24 @@ impl Operation {
         } else {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             running.push(RunningOperation {
-                id, thread, command: command.into(), started: Instant::now(), depth: 1, cancelled: false,
+                id, thread, command: command.into(), started: Instant::now(), depth: 1, cancelled: false, cleanup_depth: 0,
             });
             id
         };
         Ok(Self { docs: docs.clone(), id })
     }
 
+    pub(super) fn cleanup(docs: &super::UncertainDocs) -> Option<Cleanup> {
+        let mut guard = docs.lock().unwrap_or_else(|e| e.into_inner());
+        let op = guard.operations.running.iter_mut().find(|op| op.thread == thread::current().id())?;
+        op.cleanup_depth += 1;
+        Some(Cleanup { docs: docs.clone(), id: op.id })
+    }
+
     fn check(guard: &super::NativeDocumentGuard) -> Result<(), HostError> {
-        if guard.cancelling || guard.operations.current().is_some_and(|op| op.cancelled) {
+        if matches!(guard.restart, Some(super::RestartKind::Full))
+            || guard.operations.current().is_some_and(|op| op.cancelled && (op.cleanup_depth == 0 || guard.restart.is_some()))
+        {
             return Err(HostError::new("CANCELLED", "Engine operation cancelled"));
         }
         Ok(())
@@ -108,7 +146,7 @@ impl Operation {
 
     fn lock_active(&self) -> Result<std::sync::MutexGuard<'_, super::NativeDocumentGuard>, String> {
         let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.cancelling || !guard.operations.running.iter().any(|op| op.id == self.id && !op.cancelled) {
+        if matches!(guard.restart, Some(super::RestartKind::Full)) || !guard.operations.running.iter().any(|op| op.id == self.id && !op.cancelled) {
             return Err("CANCELLED: Engine operation cancelled".into());
         }
         Ok(guard)
@@ -130,15 +168,53 @@ impl Operation {
         launch()
     }
 
-    // Staging alongside the destination makes link creation an atomic,
-    // no-replace publication. The caller's ExportStage removes the staging
-    // link. A filesystem without hard links must fail closed.
+    // Both publication paths install a complete file without replacing a destination.
     pub(super) fn publish_new(&self, staged: &super::ExportStage, dest: &Path) -> Result<bool, String> {
+        self.publish_with_link(staged, dest, |src, dst| std::fs::hard_link(src, dst))
+    }
+
+    fn publish_with_link(
+        &self, staged: &super::ExportStage, dest: &Path,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool, String> {
+        use std::io::ErrorKind;
+        let guard = self.lock_active()?;
+        let path = staged.verified_path()?;
+        let failure = |e| format!("Failed publishing {}: {e}", dest.display());
+        match link(path, dest) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) if link_unavailable(&e) => {}
+            Err(e) => return Err(failure(e)),
+        }
+        drop(guard);
+        self.publish_copy(staged, dest, |src, dst| std::io::copy(src, dst))
+    }
+
+    // A pathname identity check followed by unlink still has a replacement
+    // race. Never create or clean up a partial file at the public path.
+    fn publish_copy(
+        &self, staged: &super::ExportStage, dest: &Path,
+        copy: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>,
+    ) -> Result<bool, String> {
+        let failure = |e| format!("Failed publishing {}: {e}", dest.display());
+        let mut source = std::fs::File::open(staged.verified_path()?).map_err(failure)?;
+        if !staged.matches_file(&source.metadata().map_err(failure)?) {
+            return Err("Export staging file was replaced".into());
+        }
+        let parent = dest.parent().unwrap_or(Path::new("."));
+        let mut private = super::ExportStage::create(parent, dest.extension().and_then(|s| s.to_str()).unwrap_or("png"))?;
+        let output = private.create_file()?;
+        // A slow network copy must not pin the document/cancellation mutex.
+        copy(&mut source, output)
+            .and_then(|_| output.flush())
+            .and_then(|_| output.sync_all())
+            .map_err(failure)?;
         let _guard = self.lock_active()?;
-        match std::fs::hard_link(staged.verified_path()?, dest) {
+        match rename_exclusive(private.verified_path()?, dest) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(format!("Failed publishing {}: {e}", dest.display())),
+            Err(e) => Err(failure(e)),
         }
     }
 
@@ -147,6 +223,76 @@ impl Operation {
     pub(super) fn publish(&self, staged: &Path, dest: &Path) -> Result<(), String> {
         let _guard = self.lock_active()?;
         std::fs::rename(staged, dest).map_err(|e| format!("Failed finalizing export: {e}"))
+    }
+}
+
+// std::fs::rename can replace a concurrent writer. Use the OS no-replace
+// primitive on the destination filesystem, failing closed if unsupported.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_exclusive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dest = CString::new(dest.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths remain live for the entire call.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        extern "C" { fn renamex_np(src: *const c_char, dst: *const c_char, flags: u32) -> i32; }
+        const RENAME_EXCL: u32 = 4;
+        renamex_np(src.as_ptr(), dest.as_ptr(), RENAME_EXCL)
+    };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        extern "C" {
+            fn renameat2(from: i32, src: *const c_char, to: i32, dst: *const c_char, flags: u32) -> i32;
+        }
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        renameat2(AT_FDCWD, src.as_ptr(), AT_FDCWD, dest.as_ptr(), RENAME_NOREPLACE)
+    };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn rename_exclusive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" { fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32; }
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut path: Vec<_> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        path.push(0);
+        Ok(path)
+    }
+    let (src, dest) = (wide(src)?, wide(dest)?);
+    // SAFETY: both buffers are live and NUL-terminated. Zero flags forbid
+    // replacement and cross-volume copying.
+    if unsafe { MoveFileExW(src.as_ptr(), dest.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn link_unavailable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(error.kind(), ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::CrossesDevices) {
+        return true;
+    }
+    // Some platforms map these to Uncategorized instead of Unsupported.
+    match error.raw_os_error() {
+        #[cfg(target_os = "macos")]
+        Some(45 | 78 | 102) => true, // ENOTSUP, ENOSYS, EOPNOTSUPP
+        #[cfg(target_os = "linux")]
+        Some(38 | 95) => true, // ENOSYS, EOPNOTSUPP
+        #[cfg(windows)]
+        Some(1 | 17 | 50 | 1314) => true, // invalid function, different device, unsupported, privilege
+        _ => false,
     }
 }
 
@@ -304,10 +450,10 @@ pub fn active_worker_pid() -> Option<u32> {
 /// Returns `false` and leaves an idle worker running if no request is active.
 pub(super) fn cancel_active_request(docs: &super::UncertainDocs) -> bool {
     let mut guard = docs.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.cancelling || !guard.pending.is_empty() { return false; }
-    let Some((_, pid)) = guard.operations.exchange else { return false; };
+    if guard.restart.is_some() || !guard.pending.is_empty() { return false; }
+    let Some((id, pid)) = guard.operations.exchange else { return false; };
     if !kill_worker_pid(pid) { return false; }
-    guard.operations.cancel_all();
+    guard.operations.cancel(id);
     true
 }
 
@@ -703,6 +849,8 @@ pub struct WorkerHost {
     #[cfg(test)]
     pub(crate) max_undo_levels: Option<u32>,
     #[cfg(test)]
+    pub(crate) cancel_after_reply: Option<&'static str>,
+    #[cfg(test)]
     pub(crate) pad_request_id: Option<(&'static str, usize)>,
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -724,6 +872,8 @@ impl WorkerHost {
         Self {
             #[cfg(test)]
             max_undo_levels: None,
+            #[cfg(test)]
+            cancel_after_reply: None,
             #[cfg(test)]
             pad_request_id: None,
             uncertain_docs: Default::default(),
@@ -989,7 +1139,13 @@ impl WorkerHost {
     }
 
     pub fn ensure_started(&mut self) -> Result<(), HostError> {
-        drop(self.check_cancellation()?);
+        let interrupted = match &self.check_cancellation()?.restart {
+            Some(super::RestartKind::InterruptedExchange(restart)) => Some(restart.clone()),
+            _ => None,
+        };
+        if let Some(restart) = interrupted {
+            restart.finish(self).map_err(|err| HostError::new("RESTART_FAILED", err))?;
+        }
         self.poll_exit();
         if self.crashed {
             let note = self
@@ -1043,6 +1199,14 @@ impl WorkerHost {
     ) -> Result<(Value, Vec<u8>, f64), HostError> {
         self.ensure_started()?;
         self.send_raw(command, document, incarnation, base_revision, arguments)
+    }
+
+    pub(super) fn close_temporary(
+        &mut self, session: &str, document: &str, incarnation: u64,
+    ) -> Result<Value, HostError> {
+        let _cleanup = Operation::cleanup(&self.uncertain_docs);
+        self.request_bound("document.close", Some(session), Some(document), Some(incarnation), None, json!({}))
+            .map(|(env, _, _)| env)
     }
 
     pub fn request_bound(
@@ -1149,6 +1313,12 @@ impl WorkerHost {
         if let (Some(session), Some(doc), Some(inc)) = (self.session_id(), document, incarnation) {
             self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
                 .observe(command, session, doc, inc, &resp_val);
+        }
+        // Deterministic cancellation between real worker exchanges.
+        #[cfg(test)]
+        if self.cancel_after_reply == Some(command) && resp_val["ok"] == true {
+            self.cancel_after_reply = None;
+            self.uncertain_docs.lock().unwrap().operations.cancel(operation.id);
         }
         Ok((resp_val, resp_bin_bytes, host_ms))
     }
@@ -1348,6 +1518,64 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round12_failed_cancelled_and_racing_copies_never_unlink_the_destination() {
+        let dir = env::temp_dir().join(crate::unique_work_stem("private-copy"));
+        std::fs::create_dir(&dir).unwrap();
+        let mut staged = crate::ExportStage::new(&dir, "png").unwrap();
+        staged.create_file().unwrap().write_all(b"encoded").unwrap();
+        for case in ["failure", "cancel", "collision"] {
+            let docs = crate::UncertainDocs::default();
+            let op = Operation::begin(&docs, "export").unwrap();
+            let dest = dir.join(format!("{case}.png"));
+            let result = op.publish_copy(&staged, &dest, |src, out| {
+                out.write_all(b"partial")?;
+                assert!(!dest.exists());
+                std::fs::write(&dest, b"other writer")?;
+                match case {
+                    "failure" => return Err(std::io::ErrorKind::StorageFull.into()),
+                    "cancel" => docs.lock().unwrap().operations.cancel_all(),
+                    _ => {}
+                }
+                std::io::copy(src, out)
+            });
+            match case {
+                "failure" => assert!(result.unwrap_err().contains("Failed publishing")),
+                "cancel" => assert!(result.unwrap_err().contains("CANCELLED")),
+                _ => assert!(!result.unwrap()),
+            }
+            assert_eq!(std::fs::read(dest).unwrap(), b"other writer");
+        }
+        drop(staged);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round11_exclusive_copy_fallback_preserves_intervening_file() {
+        use std::io::ErrorKind;
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("no-links"));
+        std::fs::create_dir(&dir).unwrap();
+        let op = Operation::begin(&Default::default(), "export").unwrap();
+        let mut staged = crate::ExportStage::new(&dir, "png").unwrap();
+        staged.create_file().unwrap().write_all(b"encoded").unwrap();
+        let taken = dir.join("image.png");
+        assert!(!op.publish_with_link(&staged, &taken, |_, dest| {
+            std::fs::write(dest, b"intervening").unwrap();
+            Err(ErrorKind::Unsupported.into())
+        }).unwrap());
+        assert_eq!(std::fs::read(taken).unwrap(), b"intervening");
+        for kind in [ErrorKind::Unsupported, ErrorKind::PermissionDenied, ErrorKind::CrossesDevices] {
+            let dest = dir.join(format!("image-{kind:?}.png"));
+            assert!(op.publish_with_link(&staged, &dest, |_, _| Err(kind.into())).unwrap());
+            assert_eq!(std::fs::read(dest).unwrap(), b"encoded");
+        }
+        let source = staged.path.clone();
+        drop(staged);
+        assert!(!source.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn round11_cancelled_local_result_is_discarded_after_exchange() {

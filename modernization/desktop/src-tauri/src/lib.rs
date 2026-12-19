@@ -77,12 +77,42 @@ use worker::{
 type DocumentKey = (String, String, u64);
 type UncertainDocs = Arc<Mutex<NativeDocumentGuard>>;
 
+enum RestartKind {
+    Full,
+    InterruptedExchange(Arc<WorkerRestart>),
+}
+
+// A queued request may win the worker mutex after an interrupted exchange.
+// Whichever thread gets it first performs the same authorized restart once.
+// Nobody waits for another mutex owner while holding the worker lock.
+struct WorkerRestart {
+    agent: Arc<agent_server::AgentServerManager>,
+    force: bool,
+    acknowledged_session: Option<String>,
+    result: std::sync::OnceLock<Result<WorkerStatus, String>>,
+}
+
+impl WorkerRestart {
+    fn finish(&self, host: &mut WorkerHost) -> Result<WorkerStatus, String> {
+        self.result.get_or_init(|| {
+            {
+                let mut guard = host.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.restart = None;
+                guard.check_restart(self.force, self.acknowledged_session.as_deref(), false)?;
+                guard.enter(None);
+            }
+            self.agent.invalidate_worker_session();
+            host.restart().map_err(host_error)
+        }).clone()
+    }
+}
+
 // Record replies in worker order, before releasing the worker mutex. A delayed
 // event must not re-arm a saved, closed or retired document.
 #[derive(Default)]
 struct NativeDocumentGuard {
     // Shared with WorkerHost even between exchanges of a compound command.
-    cancelling: bool,
+    restart: Option<RestartKind>,
     operations: worker::Operations,
     allow_exit: std::sync::atomic::AtomicBool,
     exit_revoked: bool,
@@ -96,7 +126,7 @@ impl NativeDocumentGuard {
         // Cancelled commands may still be doing host-side work. Their tokens
         // must outlive the session reset until the enclosing command returns.
         let operations = std::mem::take(&mut self.operations);
-        *self = Self { session, operations, cancelling: self.cancelling, ..Self::default() };
+        *self = Self { session, operations, restart: self.restart.take(), ..Self::default() };
     }
 
     fn uncertain(&mut self, session: &str, doc: &str, inc: u64, seq: Option<u64>) {
@@ -1002,7 +1032,7 @@ fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<
         Ok(detached)
     })();
     if result.is_err() {
-        let _ = run("document.close", json!({}));
+        let _ = host.close_temporary(session, id, inc);
     }
     result
 }
@@ -1448,9 +1478,13 @@ struct FolderBatchDocument<'a> {
 
 impl FolderBatchDocument<'_> {
     fn request(&self, worker: &Mutex<WorkerHost>, command: &str, args: Value) -> Result<(), String> {
-        let (env, _, _) = worker.lock().map_err(|_| "Worker lock poisoned")?
-            .request_bound(command, Some(self.session), Some(self.document), Some(self.incarnation), None, args)
-            .map_err(host_error)?;
+        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let env = if command == "document.close" {
+            host.close_temporary(self.session, self.document, self.incarnation)
+        } else {
+            host.request_bound(command, Some(self.session), Some(self.document), Some(self.incarnation), None, args)
+                .map(|(env, _, _)| env)
+        }.map_err(host_error)?;
         if env["ok"] != true {
             return Err(worker_step_error(&env));
         }
@@ -1541,6 +1575,7 @@ fn ai_batch_folder_run_sync(
     let mut failed = 0usize;
     let q = quality.unwrap_or(92).clamp(10, 100);
 
+    let mut stage_output = ExportStage::batch(&out_path);
     for (file_path, dest_file) in files.into_iter().zip(outputs) {
         operation.check_active()?;
         let fname = file_path
@@ -1801,7 +1836,7 @@ fn ai_batch_folder_run_sync(
             continue;
         }
 
-        let exp_res = ExportStage::new(&out_path, ext_out).and_then(|staged| {
+        let exp_res = stage_output(ext_out).and_then(|staged| {
             let output = &staged.path;
             if is_cmyk_tiff {
                 let tmp_flat = work_dir.join(unique_work_stem("b-cmyk")).with_extension("png");
@@ -2773,6 +2808,7 @@ fn execute_batch_internal(
     let mut overwrite_blocked = 0usize;
     let mut canceled = false;
 
+    let mut stage_output = ExportStage::batch(Path::new(&cfg.output_dir));
     for (input_path, dest_path, filename, collides, exists) in targets {
         operation.check_active()?;
         if let Some(ref flag) = cancel_flag {
@@ -2847,7 +2883,7 @@ fn execute_batch_internal(
         }
 
         let stage = (!dry_run && !cfg.allow_overwrite).then(|| {
-            ExportStage::new(Path::new(&cfg.output_dir), dest_path.extension().and_then(|s| s.to_str()).unwrap_or("png"))
+            stage_output(dest_path.extension().and_then(|s| s.to_str()).unwrap_or("png"))
         }).transpose()?;
         let resp_res = {
             let mut host = state
@@ -2868,14 +2904,26 @@ fn execute_batch_internal(
             )
         };
 
-        match resp_res {
-            Ok((resp, _, _)) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
-                if let Some(staged) = stage {
-                    if !operation.publish_new(&staged, &dest_path)? {
+        // A filesystem failure belongs to this item. Only cancellation
+        // should interrupt the rest of the resize batch.
+        let resp_res = match (stage, resp_res) {
+            (Some(staged), Ok(result)) if result.0["ok"] == true => {
+                match operation.publish_new(&staged, &dest_path) {
+                    Ok(true) => Ok(result),
+                    Ok(false) => {
                         blocked(input_path, filename);
                         continue;
                     }
+                    Err(message) => {
+                        operation.check_active()?;
+                        Err(HostError::new("EXPORT_FAILED", message))
+                    }
                 }
+            }
+            (_, result) => result,
+        };
+        match resp_res {
+            Ok((resp, _, _)) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
                 let d = &resp["data"];
                 let warnings = d["warnings"]
                     .as_array()
@@ -3127,18 +3175,25 @@ fn restart_worker_with_kill(
     operation_id: Option<u64>, kill: impl FnOnce(u32) -> bool,
 ) -> Result<WorkerStatus, String> {
     use std::sync::TryLockError;
-    use std::time::{Duration, Instant};
 
     let AsyncHandles { worker, agent, uncertain_docs } = handles;
     let mut guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.cancelling { return Err("Engine restart already in progress".into()); }
-    let active = guard.operations.active();
-    if cancel_active_only && active.as_ref().is_none_or(|op|
-        operation_id.is_some_and(|expected| expected != op.operation_id))
-    {
-        return Err("NO_ACTIVE_REQUEST".into());
+    if guard.restart.is_some() { return Err("Engine restart already in progress".into()); }
+    let active = match (cancel_active_only, operation_id) {
+        (true, Some(id)) => guard.operations.target(id),
+        _ => guard.operations.active(),
+    };
+    if cancel_active_only {
+        let target = active.as_ref().ok_or("NO_ACTIVE_REQUEST")?;
+        if target.pid.is_none() {
+            // No exchange to interrupt. Retain the session, document guards
+            // and all other commands, even if the host lock is still held.
+            if force { guard.check_restart(true, acknowledged_session, false)?; }
+            guard.operations.cancel(target.operation_id);
+            return Err("OPERATION_CANCELLED".into());
+        }
     }
-    let mut locked = match worker.try_lock() {
+    let locked = match worker.try_lock() {
         Ok(host) => Some(host),
         Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Poisoned(_)) => return Err("Worker host lock poisoned".into()),
@@ -3146,42 +3201,32 @@ fn restart_worker_with_kill(
     guard.check_restart(force, acknowledged_session, active.is_some() || locked.is_none())?;
     // No exchange can start or finish publication under this guard. Never
     // kill a PID inferred from a busy mutex or a process-global snapshot.
-    if let Some(pid) = active.and_then(|op| op.pid) {
+    if let Some(pid) = active.as_ref().and_then(|op| op.pid) {
         if !kill(pid) && worker::process_is_alive(pid) {
             return Err(format!("CANCEL_FAILED: Could not terminate engine process {pid}"));
         }
     }
-    guard.cancelling = true;
-    guard.operations.cancel_all();
+    let restart = Arc::new(WorkerRestart {
+        agent, force, acknowledged_session: acknowledged_session.map(str::to_owned),
+        result: Default::default(),
+    });
+    guard.restart = Some(if let Some(target) = active.filter(|_| cancel_active_only) {
+        guard.operations.cancel(target.operation_id);
+        RestartKind::InterruptedExchange(restart.clone())
+    } else {
+        guard.operations.cancel_all();
+        RestartKind::Full
+    });
     drop(guard);
 
-    struct RestartPending(UncertainDocs);
-    impl Drop for RestartPending {
-        fn drop(&mut self) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelling = false;
-        }
-    }
-    let pending = RestartPending(uncertain_docs.clone());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut host = loop {
-        if let Some(host) = locked.take() { break host; }
-        match worker.try_lock() {
-            Ok(host) => break host,
-            Err(TryLockError::Poisoned(_)) => return Err("Worker host lock poisoned".into()),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline =>
-                std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::WouldBlock) =>
-                return Err("CANCEL_FAILED: Timed out waiting for the engine to stop".into()),
-        }
+    let mut host = match locked {
+        Some(host) => host,
+        None => worker.lock().map_err(|_| {
+            uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).restart = None;
+            "Worker host lock poisoned"
+        })?,
     };
-    {
-        let mut guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.check_restart(force, acknowledged_session, false)?;
-        guard.enter(None);
-    }
-    drop(pending);
-    agent.invalidate_worker_session();
-    host.restart().map_err(host_error)
+    restart.finish(&mut host)
 }
 
 #[tauri::command]
@@ -4558,8 +4603,7 @@ pub(crate) fn resolve_vision_conflict_core(
                 Ok(snap) => snap,
                 Err(error) => {
                     // Keep the staged candidate available for retry.
-                    let _ = host.request_bound("document.close", Some(expected_session), Some(&new_doc),
-                                               Some(new_inc), None, json!({}));
+                    let _ = host.close_temporary(expected_session, &new_doc, new_inc);
                     return Err(error);
                 }
             };
@@ -4577,17 +4621,39 @@ pub(crate) fn resolve_vision_conflict_core(
         _ => return Err(format!("Unsupported local Vision action: {action}")),
     };
     let (mut batch, _) = ProtectedBatch::begin_bound(worker, Some(expected_session), document, incarnation, None)?;
+    let rollback = |mut batch: ProtectedBatch<'_>, error: String, restored_at| {
+        let rollback = batch.rollback();
+        let seq = batch.host.exchange_seq();
+        drop(batch);
+        match rollback {
+            Ok((_, snapshot)) => {
+                emit(AgentDocumentEvent::Updated { snapshot: &snapshot, dirty: None, count: 0, restored_at });
+                Err(error)
+            }
+            Err(reason) => {
+                let message = incomplete_rollback(&error, &reason);
+                emit(AgentDocumentEvent::Uncertain {
+                    document, incarnation, session: expected_session, message: &message,
+                    code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(seq), restored_at,
+                });
+                Err(message)
+            }
+        }
+    };
     let env = if is_mask {
         let duplicate = batch.dispatch("layer.duplicate", &json!({ "layerId": layer_id }))?;
         if duplicate["ok"] == true {
-            let id = duplicate["data"]["layerId"].as_str().ok_or("Missing duplicate layer ID")?;
-            let masked = batch.dispatch(
-                "mask.fromPng",
-                &json!({
+            // A cancelled second request returns a host error, before the
+            // worker can supply a rejection envelope for the rollback below.
+            let masked = duplicate["data"]["layerId"].as_str()
+                .ok_or_else(|| "Missing duplicate layer ID".to_owned())
+                .and_then(|id| batch.dispatch("mask.fromPng", &json!({
                     "layerId": id, "path": path, "cropToLayer": false, "invert": invert_mask,
-                }),
-            )?;
-            merge_shortcut_damage(masked, &[&duplicate])
+                })));
+            match masked {
+                Ok(env) => merge_shortcut_damage(env, &[&duplicate]),
+                Err(error) => return rollback(batch, error, restoration_stamp(&duplicate)),
+            }
         } else if duplicate["error"]["code"] == "INVALID_TARGET" {
             // The original layer has been deleted. The matte is still usable on its own.
             merge_shortcut_damage(batch.dispatch("layer.pastePng", &json!({ "path": path, "name": "AI Matte Result" }))?, &[&duplicate])
@@ -4598,25 +4664,7 @@ pub(crate) fn resolve_vision_conflict_core(
         batch.dispatch("layer.pastePng", &json!({ "path": path, "name": format!("AI {action} Result") }))?
     };
     if env["ok"] != true && !worker_outcome_uncertain(&env) {
-        let error = worker_step_error(&env);
-        let restored_at = restoration_stamp(&env);
-        let rollback = batch.rollback();
-        let seq = batch.host.exchange_seq();
-        drop(batch);
-        match rollback {
-            Ok((_, snapshot)) => {
-                emit(AgentDocumentEvent::Updated { snapshot: &snapshot, dirty: None, count: 0, restored_at });
-                return Err(error);
-            }
-            Err(reason) => {
-                let message = incomplete_rollback(&error, &reason);
-                emit(AgentDocumentEvent::Uncertain {
-                    document, incarnation, session: expected_session, message: &message,
-                    code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(seq), restored_at,
-                });
-                return Err(message);
-            }
-        }
+        return rollback(batch, worker_step_error(&env), restoration_stamp(&env));
     }
     let env = require_vision_commit(env, &batch.session, document, incarnation, emit)?;
     drop(batch);
@@ -5692,6 +5740,7 @@ async fn export_artboards_batch(
     };
     let mut written = Vec::new();
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stage_output = ExportStage::batch(Path::new(&dest_dir));
     for (idx, ab) in artboards.iter().enumerate() {
         let aw = ab.width.max(1) as usize;
         let ah = ab.height.max(1) as usize;
@@ -5722,7 +5771,7 @@ async fn export_artboards_batch(
             safe.trim_matches('_').to_string()
         };
         use std::io::Write;
-        let mut staged = ExportStage::new(Path::new(&dest_dir), ext)?;
+        let mut staged = stage_output(ext)?;
         let output = staged.create_file()?;
         if ext == "png" {
             let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
@@ -5940,25 +5989,100 @@ fn unique_work_stem_at(prefix: &str, millis: u64) -> String {
 struct ExportStage {
     path: PathBuf,
     file: Option<std::fs::File>,
+    owns_path: bool,
 }
 
 impl ExportStage {
+    const MARKER: &'static str = ".neuralchroma-export-stage";
+
+    // Only reclaim old, private staging directories with the exact names and
+    // contents we create. Never recurse, follow links or touch a live owner.
+    fn sweep(parent: &Path) {
+        let Ok(entries) = std::fs::read_dir(parent) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|s| s.strip_prefix(".export-")) else { continue };
+            let nonce = match stem.split_once('-') {
+                Some((pid, nonce)) => {
+                    let Ok(pid) = pid.parse::<u32>() else { continue };
+                    if pid == 0 || worker::process_is_alive(pid) { continue; }
+                    nonce
+                }
+                None => stem, // pre-PID staging directory
+            };
+            if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+            let dir = entry.path();
+            let Ok(meta) = dir.symlink_metadata() else { continue };
+            if !meta.is_dir() || !meta.modified().ok().and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= 3600) { continue; }
+            let Ok(mut files) = std::fs::read_dir(&dir) else { continue };
+            let mut marked = false;
+            let mut outputs = Vec::new();
+            // Inspect the entire directory before removing even one entry.
+            let recognized = files.all(|entry| {
+                let Ok(item) = entry else { return false };
+                if !item.file_type().is_ok_and(|kind| kind.is_file()) { return false; }
+                if item.file_name() == Self::MARKER {
+                    marked = true;
+                    return true;
+                }
+                let path = item.path();
+                if path.file_stem().is_none_or(|stem| stem != "output")
+                    || !matches!(path.extension().and_then(|ext| ext.to_str()),
+                        Some("png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "psd" | "psb"
+                            | "pdf" | "gif" | "heic" | "avif" | "xcf"))
+                {
+                    return false;
+                }
+                outputs.push(path);
+                true
+            });
+            if !marked || !recognized { continue; }
+            if outputs.iter().any(|path| std::fs::remove_file(path).is_err()) { continue; }
+            let _ = std::fs::remove_file(dir.join(Self::MARKER));
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+
+    // Sweep lazily once per destination, including for large network
+    // batches. Dry runs and batches without any writes leave it untouched.
+    fn batch(parent: &Path) -> impl FnMut(&str) -> Result<Self, String> + '_ {
+        let mut swept = false;
+        move |ext| {
+            if !swept {
+                Self::sweep(parent);
+                swept = true;
+            }
+            Self::create(parent, ext)
+        }
+    }
+
     fn new(parent: &Path, ext: &str) -> Result<Self, String> {
+        Self::sweep(parent);
+        Self::create(parent, ext)
+    }
+
+    fn create(parent: &Path, ext: &str) -> Result<Self, String> {
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce).map_err(|e| format!("Export staging: {e}"))?;
-        let dir = parent.join(format!(".export-{:032x}", u128::from_ne_bytes(nonce)));
+        let dir = parent.join(format!(".export-{}-{:032x}", std::process::id(), u128::from_ne_bytes(nonce)));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("Create export staging directory: {e}"))?;
-        Ok(Self { path: dir.join("output").with_extension(ext), file: None })
+        if let Err(error) = std::fs::File::create_new(dir.join(Self::MARKER)) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("Mark export staging directory: {error}"));
+        }
+        Ok(Self { path: dir.join("output").with_extension(ext), file: None, owns_path: true })
     }
 
     fn create_file(&mut self) -> Result<&mut std::fs::File, String> {
         // Register the path for cleanup only after exclusive creation succeeds.
-        let path = self.path.with_file_name("artboard");
-        let file = std::fs::File::create_new(&path).map_err(|e| format!("Create export file: {e}"))?;
-        self.path = path;
+        let file = std::fs::File::create_new(&self.path).map_err(|e| {
+            self.owns_path = false;
+            format!("Create export file: {e}")
+        })?;
         Ok(self.file.insert(file))
     }
 
@@ -5986,10 +6110,12 @@ impl ExportStage {
 impl Drop for ExportStage {
     fn drop(&mut self) {
         // A successful hard-link publication leaves two links to our own file.
-        if self.path.symlink_metadata().is_ok_and(|m| self.matches_file(&m)) {
+        if self.owns_path && self.path.symlink_metadata().is_ok_and(|m| self.matches_file(&m)) {
             let _ = std::fs::remove_file(&self.path);
         }
-        let _ = std::fs::remove_dir(self.path.parent().unwrap());
+        let dir = self.path.parent().unwrap();
+        let _ = std::fs::remove_file(dir.join(Self::MARKER));
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -6625,6 +6751,7 @@ impl<'a> ProtectedBatch<'a> {
     }
 
     fn rollback(&mut self) -> Result<(u64, Value), String> {
+        let _cleanup = worker::Operation::cleanup(&self.host.uncertain_docs);
         let result = self.rollback_entries();
         if result.is_err() {
             // Save and close cannot overtake registration while the host is locked.
@@ -6983,20 +7110,21 @@ fn dispatch_native_step(
     cmd: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    let docs = host.uncertain_docs.clone();
     let mut request = |command: &str, arguments: Value| {
         host.request_bound(command, session, Some(document), Some(incarnation), revision, arguments)
             .map(|(env, _, _)| env)
-            .map_err(|e| format!("{}: {}", e.code, e.message))
+            .map_err(host_error)
     };
-    match cmd {
+    let (begin, token, opacity, abort) = match cmd {
         "filter.commitLive" if args.get("previewId").is_none() => {
             let preview = request("filter.previewBegin", args.clone())?;
             if preview["ok"] != true {
                 return Ok(preview);
             }
             let id = preview["data"]["previewId"].as_str().ok_or("Missing preview ID")?;
-            let commit = request(cmd, json!({ "previewId": id }))?;
-            Ok(merge_shortcut_damage(commit, &[&preview]))
+            let token = json!({ "previewId": id });
+            (preview, token, None, "filter.previewAbort")
         }
         "opacity.commit" if args.get("gestureId").is_none() => {
             let opacity = args["opacity"].as_f64().filter(|n| n.is_finite())
@@ -7013,22 +7141,40 @@ fn dispatch_native_step(
                 return Ok(begin);
             }
             let id = begin["data"]["gestureId"].as_str().ok_or("Missing gesture ID")?;
-            let update = request("opacity.update", json!({ "gestureId": id, "opacity": opacity }))?;
-            if update["ok"] != true {
-                if !worker_outcome_uncertain(&update) {
-                    let cancel = request("opacity.cancel", json!({ "gestureId": id }))?;
-                    if cancel["ok"] != true {
-                        return Ok(merge_shortcut_damage(cancel, &[&begin]));
-                    }
-                    return Ok(merge_shortcut_damage(update, &[&begin, &cancel]));
-                }
-                return Ok(merge_shortcut_damage(update, &[&begin]));
-            }
-            let commit = request(cmd, json!({ "gestureId": id }))?;
-            Ok(merge_shortcut_damage(commit, &[&begin, &update]))
+            let token = json!({ "gestureId": id });
+            (begin, token, Some(opacity), "opacity.cancel")
         }
-        _ => request(cmd, args.clone()),
+        _ => return request(cmd, args.clone()),
+    };
+
+    // Only abort an interaction begun here. Preserve the original transport
+    // error or uncertain outcome even if the worker already consumed the ID.
+    let mut update = None;
+    let result = (|| {
+        if let Some(opacity) = opacity {
+            let mut args = token.clone();
+            args["opacity"] = json!(opacity);
+            let env = request("opacity.update", args)?;
+            if env["ok"] != true { return Ok(env); }
+            update = Some(env);
+        }
+        request(cmd, token.clone())
+    })();
+    let mut prior = vec![&begin];
+    if let Some(env) = &update { prior.push(env); }
+    let cancel;
+    if !matches!(&result, Ok(env) if env["ok"] == true) {
+        let _cleanup = worker::Operation::cleanup(&docs);
+        cancel = request(abort, token);
+        if let Ok(env) = &cancel {
+            if env["ok"] == true {
+                prior.push(env);
+            } else if matches!(&result, Ok(failed) if !worker_outcome_uncertain(failed)) {
+                return Ok(merge_shortcut_damage(env.clone(), &prior));
+            }
+        }
     }
+    result.map(|env| merge_shortcut_damage(env, &prior))
 }
 
 pub(crate) enum AgentDocumentEvent<'a> {
@@ -17241,6 +17387,178 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn round11_sweep_only_abandoned_export_stages() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(unique_work_stem("sweep-export"));
+        fs::create_dir(&dir).unwrap();
+        let live = ExportStage::new(&dir, "png").unwrap();
+        fs::write(&live.path, b"active").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let age = |path: &Path| fs::File::open(path).unwrap().set_modified(old).unwrap();
+        let stage = |name: &str, file: &str| {
+            let path = dir.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(file), b"test").unwrap();
+            fs::File::create_new(path.join(ExportStage::MARKER)).unwrap();
+            path
+        };
+        assert!(live.path.with_file_name(ExportStage::MARKER).is_file());
+        let stale = stage(".export-0123456789abcdef0123456789abcdef", "output.png");
+        let fresh = stage(".export-1123456789abcdef0123456789abcdef", "output.jpg");
+        let other = stage(".export-2123456789abcdef0123456789abcdef", "family.png");
+        let unrelated = stage(".export-photos", "output.png");
+        for path in [&stale, &other, &unrelated, live.path.parent().unwrap()] { age(path); }
+        drop(ExportStage::new(&dir, "png").unwrap());
+        assert!(!stale.exists());
+        assert!(fresh.join("output.jpg").exists() && other.join("family.png").exists());
+        assert!(unrelated.join("output.png").exists() && live.path.exists());
+        drop(live);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round12_export_sweep_preserves_unmarked_and_unexpected_files() {
+        use std::fs;
+        let parent = std::env::temp_dir().join(unique_work_stem("preserve-output"));
+        fs::create_dir(&parent).unwrap();
+        for (index, marked, text) in [(1, false, false), (2, false, true), (3, true, true)] {
+            let dir = parent.join(format!(".export-{index:032x}"));
+            fs::create_dir(&dir).unwrap();
+            if marked { fs::File::create_new(dir.join(ExportStage::MARKER)).unwrap(); }
+            if text { fs::write(dir.join("output.txt"), b"user notes").unwrap(); }
+            fs::write(dir.join("output.png"), b"image").unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+            ExportStage::sweep(&parent);
+            assert_eq!(fs::read(dir.join("output.png")).unwrap(), b"image");
+            if text { assert_eq!(fs::read(dir.join("output.txt")).unwrap(), b"user notes"); }
+            assert_eq!(dir.join(ExportStage::MARKER).exists(), marked);
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn round12_cancelled_shortcuts_release_only_their_own_worker_interactions() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let layer = &snap["layers"][0]["id"];
+        for command in ["opacity.begin", "opacity.update", "filter.previewBegin"] {
+            worker.lock().unwrap().cancel_after_reply = Some(command);
+            let step = if command == "filter.previewBegin" {
+                json!({"command":"filter.commitLive","arguments":{"layerId":layer,
+                    "operation":"gegl:exposure","properties":{"exposure":0.5}}})
+            } else {
+                json!({"command":"opacity.commit","arguments":{"layerId":layer,"opacity":0.4}})
+            };
+            let err = rejected_atomic_batch(&worker, &snap, &[step]);
+            assert!(err.contains("CANCELLED") && err.contains("undid 0"), "{err}");
+            let edited = protected_test_request(&worker, &snap, "layer.rename",
+                json!({"layerId":layer,"name":command}));
+            assert_eq!(edited["snapshot"]["session"], snap["session"]);
+            assert_eq!(edited["snapshot"]["layers"][0]["opacity"], snap["layers"][0]["opacity"]);
+            assert_eq!(edited["snapshot"]["layers"][0]["filters"], snap["layers"][0]["filters"]);
+        }
+    }
+
+    #[test]
+    fn round12_cancelled_ocr_rolls_back_pixels_to_verified_undo_boundary() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "ocr-inpaint", "raw");
+        std::fs::write(&path, vec![255; 64 * 64 * 4]).unwrap();
+        let handles = cancellation_handles(worker.clone());
+        let op = worker::Operation::begin(&handles.uncertain_docs, "ocr").unwrap();
+        let (batch, _) = ProtectedBatch::begin_bound(&worker, snap["session"].as_str(),
+            snap["document"].as_str().unwrap(), snap["incarnation"].as_u64().unwrap(), None).unwrap();
+        let err = batch.transaction(|batch| {
+            batch.commit("layer.replacePixels", json!({"layerId":snap["layers"][0]["id"],
+                "path":path,"raw":true,"width":64,"height":64}))?;
+            assert_eq!(restart_worker(handles.clone(), false, None, true, None).unwrap_err(), "OPERATION_CANCELLED");
+            batch.commit("text.create", json!({"text":"cancelled"}))
+        }).unwrap_err();
+        assert!(err.contains("CANCELLED") && err.contains("rolled back 1 undo"), "{err}");
+        assert!(handles.uncertain_docs.lock().unwrap().pending.is_empty());
+        assert!(op.check_active().is_err());
+        assert_eq!(worker.lock().unwrap().request_session("session.ping", json!({})).unwrap_err().code, "CANCELLED");
+        drop(op);
+        let after = protected_test_request(&worker, &snap, "document.snapshot", json!({}));
+        assert_eq!(snapshot_undo_top_id(&after["snapshot"]).unwrap(), snapshot_undo_top_id(&snap).unwrap());
+        let sample = protected_test_request(&worker, &snap, "color.sample",
+            json!({"x":32,"y":32,"scope":"merged","radius":1}));
+        assert_eq!(sample["srgbHex"], "#2060c0");
+    }
+
+    #[test]
+    fn round12_cancelled_vision_mask_rolls_back_the_duplicate() {
+        let (worker, snap) = wave2_document(json!({"width":8,"height":8}));
+        worker.lock().unwrap().cancel_after_reply = Some("layer.duplicate");
+        let dir = std::env::temp_dir().join(unique_work_stem("cancel-matte"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("matte.png");
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        let restored = std::cell::Cell::new(false);
+        let error = resolve_vision_conflict_core(|event| {
+            let AgentDocumentEvent::Updated { snapshot, .. } = event else { panic!("rollback failed") };
+            assert_eq!(snapshot["layers"], snap["layers"]);
+            restored.set(true);
+        }, &worker, &dir, "place-as-layer", snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str().unwrap(),
+            snap["layers"][0]["id"].as_str().unwrap(), "lift-subject", &path, false).unwrap_err();
+        assert!(error.contains("CANCELLED") && restored.get() && path.exists(), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round12_cancelled_folder_inference_closes_only_the_temporary_document() {
+        let Some((worker, original)) = protected_test_document() else { return };
+        let handles = cancellation_handles(worker.clone());
+        let mut temps = TempFileGuard::default();
+        let file = temps.path(&std::env::temp_dir(), "folder-source", "png");
+        let capture = temps.path(&std::env::temp_dir(), "super-res", "png");
+        formats::write_rgba_png(&file, 8, 8, &[255; 256]).unwrap();
+        let op = worker::Operation::begin(&handles.uncertain_docs, "ai_batch_folder_run").unwrap();
+        let opened = worker.lock().unwrap().request_session("document.importImage", json!({"path":file})).unwrap().0;
+        let snap = opened.pointer("/data/snapshot").unwrap_or(&opened["data"]["state"]);
+        let temp = FolderBatchDocument { session: opened["session"].as_str().unwrap(),
+            document: snap["document"].as_str().unwrap(), incarnation: snap["incarnation"].as_u64().unwrap() };
+        let export = LayerExport::capture(&worker, temp.session, temp.document, temp.incarnation, None,
+            snap["layers"][0]["id"].as_str().unwrap(), &capture, false).unwrap();
+        assert_eq!(restart_worker(handles, false, None, true, None).unwrap_err(), "OPERATION_CANCELLED");
+        assert!(export.request("layer.replacePixels", json!({"path":capture})).unwrap_err().contains("CANCELLED"));
+        drop(export);
+        temp.request(&worker, "document.close", json!({})).unwrap();
+        assert!(temp.request(&worker, "document.exportImage", json!({})).unwrap_err().contains("CANCELLED"));
+        drop(op);
+        let docs = list_worker_documents(&worker).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["document"], original["document"]);
+        assert_eq!(worker.lock().unwrap().session_id(), original["session"].as_str());
+    }
+
+    #[test]
+    fn round11_cancel_targets_only_host_operation_while_another_waits() {
+        let handles = cancellation_handles(Arc::new(Mutex::new(WorkerHost::new())));
+        let host = handles.worker.lock().unwrap();
+        let op = worker::Operation::begin(&handles.uncertain_docs, "vision").unwrap();
+        let id = handles.uncertain_docs.lock().unwrap().operations.active().unwrap().operation_id;
+        let queued = handles.clone();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let next = worker::Operation::begin(&queued.uncertain_docs, "queued").unwrap();
+            ready.send(()).unwrap();
+            let _host = queued.worker.lock().unwrap();
+            next.finish(42)
+        });
+        wait.recv().unwrap();
+        let result = restart_worker_with_kill(handles.clone(), false, None, true, Some(id),
+            |_| panic!("no exchange to kill"));
+        assert_eq!(result.unwrap_err(), "OPERATION_CANCELLED");
+        assert!(op.check_active().unwrap_err().contains("CANCELLED"));
+        assert_eq!(handles.uncertain_docs.lock().unwrap().operations.active().unwrap().command, "queued");
+        drop(host);
+        assert_eq!(second.join().unwrap().unwrap(), 42);
+    }
+
+    #[test]
     fn round10_numbered_publication_never_replaces_intervening_files() {
         let dir = std::env::temp_dir().join(unique_work_stem("publish"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -17312,8 +17630,82 @@ mod real_worker_tests {
         let err = restart_worker_with_kill(handles.clone(), true, Some("W"), true, Some(id),
             |_| panic!("must not interrupt B")).unwrap_err();
         assert_eq!(err, "NO_ACTIVE_REQUEST");
-        assert!(!handles.uncertain_docs.lock().unwrap().cancelling);
+        assert!(handles.uncertain_docs.lock().unwrap().restart.is_none());
         assert_ne!(active(), id);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn round12_queued_worker_request_shares_one_interrupted_exchange_restart() {
+        let Some(mut host) = require_worker_for_integration_test() else { return };
+        let before = host.status();
+        let session = before.session.clone().unwrap();
+        let pid = before.pid.unwrap();
+        let handles = cancellation_handles(Arc::new(Mutex::new(host)));
+        // Stop just this test child so A remains in actual framed I/O while B queues.
+        assert!(cli_command("kill").args(["-STOP", &pid.to_string()]).status().unwrap().success());
+        let first = handles.worker.clone();
+        let a = std::thread::spawn(move || first.lock().unwrap().request_session("session.ping", json!({})));
+        let start = std::time::Instant::now();
+        let id = loop {
+            let active = handles.uncertain_docs.lock().unwrap().operations.active();
+            if let Some(op) = active.filter(|op| op.pid == Some(pid)) { break op.operation_id; }
+            assert!(start.elapsed().as_secs() < 5, "A never entered the exchange");
+            std::thread::yield_now();
+        };
+        let (ready, wait) = std::sync::mpsc::channel();
+        let queued = handles.clone();
+        let old = session.clone();
+        let b = std::thread::spawn(move || {
+            let _operation = worker::Operation::begin(&queued.uncertain_docs, "queued").unwrap();
+            assert!(queued.worker.try_lock().is_err());
+            ready.send(()).unwrap();
+            let mut host = queued.worker.lock().unwrap();
+            let (live, env) = host.request_in_live_session("session.documents", json!({})).unwrap();
+            assert_eq!(env["ok"], true);
+            let stale = host.request_bound("session.documents", Some(&old), None, None, None, json!({}));
+            assert_eq!(stale.unwrap_err().code, "STALE_SESSION");
+            live
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let after = restart_worker(handles.clone(), true, Some(&session), true, Some(id)).unwrap();
+        assert_eq!(a.join().unwrap().unwrap_err().code, "ENGINE_EXITED");
+        assert_eq!(Some(b.join().unwrap()), after.session);
+        assert_ne!(after.session, before.session);
+        assert_eq!(handles.worker.lock().unwrap().status().spawn_count, before.spawn_count + 1);
+    }
+
+    #[test]
+    fn round11_interrupted_exchange_waits_for_slow_cleanup() {
+        let Some(host) = require_worker_for_integration_test() else { return };
+        let handles = cancellation_handles(Arc::new(Mutex::new(host)));
+        let mut host = handles.worker.lock().unwrap();
+        let before = host.status();
+        let op = worker::Operation::begin(&handles.uncertain_docs, "slow-cleanup").unwrap();
+        op.start_exchange(before.pid).unwrap();
+        let id = handles.uncertain_docs.lock().unwrap().operations.active().unwrap().operation_id;
+        let (killed, wait) = std::sync::mpsc::channel();
+        let cancel = handles.clone();
+        let session = before.session.clone();
+        let restart = std::thread::spawn(move || restart_worker_with_kill(
+            cancel, true, session.as_deref(), true, Some(id), |pid| {
+                killed.send(pid).unwrap();
+                true
+            },
+        ));
+        assert_eq!(wait.recv().unwrap(), before.pid.unwrap());
+        assert!(op.check_active().unwrap_err().contains("CANCELLED"));
+        // Simulate cleanup after a successful interrupt beyond the old timeout.
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        assert!(!restart.is_finished());
+        drop(host);
+        let after = restart.join().unwrap().unwrap();
+        assert_eq!(after.spawn_count, before.spawn_count + 1);
+        assert_ne!(after.session, before.session);
+        assert!(op.check_active().unwrap_err().contains("CANCELLED"));
+        drop(op);
+        let next = worker::Operation::begin(&handles.uncertain_docs, "next").unwrap();
+        next.check_active().unwrap();
     }
 
     #[test]
@@ -17329,7 +17721,7 @@ mod real_worker_tests {
         }).unwrap_err();
         assert!(err.contains("CANCEL_FAILED") && start.elapsed().as_secs() < 2, "{err}");
         let guard = handles.uncertain_docs.lock().unwrap();
-        assert!(!guard.cancelling);
+        assert!(guard.restart.is_none());
         assert!(guard.operations.active().is_some(), "can retry cancellation");
     }
 
@@ -17350,9 +17742,10 @@ mod real_worker_tests {
             snap["incarnation"].as_u64().unwrap(), None, layer, &source, false).unwrap();
         let info = handles.uncertain_docs.lock().unwrap().operations.active().unwrap();
         assert!(info.pid.is_none() && worker.try_lock().is_ok());
-        let after = std::thread::spawn(move || restart_worker(handles, true, Some(&session), true,
-            Some(info.operation_id))).join().unwrap().unwrap();
-        assert_ne!(after.session.as_deref(), snap["session"].as_str());
+        let outcome = std::thread::spawn(move || restart_worker(handles, true, Some(&session), true,
+            Some(info.operation_id))).join().unwrap().unwrap_err();
+        assert_eq!(outcome, "OPERATION_CANCELLED");
+        assert_eq!(worker.lock().unwrap().status().session.as_deref(), snap["session"].as_str());
         let seq = worker.lock().unwrap().exchange_seq();
         let err = export.request("layer.replacePixels", json!({"layerId":layer,"path":source})).unwrap_err();
         assert!(err.contains("CANCELLED"), "{err}");
@@ -17362,7 +17755,7 @@ mod real_worker_tests {
     }
 
     #[test]
-    fn round9_cancel_between_exchanges_stops_command_and_restarts_once() {
+    fn round9_cancel_between_exchanges_stops_command_without_restart() {
         let Some(host) = require_worker_for_integration_test() else { return };
         let handles = AsyncHandles {
             uncertain_docs: host.uncertain_docs.clone(),
@@ -17376,18 +17769,15 @@ mod real_worker_tests {
         let seq = host.exchange_seq();
         let cancel_handles = handles.clone();
         let cancel = std::thread::spawn(move || restart_worker(cancel_handles, true, Some(&session), true, None));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !handles.uncertain_docs.lock().unwrap().cancelling {
-            assert!(!cancel.is_finished() && std::time::Instant::now() < deadline, "missed cancellation");
-            std::thread::yield_now();
-        }
+        assert_eq!(cancel.join().unwrap().unwrap_err(), "OPERATION_CANCELLED");
         assert_eq!(host.request_session("session.ping", json!({})).unwrap_err().code, "CANCELLED");
         assert_eq!(host.exchange_seq(), seq);
         assert_eq!(host.status().spawn_count, before.spawn_count);
         drop(host);
-        let after = cancel.join().unwrap().unwrap();
-        assert_eq!(after.spawn_count, before.spawn_count + 1);
-        assert_ne!(after.session, before.session);
+        let after = handles.worker.lock().unwrap().status();
+        assert_eq!(after.spawn_count, before.spawn_count);
+        assert_eq!(after.session, before.session);
+        assert_eq!(after.pid, before.pid);
         assert_eq!(restart_worker(handles.clone(), true, after.session.as_deref(), true, None).unwrap_err(), "NO_ACTIVE_REQUEST");
         assert_eq!(handles.worker.lock().unwrap().status().pid, after.pid);
     }

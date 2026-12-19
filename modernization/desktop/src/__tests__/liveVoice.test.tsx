@@ -789,21 +789,28 @@ it("does not close a replacement tab while a previous discard is settling", asyn
   expect(harness.invoke).toHaveBeenCalledTimes(2);
 });
 
-it("does not print a prepared PNG after recovery starts during layout", async () => {
+it.each(["confirm", "NO_ACTIVE_REQUEST", "OPERATION_CANCELLED", "restarted"])(
+  "retires a prepared print only after an actual restart (%s)", async (outcome) => {
   harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
     layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
     history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "A" } as unknown as DocumentSnapshot;
-  liveApp();
+  const { tabs } = liveApp();
+  const original = tabs.current;
+  if (outcome === "confirm") tabs.current[0].snapshot.dirty = true;
   const print = vi.fn();
   let finishLayout!: () => void;
   Object.assign(window, { print, setTimeout: (fn: () => void) => { finishLayout = fn; } });
-  harness.invoke.mockResolvedValueOnce([1, 2, 3]).mockRejectedValueOnce("NO_ACTIVE_REQUEST");
+  harness.invoke.mockResolvedValueOnce([1, 2, 3]);
+  if (outcome === "restarted") harness.invoke.mockResolvedValueOnce({ pid: 2, session: "W2" });
+  else if (outcome !== "confirm") harness.invoke.mockRejectedValueOnce(outcome);
   const pending = harness.handlers.get("Print failed:")!();
   await vi.waitFor(() => expect(finishLayout).toBeDefined());
   await harness.handlers.get("PENDING_UNCERTAINTY")!(false, true, 42);
   finishLayout();
   await pending;
-  expect(print).not.toHaveBeenCalled();
+  expect(print).toHaveBeenCalledTimes(outcome === "restarted" ? 0 : 1);
+  if (outcome !== "restarted") expect(tabs.current).toBe(original);
+  if (outcome === "confirm") expect(harness.invoke).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the original worker operation ID across cancellation confirmation", async () => {

@@ -2,6 +2,10 @@
 import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ChannelsStudioDialog } from "../components/ChannelsStudioDialog";
+import { DepthStudioDialog } from "../components/DepthStudioDialog";
+import { LiquifyStudioDialog } from "../components/LiquifyStudioDialog";
+import { MeshWarpDialog } from "../components/MeshWarpDialog";
 import { RelightStudioDialog } from "../components/RelightStudioDialog";
 import { CreativeFxPluginDialog } from "../components/CreativeFxPluginDialog";
 import { ColorWheelsAndPresetsDialog } from "../components/ColorWheelsAndPresetsDialog";
@@ -12,9 +16,11 @@ vi.mock("../utils/studioPixelPipeline", async (load) => ({
   ...await load<typeof import("../utils/studioPixelPipeline")>(),
   loadStudioSourceBuffer: vi.fn(),
 }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => "/reference.png" }));
 vi.mock("../protocol", async (load) => ({
   ...await load<typeof import("../protocol")>(),
   pluginsList: async () => [],
+  localDepthMapBytes: async () => ({ depthPng: new Uint8Array(), sourcePng: new Uint8Array() }),
 }));
 
 const layer = {
@@ -84,11 +90,62 @@ async function rejectDoubleClick(action: HTMLButtonElement, commit: ReturnType<t
   expect(action.disabled).toBe(false);
 }
 
+for (const [name, Dialog] of [
+  ["Channels", ChannelsStudioDialog],
+  ["Depth", DepthStudioDialog],
+  ["Liquify", LiquifyStudioDialog],
+  ["Mesh Warp", MeshWarpDialog],
+] as const) {
+  it(name + " reloads the same layer only when the document revision changes", async () => {
+    const webgl = name === "Liquify" || name === "Mesh Warp";
+    const draw = vi.fn();
+    if (webgl) {
+      const gl = new Proxy({
+        drawArrays: draw, NO_ERROR: 0, getError: () => 0, isContextLost: () => false,
+        getExtension: () => ({ loseContext: vi.fn() }),
+      }, { get: (obj, key) => Reflect.get(obj, key) ?? (() => ({})) });
+      vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(gl as unknown as WebGL2RenderingContext);
+    }
+    const render = (revision: number) => root.render(<Dialog {...props} documentRevision={revision}
+      onClose={vi.fn()} onCommit={vi.fn()} onApplyRgbaToLayer={vi.fn()} />);
+    await act(async () => render(168));
+    await act(async () => render(168));
+    expect(load).toHaveBeenCalledTimes(1);
+    const canvas = container.querySelector("canvas");
+    draw.mockClear();
+    load.mockResolvedValueOnce({ ...buffer("layer"), revision: 169 });
+    await act(async () => render(169));
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load.mock.calls[1]).toEqual(load.mock.calls[0]);
+    if (webgl) {
+      // Reload cleanup loses the previous canvas's WebGL context.
+      expect(container.querySelector("canvas")).not.toBe(canvas);
+      expect(draw).toHaveBeenCalled();
+    }
+  });
+}
+
 for (const [name, Dialog, label, size] of [
   ["Develop", DevelopStudioDialog, "Commit as New Layer", 520],
   ["Relight", RelightStudioDialog, "Commit as Relit Layer", 520],
   ["Creative FX", CreativeFxPluginDialog, "Commit as New Layer", 500],
 ] as const) {
+  it(name + " retires the old buffer and reloads the same layer on a document edit", async () => {
+    const onCommit = vi.fn();
+    const render = (revision: number) => root.render(<Dialog {...props} documentRevision={revision}
+      onClose={vi.fn()} onCommit={onCommit} />);
+    await act(async () => render(168));
+    expect(button(label)?.disabled).toBe(false);
+    let finish!: (source: StudioSourceBuffer) => void;
+    load.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await act(async () => render(169));
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(button(label)?.disabled).toBe(true);
+    await act(async () => finish({ ...buffer("layer"), revision: 169 }));
+    await act(async () => button(label)!.click());
+    expect(onCommit.mock.calls[0]).toContainEqual(expect.objectContaining({ baseRevision: 169 }));
+  });
+
   it(name + " switches mask/photo previews and commits only the loaded target once", async () => {
     const onCommit = vi.fn(async () => {});
     const onClose = vi.fn();
@@ -214,17 +271,68 @@ for (const [tab, label] of [["wheels", "Apply Color Wheels"], ["presets", "Teal 
   });
 }
 
-it("presets require a ready preview and share the synchronous commit and error guard", async () => {
+it("presets remain available after preview failure and share the synchronous commit and error guard", async () => {
   const apply = vi.fn(noop);
   const render = (id: string) => root.render(<ColorWheelsAndPresetsDialog {...colorProps}
     layer={{ ...layer, id }} onApplyPresetLut={apply} onAutoEnhance={apply} />);
   load.mockRejectedValueOnce(new Error("Could not load preview"));
   await act(async () => render("A"));
-  expect(button("Teal & Orange")?.disabled).toBe(true);
-  expect(button("ML Auto-Enhance")?.disabled).toBe(true);
+  expect(button("Teal & Orange")?.disabled).toBe(false);
+  expect(button("ML Auto-Enhance")?.disabled).toBe(false);
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not load preview");
   await act(async () => render("B"));
   await rejectDoubleClick(button("Teal & Orange")!, apply);
+});
+
+it("Color Studio reloads on revision changes and only Wheels waits for pixels", async () => {
+  const apply = vi.fn(noop);
+  const render = (revision: number) => root.render(<ColorWheelsAndPresetsDialog {...colorProps}
+    documentRevision={revision} onApplyPresetLut={apply} onSuperResolution={apply}
+    onAutoEnhance={apply} onMatchColor={apply} onApplyColorWheels={apply} />);
+  await act(async () => render(168));
+  let finish!: (source: StudioSourceBuffer) => void;
+  load.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  await act(async () => render(169));
+  expect(load).toHaveBeenCalledTimes(2);
+  await rejectDoubleClick(button("Teal & Orange")!, apply);
+  expect(apply).toHaveBeenCalledWith("teal-orange", { expectedSession: "W1", component: "layer", baseRevision: 169 });
+  await act(async () => button("Super-Res, Auto-Enhance & Match Color")!.click());
+  await act(async () => button("Choose Reference Photo…")!.click());
+  for (const label of ["Upscale Layer 2× Now", "Apple ML Auto-Enhance", "Transfer Color Mood to Layer"]) {
+    apply.mockClear();
+    await rejectDoubleClick(button(label)!, apply);
+  }
+  await act(async () => button("3-Way Color Wheels")!.click());
+  expect(button("Apply Color Wheels")?.disabled).toBe(true);
+  await act(async () => finish({ ...buffer("layer"), revision: 169 }));
+  expect(button("Apply Color Wheels")?.disabled).toBe(false);
+});
+
+it.each(["compile", "link"])("Relight falls back to a new CPU canvas after shader %s failure", async (failure) => {
+  const source = buffer("layer");
+  source.rgbaF32 = source.previewRgbaF32 = null;
+  load.mockResolvedValueOnce(source);
+  const draw = vi.fn();
+  const shaderCanvas = new Set<HTMLCanvasElement>();
+  const gl = {
+    createShader: () => ({}), shaderSource: vi.fn(), compileShader: vi.fn(),
+    getShaderParameter: () => failure !== "compile", deleteShader: vi.fn(),
+    createProgram: () => ({}), attachShader: vi.fn(), linkProgram: vi.fn(),
+    getProgramParameter: () => false, deleteProgram: vi.fn(),
+  };
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation((function (this: HTMLCanvasElement, kind: string) {
+    if (kind === "webgl2") { shaderCanvas.add(this); return gl; }
+    return kind === "2d" && !shaderCanvas.has(this) ? { putImageData: draw } : null;
+  }) as unknown as HTMLCanvasElement["getContext"]);
+  const onCommit = vi.fn();
+  await act(async () => root.render(<RelightStudioDialog {...props} onClose={noop} onCommit={onCommit} />));
+  expect(gl.linkProgram).toHaveBeenCalledTimes(failure === "compile" ? 0 : 1);
+  expect(gl.deleteProgram).toHaveBeenCalledTimes(1);
+  expect(draw).toHaveBeenCalled();
+  expect(button("Apply to Layer")?.disabled).toBe(false);
+  await act(async () => button("Apply to Layer")!.click());
+  expect(onCommit).toHaveBeenCalledWith(expect.any(Uint8Array), 2, 2, undefined,
+    expect.objectContaining({ baseRevision: 168 }));
 });
 
 for (const failure of [false, true]) {

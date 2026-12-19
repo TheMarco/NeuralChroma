@@ -21,6 +21,7 @@ interface MeshWarpDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -260,6 +261,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -325,7 +327,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       disposeCachedWarp(glCacheRef.current, true);
       glCacheRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, targetComponent]);
 
   useEffect(() => {
     if (open && glCacheRef.current && canvasRef.current) {
@@ -610,6 +612,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
             }}
           >
             <canvas
+              key={documentRevision}
               ref={canvasRef}
               width={previewSize.w}
               height={previewSize.h}

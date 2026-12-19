@@ -494,6 +494,7 @@ interface CreativeFxPluginDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number | null;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -520,6 +521,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -546,7 +548,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   const [pluginKind, setPluginKind] = useState<PluginKind>("pixel-kernel");
   const pipelineMode = tab === "plugins" && pluginKind === "action-pipeline";
   const target = useStudioEditTarget(
-    open, workerSession, documentId, incarnation, layer?.id, pipelineMode ? "layer" : targetComponent, 500, busy
+    open, workerSession, documentId, incarnation, layer?.id, pipelineMode ? "layer" : targetComponent, 500, busy, documentRevision
   );
   const { source: src } = target;
 

@@ -46,6 +46,7 @@ interface DepthStudioDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number;
   precision?: string;
   layer: LayerNode | null;
@@ -166,6 +167,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   precision,
   layer,
@@ -198,7 +200,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   // Matches worker component check (gimp_image_get_component_type != GIMP_COMPONENT_TYPE_U8):
   // u8-non-linear, u8-linear, u8-perceptual are 8-bit; u16/u32/half/float require float32 buffers.
   const requiresDeepBuffer = Boolean(precision && !precision.startsWith("u8"));
-  const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}:${targetComponent}` : null;
+  const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}:${targetComponent}:${documentRevision}` : null;
   const [focusDepth, setFocusDepth] = useState(0.82);
   const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
   const [aperture, setAperture] = useState(14);
@@ -494,7 +496,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       disposeDepthGl(previewGlRef.current, true);
       previewGlRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey, targetComponent]);
+  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey, targetComponent]);
 
   useEffect(() => {
     const cv = canvasRef.current;

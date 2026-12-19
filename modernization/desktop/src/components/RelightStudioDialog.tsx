@@ -194,14 +194,23 @@ function renderRelightWebGL(
   if (!gl) return null;
 
   const compile = (type: number, src: string) => {
-    const s = gl.createShader(type)!;
+    const s = gl.createShader(type);
+    if (!s) return null;
     gl.shaderSource(s, src);
     gl.compileShader(s);
-    return s;
+    if (gl.getShaderParameter(s, gl.COMPILE_STATUS)) return s;
+    gl.deleteShader(s);
+    return null;
   };
-  const prog = gl.createProgram()!;
+  const prog = gl.createProgram();
   const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
   const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+  if (!prog || !vs || !fs) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    gl.deleteProgram(prog);
+    return null;
+  }
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
@@ -209,7 +218,7 @@ function renderRelightWebGL(
     gl.deleteShader(vs);
     gl.deleteShader(fs);
     gl.deleteProgram(prog);
-    throw new Error("WebGL2 could not link the relight shaders.");
+    return null;
   }
   gl.useProgram(prog);
 
@@ -292,6 +301,7 @@ interface RelightStudioDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number | null;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -310,6 +320,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -320,7 +331,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const target = useStudioEditTarget(
-    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy
+    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy, documentRevision
   );
   const { source: src, loading } = target;
 
@@ -344,6 +355,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   }, [open]);
 
   const [previewError, setPreviewError] = useState("");
+  const [cpuOnly, setCpuOnly] = useState(false);
   React.useLayoutEffect(() => {
     setPreviewError("");
     if (!open || !src || !previewCanvasRef.current) return;
@@ -353,9 +365,16 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
       const hdr = src.previewRgbaF32 ?? (src.rgbaF32
         ? downsampleRgbaFloat32(src.rgbaF32, src.w, src.h, pw, ph) : null);
       const normals = !hdr || showNormals ? buildNormalMapRgba(hdr ?? previewRgba, pw, ph, relief) : null;
-      if (!hdr && normals && renderRelightWebGL(canvas, pw, ph, previewRgba, normals, {
-        ambient, specular, shininess, showNormals, lights,
-      })) return;
+      if (!hdr && normals && !cpuOnly) {
+        if (!renderRelightWebGL(canvas, pw, ph, previewRgba, normals, {
+          ambient, specular, shininess, showNormals, lights,
+        })) {
+          // A WebGL canvas cannot acquire a 2D context. Remount a fresh
+          // canvas for CPU rendering before the browser paints.
+          setCpuOnly(true);
+        }
+        return;
+      }
       canvas.width = pw;
       canvas.height = ph;
       const ctx = canvas.getContext("2d");
@@ -374,7 +393,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     } catch (err) {
       setPreviewError("Could not render the relight preview. " + String(err));
     }
-  }, [open, src, lights, ambient, specular, shininess, relief, showNormals]);
+  }, [open, src, lights, ambient, specular, shininess, relief, showNormals, cpuOnly]);
 
   if (!open) return null;
 
@@ -408,7 +427,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     }
     const normals = buildNormalMapRgba(src.rgba8, src.w, src.h, relief);
     const offscreen = document.createElement("canvas");
-    const relit = renderRelightWebGL(offscreen, src.w, src.h, src.rgba8, normals, {
+    const relit = cpuOnly ? null : renderRelightWebGL(offscreen, src.w, src.h, src.rgba8, normals, {
       ambient,
       specular,
       shininess,
@@ -477,7 +496,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
             onPointerLeave={() => setDraggingId(null)}
           >
             <canvas
-              key={src?.previewRgbaF32 || src?.rgbaF32 ? "float" : "byte"}
+              key={cpuOnly || src?.previewRgbaF32 || src?.rgbaF32 ? "cpu" : "webgl"}
               ref={previewCanvasRef}
               style={{ width: "100%", height: "auto", display: src ? "block" : "none" }}
             />

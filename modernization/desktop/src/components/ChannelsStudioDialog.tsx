@@ -15,6 +15,7 @@ interface ChannelsStudioDialogProps {
   initialTab?: "channels" | "blendif";
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number | null;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -34,6 +35,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   initialTab = "channels",
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -115,7 +117,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, effectiveComponent]);
+  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, effectiveComponent]);
 
   const computeBlendIfRgba = (src: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(src.length);

@@ -9,6 +9,7 @@ interface StudioRequest {
   workerSession: string;
   layerId: string;
   previewSize: number;
+  documentRevision?: number;
   component: Component;
 }
 
@@ -50,13 +51,13 @@ function useStudioCommit(open: boolean, hasTarget: boolean) {
 
 export function useStudioRequest(
   open: boolean, workerSession: string, documentId: string | null, incarnation: number | null,
-  layerId: string | undefined, component: Component, previewSize: number
+  layerId: string | undefined, component: Component, previewSize: number, documentRevision?: number
 ) {
   // Only expose a buffer for this exact request, even during a switch or reopen.
   const request = useMemo(() => {
     if (!open || !documentId || incarnation === null || !layerId) return null;
-    return { documentId, incarnation, workerSession, layerId, previewSize, component };
-  }, [open, documentId, incarnation, workerSession, layerId, previewSize, component]);
+    return { documentId, incarnation, workerSession, layerId, previewSize, component, documentRevision };
+  }, [open, documentId, incarnation, workerSession, layerId, previewSize, component, documentRevision]);
   return { request, ...useStudioCommit(open, !!request) };
 }
 
@@ -77,7 +78,8 @@ export function useStudioEditTarget(
   layerId: string | undefined,
   targetComponent: Component,
   previewSize: number,
-  busy: boolean
+  busy: boolean,
+  documentRevision?: number
 ) {
   const [newLayer, setNewLayer] = useState(false);
   useEffect(() => {
@@ -85,7 +87,7 @@ export function useStudioEditTarget(
   }, [open, targetComponent]);
   const component = newLayer ? "layer" : targetComponent;
   const { request, committing, commitError, commit } = useStudioRequest(
-    open, workerSession, documentId, incarnation, layerId, component, previewSize
+    open, workerSession, documentId, incarnation, layerId, component, previewSize, documentRevision
   );
   const [loaded, setLoaded] = useState<{
     request: typeof request;

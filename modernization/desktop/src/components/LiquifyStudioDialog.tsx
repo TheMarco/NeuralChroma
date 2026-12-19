@@ -30,6 +30,7 @@ interface LiquifyStudioDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -88,6 +89,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -268,7 +270,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       }
       glRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, targetComponent]);
 
   const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
     const f = fieldRef.current;
@@ -633,6 +635,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
           }}
         >
           <canvas
+            key={documentRevision}
             ref={canvasRef}
             style={{ maxWidth: "100%", maxHeight: 480, cursor: "crosshair", touchAction: "none" }}
             onPointerDown={(e) => {

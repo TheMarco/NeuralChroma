@@ -6229,10 +6229,6 @@ export const App: React.FC = () => {
   }, [restartConfirmOpen]);
 
   const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelActiveOnly?: boolean, operationId?: number) => {
-    // Dismiss the native modal before any recovery confirmation, and
-    // invalidate a print even if its PNG is already waiting for layout.
-    setCreativeFxOpen(false);
-    printRequestRef.current += 1;
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
@@ -6254,8 +6250,8 @@ export const App: React.FC = () => {
         recoveredPath: t.recoveredFromCheckpoint && t.recoveredRevision === snap.revision ? snap.path : undefined,
       };
     });
-    // Cancellation also kills the worker. Use the same guarded IPC for both actions,
-    // preserving cancelActiveOnly across the confirmation modal so an idle worker is never killed.
+    // Only a cancellation that interrupts a worker exchange needs recovery.
+    // Keep the original operation identity through any confirmation.
     if (!confirmedDiscard) {
       restartSessionRef.current = tabsRef.current[0]?.snapshot.session ?? worker?.session ?? undefined;
       restartCancelOnlyRef.current = Boolean(cancelActiveOnly);
@@ -6273,6 +6269,9 @@ export const App: React.FC = () => {
     setBanner(null);
     try {
       const status = await restartWorker(confirmedDiscard, restartSessionRef.current, restartCancelOnlyRef.current, restartOperationRef.current);
+      // Only a completed restart retires the old session's dialogs and print.
+      setCreativeFxOpen(false);
+      printRequestRef.current += 1;
       creativePipelineRef.current = null;
       restartCancelOnlyRef.current = false;
       pendingAppExitRef.current = false;
@@ -6370,11 +6369,12 @@ export const App: React.FC = () => {
       setBanner({ severity: failedCount || lostCount ? "warning" : "info", message: report });
       announce(report);
     } catch (err) {
-      if (String(err) === "NO_ACTIVE_REQUEST") {
+      if (String(err) === "NO_ACTIVE_REQUEST" || String(err) === "OPERATION_CANCELLED") {
         restartCancelOnlyRef.current = false;
         setSlowWorkerReq(null);
         setRestartConfirmOpen(false);
-        const msg = "Engine operation already finished. Worker left running.";
+        const msg = String(err) === "OPERATION_CANCELLED"
+          ? "Operation cancelled." : "Engine operation already finished. Worker left running.";
         setBanner({ severity: "info", message: msg });
         announce(msg);
         return;
@@ -17463,6 +17463,7 @@ export const App: React.FC = () => {
           open={colorStudioOpen !== false}
           initialTab={colorStudioOpen || "presets"}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17482,6 +17483,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={liquifyOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17497,6 +17499,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={meshWarpOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17612,6 +17615,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={depthStudioOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           precision={doc.precision}
           layer={activeLayer}
@@ -17630,6 +17634,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={developStudioOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17748,6 +17753,7 @@ export const App: React.FC = () => {
           open={channelsStudioOpen !== false}
           initialTab={channelsStudioOpen === "blendif" ? "blendif" : "channels"}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17811,6 +17817,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={relightOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
@@ -17945,6 +17952,7 @@ export const App: React.FC = () => {
           workerSession={doc.session}
           open={creativeFxOpen}
           documentId={doc.document}
+          documentRevision={doc.revision}
           incarnation={doc.incarnation}
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}

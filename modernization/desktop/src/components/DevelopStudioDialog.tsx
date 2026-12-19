@@ -42,6 +42,7 @@ interface DevelopStudioDialogProps {
   open: boolean;
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number | null;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -61,6 +62,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   open,
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -72,7 +74,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const target = useStudioEditTarget(
-    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy
+    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy, documentRevision
   );
   const { source: src, loading } = target;
 

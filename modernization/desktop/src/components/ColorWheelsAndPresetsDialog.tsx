@@ -21,6 +21,7 @@ interface ColorWheelsAndPresetsDialogProps {
   initialTab?: "presets" | "wheels" | "enhance";
   workerSession: string;
   documentId: string | null;
+  documentRevision?: number;
   incarnation: number;
   layer: LayerNode | null;
   targetComponent?: "layer" | "mask";
@@ -148,6 +149,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
   initialTab = "presets",
   workerSession,
   documentId,
+  documentRevision,
   incarnation,
   layer,
   targetComponent = "layer",
@@ -189,7 +191,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     tab === "wheels" && !asNewLayer && targetComponent === "mask" ? "mask" : "layer";
 
   const { request, commit, committing, commitError } = useStudioRequest(
-    open, workerSession, documentId, incarnation, layer?.id, effectiveComponent, 320
+    open, workerSession, documentId, incarnation, layer?.id, effectiveComponent, 320, documentRevision
   );
   const [rawImage, setRawImage] = useState<{
     request: typeof request;
@@ -199,8 +201,13 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
   } | null>(null);
 
   useEffect(() => {
-    setRawImage(null);
-    if (!request) return;
+    if (!request) {
+      setRawImage(null);
+      return;
+    }
+    // Discard old pixels as soon as the layer switch commits. Worker
+    // actions need only the new identity, even if its preview never loads.
+    setRawImage({ request });
     let alive = true;
     void loadStudioPreview(request).then((source) => {
       if (alive) setRawImage({ request, source, thumbUrl: source.previewCanvas.toDataURL("image/png") });
@@ -212,18 +219,24 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
 
   const current = rawImage?.request === request ? rawImage : null;
   const thumbUrl = current?.thumbUrl;
-  const error = current?.error || commitError;
-  const disabled = busy || committing || !current?.source;
+  const error = commitError || current?.error;
+  const disabled = busy || committing || !request || !current;
   if (!open || !layer) return null;
 
-  const apply = (action: (meta: StudioCommitMeta, src: StudioSourceBuffer) => Promise<void>) => commit(async (close) => {
-    if (disabled || rawImage?.request !== request || !rawImage.source) return;
-    const source = rawImage.source;
-    await action({ expectedSession: source.session, baseRevision: source.revision, component: source.component }, source);
+  const apply = (action: (meta: StudioCommitMeta) => Promise<void>) => commit(async (close) => {
+    if (disabled || !request) return;
+    await action({
+      expectedSession: request.workerSession,
+      baseRevision: request.documentRevision ?? current?.source?.revision,
+      component: "layer",
+    });
     close();
   }, onClose);
 
-  const commitWheels = () => apply(async (commitMeta, src) => {
+  const commitWheels = () => commit(async (close) => {
+    const src = current?.source;
+    if (disabled || !src) return;
+    const commitMeta = { expectedSession: src.session, baseRevision: src.revision, component: src.component };
     const w = src.w;
     const h = src.h;
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
@@ -239,6 +252,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
         gain: wheels.highlights.gain,
       });
       await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
+      close();
       return;
     }
     const d = new Uint8ClampedArray(src.rgba8);
@@ -262,7 +276,8 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
       d[i + 2] = Math.round(b * 255);
     }
     await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
-  });
+    close();
+  }, onClose);
 
   return (
     <dialog
@@ -478,7 +493,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
           Close
         </button>
         {tab === "wheels" && (
-          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => void commitWheels()}>
+          <button type="button" className="btn btn-primary" disabled={disabled || !current?.source} onClick={() => void commitWheels()}>
             {busy || committing ? "Grading…" : "Apply Color Wheels"}
           </button>
         )}
