@@ -81,6 +81,9 @@ type UncertainDocs = Arc<Mutex<NativeDocumentGuard>>;
 // event must not re-arm a saved, closed or retired document.
 #[derive(Default)]
 struct NativeDocumentGuard {
+    // Shared with WorkerHost even between exchanges of a compound command.
+    cancelling: bool,
+    operations: worker::Operations,
     allow_exit: std::sync::atomic::AtomicBool,
     exit_revoked: bool,
     session: Option<String>,
@@ -90,7 +93,10 @@ struct NativeDocumentGuard {
 
 impl NativeDocumentGuard {
     fn enter(&mut self, session: Option<String>) {
-        *self = Self { session, ..Self::default() };
+        // Cancelled commands may still be doing host-side work. Their tokens
+        // must outlive the session reset until the enclosing command returns.
+        let operations = std::mem::take(&mut self.operations);
+        *self = Self { session, operations, cancelling: self.cancelling, ..Self::default() };
     }
 
     fn uncertain(&mut self, session: &str, doc: &str, inc: u64, seq: Option<u64>) {
@@ -170,14 +176,13 @@ struct AppState {
 }
 
 #[tauri::command]
-fn worker_active_request() -> Option<worker::ActiveRequestInfo> {
-    worker::active_request_info()
+fn worker_active_request(state: State<'_, AppState>) -> Option<worker::ActiveRequestInfo> {
+    state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).operations.active()
 }
 
 #[tauri::command]
 fn cancel_worker_request(state: State<'_, AppState>) -> bool {
-    let guard = state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
-    guard.pending.is_empty() && worker::cancel_active_request()
+    worker::cancel_active_request(&state.uncertain_docs)
 }
 
 #[tauri::command]
@@ -454,7 +459,11 @@ fn percent_decode_file_url(raw: &str) -> Option<String> {
     } else {
         rest
     };
-    let bytes = path_part.as_bytes();
+    percent_decode_path(path_part)
+}
+
+fn percent_decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -667,6 +676,7 @@ async fn local_generative_expand(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "local_generative_expand").map_err(host_error)?;
         local_generative_expand_sync(
             app,
             state,
@@ -829,6 +839,7 @@ async fn photo_merge_files(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "photo_merge_files").map_err(host_error)?;
         photo_merge_files_sync(app, state, mode, paths, output_name)
     })
     .await
@@ -1266,6 +1277,7 @@ async fn plugins_run_pipeline(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "plugins_run_pipeline").map_err(host_error)?;
         let cfg_dir = resolve_config_dir(&app);
         let resolved = resolve_installed_pipeline(
             &cfg_dir.join("plugins"),
@@ -1304,6 +1316,7 @@ async fn run_interactive_action_pipeline(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "run_interactive_action_pipeline").map_err(host_error)?;
         if steps.is_empty() {
             return Err("Interactive pipeline must include at least one step".into());
         }
@@ -1371,27 +1384,45 @@ async fn ai_batch_folder_run(
     .map_err(|e| format!("AI batch task failed: {e}"))?
 }
 
+fn batch_path_key(p: &Path) -> String {
+    let path = p.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.into_owned() }
+}
+
+fn batch_output_candidates<'a>(input: &'a Path, dir: &'a Path, ext: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    (0usize..).map(move |n| dir.join(match n {
+        0 => format!("{stem}.{ext}"),
+        1 => format!("{stem}-edited.{ext}"),
+        _ => format!("{stem}-edited-{n}.{ext}"),
+    }))
+}
+
+fn publish_numbered(
+    op: &worker::Operation,
+    staged: &ExportStage,
+    candidates: impl Iterator<Item = PathBuf>,
+) -> Result<PathBuf, String> {
+    for dest in candidates {
+        if op.publish_new(staged, &dest)? { return Ok(dest); }
+    }
+    Err("No available export filename".into())
+}
+
+fn artboard_candidates<'a>(
+    dir: &'a Path, base: &'a str, ext: &'a str, used: &'a std::collections::HashSet<String>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    (1usize..).map(move |n| {
+        if n == 1 { format!("{base}.{ext}") } else { format!("{base}_{n}.{ext}") }
+    }).filter(move |name| !used.contains(&name.to_lowercase())).map(move |name| dir.join(name))
+}
+
 fn plan_batch_outputs(inputs: &[PathBuf], dir: &Path, ext: &str) -> Result<Vec<PathBuf>, String> {
-    let key = |p: &Path| {
-        let path = p.to_string_lossy();
-        if cfg!(any(windows, target_os = "macos")) {
-            path.to_lowercase()
-        } else {
-            path.into_owned()
-        }
-    };
-    let mut reserved: std::collections::HashSet<_> = inputs.iter().map(|p| key(p)).collect();
+    let mut reserved: std::collections::HashSet<_> = inputs.iter().map(|p| batch_path_key(p)).collect();
     let mut outputs = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        for n in 0usize.. {
-            let filename = match n {
-                0 => format!("{stem}.{ext}"),
-                1 => format!("{stem}-edited.{ext}"),
-                _ => format!("{stem}-edited-{n}.{ext}"),
-            };
-            let path = dir.join(filename);
-            if reserved.contains(&key(&path)) {
+        for path in batch_output_candidates(input, dir, ext) {
+            if reserved.contains(&batch_path_key(&path)) {
                 continue;
             }
             // Also protect existing files, path aliases and dangling symlinks.
@@ -1400,7 +1431,7 @@ fn plan_batch_outputs(inputs: &[PathBuf], dir: &Path, ext: &str) -> Result<Vec<P
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("Cannot check batch output {}: {e}", path.display())),
             }
-            reserved.insert(key(&path));
+            reserved.insert(batch_path_key(&path));
             outputs.push(path);
             break;
         }
@@ -1438,6 +1469,7 @@ fn ai_batch_folder_run_sync(
     output_format: String,
     quality: Option<u32>,
 ) -> Result<AiBatchFolderReport, String> {
+    let operation = worker::Operation::begin(&state.uncertain_docs, "ai_batch_folder_run").map_err(host_error)?;
     let in_path = PathBuf::from(&input_dir);
     if !in_path.is_dir() {
         return Err(format!("Input folder does not exist: {input_dir}"));
@@ -1476,6 +1508,8 @@ fn ai_batch_folder_run_sync(
         _ => ("png", false),
     };
     let outputs = plan_batch_outputs(&files, &out_path, ext_out)?;
+    let mut reserved: std::collections::HashSet<_> = files.iter().chain(&outputs)
+        .map(|p| batch_path_key(p)).collect();
 
     let skill_steps = if let Some(ref sid) = skill_id {
         if sid.trim().is_empty() {
@@ -1508,6 +1542,7 @@ fn ai_batch_folder_run_sync(
     let q = quality.unwrap_or(92).clamp(10, 100);
 
     for (file_path, dest_file) in files.into_iter().zip(outputs) {
+        operation.check_active()?;
         let fname = file_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1766,33 +1801,40 @@ fn ai_batch_folder_run_sync(
             continue;
         }
 
-        let exp_res: Result<(), String> = if is_cmyk_tiff {
-            let tmp_flat = work_dir.join(unique_work_stem("b-cmyk")).with_extension("png");
-            let flat_ok = batch_doc.request(&state.worker, "document.exportImage", json!({
-                "destPath": tmp_flat.to_string_lossy(),
-                "format": "png",
-                "quality": 100,
-                "bitDepth": 8,
-                "matteHex": "#ffffff"
-            }));
-            let res = flat_ok.and_then(|_| {
-                convert_rgb_to_cmyk_format(&tmp_flat, &dest_file, "tiff", q, None).map(|_| ())
-            });
-            let _ = std::fs::remove_file(&tmp_flat);
-            res
-        } else {
-            batch_doc.request(&state.worker, "document.exportImage", json!({
-                "destPath": dest_file.to_string_lossy(),
-                "format": if ext_out == "jpg" { "jpeg" } else { ext_out },
-                "quality": q,
-                "bitDepth": 8
-            }))
-        };
+        let exp_res = ExportStage::new(&out_path, ext_out).and_then(|staged| {
+            let output = &staged.path;
+            if is_cmyk_tiff {
+                let tmp_flat = work_dir.join(unique_work_stem("b-cmyk")).with_extension("png");
+                let flat_ok = batch_doc.request(&state.worker, "document.exportImage", json!({
+                    "destPath": tmp_flat.to_string_lossy(),
+                    "format": "png",
+                    "quality": 100,
+                    "bitDepth": 8,
+                    "matteHex": "#ffffff"
+                }));
+                let res = flat_ok.and_then(|_| {
+                    convert_rgb_to_cmyk_format(&tmp_flat, output, "tiff", q, None).map(|_| ())
+                });
+                let _ = std::fs::remove_file(&tmp_flat);
+                res
+            } else {
+                batch_doc.request(&state.worker, "document.exportImage", json!({
+                    "destPath": output.to_string_lossy(),
+                    "format": if ext_out == "jpg" { "jpeg" } else { ext_out },
+                    "quality": q,
+                    "bitDepth": 8
+                }))
+            }?;
+            let alternatives = batch_output_candidates(&file_path, &out_path, ext_out)
+                .filter(|path| !reserved.contains(&batch_path_key(path)));
+            publish_numbered(&operation, &staged, std::iter::once(dest_file).chain(alternatives))
+        });
 
         let _ = batch_doc.request(&state.worker, "document.close", json!({}));
 
         match exp_res {
-            Ok(()) => {
+            Ok(dest_file) => {
+                reserved.insert(batch_path_key(&dest_file));
                 succeeded += 1;
                 items.push(AiBatchItemResult {
                     file: fname,
@@ -2214,6 +2256,7 @@ fn mcp_run_tool_sync(
         .find(|s| s.id == server_id)
         .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
 
+    let op = worker::Operation::begin(&state.uncertain_docs, "mcp_run_tool").map_err(host_error)?;
     let context = McpBindingContext {
         worker: &state.worker,
         session: worker_session.as_deref(),
@@ -2251,7 +2294,7 @@ fn mcp_run_tool_sync(
         }
     }
 
-    state.mcp.start_tool_call(
+    op.admit(|| state.mcp.start_tool_call(
         &dir,
         server,
         tool_name,
@@ -2262,7 +2305,7 @@ fn mcp_run_tool_sync(
         worker_session,
         incarnation,
         captured_region,
-    )
+    ))
 }
 
 struct McpBindingContext<'a> {
@@ -2713,6 +2756,7 @@ fn execute_batch_internal(
     cfg: &BatchConfig,
     dry_run: bool,
 ) -> Result<BatchSummary, String> {
+    let operation = worker::Operation::begin(&state.uncertain_docs, "batch.resizeExport").map_err(host_error)?;
     let targets = resolve_batch_targets(cfg)?;
     let (cancel_flag, _guard) = if dry_run {
         (None, None)
@@ -2730,6 +2774,7 @@ fn execute_batch_internal(
     let mut canceled = false;
 
     for (input_path, dest_path, filename, collides, exists) in targets {
+        operation.check_active()?;
         if let Some(ref flag) = cancel_flag {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
                 canceled = true;
@@ -2776,7 +2821,7 @@ fn execute_batch_internal(
             continue;
         }
 
-        if exists && !cfg.allow_overwrite {
+        let mut blocked = |input_path, filename| {
             overwrite_blocked += 1;
             skipped += 1;
             items.push(BatchItemReport {
@@ -2795,9 +2840,15 @@ fn execute_batch_internal(
                 warnings: Vec::new(),
                 error: Some("Destination file exists (enable overwrite explicitly)".to_string()),
             });
+        };
+        if exists && !cfg.allow_overwrite {
+            blocked(input_path, filename);
             continue;
         }
 
+        let stage = (!dry_run && !cfg.allow_overwrite).then(|| {
+            ExportStage::new(Path::new(&cfg.output_dir), dest_path.extension().and_then(|s| s.to_str()).unwrap_or("png"))
+        }).transpose()?;
         let resp_res = {
             let mut host = state
                 .worker
@@ -2807,7 +2858,7 @@ fn execute_batch_internal(
                 "batch.resizeExport",
                 json!({
                     "inputPath": input_path,
-                    "destPath": dest_path.display().to_string(),
+                    "destPath": stage.as_ref().map_or(&dest_path, |s| &s.path).display().to_string(),
                     "maxLongEdge": cfg.max_long_edge.clamp(16, 16384),
                     "format": cfg.format,
                     "quality": cfg.quality.clamp(1, 100),
@@ -2819,6 +2870,12 @@ fn execute_batch_internal(
 
         match resp_res {
             Ok((resp, _, _)) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                if let Some(staged) = stage {
+                    if !operation.publish_new(&staged, &dest_path)? {
+                        blocked(input_path, filename);
+                        continue;
+                    }
+                }
                 let d = &resp["data"];
                 let warnings = d["warnings"]
                     .as_array()
@@ -3059,38 +3116,70 @@ async fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, Strin
 
 fn restart_worker(
     handles: AsyncHandles, force: bool, acknowledged_session: Option<&str>, cancel_active_only: bool,
+    operation_id: Option<u64>,
 ) -> Result<WorkerStatus, String> {
+    restart_worker_with_kill(handles, force, acknowledged_session, cancel_active_only, operation_id,
+        worker::kill_worker_pid)
+}
+
+fn restart_worker_with_kill(
+    handles: AsyncHandles, force: bool, acknowledged_session: Option<&str>, cancel_active_only: bool,
+    operation_id: Option<u64>, kill: impl FnOnce(u32) -> bool,
+) -> Result<WorkerStatus, String> {
+    use std::sync::TryLockError;
+    use std::time::{Duration, Instant};
+
     let AsyncHandles { worker, agent, uncertain_docs } = handles;
-    let mut host = match worker.try_lock() {
-        Ok(host) => {
-            if cancel_active_only {
-                return Err("NO_ACTIVE_REQUEST".into());
-            }
-            host
+    let mut guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.cancelling { return Err("Engine restart already in progress".into()); }
+    let active = guard.operations.active();
+    if cancel_active_only && active.as_ref().is_none_or(|op|
+        operation_id.is_some_and(|expected| expected != op.operation_id))
+    {
+        return Err("NO_ACTIVE_REQUEST".into());
+    }
+    let mut locked = match worker.try_lock() {
+        Ok(host) => Some(host),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(_)) => return Err("Worker host lock poisoned".into()),
+    };
+    guard.check_restart(force, acknowledged_session, active.is_some() || locked.is_none())?;
+    // No exchange can start or finish publication under this guard. Never
+    // kill a PID inferred from a busy mutex or a process-global snapshot.
+    if let Some(pid) = active.and_then(|op| op.pid) {
+        if !kill(pid) && worker::process_is_alive(pid) {
+            return Err(format!("CANCEL_FAILED: Could not terminate engine process {pid}"));
         }
-        Err(std::sync::TryLockError::WouldBlock) => {
-            // A busy worker may be wedged. Only an explicit confirmation for
-            // its session may interrupt an exchange before it reports outcome.
-            let guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
-            guard.check_restart(force, acknowledged_session, true)?;
-            let killed = if cancel_active_only {
-                worker::cancel_active_request()
-            } else {
-                worker::force_kill_active_worker()
-            };
-            drop(guard);
-            if cancel_active_only && !killed {
-                return Err("NO_ACTIVE_REQUEST".into());
-            }
-            worker.lock().map_err(|_| "Worker host lock poisoned")?
+    }
+    guard.cancelling = true;
+    guard.operations.cancel_all();
+    drop(guard);
+
+    struct RestartPending(UncertainDocs);
+    impl Drop for RestartPending {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelling = false;
         }
-        Err(_) => return Err("Worker host lock poisoned".into()),
+    }
+    let pending = RestartPending(uncertain_docs.clone());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut host = loop {
+        if let Some(host) = locked.take() { break host; }
+        match worker.try_lock() {
+            Ok(host) => break host,
+            Err(TryLockError::Poisoned(_)) => return Err("Worker host lock poisoned".into()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline =>
+                std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) =>
+                return Err("CANCEL_FAILED: Timed out waiting for the engine to stop".into()),
+        }
     };
     {
         let mut guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_restart(force, acknowledged_session, false)?;
         guard.enter(None);
     }
+    drop(pending);
     agent.invalidate_worker_session();
     host.restart().map_err(host_error)
 }
@@ -3101,6 +3190,7 @@ async fn worker_restart(
     force: Option<bool>,
     acknowledged_session: Option<String>,
     cancel_active_only: Option<bool>,
+    operation_id: Option<u64>,
 ) -> Result<WorkerStatus, String> {
     let handles = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
@@ -3109,6 +3199,7 @@ async fn worker_restart(
             force.unwrap_or(false),
             acknowledged_session.as_deref(),
             cancel_active_only.unwrap_or(false),
+            operation_id,
         )
     })
     .await
@@ -3688,6 +3779,7 @@ fn export_document_psd_internal(
     work_dir: &Path,
     stem: &str,
 ) -> Result<Value, String> {
+    let operation = worker::Operation::begin(&host.uncertain_docs, "document.exportPsd").map_err(host_error)?;
     let (snap_env, metadata, _) = host
         .request_bound("document.snapshot", Some(expected_session), Some(document), Some(incarnation), None, json!({"psdMetadata":true}))
         .map_err(host_error)?;
@@ -3801,8 +3893,9 @@ fn export_document_psd_internal(
         .count();
     let mask_count = psd_layers.iter().filter(|l| l.mask.is_some()).count();
 
+    let staged = ExportStage::new(dest.parent().unwrap_or(Path::new(".")), if is_psb { "psb" } else { "psd" })?;
     write_psd_multilayer_with_metadata(
-        dest,
+        &staged.path,
         doc_w,
         doc_h,
         PsdWriteOptions {
@@ -3816,6 +3909,7 @@ fn export_document_psd_internal(
         if bit_depth == 16 { Some(&composite16) } else { None },
         PsdMetadata { icc, exif, xmp },
     )?;
+    operation.publish(staged.verified_path()?, dest)?;
     let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     Ok(json!({
         "path": dest.to_string_lossy(),
@@ -3845,6 +3939,7 @@ async fn export_external_format(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "export_external_format").map_err(host_error)?;
         export_external_format_sync(app, state, document, incarnation, expected_session, dest_path, format, quality, bit_depth)
     })
     .await
@@ -3902,6 +3997,10 @@ fn export_external_format_sync(
         );
     }
 
+    let operation = worker::Operation::begin(&state.uncertain_docs, "document.exportImage").map_err(host_error)?;
+    let dest = Path::new(&dest_path);
+    let staged = ExportStage::new(dest.parent().unwrap_or(Path::new(".")),
+        dest.extension().and_then(|ext| ext.to_str()).unwrap_or(&fmt))?;
     if matches!(fmt.as_str(), "cmyk-tiff" | "cmyk" | "cmyk-jpeg") {
         // Export opaque matte-flattened RGB first (lossless BMP/high-Q JPEG), then match to CMYK ICC via Apple ColorSync
         let tmp_rgb = work_dir.join(format!("export-cmyk-src-{stem}.jpg"));
@@ -3919,9 +4018,9 @@ fn export_external_format_sync(
             }
         }
         let target_fmt = if fmt == "cmyk-jpeg" { "jpeg" } else { "tiff" };
-        let dest = std::path::Path::new(&dest_path);
-        let bytes = convert_rgb_to_cmyk_format(&tmp_rgb, dest, target_fmt, quality.unwrap_or(95), None)?;
+        let bytes = convert_rgb_to_cmyk_format(&tmp_rgb, &staged.path, target_fmt, quality.unwrap_or(95), None)?;
         let _ = std::fs::remove_file(&tmp_rgb);
+        operation.publish(staged.verified_path()?, dest)?;
         return Ok(json!({
             "path": dest_path,
             "format": fmt,
@@ -3944,9 +4043,9 @@ fn export_external_format_sync(
                 return Err("GIMP worker failed exporting intermediate PNG".into());
             }
         }
-        let dest = std::path::Path::new(&dest_path);
-        let bytes = convert_png_to_external_format(&tmp_png, dest, &fmt, quality.unwrap_or(92))?;
+        let bytes = convert_png_to_external_format(&tmp_png, &staged.path, &fmt, quality.unwrap_or(92))?;
         let _ = std::fs::remove_file(&tmp_png);
+        operation.publish(staged.verified_path()?, dest)?;
         return Ok(json!({
             "path": dest_path,
             "format": fmt,
@@ -3974,6 +4073,7 @@ async fn prepare_print_png(
 ) -> Result<Vec<u8>, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "prepare_print_png").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("print");
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating print dir: {e}"))?;
         let stem = unique_work_stem("work");
@@ -3992,7 +4092,7 @@ async fn prepare_print_png(
         }
         let bytes = std::fs::read(&tmp_png).map_err(|e| format!("Failed reading print PNG: {e}"))?;
         let _ = std::fs::remove_file(&tmp_png);
-        Ok(bytes)
+        op.finish(bytes)
     })
     .await
     .map_err(|e| format!("Print task failed: {e}"))?
@@ -4021,7 +4121,9 @@ async fn local_vision_action(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "local_vision_action").map_err(host_error)?;
         local_vision_action_sync(
+            &op,
             app,
             state,
             document,
@@ -4096,8 +4198,10 @@ async fn local_depth_map_bytes(
 ) -> Result<Response, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        capture_depth_map(&resolve_config_dir(&app).join("vision-work"), &state.worker, &document,
-            incarnation, &expected_session, &layer_id)?.frame().map(Response::new)
+        let op = worker::Operation::begin(&state.uncertain_docs, "local_depth_map_bytes").map_err(host_error)?;
+        let frame = capture_depth_map(&resolve_config_dir(&app).join("vision-work"), &state.worker, &document,
+            incarnation, &expected_session, &layer_id)?.frame()?;
+        op.finish(Response::new(frame))
     })
     .await
     .map_err(|e| format!("Depth map task failed: {e}"))?
@@ -4105,6 +4209,7 @@ async fn local_depth_map_bytes(
 
 #[allow(clippy::too_many_arguments)]
 fn local_vision_action_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -4120,7 +4225,7 @@ fn local_vision_action_sync(
     if action == "depth-map" {
         let map = capture_depth_map(&dir, &state.worker, &document, incarnation,
             &expected_session, &layer_id)?;
-        return Ok(json!({"meta":map.meta,"depthPng":map.depth,"sourcePng":map.source}));
+        return op.finish(json!({"meta":map.meta,"depthPng":map.depth,"sourcePng":map.source}));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
     let mut temps = TempFileGuard::default();
@@ -4313,7 +4418,7 @@ fn commit_local_vision(
     }
     let mut temps = TempFileGuard::default();
     let candidate = temps.path(conflicts_dir, "conflict", "png");
-    std::fs::rename(out_png, &candidate).map_err(|e| format!("Preserve vision result: {e}"))?;
+    export.operation.publish(out_png, &candidate)?;
     temps.keep(&candidate);
     prune_vision_conflicts(conflicts_dir, &candidate);
     Ok(json!({
@@ -4344,7 +4449,9 @@ async fn local_vision_resolve_conflict(
     invert_mask: Option<bool>,
 ) -> Result<Value, String> {
     let worker = state.worker.clone();
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&docs, "local_vision_resolve_conflict").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work").join("conflicts");
         resolve_vision_conflict_core(
             |event| emit_agent_event(&app, "local-vision", event),
@@ -4535,6 +4642,7 @@ async fn local_content_aware_fill(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "local_content_aware_fill").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -4671,6 +4779,7 @@ async fn local_ocr_derasterize_text(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "local_ocr_derasterize_text").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -4723,7 +4832,7 @@ async fn local_ocr_derasterize_text(
                 let png_bytes = std::fs::read(&in_png).map_err(|e| format!("read ocr png: {e}"))?;
                 let b64 = agent_server::encode_base64_str(&png_bytes);
                 let raw = llm::call_vision_llm(
-                    &cfg,
+                    Some(&op), &cfg,
                     "Extract every visible text block in this image. Return ONLY JSON: {\"blocks\":[{\"text\":\"...\",\"x\":int,\"y\":int,\"width\":int,\"height\":int,\"fontSizePx\":int,\"colorHex\":\"#RRGGBB\"}]} in pixel coordinates.",
                     &format!("Image dimensions: {w}x{h}. Extract all text blocks accurately."),
                     &[b64.as_str()],
@@ -4734,6 +4843,7 @@ async fn local_ocr_derasterize_text(
                 return Err("Offline OCR De-Rasterize uses Apple Vision on macOS, local `tesseract` CLI, or loopback Ollama. Install `tesseract` locally (cloud Vision-LLM upload is disabled by default for offline privacy).".into());
             }
         };
+        op.check_active()?;
         let layers = prepare_ocr_layers(&ocr_res, w, h, ox, oy);
         if layers.is_empty() {
             return Ok(json!({
@@ -4811,6 +4921,7 @@ async fn local_explode_to_layers(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "local_explode_to_layers").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -4956,6 +5067,7 @@ async fn local_portrait_retouch(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "local_portrait_retouch").map_err(host_error)?;
     let dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let mut temps = TempFileGuard::default();
@@ -4985,7 +5097,7 @@ async fn local_portrait_retouch(
             if let Ok(png_bytes) = std::fs::read(&in_png) {
                 let b64 = agent_server::encode_base64_str(&png_bytes);
                 if let Ok(raw) = llm::call_vision_llm(
-                    &cfg,
+                    Some(&op), &cfg,
                     "Detect human faces in pixel coords. Return ONLY JSON: {\"faces\":[{\"faceBox\":[x,y,w,h]}]}",
                     &format!("Image {w}x{h}."),
                     &[b64.as_str()],
@@ -5000,6 +5112,7 @@ async fn local_portrait_retouch(
                 }
             }
         }
+        op.check_active()?;
         if fallback_faces.is_empty() {
             return Ok(json!({
                 "faceCount": 0, "facesDetected": 0, "faces": [],
@@ -5057,6 +5170,7 @@ async fn local_match_color(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "local_match_color").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -5107,6 +5221,7 @@ async fn local_refine_mask(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "local_refine_mask").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -5193,6 +5308,7 @@ async fn layer_export_png_bytes(
 ) -> Result<Response, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "layer_export_png_bytes").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
@@ -5337,6 +5453,7 @@ async fn layer_commit_rgba_bytes(
     let (meta, rgba) = unpack_studio_commit(request.body())?;
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "studio.commit").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         commit_studio_pixels(&state.worker, &dir, meta, rgba,
@@ -5547,6 +5664,7 @@ async fn export_artboards_batch(
 ) -> Result<Vec<String>, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let operation = worker::Operation::begin(&state.uncertain_docs, "export_artboards_batch").map_err(host_error)?;
     let work_dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
@@ -5603,20 +5721,12 @@ async fn export_artboards_batch(
         } else {
             safe.trim_matches('_').to_string()
         };
-        // D11 fix: deduplicate colliding artboard names (e.g. "Hero é" vs "Hero ü") so none are overwritten!
-        let mut base = raw_base.clone();
-        let mut suffix = 2usize;
-        while used_names.contains(&base.to_ascii_lowercase())
-            || std::path::Path::new(&dest_dir).join(format!("{base}.{ext}")).exists()
-        {
-            base = format!("{raw_base}_{suffix}");
-            suffix += 1;
-        }
-        used_names.insert(base.to_ascii_lowercase());
-        let out_path = std::path::Path::new(&dest_dir).join(format!("{base}.{ext}"));
+        use std::io::Write;
+        let mut staged = ExportStage::new(Path::new(&dest_dir), ext)?;
+        let output = staged.create_file()?;
         if ext == "png" {
             let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
-            std::fs::write(&out_path, &bytes).map_err(|e| format!("write artboard failed: {e}"))?;
+            output.write_all(&bytes).map_err(|e| format!("write artboard failed: {e}"))?;
         } else {
             let img_buf = image::RgbaImage::from_raw(ab.width.max(1), ab.height.max(1), crop)
                 .ok_or_else(|| "Invalid artboard crop buffer".to_string())?;
@@ -5625,10 +5735,13 @@ async fn export_artboards_batch(
             } else {
                 image::DynamicImage::ImageRgba8(img_buf)
             };
-            dyn_img
-                .save(&out_path)
+            let format = if ext == "jpg" { image::ImageFormat::Jpeg } else { image::ImageFormat::WebP };
+            dyn_img.write_to(output, format)
                 .map_err(|e| format!("Failed saving artboard {} to {ext}: {e}", ab.name))?;
         }
+        let out_path = publish_numbered(&operation, &staged,
+            artboard_candidates(Path::new(&dest_dir), &raw_base, ext, &used_names))?;
+        used_names.insert(out_path.file_name().unwrap().to_string_lossy().to_lowercase());
         written.push(out_path.to_string_lossy().to_string());
     }
     Ok(written)
@@ -5821,6 +5934,65 @@ fn unique_work_stem_at(prefix: &str, millis: u64) -> String {
     format!("{prefix}-{}-{millis}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+// Some encoders require a pathname and replace it themselves. Give each
+// export a private directory on the destination filesystem, never a shared
+// temporary filename in the user's output folder.
+struct ExportStage {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl ExportStage {
+    fn new(parent: &Path, ext: &str) -> Result<Self, String> {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| format!("Export staging: {e}"))?;
+        let dir = parent.join(format!(".export-{:032x}", u128::from_ne_bytes(nonce)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(|e| format!("Create export staging directory: {e}"))?;
+        Ok(Self { path: dir.join("output").with_extension(ext), file: None })
+    }
+
+    fn create_file(&mut self) -> Result<&mut std::fs::File, String> {
+        // Register the path for cleanup only after exclusive creation succeeds.
+        let path = self.path.with_file_name("artboard");
+        let file = std::fs::File::create_new(&path).map_err(|e| format!("Create export file: {e}"))?;
+        self.path = path;
+        Ok(self.file.insert(file))
+    }
+
+    fn matches_file(&self, meta: &std::fs::Metadata) -> bool {
+        if !meta.is_file() { return false; }
+        #[cfg(unix)]
+        if let Some(file) = &self.file {
+            use std::os::unix::fs::MetadataExt;
+            return file.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+        }
+        true
+    }
+
+    fn verified_path(&self) -> Result<&Path, String> {
+        let meta = self.path.symlink_metadata().map_err(|e| format!("Check export file: {e}"))?;
+        if !self.matches_file(&meta) { return Err("Export staging file was replaced".into()); }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err("Unexpected link to export staging file".into());
+        }
+        Ok(&self.path)
+    }
+}
+
+impl Drop for ExportStage {
+    fn drop(&mut self) {
+        // A successful hard-link publication leaves two links to our own file.
+        if self.path.symlink_metadata().is_ok_and(|m| self.matches_file(&m)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        let _ = std::fs::remove_dir(self.path.parent().unwrap());
+    }
+}
+
 #[derive(Default)]
 struct TempFileGuard(Vec<PathBuf>);
 
@@ -5864,6 +6036,7 @@ fn export_revision_locked(
 
 // Keep the session and revision together while computation runs without the worker lock.
 struct LayerExport<'a> {
+    operation: worker::Operation,
     worker: &'a Mutex<WorkerHost>,
     document: &'a str,
     incarnation: u64,
@@ -5890,6 +6063,7 @@ impl<'a> LayerExport<'a> {
         raw: bool,
     ) -> Result<Self, String> {
         let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let operation = worker::Operation::begin(&host.uncertain_docs, "layer.exportPng").map_err(host_error)?;
         let (env, _, _) = host
             .request_bound(
                 "layer.exportPng",
@@ -5907,6 +6081,7 @@ impl<'a> LayerExport<'a> {
         let session = host.session_id().ok_or("Missing worker session")?.to_owned();
         let revision = export_revision_locked(&mut host, data, &session, document, incarnation)?;
         Ok(Self {
+            operation,
             worker,
             document,
             incarnation,
@@ -5931,6 +6106,7 @@ impl<'a> LayerExport<'a> {
     }
 
     fn request(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        self.operation.check_active()?;
         self.worker
             .lock()
             .map_err(|_| "Worker lock poisoned")?
@@ -6293,6 +6469,7 @@ fn worker_step_error(env: &Value) -> String {
 // The guard lives from the baseline read through the last successful step or
 // the last undo. No helper below this boundary acquires the worker mutex.
 struct ProtectedBatch<'a> {
+    _operation: worker::Operation,
     host: std::sync::MutexGuard<'a, WorkerHost>,
     document: &'a str,
     incarnation: u64,
@@ -6313,6 +6490,7 @@ impl<'a> ProtectedBatch<'a> {
         expected_revision: Option<i64>,
     ) -> Result<(Self, Value), String> {
         let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        let operation = worker::Operation::begin(&host.uncertain_docs, "document.batch").map_err(host_error)?;
         let snapshot = fetch_snapshot_locked(&mut host, expected_session, document, incarnation)?;
         let session = host.session_id().ok_or("Missing worker session")?.to_owned();
         let revision = snapshot_revision(&snapshot)?;
@@ -6321,6 +6499,7 @@ impl<'a> ProtectedBatch<'a> {
         }
         let baseline_top_id = snapshot_undo_top_id(&snapshot)?;
         let batch = Self {
+            _operation: operation,
             host,
             document,
             incarnation,
@@ -9011,6 +9190,7 @@ async fn agent_run_skill(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "agent_run_skill").map_err(host_error)?;
         let cfg_dir = resolve_config_dir(&app);
         state.agent.set_config_dir(cfg_dir.clone());
         let skill = state
@@ -9101,6 +9281,7 @@ async fn agent_semantic_mask(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker::Operation::begin(&state.uncertain_docs, "agent_semantic_mask").map_err(host_error)?;
         let work_dir = resolve_config_dir(&app).join("agent-work");
         let snap = fetch_bound_snapshot(&state.worker, &expected_session, &document, incarnation)?;
         let env = run_semantic_mask_impl(
@@ -9143,6 +9324,7 @@ async fn agent_render_annotated_preview(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "agent_render_annotated_preview").map_err(host_error)?;
         let work_dir = resolve_config_dir(&app).join("agent-work");
         let snap = fetch_bound_snapshot(&state.worker, &expected_session, &document, incarnation)?;
         let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -9155,7 +9337,7 @@ async fn agent_render_annotated_preview(
             max_edge.unwrap_or(1024),
             annotate.unwrap_or(true),
         );
-        Ok(json!({
+        op.finish(json!({
             "width": ow,
             "height": oh,
             "pngBase64": agent_server::encode_base64_str(&png),
@@ -9185,7 +9367,7 @@ async fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = llm::load_llm_config(&resolve_config_dir(&app));
         let reply = llm::call_vision_llm(
-            &cfg,
+            None, &cfg,
             "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
             "Ping from NeuralChroma Vision-LLM Studio",
             &[],
@@ -9213,13 +9395,17 @@ async fn llm_art_director_plan(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_art_director_plan_sync(app, state, document, incarnation, worker_session, prompt, include_image)
+        let op = worker::Operation::begin(&state.uncertain_docs, "llm_art_director_plan").map_err(host_error)?;
+        let result = llm_art_director_plan_sync(&op, app, state, document, incarnation, worker_session, prompt, include_image);
+        op.check_active()?;
+        result
     })
     .await
     .map_err(|e| format!("LLM Art Director task failed: {e}"))?
 }
 
 fn llm_art_director_plan_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -9249,7 +9435,7 @@ fn llm_art_director_plan_sync(
         "User request: {prompt}\n\nActive NeuralChroma Scene Graph:\n{}",
         serde_json::to_string_pretty(&graph).unwrap_or_default()
     );
-    let raw = llm::call_vision_llm(&cfg, llm::ART_DIRECTOR_SYSTEM_PROMPT, &user_msg, &img_refs)?;
+    let raw = llm::call_vision_llm(Some(op), &cfg, llm::ART_DIRECTOR_SYSTEM_PROMPT, &user_msg, &img_refs)?;
     let parsed = llm::extract_json_value(&raw)?;
     Ok(json!({
         "provider": cfg.provider,
@@ -9272,13 +9458,17 @@ async fn llm_execute_and_verify(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_execute_and_verify_sync(app, state, document, incarnation, worker_session, goal, steps, run_verify, see_canvas)
+        let op = worker::Operation::begin(&state.uncertain_docs, "llm_execute_and_verify").map_err(host_error)?;
+        let result = llm_execute_and_verify_sync(&op, app, state, document, incarnation, worker_session, goal, steps, run_verify, see_canvas);
+        op.check_active()?;
+        result
     })
     .await
     .map_err(|e| format!("LLM execute/verify task failed: {e}"))?
 }
 
 fn llm_execute_and_verify_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -9325,7 +9515,7 @@ fn llm_execute_and_verify_sync(
                     "Goal: {goal}\nChanged pixels: {changed_pct}% (mean delta {delta:.2}, bbox {bbox:?})\nExecuted steps: {}",
                     serde_json::to_string(&steps).unwrap_or_default()
                 );
-                if let Ok(raw) = llm::call_vision_llm(&cfg, llm::VISUAL_VERIFY_SYSTEM_PROMPT, &msg, &[b64.as_str()]) {
+                if let Ok(raw) = llm::call_vision_llm(Some(op), &cfg, llm::VISUAL_VERIFY_SYSTEM_PROMPT, &msg, &[b64.as_str()]) {
                     if let Ok(parsed) = llm::extract_json_value(&raw) {
                         verify_out = parsed;
                     }
@@ -9355,13 +9545,17 @@ async fn llm_semantic_select(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_semantic_select_sync(app, state, document, incarnation, worker_session, layer_id, description, feather)
+        let op = worker::Operation::begin(&state.uncertain_docs, "llm_semantic_select").map_err(host_error)?;
+        let result = llm_semantic_select_sync(&op, app, state, document, incarnation, worker_session, layer_id, description, feather);
+        op.check_active()?;
+        result
     })
     .await
     .map_err(|e| format!("LLM semantic select task failed: {e}"))?
 }
 
 fn llm_semantic_select_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -9389,7 +9583,7 @@ fn llm_semantic_select_sync(
     let b64 = agent_server::encode_base64_str(&png);
 
     let msg = format!("Find the exact object: \"{description}\"");
-    let raw = llm::call_vision_llm(&cfg, llm::SEMANTIC_GROUNDING_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
+    let raw = llm::call_vision_llm(Some(op), &cfg, llm::SEMANTIC_GROUNDING_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
     let grounded = llm::extract_json_value(&raw)?;
     if grounded.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(format!("Vision-LLM could not locate \"{description}\" in the image."));
@@ -9454,13 +9648,17 @@ async fn llm_auto_name_layers(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_auto_name_layers_sync(app, state, document, incarnation, worker_session, rename_all)
+        let op = worker::Operation::begin(&state.uncertain_docs, "llm_auto_name_layers").map_err(host_error)?;
+        let result = llm_auto_name_layers_sync(&op, app, state, document, incarnation, worker_session, rename_all);
+        op.check_active()?;
+        result
     })
     .await
     .map_err(|e| format!("LLM auto-name layers task failed: {e}"))?
 }
 
 fn llm_auto_name_layers_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -9491,7 +9689,7 @@ fn llm_auto_name_layers_sync(
         rename_all.unwrap_or(false),
         serde_json::to_string_pretty(&legend).unwrap_or_default()
     );
-    let raw = llm::call_vision_llm(&cfg, llm::AUTO_NAME_LAYERS_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
+    let raw = llm::call_vision_llm(Some(op), &cfg, llm::AUTO_NAME_LAYERS_SYSTEM_PROMPT, &msg, &[b64.as_str()])?;
     let parsed = llm::extract_json_value(&raw)?;
     let renames = parsed.get("renames").and_then(Value::as_array).cloned().unwrap_or_default();
 
@@ -9552,13 +9750,17 @@ async fn llm_reverse_engineer_look(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_reverse_engineer_look_sync(app, state, document, incarnation, worker_session, layer_id, reference_path)
+        let op = worker::Operation::begin(&state.uncertain_docs, "llm_reverse_engineer_look").map_err(host_error)?;
+        let result = llm_reverse_engineer_look_sync(&op, app, state, document, incarnation, worker_session, layer_id, reference_path);
+        op.check_active()?;
+        result
     })
     .await
     .map_err(|e| format!("LLM look transfer task failed: {e}"))?
 }
 
 fn llm_reverse_engineer_look_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     document: String,
@@ -9585,7 +9787,7 @@ fn llm_reverse_engineer_look_sync(
         "Target active layerId: \"{layer_id}\". Analyze Image 1 (current) vs Image 2 (reference look) and output non-destructive NeuralChroma steps to recreate the reference look on layer \"{layer_id}\"."
     );
     let raw = llm::call_vision_llm(
-        &cfg,
+        Some(op), &cfg,
         llm::REFERENCE_LOOK_SYSTEM_PROMPT,
         &msg,
         &[cur_b64.as_str(), ref_b64.as_str()],
@@ -12063,12 +12265,12 @@ mod real_worker_tests {
             agent: Arc::new(agent_server::AgentServerManager::new()) };
         let pid = handles.worker.lock().unwrap().status().pid;
         for (force, acknowledged) in [(false, None), (true, Some("retired"))] {
-            let err = restart_worker(handles.clone(), force, acknowledged, false).unwrap_err();
+            let err = restart_worker(handles.clone(), force, acknowledged, false, None).unwrap_err();
             assert!(err.starts_with("PENDING_UNCERTAINTY: ") && err.contains("doc-1"), "{err}");
             assert_eq!(handles.worker.lock().unwrap().status().pid, pid);
             assert_eq!(handles.uncertain_docs.lock().unwrap().pending.len(), 1);
         }
-        let status = restart_worker(handles.clone(), true, Some(session), false).unwrap();
+        let status = restart_worker(handles.clone(), true, Some(session), false, None).unwrap();
         assert!(status.running && status.session.as_deref() != Some(session));
         assert!(handles.uncertain_docs.lock().unwrap().pending.is_empty());
     }
@@ -16759,7 +16961,7 @@ mod real_worker_tests {
         assert_eq!(alive["ok"], true);
 
         // 2. Cancel on an idle worker must return false and NEVER kill the worker.
-        assert!(!worker::cancel_active_request(), "cancel_active_request must be false when idle");
+        assert!(!worker::cancel_active_request(&host.uncertain_docs), "cancel_active_request must be false when idle");
         let (still_alive, _, _) = host.request("document.snapshot", Some(&doc), Some(inc), None, json!({})).expect("idle cancel kept worker alive");
         assert_eq!(still_alive["ok"], true);
 
@@ -16899,6 +17101,63 @@ mod real_worker_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn write_xmp_psd(dir: &Path, payload: &[u8]) -> PathBuf {
+        let psd_path = dir.join("xmp.psd");
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&2u32.to_be_bytes());
+        psd.extend_from_slice(&2u32.to_be_bytes());
+        psd.extend_from_slice(&8u16.to_be_bytes());
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        let mut res = Vec::new();
+        res.extend_from_slice(b"8BIM");
+        res.extend_from_slice(&1060u16.to_be_bytes());
+        res.extend_from_slice(&[0u8, 0u8]);
+        res.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        res.extend_from_slice(payload);
+        if payload.len() % 2 == 1 { res.push(0); }
+        psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&res);
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd.extend_from_slice(&[200u8; 12]);
+        std::fs::write(&psd_path, &psd).unwrap();
+        psd_path
+    }
+
+    #[test]
+    fn round9_utf8_xmp_interior_nul_stages_and_reaches_worker() {
+        let dir = std::env::temp_dir().join(unique_work_stem("r9-utf8-xmp"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let packet = "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?>\
+<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:creator><rdf:Seq><rdf:li>Round9WorkerUTF8</rdf:li></rdf:Seq></dc:creator></rdf:Description>\
+</rdf:RDF></x:xmpmeta> \0 \0 <?xpacket end='w'?>";
+        let psd = write_xmp_psd(&dir, packet.as_bytes());
+        let imported = formats::prepare_external_import(&psd, &dir).unwrap();
+        let staged = imported.xmp_path.expect("UTF-8 XMP with interior NULs must be staged");
+        assert_eq!(std::fs::read(&staged).unwrap(), packet.replace('\0', "").as_bytes());
+        let Some(mut host) = require_worker_for_integration_test() else { return };
+        let (created, _, _) = host.request("document.create", None, None, None,
+            json!({"width": 2, "height": 2, "background": "transparent"})).unwrap();
+        let doc = created["data"]["document"].as_str().unwrap();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+        let (fin, _, _) = host.request("document.finalizeImport", Some(doc), Some(inc), None,
+            json!({"xmpPath": staged, "sourcePath": psd})).unwrap();
+        assert_eq!(fin["ok"], true, "{fin}");
+        let jpg = dir.join("utf8.jpg");
+        let (exp, _, _) = host.request("document.exportImage", Some(doc), Some(inc), None,
+            json!({"destPath": jpg, "format": "jpeg", "quality": 90})).unwrap();
+        assert_eq!(exp["ok"], true, "{exp}");
+        let creator = b"Round9WorkerUTF8";
+        assert!(std::fs::read(jpg).unwrap().windows(creator.len()).any(|w| w == creator));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn fable_round8_utf16_xmp_and_studio_component_validation() {
         // 1. Strict component validation in host studio commands
@@ -16932,31 +17191,7 @@ mod real_worker_tests {
         ] {
             let dir = std::env::temp_dir().join(unique_work_stem(&format!("psd-xmp-{label}")));
             std::fs::create_dir_all(&dir).unwrap();
-            let psd_path = dir.join("xmp.psd");
-            let mut psd = Vec::new();
-            psd.extend_from_slice(b"8BPS");
-            psd.extend_from_slice(&1u16.to_be_bytes());
-            psd.extend_from_slice(&[0u8; 6]);
-            psd.extend_from_slice(&3u16.to_be_bytes());
-            psd.extend_from_slice(&2u32.to_be_bytes());
-            psd.extend_from_slice(&2u32.to_be_bytes());
-            psd.extend_from_slice(&8u16.to_be_bytes());
-            psd.extend_from_slice(&3u16.to_be_bytes());
-            psd.extend_from_slice(&0u32.to_be_bytes());
-            let mut res = Vec::new();
-            res.extend_from_slice(b"8BIM");
-            res.extend_from_slice(&1060u16.to_be_bytes());
-            res.extend_from_slice(&[0u8, 0u8]);
-            res.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            res.extend_from_slice(&payload);
-            if payload.len() % 2 == 1 { res.push(0); }
-            psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
-            psd.extend_from_slice(&res);
-            psd.extend_from_slice(&0u32.to_be_bytes());
-            psd.extend_from_slice(&0u16.to_be_bytes());
-            psd.extend_from_slice(&[200u8; 12]);
-            std::fs::write(&psd_path, &psd).unwrap();
-
+            let psd_path = write_xmp_psd(&dir, &payload);
             let imported = formats::prepare_external_import(&psd_path, &dir).expect("PSD import");
             let xmp_file = imported.xmp_path.as_ref().unwrap_or_else(|| {
                 panic!("{label} UTF-16 XMP should be staged, warnings={:?}", imported.warnings)
@@ -16965,6 +17200,196 @@ mod real_worker_tests {
             assert!(staged_utf8.contains("Round8UTF16Author"), "{label} staged XMP lost content");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn cancellation_handles(worker: Arc<Mutex<WorkerHost>>) -> AsyncHandles {
+        let uncertain_docs = worker.lock().unwrap().uncertain_docs.clone();
+        AsyncHandles { worker, uncertain_docs, agent: Arc::new(agent_server::AgentServerManager::new()) }
+    }
+
+    #[test]
+    fn round10_cancelled_look_never_dispatches_or_returns_provider_data() {
+        let docs = UncertainDocs::default();
+        let op = worker::Operation::begin(&docs, "llm_reverse_engineer_look").unwrap();
+        let capture = worker::Operation::begin(&docs, "document.exportImage").unwrap();
+        drop(capture);
+        // The worker is unlocked during reference decode. Missing credentials
+        // would give a distinct error if the provider path were reached.
+        docs.lock().unwrap().operations.cancel_all();
+        let err = llm::call_vision_llm(Some(&op), &llm::LlmConfig::default(),
+            llm::REFERENCE_LOOK_SYSTEM_PROMPT, "look", &["current", "reference"]).unwrap_err();
+        assert!(err.contains("CANCELLED"), "{err}");
+        assert!(op.check_active().is_err());
+    }
+
+    #[test]
+    fn round10_mcp_binding_identity_and_cancelled_launch() {
+        let docs = UncertainDocs::default();
+        let op = worker::Operation::begin(&docs, "mcp_run_tool").unwrap();
+        let active = || docs.lock().unwrap().operations.active().unwrap();
+        let id = active().operation_id;
+        for name in ["document.snapshot", "layer.exportPng", "document.recipe"] {
+            let exchange = worker::Operation::begin(&docs, name).unwrap();
+            assert_eq!(active().operation_id, id);
+            drop(exchange);
+            assert_eq!(active().operation_id, id);
+            assert_eq!(active().command, "mcp_run_tool");
+        }
+        docs.lock().unwrap().operations.cancel_all();
+        assert!(op.admit::<()>(|| panic!("cancelled bindings must never launch")).unwrap_err().contains("CANCELLED"));
+        assert!(worker::Operation::begin(&docs, "layer.exportPng").is_err());
+    }
+
+    #[test]
+    fn round10_numbered_publication_never_replaces_intervening_files() {
+        let dir = std::env::temp_dir().join(unique_work_stem("publish"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docs = UncertainDocs::default();
+        let op = worker::Operation::begin(&docs, "export").unwrap();
+        let input = dir.join("photo.jpg");
+        let planned = plan_batch_outputs(std::slice::from_ref(&input), &dir, "png").unwrap();
+        let staged = ExportStage::new(&dir, "png").unwrap();
+        std::fs::write(&staged.path, b"encoded").unwrap();
+        std::fs::write(&planned[0], b"intervening").unwrap();
+        let path = publish_numbered(&op, &staged, batch_output_candidates(&input, &dir, "png")).unwrap();
+        assert_eq!(path, dir.join("photo-edited.png"));
+        assert_eq!(std::fs::read(&planned[0]).unwrap(), b"intervening");
+        assert_eq!(std::fs::read(path).unwrap(), b"encoded");
+        let staged = ExportStage::new(&dir, "png").unwrap();
+        std::fs::write(&staged.path, b"encoded").unwrap();
+        let used = std::collections::HashSet::new();
+        let board = dir.join("Hero.png");
+        std::fs::write(&board, b"concurrent").unwrap();
+        let path = publish_numbered(&op, &staged, artboard_candidates(&dir,"Hero","png",&used)).unwrap();
+        assert_eq!(path, dir.join("Hero_2.png"));
+        assert_eq!(std::fs::read(&board).unwrap(), b"concurrent");
+        assert_eq!(std::fs::read(&path).unwrap(), b"encoded");
+        docs.lock().unwrap().operations.cancel_all();
+        assert!(op.publish_new(&staged, &dir.join("cancelled.png")).unwrap_err().contains("CANCELLED"));
+        assert!(!dir.join("cancelled.png").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn round11_artboard_replacement_is_neither_published_nor_unlinked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(unique_work_stem("publish-swap"));
+        std::fs::create_dir(&dir).unwrap();
+        let mut staged = ExportStage::new(&dir, "png").unwrap();
+        staged.create_file().unwrap();
+        let path = staged.path.clone();
+        assert_eq!(path.parent().unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let dest = dir.join("board.png");
+        let op = worker::Operation::begin(&UncertainDocs::default(), "export").unwrap();
+        std::fs::hard_link(&path, dir.join("extra-link")).unwrap();
+        assert!(op.publish_new(&staged, &dest).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(op.publish_new(&staged, &dest).is_err());
+        drop(staged);
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round10_status_reader_and_new_command_reject_stale_cancel() {
+        let handles = cancellation_handles(Arc::new(Mutex::new(WorkerHost::new())));
+        handles.uncertain_docs.lock().unwrap().enter(Some("W".into()));
+        let active = || handles.uncertain_docs.lock().unwrap().operations.active().unwrap().operation_id;
+        let a = worker::Operation::begin(&handles.uncertain_docs, "first").unwrap();
+        let id = active();
+        drop(a);
+        let mut reader = handles.worker.lock().unwrap();
+        assert!(!reader.status().running);
+        for expected in [Some(id), None] {
+            assert_eq!(restart_worker(handles.clone(), true, Some("W"), true, expected).unwrap_err(), "NO_ACTIVE_REQUEST");
+        }
+        let b = worker::Operation::begin(&handles.uncertain_docs, "second").unwrap();
+        b.start_exchange(Some(std::process::id())).unwrap();
+        assert_ne!(id, active());
+        let err = restart_worker_with_kill(handles.clone(), true, Some("W"), true, Some(id),
+            |_| panic!("must not interrupt B")).unwrap_err();
+        assert_eq!(err, "NO_ACTIVE_REQUEST");
+        assert!(!handles.uncertain_docs.lock().unwrap().cancelling);
+        assert_ne!(active(), id);
+    }
+
+    #[test]
+    fn round10_failed_kill_returns_without_waiting_for_wedged_mutex() {
+        let handles = cancellation_handles(Arc::new(Mutex::new(WorkerHost::new())));
+        let _wedged = handles.worker.lock().unwrap();
+        let op = worker::Operation::begin(&handles.uncertain_docs, "document.save").unwrap();
+        op.start_exchange(Some(std::process::id())).unwrap();
+        let start = std::time::Instant::now();
+        let err = restart_worker_with_kill(handles.clone(), true, None, true, None, |pid| {
+            assert_eq!(pid, std::process::id());
+            false
+        }).unwrap_err();
+        assert!(err.contains("CANCEL_FAILED") && start.elapsed().as_secs() < 2, "{err}");
+        let guard = handles.uncertain_docs.lock().unwrap();
+        assert!(!guard.cancelling);
+        assert!(guard.operations.active().is_some(), "can retry cancellation");
+    }
+
+    #[test]
+    fn round10_cancel_unlocked_vision_blocks_replace_and_export_publish() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let handles = cancellation_handles(worker.clone());
+        let session = snap["session"].as_str().unwrap().to_owned();
+        let layer = snap["layers"][0]["id"].as_str().unwrap();
+        let mut temps = TempFileGuard::default();
+        let dir = std::env::temp_dir();
+        let source = temps.path(&dir, "round10-source", "png");
+        let dest = temps.path(&dir, "round10-dest", "psd");
+        let staged = temps.path(&dir, "round10-staged", "psd");
+        std::fs::write(&dest, b"original").unwrap();
+        std::fs::write(&staged, b"replacement").unwrap();
+        let export = LayerExport::capture(&worker, &session, snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), None, layer, &source, false).unwrap();
+        let info = handles.uncertain_docs.lock().unwrap().operations.active().unwrap();
+        assert!(info.pid.is_none() && worker.try_lock().is_ok());
+        let after = std::thread::spawn(move || restart_worker(handles, true, Some(&session), true,
+            Some(info.operation_id))).join().unwrap().unwrap();
+        assert_ne!(after.session.as_deref(), snap["session"].as_str());
+        let seq = worker.lock().unwrap().exchange_seq();
+        let err = export.request("layer.replacePixels", json!({"layerId":layer,"path":source})).unwrap_err();
+        assert!(err.contains("CANCELLED"), "{err}");
+        assert_eq!(worker.lock().unwrap().exchange_seq(), seq);
+        assert!(export.operation.publish(&staged, &dest).unwrap_err().contains("CANCELLED"));
+        assert_eq!(std::fs::read(dest).unwrap(), b"original");
+    }
+
+    #[test]
+    fn round9_cancel_between_exchanges_stops_command_and_restarts_once() {
+        let Some(host) = require_worker_for_integration_test() else { return };
+        let handles = AsyncHandles {
+            uncertain_docs: host.uncertain_docs.clone(),
+            worker: Arc::new(Mutex::new(host)),
+            agent: Arc::new(agent_server::AgentServerManager::new()),
+        };
+        let mut host = handles.worker.lock().unwrap();
+        let _operation = worker::Operation::begin(&handles.uncertain_docs, "compound").unwrap();
+        let (session, _) = host.request_in_live_session("session.ping", json!({})).unwrap();
+        let before = host.status();
+        let seq = host.exchange_seq();
+        let cancel_handles = handles.clone();
+        let cancel = std::thread::spawn(move || restart_worker(cancel_handles, true, Some(&session), true, None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !handles.uncertain_docs.lock().unwrap().cancelling {
+            assert!(!cancel.is_finished() && std::time::Instant::now() < deadline, "missed cancellation");
+            std::thread::yield_now();
+        }
+        assert_eq!(host.request_session("session.ping", json!({})).unwrap_err().code, "CANCELLED");
+        assert_eq!(host.exchange_seq(), seq);
+        assert_eq!(host.status().spawn_count, before.spawn_count);
+        drop(host);
+        let after = cancel.join().unwrap().unwrap();
+        assert_eq!(after.spawn_count, before.spawn_count + 1);
+        assert_ne!(after.session, before.session);
+        assert_eq!(restart_worker(handles.clone(), true, after.session.as_deref(), true, None).unwrap_err(), "NO_ACTIVE_REQUEST");
+        assert_eq!(handles.worker.lock().unwrap().status().pid, after.pid);
     }
 
     #[test]
@@ -17118,7 +17543,7 @@ mod real_worker_tests {
             agent: Arc::new(agent_server::AgentServerManager::new()),
             uncertain_docs,
         };
-        let idle_err = restart_worker(handles.clone(), true, None, true).unwrap_err();
+        let idle_err = restart_worker(handles.clone(), true, None, true, None).unwrap_err();
         assert_eq!(idle_err, "NO_ACTIVE_REQUEST");
         assert_eq!(handles.worker.lock().unwrap().status().pid, pid_before, "idle worker must stay alive");
     }

@@ -1361,10 +1361,61 @@ fn rewrite_xml_decl_to_utf8(xml: &str) -> String {
     out
 }
 
+// Let the XML reader handle quoted attributes, comments, whitespace and
+// matching names. XMP's packet processing instructions are a separate pair.
+fn valid_xmp_envelope(text: &str) -> bool {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0usize;
+    let mut root = false;
+    let mut packet = false;
+    let mut ended = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                if depth == 0 {
+                    if root || ended || !matches!(tag.local_name().as_ref(), "xmpmeta" | "xapmeta" | "RDF") {
+                        return false;
+                    }
+                    root = true;
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 { return false; }
+                depth -= 1;
+            }
+            Ok(Event::PI(pi)) if pi.target() == "xpacket" => {
+                if depth != 0 { return false; }
+                let mut marker = false;
+                for attr in pi.attributes() {
+                    let Ok(attr) = attr else { return false };
+                    match attr.key.0 {
+                        "begin" if !root && !packet => packet = true,
+                        "end" if root && packet && !ended => ended = true,
+                        "begin" | "end" => return false,
+                        _ => continue,
+                    }
+                    marker = true;
+                }
+                if !marker { return false; }
+            }
+            Ok(Event::CData(_)) if depth == 0 => return false,
+            Ok(Event::Text(t)) if depth == 0 && !t.trim().is_empty() => return false,
+            Ok(Event::Eof) => return root && depth == 0 && packet == ended,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
 fn normalize_psd_xmp(payload: &[u8]) -> Option<Vec<u8>> {
-    let has_marker = |s: &str| {
-        s.contains("<x:xmpmeta") || s.contains("<rdf:RDF") || s.contains("<?xpacket")
-    };
+    fn normalize_wide(decoded: String) -> Option<Vec<u8>> {
+        let trimmed = decoded.trim_end_matches('\0').trim_start_matches('\u{feff}');
+        (!trimmed.contains('\0') && valid_xmp_envelope(trimmed))
+            .then(|| rewrite_xml_decl_to_utf8(trimmed).into_bytes())
+    }
     // 1. Check UTF-32 BOM / no-BOM before UTF-16 (since UTF-32LE BOM FF FE 00 00 shares FF FE).
     let utf32_spec = if payload.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
         Some((false, &payload[4..]))
@@ -1393,20 +1444,12 @@ fn normalize_psd_xmp(payload: &[u8]) -> Option<Vec<u8>> {
         if body.len() < 4 || body.len() % 4 != 0 {
             return None;
         }
-        let mut decoded = String::with_capacity(body.len() / 4);
-        for c in body.chunks_exact(4) {
-            let code = if is_le {
-                u32::from_le_bytes([c[0], c[1], c[2], c[3]])
-            } else {
-                u32::from_be_bytes([c[0], c[1], c[2], c[3]])
-            };
-            decoded.push(char::from_u32(code)?);
-        }
-        let trimmed = decoded.trim_end_matches('\0').trim_start_matches('\u{feff}');
-        if trimmed.contains('\0') || !has_marker(trimmed) {
-            return None;
-        }
-        return Some(rewrite_xml_decl_to_utf8(trimmed).into_bytes());
+        let decoded: Option<String> = body.chunks_exact(4).map(|c| {
+            let bytes = [c[0], c[1], c[2], c[3]];
+            char::from_u32(if is_le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+        }).collect();
+        let packet = decoded.and_then(normalize_wide);
+        if packet.is_some() || body.len() != payload.len() { return packet; }
     }
 
     // 2. Check UTF-16 BOM or no-BOM (must precede UTF-8 check because ASCII UTF-16 bytes are valid UTF-8 with NULs).
@@ -1445,22 +1488,19 @@ fn normalize_psd_xmp(payload: &[u8]) -> Option<Vec<u8>> {
                 }
             })
             .collect();
-        let decoded = String::from_utf16(&units).ok()?;
-        let trimmed = decoded.trim_end_matches('\0').trim_start_matches('\u{feff}');
-        if trimmed.contains('\0') || !has_marker(trimmed) {
-            return None;
-        }
-        return Some(rewrite_xml_decl_to_utf8(trimmed).into_bytes());
+        let packet = String::from_utf16(&units).ok().and_then(normalize_wide);
+        // A no-BOM match may just be padded UTF-8. Only a BOM is authoritative.
+        if packet.is_some() || body.len() != payload.len() { return packet; }
     }
 
     // 3. UTF-8 (with or without UTF-8 BOM).
     let text = std::str::from_utf8(payload).ok()?;
     let trimmed = text.trim_end_matches('\0');
     let no_bom = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
-    if no_bom.contains('\0') || !has_marker(no_bom) {
-        return None;
-    }
-    Some(no_bom.as_bytes().to_vec())
+    // Photoshop packets may contain NUL padding inside the UTF-8 resource.
+    // XML parsers reject NULs, so remove padding without truncating later tags.
+    let clean = no_bom.replace('\0', "");
+    valid_xmp_envelope(&clean).then(|| clean.into_bytes())
 }
 
 /// Parse resolution and stage binary Photoshop resources in the private import directory.
@@ -3470,6 +3510,54 @@ mod tests {
     }
 
     #[test]
+    fn round10_xmp_falls_back_from_wide_guesses_and_requires_closure() {
+        for prefix in [b" \0 \0", b" \0\0\0"] {
+            let mut bytes = prefix.to_vec();
+            bytes.extend_from_slice("<rdf:RDF>café</rdf:RDF>".as_bytes());
+            while bytes.len() % 4 != 0 { bytes.push(b' '); }
+            let packet = String::from_utf8(normalize_psd_xmp(&bytes).unwrap()).unwrap();
+            assert_eq!(packet.trim(), "<rdf:RDF>café</rdf:RDF>");
+        }
+        for fragment in ["<rdf:RDF\0>", "<x:xmpmeta>", "<?xpacket begin=''?><rdf:RDF>"] {
+            assert!(normalize_psd_xmp(fragment.as_bytes()).is_none(), "{fragment}");
+        }
+        for valid in ["<rdf:RDF/>", "<rdf:RDF xmlns:rdf='test' />"] {
+            assert_eq!(normalize_psd_xmp(valid.as_bytes()).unwrap(), valid.as_bytes());
+        }
+    }
+
+    #[test]
+    fn round11_xmp_root_local_names_and_cdata_boundaries() {
+        for xml in [
+            "<a:xmpmeta xmlns:a='adobe:ns:meta/'/>", "<xmpmeta xmlns='adobe:ns:meta/'/>",
+            "<x:xapmeta/>", "<r:RDF><![CDATA[inside]]></r:RDF>",
+        ] {
+            assert_eq!(normalize_psd_xmp(xml.as_bytes()).as_deref(), Some(xml.as_bytes()));
+        }
+        for xml in ["<rdf:RDF/><![CDATA[junk]]>", "<![CDATA[]]><rdf:RDF/>", "<a:Xmpmeta/>", "<rdf:rdf/>"] {
+            assert!(normalize_psd_xmp(xml.as_bytes()).is_none(), "{xml}");
+        }
+    }
+
+    #[test]
+    fn round10_balanced_xmp_envelopes_and_xml_end_tag_whitespace() {
+        for xml in [
+            "<rdf:RDF></rdf:RDF >",
+            "<x:xmpmeta><rdf:RDF /></x:xmpmeta\n>",
+            "<?xpacket begin = ''?><x:xmpmeta><rdf:RDF></rdf:RDF\t></x:xmpmeta ><?xpacket end='r'?>",
+        ] {
+            assert_eq!(normalize_psd_xmp(xml.as_bytes()).as_deref(), Some(xml.as_bytes()));
+        }
+        for xml in [
+            "<x:xmpmeta><rdf:RDF/>", "<x:xmpmeta><rdf:RDF></x:xmpmeta>",
+            "<?xpacket begin=''?><rdf:RDF/>", "<?xpacket begin=''?><rdf:RDF/><?xpacket end='w'",
+            "<x:xmpmeta><rdf:RDF/><!-- </x:xmpmeta> -->", "<rdf:RDF><rdf:RDF/>",
+        ] {
+            assert!(normalize_psd_xmp(xml.as_bytes()).is_none(), "{xml}");
+        }
+    }
+
+    #[test]
     fn encodes_valid_animated_gif89a_frames() {
         let dir = std::env::temp_dir().join(format!("neuralchroma-gif-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -3482,6 +3570,32 @@ mod tests {
         assert_eq!(&bytes[..6], b"GIF89a");
         assert_eq!(*bytes.last().unwrap(), 0x3B);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Without a LaunchServices extension mapping, sips -g aborts even on
+    // valid PSDs (nil "format"). ImageIO can still decode the PSD. Require
+    // that decode and probe its lossless output with the same assertions.
+    #[cfg(target_os = "macos")]
+    fn sips_psd_probe_source(path: &Path, width: u32, height: u32, depth: u16) -> PathBuf {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"8BPS");
+        assert_eq!(&bytes[14..18], &height.to_be_bytes());
+        assert_eq!(&bytes[18..22], &width.to_be_bytes());
+        assert_eq!(&bytes[22..24], &depth.to_be_bytes());
+        let formats = crate::cli_command("/usr/bin/sips").arg("--formats").output().unwrap();
+        assert!(formats.status.success());
+        let missing_extension = String::from_utf8_lossy(&formats.stdout).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("com.adobe.photoshop-image") && fields.next() == Some("--")
+        });
+        if !missing_extension { return path.to_owned(); }
+        let decoded = path.with_extension("imageio.png");
+        let result = crate::cli_command("/usr/bin/sips").args(["-s", "format", "png"])
+            .arg(path).arg("--out").arg(&decoded).output().unwrap();
+        assert!(result.status.success(), "sips PSD decode: {}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(image::image_dimensions(&decoded).unwrap(), (width, height));
+        assert_eq!(fs::read(&decoded).unwrap()[24] as u16, depth, "ImageIO changed PNG sample depth");
+        decoded
     }
 
     #[test]
@@ -3628,8 +3742,9 @@ mod tests {
         // while newer macOS releases parse full dimensions; verify when reported and always verify ColorSync CMYK TIFF.
         #[cfg(target_os = "macos")]
         {
+            let probe_source = sips_psd_probe_source(&psd_path, w, h, 8);
             let out = crate::cli_command("/usr/bin/sips")
-                .args(["-g", "pixelWidth", "-g", "pixelHeight", psd_path.to_string_lossy().as_ref()])
+                .args(["-g", "pixelWidth", "-g", "pixelHeight"]).arg(&probe_source)
                 .output()
                 .expect("sips probe");
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3923,8 +4038,9 @@ mod tests {
             // Validate 16-bit PSD (v1) parses with bitsPerSample: 16 in Apple ImageIO (sips)
             #[cfg(target_os = "macos")]
             if !is_psb {
+                let probe_source = sips_psd_probe_source(&out_path, w, h, 16);
                 let probe = crate::cli_command("/usr/bin/sips")
-                    .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "bitsPerSample", out_path.to_string_lossy().as_ref()])
+                    .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "bitsPerSample"]).arg(&probe_source)
                     .output()
                     .expect("sips probe 16-bit psd");
                 let out = String::from_utf8_lossy(&probe.stdout);

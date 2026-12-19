@@ -403,11 +403,13 @@ pub fn parse_provider_text(provider: &str, raw_body: &str) -> Result<String, Str
 }
 
 pub fn call_vision_llm(
+    operation: Option<&crate::worker::Operation>,
     cfg: &LlmConfig,
     system_prompt: &str,
     user_text: &str,
     images_png_b64: &[&str],
 ) -> Result<String, String> {
+    if let Some(op) = operation { op.check_active()?; }
     if cfg.provider != "ollama" && cfg.api_key.trim().is_empty() {
         return Err(format!(
             "No API key configured for Vision-LLM provider '{}'. Open Copilot → Vision-LLM Setup to enter a key or switch to local Ollama.",
@@ -417,12 +419,19 @@ pub fn call_vision_llm(
     let (endpoint, headers, body) =
         build_provider_request(cfg, system_prompt, user_text, images_png_b64);
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let (status, _hdrs, resp_body) = http_post_raw(&endpoint, &headers, None, &body_str, 75)?;
+    // Encoding two full images can itself outlive cancellation. Recheck at
+    // the transport boundary and discard any response from a cancelled call.
+    if let Some(op) = operation { op.check_active()?; }
+    let response = http_post_raw(&endpoint, &headers, None, &body_str, 75, operation);
+    if let Some(op) = operation { op.check_active()?; }
+    let (status, _hdrs, resp_body) = response?;
     if status >= 400 {
         let preview: String = resp_body.chars().take(320).collect();
         return Err(format!("Vision-LLM HTTP {status}: {preview}"));
     }
-    parse_provider_text(&cfg.provider, &resp_body)
+    let parsed = parse_provider_text(&cfg.provider, &resp_body);
+    if let Some(op) = operation { op.check_active()?; }
+    parsed
 }
 
 /// Robustly extracts a JSON object or array from model output (bare JSON, fenced ```json, or mixed prose).

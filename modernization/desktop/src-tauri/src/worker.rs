@@ -15,49 +15,153 @@ use std::time::Instant;
 /// a genuinely wedged C worker without holding the WorkerHost mutex or auto-killing slow legitimate operations.
 static ACTIVE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
 
-/// Lock-free in-flight command telemetry so the UI can display elapsed time and offer
-/// cooperative cancellation when a worker call runs long (without ever acquiring the worker mutex!).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveRequestInfo {
+    pub operation_id: u64,
     pub command: String,
     pub elapsed_ms: u64,
     pub pid: Option<u32>,
 }
 
-static ACTIVE_REQUEST: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-
-fn active_request_slot() -> &'static Mutex<Option<(String, Instant)>> {
-    ACTIVE_REQUEST.get_or_init(|| Mutex::new(None))
+struct RunningOperation {
+    id: u64,
+    thread: thread::ThreadId,
+    command: String,
+    started: Instant,
+    depth: usize,
+    cancelled: bool,
 }
 
-struct ActiveRequestGuard;
+#[derive(Default)]
+pub(super) struct Operations {
+    running: Vec<RunningOperation>,
+    exchange: Option<(u64, u32)>,
+}
 
-impl ActiveRequestGuard {
-    fn enter(command: &str) -> Self {
-        if let Ok(mut g) = active_request_slot().lock() {
-            *g = Some((command.to_string(), Instant::now()));
-        }
-        Self
+impl Operations {
+    fn current(&self) -> Option<&RunningOperation> {
+        self.running.iter().find(|op| op.thread == thread::current().id())
+    }
+
+    pub(super) fn active(&self) -> Option<ActiveRequestInfo> {
+        // During I/O only the owner of that exchange can be interrupted.
+        let op = match self.exchange {
+            Some((id, _)) => self.running.iter().find(|op| op.id == id),
+            None => self.running.iter().rev().find(|op| !op.cancelled),
+        }?;
+        if op.cancelled { return None; }
+        Some(ActiveRequestInfo {
+            operation_id: op.id,
+            command: op.command.clone(),
+            elapsed_ms: op.started.elapsed().as_millis() as u64,
+            pid: self.exchange.map(|(_, pid)| pid),
+        })
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        for op in &mut self.running { op.cancelled = true; }
     }
 }
 
-impl Drop for ActiveRequestGuard {
+// Command bodies run synchronously on a blocking thread. Nested captures,
+// batches and exchanges on that thread share one identity and cancellation
+// lifetime, including time spent outside the worker mutex.
+pub(super) struct Operation {
+    docs: super::UncertainDocs,
+    id: u64,
+}
+
+impl Operation {
+    pub(super) fn begin(docs: &super::UncertainDocs, command: &str) -> Result<Self, HostError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut guard = docs.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check(&guard)?;
+        let running = &mut guard.operations.running;
+        let thread = thread::current().id();
+        let id = if let Some(op) = running.iter_mut().find(|op| op.thread == thread) {
+            op.depth += 1;
+            op.id
+        } else {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            running.push(RunningOperation {
+                id, thread, command: command.into(), started: Instant::now(), depth: 1, cancelled: false,
+            });
+            id
+        };
+        Ok(Self { docs: docs.clone(), id })
+    }
+
+    fn check(guard: &super::NativeDocumentGuard) -> Result<(), HostError> {
+        if guard.cancelling || guard.operations.current().is_some_and(|op| op.cancelled) {
+            return Err(HostError::new("CANCELLED", "Engine operation cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn start_exchange(&self, pid: Option<u32>) -> Result<(), HostError> {
+        let mut guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check(&guard)?;
+        guard.operations.exchange = pid.map(|pid| (self.id, pid));
+        Ok(())
+    }
+
+    fn lock_active(&self) -> Result<std::sync::MutexGuard<'_, super::NativeDocumentGuard>, String> {
+        let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cancelling || !guard.operations.running.iter().any(|op| op.id == self.id && !op.cancelled) {
+            return Err("CANCELLED: Engine operation cancelled".into());
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn check_active(&self) -> Result<(), String> {
+        self.lock_active().map(drop)
+    }
+
+    // Encoding and inference can finish long after the worker lock is released.
+    pub(super) fn finish<T>(&self, result: T) -> Result<T, String> {
+        self.check_active()?;
+        Ok(result)
+    }
+
+    // Serialize the handoff to a separately cancellable background job.
+    pub(super) fn admit<T>(&self, launch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _guard = self.lock_active()?;
+        launch()
+    }
+
+    // Staging alongside the destination makes link creation an atomic,
+    // no-replace publication. The caller's ExportStage removes the staging
+    // link. A filesystem without hard links must fail closed.
+    pub(super) fn publish_new(&self, staged: &super::ExportStage, dest: &Path) -> Result<bool, String> {
+        let _guard = self.lock_active()?;
+        match std::fs::hard_link(staged.verified_path()?, dest) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(format!("Failed publishing {}: {e}", dest.display())),
+        }
+    }
+
+    // Admission and the final atomic rename are serialized with cancellation.
+    // Encoding and writing the staged output must happen outside this lock.
+    pub(super) fn publish(&self, staged: &Path, dest: &Path) -> Result<(), String> {
+        let _guard = self.lock_active()?;
+        std::fs::rename(staged, dest).map_err(|e| format!("Failed finalizing export: {e}"))
+    }
+}
+
+impl Drop for Operation {
     fn drop(&mut self) {
-        if let Ok(mut g) = active_request_slot().lock() {
-            *g = None;
+        let mut guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        let ops = &mut guard.operations;
+        if let Some(index) = ops.running.iter().position(|op| op.id == self.id) {
+            ops.running[index].depth -= 1;
+            if ops.running[index].depth == 0 {
+                ops.running.remove(index);
+                if ops.exchange.is_some_and(|(id, _)| id == self.id) { ops.exchange = None; }
+            }
         }
     }
-}
-
-pub fn active_request_info() -> Option<ActiveRequestInfo> {
-    let guard = active_request_slot().lock().ok()?;
-    let (cmd, started) = guard.as_ref()?;
-    Some(ActiveRequestInfo {
-        command: cmd.clone(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        pid: active_worker_pid(),
-    })
 }
 
 fn worker_dir_owner_alive(name: &str, dir: &Path) -> bool {
@@ -198,19 +302,16 @@ pub fn active_worker_pid() -> Option<u32> {
 
 /// Kills the active worker process ONLY when a request is genuinely in flight.
 /// Returns `false` and leaves an idle worker running if no request is active.
-pub fn cancel_active_request() -> bool {
-    let guard = match active_request_slot().lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    if guard.is_none() {
-        return false;
-    }
-    force_kill_active_worker()
+pub(super) fn cancel_active_request(docs: &super::UncertainDocs) -> bool {
+    let mut guard = docs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.cancelling || !guard.pending.is_empty() { return false; }
+    let Some((_, pid)) = guard.operations.exchange else { return false; };
+    if !kill_worker_pid(pid) { return false; }
+    guard.operations.cancel_all();
+    true
 }
 
-pub fn force_kill_active_worker() -> bool {
-    let Some(pid) = active_worker_pid() else { return false };
+pub(super) fn kill_worker_pid(pid: u32) -> bool {
     #[cfg(unix)]
     let status = crate::cli_command("kill").args(["-9", &pid.to_string()]).status();
     #[cfg(windows)]
@@ -811,6 +912,7 @@ impl WorkerHost {
             .env("TEMP", &child_tmp)
             .env("TMP", &child_tmp);
         cmd.arg("--gimpdir").arg(&profile.0);
+        let guard = self.check_cancellation()?;
         let mut child = cmd.spawn().map_err(|err| {
             HostError::new(
                 "WORKER_SPAWN_FAILED",
@@ -818,6 +920,7 @@ impl WorkerHost {
             )
         })?;
 
+        drop(guard);
         let stdin = child
             .stdin
             .take()
@@ -870,7 +973,7 @@ impl WorkerHost {
             .and_then(Value::as_str)
             .or_else(|| ping_resp.get("session").and_then(Value::as_str))
             .map(ToString::to_string);
-        self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).enter(self.session_id.clone());
+        self.check_cancellation()?.enter(self.session_id.clone());
         self.gimp_version = ping_resp
             .pointer("/data/gimpVersion")
             .and_then(Value::as_str)
@@ -879,7 +982,14 @@ impl WorkerHost {
         Ok(())
     }
 
+    fn check_cancellation(&self) -> Result<std::sync::MutexGuard<'_, super::NativeDocumentGuard>, HostError> {
+        let guard = self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
+        Operation::check(&guard)?;
+        Ok(guard)
+    }
+
     pub fn ensure_started(&mut self) -> Result<(), HostError> {
+        drop(self.check_cancellation()?);
         self.poll_exit();
         if self.crashed {
             let note = self
@@ -1003,9 +1113,13 @@ impl WorkerHost {
         }
 
         let started = Instant::now();
-        let _active_req = ActiveRequestGuard::enter(command);
+        // Serialize admission with restart_worker so a cancel can never fall
+        // between the final check and publication of the PID to interrupt.
+        let operation = Operation::begin(&self.uncertain_docs, command)?;
+        operation.start_exchange(self.child.as_ref().map(Child::id))?;
         let timeout_secs = request_timeout_secs(command);
         let io_result = self.exchange_frame(&json_bytes, timeout_secs);
+        self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).operations.exchange = None;
         let host_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let (resp_json_bytes, resp_bin_bytes) = match io_result {
@@ -1234,6 +1348,16 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round11_cancelled_local_result_is_discarded_after_exchange() {
+        let docs = super::super::UncertainDocs::default();
+        let op = Operation::begin(&docs, "local_depth_map_bytes").unwrap();
+        drop(Operation::begin(&docs, "layer.exportPixels").unwrap());
+        assert_eq!(op.finish(1).unwrap(), 1);
+        docs.lock().unwrap().operations.cancel_all();
+        assert!(op.finish(vec![1, 2, 3]).unwrap_err().contains("CANCELLED"));
+    }
 
     #[test]
     fn wave20_request_bound_rejects_missing_session_before_startup() {

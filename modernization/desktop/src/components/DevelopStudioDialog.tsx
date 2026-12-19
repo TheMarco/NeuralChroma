@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useStudioEditTarget } from "./StudioEditTarget";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { ArrowsClockwise, DownloadSimple, Eye, FolderOpen, Sliders, Sparkle, X } from "@phosphor-icons/react";
 import {
@@ -11,7 +12,6 @@ import {
 import {
   StudioCommitMeta,
   float32ToRgba8,
-  loadStudioSourceBuffer,
   processDevelopFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -71,23 +71,13 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcImageRef = useRef<{
-    w: number;
-    h: number;
-    revision?: number;
-    session?: string;
-    component?: "layer" | "mask";
-    rgba: Uint8ClampedArray;
-    rgbaF32: Float32Array | null;
-    previewW: number;
-    previewH: number;
-    previewRgba: Uint8ClampedArray;
-    previewRgbaF32: Float32Array | null;
-  } | null>(null);
+  const target = useStudioEditTarget(
+    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy
+  );
+  const { source: src, loading } = target;
 
   const [tab, setTab] = useState<DevelopTab>("basic");
   const [showBefore, setShowBefore] = useState(false);
-  const [loading, setLoading] = useState(false);
 
   // Basic + Clarity + Dehaze
   const [exposure, setExposure] = useState(0);
@@ -298,36 +288,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       setShowBefore(false);
       dlg.showModal();
     }
-    if (!documentId || incarnation === null || !layer) return;
-
-    let alive = true;
-    srcImageRef.current = null;
-    setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
-      .then((buf) => {
-        if (!alive) return;
-        srcImageRef.current = {
-          w: buf.w,
-          h: buf.h,
-          revision: buf.revision,
-          session: buf.session,
-          component: buf.component ?? targetComponent,
-          rgba: buf.rgba8,
-          rgbaF32: buf.rgbaF32,
-          previewW: buf.pw,
-          previewH: buf.ph,
-          previewRgba: buf.previewRgba,
-          previewRgbaF32: buf.previewRgbaF32,
-        };
-        setLoading(false);
-      })
-      .catch(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open]);
 
   // Unified single-source-of-truth Develop pipeline: preview and commit execute the exact
   // same float32 math (processDevelopFloat32), using unclipped HDR float32 preview input
@@ -372,21 +333,20 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     return float32ToRgba8(graded);
   };
 
-  useEffect(() => {
-    const src = srcImageRef.current;
+  React.useLayoutEffect(() => {
     const c = canvasRef.current;
     if (!open || !src || !c) return;
-    c.width = src.previewW;
-    c.height = src.previewH;
+    c.width = src.pw;
+    c.height = src.ph;
     const ctx = c.getContext("2d");
     if (!ctx) return;
     const px = showBefore
       ? src.previewRgba
-      : processBuffer(src.previewRgba, src.previewW, src.previewH, src.previewRgbaF32);
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(px), src.previewW, src.previewH), 0, 0);
+      : processBuffer(src.previewRgba, src.pw, src.ph, src.previewRgbaF32);
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(px), src.pw, src.ph), 0, 0);
   }, [
     open,
-    loading,
+    src,
     showBefore,
     exposure,
     contrast,
@@ -411,31 +371,12 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
 
   if (!open) return null;
 
-  const handleCommit = async (asNewLayer: boolean) => {
-    let src = srcImageRef.current;
-    if (!src) return;
-    // "Commit as New Layer" always grades the photo layer rather than creating a gray copy of the mask.
-    if (asNewLayer && (src.component ?? targetComponent) === "mask") {
-      if (!documentId || incarnation === null || !layer) return;
-      const layerBuf = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, "layer");
-      src = {
-        w: layerBuf.w,
-        h: layerBuf.h,
-        revision: layerBuf.revision,
-        session: layerBuf.session,
-        component: "layer",
-        rgba: layerBuf.rgba8,
-        rgbaF32: layerBuf.rgbaF32,
-        previewW: layerBuf.pw,
-        previewH: layerBuf.ph,
-        previewRgba: layerBuf.previewRgba,
-        previewRgbaF32: layerBuf.previewRgbaF32,
-      };
-    }
+  const handleCommit = (asNewLayer: boolean) => target.commit(async (close) => {
+    if (!src || target.disabled || (asNewLayer ? src.component !== "layer" : src.component !== targetComponent)) return;
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
-      component: asNewLayer ? "layer" : (src.component ?? targetComponent),
+      component: src.component,
     };
     if (src.rgbaF32) {
       const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {
@@ -461,10 +402,10 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         hdrComp,
       });
       await onCommit(finalF32, src.w, src.h, asNewLayer ? "Develop Grade" : undefined, commitMeta);
-      onClose();
+      close();
       return;
     }
-    const finalBuf = processBuffer(src.rgba, src.w, src.h);
+    const finalBuf = processBuffer(src.rgba8, src.w, src.h);
     await onCommit(
       new Uint8Array(finalBuf.buffer),
       src.w,
@@ -472,8 +413,8 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       asNewLayer ? "Develop Grade" : undefined,
       commitMeta
     );
-    onClose();
-  };
+    close();
+  }, onClose);
 
   const curBand = hslAdj[activeBand];
 
@@ -492,7 +433,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         <h2 id="develop-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Sliders size={17} weight="duotone" aria-hidden="true" />
           Camera RAW &amp; Develop Studio · 8-Channel HSL, Gradient Map &amp; HDR Tone Map
-          {targetComponent === "mask" && (
+          {target.editingMask && (
             <span
               style={{
                 fontSize: 10.5,
@@ -769,13 +710,18 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       </div>
 
       <div className="dialog-footer">
+        {target.controls}
         <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-        <button type="button" className="btn btn-secondary" disabled={busy || loading} onClick={() => void handleCommit(false)}>
-          {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
-        </button>
-        <button type="button" className="btn btn-primary" disabled={busy || loading} onClick={() => void handleCommit(true)}>
-          <Sparkle size={14} weight="fill" aria-hidden="true" /> Commit as New Layer
-        </button>
+        {!target.newLayer && (
+          <button type="button" className="btn btn-secondary" disabled={target.disabled} onClick={() => void handleCommit(false)}>
+            {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
+          </button>
+        )}
+        {!target.editingMask && (
+          <button type="button" className="btn btn-primary" disabled={target.disabled} onClick={() => void handleCommit(true)}>
+            <Sparkle size={14} weight="fill" aria-hidden="true" /> Commit as New Layer
+          </button>
+        )}
       </div>
     </dialog>
   );

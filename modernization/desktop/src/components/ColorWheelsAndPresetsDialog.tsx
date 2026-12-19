@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { loadStudioPreview, useStudioRequest } from "./StudioEditTarget";
 import { ArrowsOut, FolderOpen, MagicWand, Palette, Sparkle, X } from "@phosphor-icons/react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { LayerNode } from "../protocol";
@@ -6,7 +7,6 @@ import { LutPresetId } from "./LutAndRangePopover";
 import {
   StudioCommitMeta,
   StudioSourceBuffer,
-  loadStudioSourceBuffer,
   processColorWheelsFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -26,7 +26,7 @@ interface ColorWheelsAndPresetsDialogProps {
   targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
-  onApplyPresetLut: (preset: LutPresetId) => Promise<void>;
+  onApplyPresetLut: (preset: LutPresetId, meta: StudioCommitMeta) => Promise<void>;
   onAutoEnhance: () => Promise<void>;
   onSuperResolution: (scale: 2 | 4, denoise: number) => Promise<void>;
   onMatchColor: (referencePath: string, strength: number) => Promise<void>;
@@ -161,8 +161,6 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<"presets" | "wheels" | "enhance">(initialTab);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-  const [rawImage, setRawImage] = useState<StudioSourceBuffer | null>(null);
   const [wheels, setWheels] = useState<ColorWheelValues>({
     shadows: { x: 0, y: 0, lift: 0 },
     midtones: { x: 0, y: 0, gamma: 0 },
@@ -190,85 +188,81 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
   const effectiveComponent: "layer" | "mask" =
     tab === "wheels" && !asNewLayer && targetComponent === "mask" ? "mask" : "layer";
 
+  const { request, commit, committing, commitError } = useStudioRequest(
+    open, workerSession, documentId, incarnation, layer?.id, effectiveComponent, 320
+  );
+  const [rawImage, setRawImage] = useState<{
+    request: typeof request;
+    source?: StudioSourceBuffer;
+    thumbUrl?: string;
+    error?: string;
+  } | null>(null);
+
   useEffect(() => {
     setRawImage(null);
-    setThumbUrl(null);
-    if (!open || !documentId || !layer) return;
-    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-    if (!isTauri) return;
+    if (!request) return;
     let alive = true;
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, effectiveComponent)
-      .then((buf) => {
-        if (!alive) return;
-        setRawImage(buf);
-        setThumbUrl(buf.previewCanvas.toDataURL("image/png"));
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [open, workerSession, documentId, incarnation, layer?.id, effectiveComponent]);
+    void loadStudioPreview(request).then((source) => {
+      if (alive) setRawImage({ request, source, thumbUrl: source.previewCanvas.toDataURL("image/png") });
+    }).catch((err) => {
+      if (alive) setRawImage({ request, error: String(err) });
+    });
+    return () => { alive = false; };
+  }, [request]);
 
+  const current = rawImage?.request === request ? rawImage : null;
+  const thumbUrl = current?.thumbUrl;
+  const error = current?.error || commitError;
+  const disabled = busy || committing || !current?.source;
   if (!open || !layer) return null;
 
-  const commitWheels = async () => {
-    const desiredComp: "layer" | "mask" = asNewLayer ? "layer" : targetComponent;
-    let src = rawImage;
-    if (!src || (src.component ?? "layer") !== desiredComp) {
-      if (!documentId || !layer) return;
-      src = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, desiredComp);
-    }
-    const commitMeta: StudioCommitMeta = {
-      expectedSession: src.session,
-      baseRevision: src.revision,
-      component: desiredComp,
-    };
+  const apply = (action: (meta: StudioCommitMeta, src: StudioSourceBuffer) => Promise<void>) => commit(async (close) => {
+    if (disabled || rawImage?.request !== request || !rawImage.source) return;
+    const source = rawImage.source;
+    await action({ expectedSession: source.session, baseRevision: source.revision, component: source.component }, source);
+    close();
+  }, onClose);
+
+  const commitWheels = () => apply(async (commitMeta, src) => {
     const w = src.w;
     const h = src.h;
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
     const [mr, mg, mb] = wheelVecToRgbShift(wheels.midtones);
     const [hr, hg, hb] = wheelVecToRgbShift(wheels.highlights);
-    try {
-      if (src.rgbaF32) {
-        const outF32 = processColorWheelsFloat32(src.rgbaF32, {
-          shadowShift: [sr, sg, sb],
-          midShift: [mr, mg, mb],
-          highShift: [hr, hg, hb],
-          lift: wheels.shadows.lift,
-          gamma: wheels.midtones.gamma,
-          gain: wheels.highlights.gain,
-        });
-        await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
-        onClose();
-        return;
-      }
-      const d = new Uint8ClampedArray(src.rgba8);
-      const lift = wheels.shadows.lift;
-      const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
-      const gain = 1 + wheels.highlights.gain;
-
-      for (let i = 0; i < d.length; i += 4) {
-        if (d[i + 3] === 0) continue;
-        let r = d[i] / 255;
-        let g = d[i + 1] / 255;
-        let b = d[i + 2] / 255;
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const wSh = Math.pow(Math.max(0, 1 - lum * 1.6), 1.4);
-        const wHi = Math.pow(Math.max(0, lum * 1.6 - 0.6), 1.4);
-        const wMid = Math.max(0, 1 - wSh - wHi);
-        r = Math.pow(Math.max(0, Math.min(1, r * gain + lift + sr * wSh + mr * wMid + hr * wHi)), gamma);
-        g = Math.pow(Math.max(0, Math.min(1, g * gain + lift + sg * wSh + mg * wMid + hg * wHi)), gamma);
-        b = Math.pow(Math.max(0, Math.min(1, b * gain + lift + sb * wSh + mb * wMid + hb * wHi)), gamma);
-        d[i] = Math.round(r * 255);
-        d[i + 1] = Math.round(g * 255);
-        d[i + 2] = Math.round(b * 255);
-      }
-      await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
-      onClose();
-    } catch {
-      // Keep dialog open with the user's grade intact when commit fails (error banner already shown by App)
+    if (src.rgbaF32) {
+      const outF32 = processColorWheelsFloat32(src.rgbaF32, {
+        shadowShift: [sr, sg, sb],
+        midShift: [mr, mg, mb],
+        highShift: [hr, hg, hb],
+        lift: wheels.shadows.lift,
+        gamma: wheels.midtones.gamma,
+        gain: wheels.highlights.gain,
+      });
+      await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
+      return;
     }
-  };
+    const d = new Uint8ClampedArray(src.rgba8);
+    const lift = wheels.shadows.lift;
+    const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
+    const gain = 1 + wheels.highlights.gain;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue;
+      let r = d[i] / 255;
+      let g = d[i + 1] / 255;
+      let b = d[i + 2] / 255;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const wSh = Math.pow(Math.max(0, 1 - lum * 1.6), 1.4);
+      const wHi = Math.pow(Math.max(0, lum * 1.6 - 0.6), 1.4);
+      const wMid = Math.max(0, 1 - wSh - wHi);
+      r = Math.pow(Math.max(0, Math.min(1, r * gain + lift + sr * wSh + mr * wMid + hr * wHi)), gamma);
+      g = Math.pow(Math.max(0, Math.min(1, g * gain + lift + sg * wSh + mg * wMid + hg * wHi)), gamma);
+      b = Math.pow(Math.max(0, Math.min(1, b * gain + lift + sb * wSh + mb * wMid + hb * wHi)), gamma);
+      d[i] = Math.round(r * 255);
+      d[i + 1] = Math.round(g * 255);
+      d[i + 2] = Math.round(b * 255);
+    }
+    await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
+  });
 
   return (
     <dialog
@@ -308,13 +302,13 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
 
       <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="segmented-mini" style={{ alignSelf: "flex-start" }}>
-          <button type="button" className={tab === "presets" ? "is-active" : ""} onClick={() => setTab("presets")}>
+          <button type="button" disabled={committing} className={tab === "presets" ? "is-active" : ""} onClick={() => setTab("presets")}>
             Live Visual Presets
           </button>
-          <button type="button" className={tab === "wheels" ? "is-active" : ""} onClick={() => setTab("wheels")}>
+          <button type="button" disabled={committing} className={tab === "wheels" ? "is-active" : ""} onClick={() => setTab("wheels")}>
             3-Way Color Wheels
           </button>
-          <button type="button" className={tab === "enhance" ? "is-active" : ""} onClick={() => setTab("enhance")}>
+          <button type="button" disabled={committing} className={tab === "enhance" ? "is-active" : ""} onClick={() => setTab("enhance")}>
             Super-Res, Auto-Enhance &amp; Match Color
           </button>
         </div>
@@ -324,11 +318,8 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
             <button
               type="button"
               className="visual-preset-tile"
-              disabled={busy}
-              onClick={async () => {
-                await onAutoEnhance();
-                onClose();
-              }}
+              disabled={disabled}
+              onClick={() => void apply(() => onAutoEnhance())}
             >
               <div className="visual-preset-thumb">
                 {thumbUrl ? (
@@ -344,11 +335,8 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
                 key={look.id}
                 type="button"
                 className="visual-preset-tile"
-                disabled={busy}
-                onClick={async () => {
-                  await onApplyPresetLut(look.id);
-                  onClose();
-                }}
+                disabled={disabled}
+                onClick={() => void apply((meta) => onApplyPresetLut(look.id, meta))}
               >
                 <div className="visual-preset-thumb">
                   {thumbUrl ? <img src={thumbUrl} alt="" style={{ filter: look.cssFilter }} /> : <Palette size={20} />}
@@ -389,7 +377,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
             </div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                <input type="checkbox" checked={asNewLayer} onChange={(e) => setAsNewLayer(e.target.checked)} />
+                <input type="checkbox" disabled={busy || committing} checked={asNewLayer} onChange={(e) => setAsNewLayer(e.target.checked)} />
                 Commit as new non-destructive Color Grade layer
               </label>
               <button
@@ -430,22 +418,16 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
-                  disabled={busy}
-                  onClick={async () => {
-                    await onSuperResolution(srScale, srDenoise);
-                    onClose();
-                  }}
+                  disabled={disabled}
+                  onClick={() => void apply(() => onSuperResolution(srScale, srDenoise))}
                 >
                   Upscale Layer {srScale}× Now
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  disabled={busy}
-                  onClick={async () => {
-                    await onAutoEnhance();
-                    onClose();
-                  }}
+                  disabled={disabled}
+                  onClick={() => void apply(() => onAutoEnhance())}
                 >
                   <MagicWand size={13} aria-hidden="true" /> Apple ML Auto-Enhance
                 </button>
@@ -480,11 +462,8 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
                 type="button"
                 className="btn btn-primary btn-xs"
                 style={{ alignSelf: "flex-start" }}
-                disabled={busy || !matchPath}
-                onClick={async () => {
-                  await onMatchColor(matchPath, matchStrength);
-                  onClose();
-                }}
+                disabled={disabled || !matchPath}
+                onClick={() => void apply(() => onMatchColor(matchPath, matchStrength))}
               >
                 Transfer Color Mood to Layer
               </button>
@@ -494,12 +473,13 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
       </div>
 
       <div className="dialog-footer">
+        {error && <span role="alert">{error}</span>}
         <button type="button" className="btn btn-secondary" onClick={onClose}>
           Close
         </button>
         {tab === "wheels" && (
-          <button type="button" className="btn btn-primary" disabled={busy || !rawImage} onClick={() => void commitWheels()}>
-            {busy ? "Grading…" : "Apply Color Wheels"}
+          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => void commitWheels()}>
+            {busy || committing ? "Grading…" : "Apply Color Wheels"}
           </button>
         )}
       </div>

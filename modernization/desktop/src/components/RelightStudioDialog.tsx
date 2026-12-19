@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useStudioEditTarget } from "./StudioEditTarget";
 import { LightbulbFilament, Sparkle, Sun, X } from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
 import {
   StudioCommitMeta,
-  loadStudioSourceBuffer,
+  downsampleRgbaFloat32,
+  float32ToRgba8,
+  rgba8ToFloat32,
   processRelightFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -84,11 +87,12 @@ function hexToFloatRgb(hex: string): [number, number, number] {
 }
 
 // Compute Sobel surface normal map + subtle height estimate from RGBA pixels
-function buildNormalMapRgba(src: Uint8ClampedArray, w: number, h: number, relief: number): Uint8ClampedArray {
+function buildNormalMapRgba(src: Uint8ClampedArray | Float32Array, w: number, h: number, relief: number): Uint8ClampedArray {
   const lum = new Float32Array(w * h);
+  const scale = src instanceof Float32Array ? 1 : 255;
   for (let i = 0; i < w * h; i++) {
     const o = i * 4;
-    lum[i] = (0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2]) / 255;
+    lum[i] = (0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2]) / scale;
   }
   const out = new Uint8ClampedArray(w * h * 4);
   const sample = (x: number, y: number) => {
@@ -201,6 +205,12 @@ function renderRelightWebGL(
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    gl.deleteProgram(prog);
+    throw new Error("WebGL2 could not link the relight shaders.");
+  }
   gl.useProgram(prog);
 
   const vbo = gl.createBuffer()!;
@@ -309,18 +319,10 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcRef = useRef<{
-    w: number;
-    h: number;
-    revision?: number;
-    session?: string;
-    component?: "layer" | "mask";
-    rgba: Uint8ClampedArray;
-    rgbaF32: Float32Array | null;
-    pw: number;
-    ph: number;
-    prgba: Uint8ClampedArray;
-  } | null>(null);
+  const target = useStudioEditTarget(
+    open, workerSession, documentId, incarnation, layer?.id, targetComponent, 520, busy
+  );
+  const { source: src, loading } = target;
 
   const [lights, setLights] = useState<LightSource[]>(() => LIGHTING_PRESETS[0].lights.map((l) => ({ ...l })));
   const [selectedId, setSelectedId] = useState("key");
@@ -330,8 +332,6 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const [shininess, setShininess] = useState(LIGHTING_PRESETS[0].shininess);
   const [relief, setRelief] = useState(LIGHTING_PRESETS[0].relief);
   const [showNormals, setShowNormals] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [previewSize, setPreviewSize] = useState({ w: 480, h: 300 });
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -341,51 +341,40 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
       return;
     }
     if (!dlg.open) dlg.showModal();
-    if (!documentId || incarnation === null || !layer) return;
-    let alive = true;
-    srcRef.current = null;
-    setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
-      .then((buf) => {
-        if (!alive) return;
-        srcRef.current = {
-          w: buf.w,
-          h: buf.h,
-          revision: buf.revision,
-          session: buf.session,
-          component: buf.component ?? targetComponent,
-          rgba: buf.rgba8,
-          rgbaF32: buf.rgbaF32,
-          pw: buf.pw,
-          ph: buf.ph,
-          prgba: buf.previewRgba,
-        };
-        setPreviewSize({ w: buf.pw, h: buf.ph });
-      })
-      .catch(() => {
-        if (alive) srcRef.current = null;
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open]);
 
-  // Live 60fps WebGL2 Relight Preview
-  useEffect(() => {
-    if (!open || !srcRef.current || !previewCanvasRef.current) return;
-    const src = srcRef.current;
-    const normals = buildNormalMapRgba(src.prgba, src.pw, src.ph, relief);
-    renderRelightWebGL(previewCanvasRef.current, src.pw, src.ph, src.prgba, normals, {
-      ambient,
-      specular,
-      shininess,
-      showNormals,
-      lights,
-    });
-  }, [open, loading, lights, ambient, specular, shininess, relief, showNormals, previewSize]);
+  const [previewError, setPreviewError] = useState("");
+  React.useLayoutEffect(() => {
+    setPreviewError("");
+    if (!open || !src || !previewCanvasRef.current) return;
+    const canvas = previewCanvasRef.current;
+    try {
+      const { pw, ph, previewRgba } = src;
+      const hdr = src.previewRgbaF32 ?? (src.rgbaF32
+        ? downsampleRgbaFloat32(src.rgbaF32, src.w, src.h, pw, ph) : null);
+      const normals = !hdr || showNormals ? buildNormalMapRgba(hdr ?? previewRgba, pw, ph, relief) : null;
+      if (!hdr && normals && renderRelightWebGL(canvas, pw, ph, previewRgba, normals, {
+        ambient, specular, shininess, showNormals, lights,
+      })) return;
+      canvas.width = pw;
+      canvas.height = ph;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("No WebGL2 or 2D canvas available.");
+      let pixels: Uint8ClampedArray;
+      if (showNormals && normals) {
+        // The packed texture stores height in alpha. Inspection displays
+        // the original coverage, just like the shader's base.a.
+        pixels = normals;
+        for (let i = 3; i < pixels.length; i += 4) pixels[i] = previewRgba[i];
+      } else {
+        pixels = float32ToRgba8(processRelightFloat32(hdr ?? rgba8ToFloat32(previewRgba), pw, ph,
+          { ambient, specular, shininess, relief, lights }));
+      }
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), src.pw, src.ph), 0, 0);
+    } catch (err) {
+      setPreviewError("Could not render the relight preview. " + String(err));
+    }
+  }, [open, src, lights, ambient, specular, shininess, relief, showNormals]);
 
   if (!open) return null;
 
@@ -398,30 +387,12 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     setLights((prev) => prev.map((l) => (l.id === id ? { ...l, x: nx, y: ny } : l)));
   };
 
-  const handleCommit = async (asNewLayer: boolean) => {
-    let src = srcRef.current;
-    if (!src) return;
-    // "Commit as Relit Layer" always sources the photo layer, never a gray copy of the mask.
-    if (asNewLayer && (src.component ?? targetComponent) === "mask") {
-      if (!documentId || incarnation === null || !layer) return;
-      const layerBuf = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, "layer");
-      src = {
-        w: layerBuf.w,
-        h: layerBuf.h,
-        revision: layerBuf.revision,
-        session: layerBuf.session,
-        component: "layer",
-        rgba: layerBuf.rgba8,
-        rgbaF32: layerBuf.rgbaF32,
-        pw: layerBuf.pw,
-        ph: layerBuf.ph,
-        prgba: layerBuf.previewRgba,
-      };
-    }
+  const handleCommit = (asNewLayer: boolean) => target.commit(async (close) => {
+    if (!src || previewError || target.disabled || (asNewLayer ? src.component !== "layer" : src.component !== targetComponent)) return;
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
-      component: asNewLayer ? "layer" : (src.component ?? targetComponent),
+      component: src.component,
     };
     if (src.rgbaF32) {
       const relitF32 = processRelightFloat32(src.rgbaF32, src.w, src.h, {
@@ -432,22 +403,24 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
         lights,
       });
       await onCommit(relitF32, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined, commitMeta);
-      onClose();
+      close();
       return;
     }
-    const normals = buildNormalMapRgba(src.rgba, src.w, src.h, relief);
+    const normals = buildNormalMapRgba(src.rgba8, src.w, src.h, relief);
     const offscreen = document.createElement("canvas");
-    const relit = renderRelightWebGL(offscreen, src.w, src.h, src.rgba, normals, {
+    const relit = renderRelightWebGL(offscreen, src.w, src.h, src.rgba8, normals, {
       ambient,
       specular,
       shininess,
       showNormals: false,
       lights,
     });
-    if (!relit) return;
-    await onCommit(relit, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined, commitMeta);
-    onClose();
-  };
+    const pixels = relit ?? new Uint8Array(float32ToRgba8(processRelightFloat32(
+      rgba8ToFloat32(src.rgba8), src.w, src.h, { ambient, specular, shininess, relief, lights }
+    )));
+    await onCommit(pixels, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined, commitMeta);
+    close();
+  }, onClose);
 
   return (
     <dialog
@@ -464,7 +437,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
         <h2 id="relight-studio-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Sun size={17} weight="duotone" color="#fbbf24" aria-hidden="true" />
           Real-Time 3D WebGL2 Relighting Rig &amp; Normal Map Studio
-          {targetComponent === "mask" && (
+          {target.editingMask && (
             <span
               style={{
                 fontSize: 10.5,
@@ -504,8 +477,9 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
             onPointerLeave={() => setDraggingId(null)}
           >
             <canvas
+              key={src?.previewRgbaF32 || src?.rgbaF32 ? "float" : "byte"}
               ref={previewCanvasRef}
-              style={{ width: "100%", height: "auto", display: "block" }}
+              style={{ width: "100%", height: "auto", display: src ? "block" : "none" }}
             />
             {lights.map((light) =>
               light.enabled ? (
@@ -698,16 +672,22 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
       </div>
 
       <div className="dialog-footer">
+        {target.controls}
+        {previewError && <span role="alert">{previewError}</span>}
         <button type="button" className="btn-ghost" onClick={onClose}>
           Cancel
         </button>
-        <button type="button" className="btn-ghost" disabled={busy || loading} onClick={() => void handleCommit(false)}>
-          {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
-        </button>
-        <button type="button" className="btn-primary" disabled={busy || loading} onClick={() => void handleCommit(true)}>
-          <Sparkle size={14} weight="fill" aria-hidden="true" />
-          Commit as Relit Layer
-        </button>
+        {!target.newLayer && (
+          <button type="button" className="btn-ghost" disabled={target.disabled || !!previewError} onClick={() => void handleCommit(false)}>
+            {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
+          </button>
+        )}
+        {!target.editingMask && (
+          <button type="button" className="btn-primary" disabled={target.disabled || !!previewError} onClick={() => void handleCommit(true)}>
+            <Sparkle size={14} weight="fill" aria-hidden="true" />
+            Commit as Relit Layer
+          </button>
+        )}
       </div>
     </dialog>
   );

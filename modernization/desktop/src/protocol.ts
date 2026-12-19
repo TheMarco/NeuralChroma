@@ -853,6 +853,7 @@ export async function getWorkerStatus(): Promise<WorkerStatus> {
 }
 
 export interface ActiveWorkerRequestInfo {
+  operationId: number;
   command: string;
   elapsedMs: number;
   pid?: number | null;
@@ -869,12 +870,13 @@ export async function cancelWorkerRequest(): Promise<boolean> {
 export async function restartWorker(
   force: boolean,
   acknowledgedSession?: string,
-  cancelActiveOnly = false
+  cancelActiveOnly = false,
+  operationId?: number
 ): Promise<WorkerStatus> {
   return invoke<WorkerStatus>(
     "worker_restart",
     cancelActiveOnly
-      ? { force, acknowledgedSession, cancelActiveOnly: true }
+      ? { force, acknowledgedSession, cancelActiveOnly: true, operationId }
       : { force, acknowledgedSession }
   );
 }

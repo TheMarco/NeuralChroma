@@ -732,6 +732,7 @@ export const App: React.FC = () => {
   const [imageSizeOpen, setImageSizeOpen] = useState(false);
   const [colorProfileOpen, setColorProfileOpen] = useState(false);
   const [simulationLabel, setSimulationLabel] = useState("");
+  const printRequestRef = useRef(0);
   const [printBlobUrl, setPrintBlobUrl] = useState<string | null>(null);
   const [layerContextMenu, setLayerContextMenu] = useState<LayerContextMenuState | null>(null);
   const [layerRenameReq, setLayerRenameReq] = useState<{ layerId: string; seq: number } | null>(null);
@@ -838,6 +839,7 @@ export const App: React.FC = () => {
   const [animationOpen, setAnimationOpen] = useState(false);
   const [photoMergeOpen, setPhotoMergeOpen] = useState(false);
   const [tetherOpen, setTetherOpen] = useState(false);
+  const creativePipelineRef = useRef<symbol | null>(null);
   const [creativeFxOpen, setCreativeFxOpen] = useState(false);
   const [hdrExposureEv, setHdrExposureEv] = useState(0);
   const [hdrHudOpen, setHdrHudOpen] = useState(false);
@@ -941,6 +943,7 @@ export const App: React.FC = () => {
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const restartSessionRef = useRef<string | undefined>(undefined);
   const restartCancelOnlyRef = useRef(false);
+  const restartOperationRef = useRef<number | undefined>(undefined);
   const [restartReason, setRestartReason] = useState<string | null>(null);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
@@ -6225,7 +6228,11 @@ export const App: React.FC = () => {
     }
   }, [restartConfirmOpen]);
 
-  const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelActiveOnly?: boolean) => {
+  const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelActiveOnly?: boolean, operationId?: number) => {
+    // Dismiss the native modal before any recovery confirmation, and
+    // invalidate a print even if its PNG is already waiting for layout.
+    setCreativeFxOpen(false);
+    printRequestRef.current += 1;
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
@@ -6252,6 +6259,7 @@ export const App: React.FC = () => {
     if (!confirmedDiscard) {
       restartSessionRef.current = tabsRef.current[0]?.snapshot.session ?? worker?.session ?? undefined;
       restartCancelOnlyRef.current = Boolean(cancelActiveOnly);
+      restartOperationRef.current = operationId;
       setRestartReason(null);
     }
     if (await restartDecision(prevTabs.some(needsSave), confirmedDiscard) === "confirm") {
@@ -6264,7 +6272,8 @@ export const App: React.FC = () => {
     setBusyCmd(true);
     setBanner(null);
     try {
-      const status = await restartWorker(confirmedDiscard, restartSessionRef.current, restartCancelOnlyRef.current);
+      const status = await restartWorker(confirmedDiscard, restartSessionRef.current, restartCancelOnlyRef.current, restartOperationRef.current);
+      creativePipelineRef.current = null;
       restartCancelOnlyRef.current = false;
       pendingAppExitRef.current = false;
       setPendingCloseKey(null);
@@ -6365,7 +6374,7 @@ export const App: React.FC = () => {
         restartCancelOnlyRef.current = false;
         setSlowWorkerReq(null);
         setRestartConfirmOpen(false);
-        const msg = "Engine operation already finished — worker left running.";
+        const msg = "Engine operation already finished. Worker left running.";
         setBanner({ severity: "info", message: msg });
         announce(msg);
         return;
@@ -6391,7 +6400,7 @@ export const App: React.FC = () => {
       });
     } finally {
       restartingWorkerRef.current = false;
-      setBusyCmd(false);
+      setBusyCmd(creativePipelineRef.current !== null);
     }
   }, [announce, markDocumentUncertain, openAnyPath, restorePreMaskColorsIfNeeded, worker?.session]);
 
@@ -7463,7 +7472,7 @@ export const App: React.FC = () => {
   );
 
   const handleApplyLut = useCallback(
-    async (opts: { preset?: LutPresetId; cubePath?: string; strength: number; asNewLayer: boolean }) => {
+    async (opts: { preset?: LutPresetId; cubePath?: string; strength: number; asNewLayer: boolean }, meta?: StudioCommitMeta) => {
       if (!doc || !activeLayer) return;
       const targetComp: "layer" | "mask" =
         !opts.asNewLayer && activeTarget?.component === "mask" && activeLayer.hasMask ? "mask" : "layer";
@@ -7475,6 +7484,7 @@ export const App: React.FC = () => {
           dirtyRegions?: DirtyRect[];
         }>("layer.applyLut", {
           ...boundDocument(doc),
+          ...(meta && { expectedSession: meta.expectedSession, baseRevision: meta.baseRevision }),
           arguments: {
             layerId: activeLayer.id,
             component: targetComp,
@@ -7493,6 +7503,7 @@ export const App: React.FC = () => {
           );
         } else {
           handleProtocolFailure("layer.applyLut", env);
+          if (meta) throw new Error(env.error?.message ?? "Failed to apply preset");
         }
       } finally {
         setBusyCmd(false);
@@ -7648,10 +7659,11 @@ export const App: React.FC = () => {
   const handleLocalVision = useCallback(
     async (
       action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res",
-      opts?: { scale?: 2 | 4; denoise?: number; invertMask?: boolean }
+      opts?: { scale?: 2 | 4; denoise?: number; invertMask?: boolean },
+      reportFailure = false
     ) => {
       if (!doc || !activeLayer) return;
-      await runLocalVisionOnTarget(
+      const outcome = await runLocalVisionOnTarget(
         {
           document: doc.document,
           incarnation: doc.incarnation,
@@ -7661,6 +7673,7 @@ export const App: React.FC = () => {
         action,
         opts
       );
+      if (reportFailure && outcome === "error") throw new Error("Local enhancement failed. See the engine error for details.");
     },
     [activeLayer, doc, runLocalVisionOnTarget]
   );
@@ -7856,12 +7869,14 @@ export const App: React.FC = () => {
           referencePath,
           strength,
         });
-        if (env.ok && env.data?.snapshot) {
+        if (!env.ok) throw new Error(env.error?.message ?? "Color matching failed");
+        if (env.data?.snapshot) {
           applySnapshot(env.data.snapshot, env.data.dirtyRegions);
         }
         announce("Matched CIE L*a*b* color mood from reference photo");
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
+        throw err;
       } finally {
         setBusyCmd(false);
       }
@@ -9304,10 +9319,13 @@ export const App: React.FC = () => {
       window.print();
       return;
     }
+    const request = ++printRequestRef.current;
     setBusyCmd(true);
     try {
       await cancelBlendModePreview();
+      if (request !== printRequestRef.current) return;
       const pngBytes = await preparePrintPng(requireWorkerSession(doc), doc.document, doc.incarnation);
+      if (request !== printRequestRef.current) return;
       const copy = new Uint8Array(pngBytes.byteLength);
       copy.set(pngBytes);
       const blobUrl = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
@@ -9316,11 +9334,13 @@ export const App: React.FC = () => {
         return blobUrl;
       });
       await new Promise((resolve) => window.setTimeout(resolve, 140));
-      window.print();
+      if (request === printRequestRef.current) window.print();
     } catch (err) {
-      setBanner({ severity: "error", message: `Print failed: ${String(err)}` });
+      if (request === printRequestRef.current) {
+        setBanner({ severity: "error", message: `Print failed: ${String(err)}` });
+      }
     } finally {
-      setBusyCmd(false);
+      if (!restartingWorkerRef.current) setBusyCmd(false);
     }
   }, [cancelBlendModePreview, doc]);
 
@@ -17448,9 +17468,9 @@ export const App: React.FC = () => {
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setColorStudioOpen(false)}
-          onApplyPresetLut={(preset) => handleApplyLut({ preset, strength: 0.9, asNewLayer: true })}
-          onAutoEnhance={() => handleLocalVision("auto-enhance")}
-          onSuperResolution={(scale, denoise) => handleLocalVision("super-res", { scale, denoise })}
+          onApplyPresetLut={(preset, meta) => handleApplyLut({ preset, strength: 0.9, asNewLayer: true }, meta)}
+          onAutoEnhance={() => handleLocalVision("auto-enhance", undefined, true)}
+          onSuperResolution={(scale, denoise) => handleLocalVision("super-res", { scale, denoise }, true)}
           onMatchColor={handleLocalMatchColor}
           onApplyColorWheels={handleCommitColorWheels}
         />
@@ -17930,43 +17950,55 @@ export const App: React.FC = () => {
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setCreativeFxOpen(false)}
+          onRecover={slowWorkerReq ? () => void handleRestartWorker(false, true, slowWorkerReq.operationId) : undefined}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>
             handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName, meta)
           }
           onRunPipelineSteps={async (name, steps, permissions, pluginId, paramValues) => {
-            if (!doc?.session || !activeLayer) return;
-            const boundSteps = steps.map((st) => ({
-              ...st,
-              arguments: Object.fromEntries(
-                Object.entries(st.arguments ?? {}).map(([k, v]) => [
-                  k,
-                  v === "$activeLayer" ? activeLayer.id : v,
-                ])
-              ),
-            }));
-            // H8: Installed plugins call plugins_run_pipeline (strictly disk manifest);
-            // unsaved interactive tests call the separate run_interactive_action_pipeline.
-            const out = pluginId
-              ? await pluginsRunPipeline({
-                  pluginId,
-                  document: doc.document,
-                  incarnation: doc.incarnation,
-                  workerSession: doc.session,
-                  name,
-                  paramValues,
-                  targetLayerId: activeLayer.id,
-                })
-              : await runInteractiveActionPipeline({
-                  document: doc.document,
-                  incarnation: doc.incarnation,
-                  expectedSession: doc.session,
-                  name,
-                  permissions,
-                  steps: boundSteps,
-                });
-            if (out?.snapshot) applySnapshot(out.snapshot);
-            const stepMode = out?.atomic === false ? "steps" : "atomic steps";
-            announce(`Executed Sandboxed Plugin Pipeline "${name}" (${out?.executed ?? boundSteps.length} ${stepMode})`);
+            if (!doc?.session || !activeLayer || creativePipelineRef.current) return;
+            const run = Symbol();
+            creativePipelineRef.current = run;
+            setBusyCmd(true);
+            try {
+              const boundSteps = steps.map((st) => ({
+                ...st,
+                arguments: Object.fromEntries(
+                  Object.entries(st.arguments ?? {}).map(([k, v]) => [
+                    k,
+                    v === "$activeLayer" ? activeLayer.id : v,
+                  ])
+                ),
+              }));
+              // H8: Installed plugins call plugins_run_pipeline (strictly disk manifest);
+              // unsaved interactive tests call the separate run_interactive_action_pipeline.
+              const out = pluginId
+                ? await pluginsRunPipeline({
+                    pluginId,
+                    document: doc.document,
+                    incarnation: doc.incarnation,
+                    workerSession: doc.session,
+                    name,
+                    paramValues,
+                    targetLayerId: activeLayer.id,
+                  })
+                : await runInteractiveActionPipeline({
+                    document: doc.document,
+                    incarnation: doc.incarnation,
+                    expectedSession: doc.session,
+                    name,
+                    permissions,
+                    steps: boundSteps,
+                  });
+              if (creativePipelineRef.current !== run) return;
+              if (out?.snapshot) applySnapshot(out.snapshot);
+              const stepMode = out?.atomic === false ? "steps" : "atomic steps";
+              announce(`Executed Sandboxed Plugin Pipeline "${name}" (${out?.executed ?? boundSteps.length} ${stepMode})`);
+            } finally {
+              if (creativePipelineRef.current === run) {
+                creativePipelineRef.current = null;
+                if (!restartingWorkerRef.current) setBusyCmd(false);
+              }
+            }
           }}
         />
       )}
@@ -18107,7 +18139,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {slowWorkerReq && (
+      {slowWorkerReq && !creativeFxOpen && (
         <div
           className="skill-rec-pill glass-island"
           role="status"
@@ -18121,7 +18153,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger btn-xs"
-            onClick={() => void handleRestartWorker(false, true)}
+            onClick={() => void handleRestartWorker(false, true, slowWorkerReq.operationId)}
           >
             Cancel &amp; Recover
           </button>

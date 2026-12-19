@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useStudioEditTarget } from "./StudioEditTarget";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   Code,
@@ -29,7 +30,7 @@ import {
 import { compilePixelKernel } from "../utils/safeKernel";
 import {
   StudioCommitMeta,
-  loadStudioSourceBuffer,
+  float32ToRgba8,
   processCreativeFxFloat32,
   processCustomKernelFloat32,
 } from "../utils/studioPixelPipeline";
@@ -498,6 +499,7 @@ interface CreativeFxPluginDialogProps {
   targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
+  onRecover?: () => void;
   onCommit: (
     rgba: Uint8Array | Float32Array,
     w: number,
@@ -523,28 +525,15 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   targetComponent = "layer",
   busy,
   onClose,
+  onRecover,
   onCommit,
   onRunPipelineSteps,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcRef = useRef<{
-    w: number;
-    h: number;
-    revision?: number;
-    session?: string;
-    component?: "layer" | "mask";
-    rgba: Uint8ClampedArray;
-    rgbaF32: Float32Array | null;
-    pw: number;
-    ph: number;
-    prgba: Uint8ClampedArray;
-  } | null>(null);
-
   const [tab, setTab] = useState<"fx" | "plugins">("fx");
   const [activeFx, setActiveFx] = useState<FxId>("anamorphic-flare");
   const [strength, setStrength] = useState(0.72);
-  const [loading, setLoading] = useState(false);
 
   // Modern Plugin SDK 2.0 state
   const [plugins, setPlugins] = useState<UserPluginSpec[]>([]);
@@ -555,6 +544,12 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   const [pluginVersion, setPluginVersion] = useState("2.0.0");
   const [pluginCategory, setPluginCategory] = useState("Color Grading");
   const [pluginKind, setPluginKind] = useState<PluginKind>("pixel-kernel");
+  const pipelineMode = tab === "plugins" && pluginKind === "action-pipeline";
+  const target = useStudioEditTarget(
+    open, workerSession, documentId, incarnation, layer?.id, pipelineMode ? "layer" : targetComponent, 500, busy
+  );
+  const { source: src } = target;
+
   const [pluginPermissions, setPluginPermissions] = useState<string[]>(
     SDK_TEMPLATES[0].permissions ?? ["pixel:read", "pixel:write"]
   );
@@ -602,43 +597,11 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 
   useEffect(() => {
     const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (!open) {
-      if (dlg.open) dlg.close();
-      return;
-    }
+    if (!open || !dlg) return;
     if (!dlg.open) dlg.showModal();
     void pluginsList().then(setPlugins).catch(() => {});
-    if (!documentId || incarnation === null || !layer) return;
-    let alive = true;
-    srcRef.current = null;
-    setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 500, targetComponent)
-      .then((buf) => {
-        if (!alive) return;
-        srcRef.current = {
-          w: buf.w,
-          h: buf.h,
-          revision: buf.revision,
-          session: buf.session,
-          component: buf.component ?? targetComponent,
-          rgba: buf.rgba8,
-          rgbaF32: buf.rgbaF32,
-          pw: buf.pw,
-          ph: buf.ph,
-          prgba: buf.previewRgba,
-        };
-      })
-      .catch(() => {
-        if (alive) srcRef.current = null;
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+    return () => { if (dlg.open) dlg.close(); };
+  }, [open]);
 
   // Flatten typed params into numeric dictionary for safeKernel AST
   const numericKernelParams = useMemo(() => {
@@ -708,22 +671,37 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (!open || !srcRef.current || !canvasRef.current) return;
-    const src = srcRef.current;
+  React.useLayoutEffect(() => {
+    if (!open || !src || !canvasRef.current) return;
     const c = canvasRef.current;
     c.width = src.pw;
     c.height = src.ph;
     const ctx = c.getContext("2d")!;
     if (tab === "plugins" && pluginKind === "action-pipeline") {
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(src.prgba), src.pw, src.ph), 0, 0);
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(src.previewRgba), src.pw, src.ph), 0, 0);
       return;
     }
-    const out = tab === "fx" ? applyProFx(src.prgba, src.pw, src.ph, activeFx, strength) : runCustomKernel(src.prgba, src.pw, src.ph);
+    let out: Uint8ClampedArray | null;
+    if (src.previewRgbaF32) {
+      try {
+        const pixels = tab === "fx"
+          ? processCreativeFxFloat32(src.previewRgbaF32, src.pw, src.ph, activeFx, strength)
+          : processCustomKernelFloat32(src.previewRgbaF32, src.pw, src.ph,
+              compilePixelKernel(pluginKernel), primarySliderValue, numericKernelParams);
+        out = float32ToRgba8(pixels);
+        setPluginErr(null);
+      } catch (err) {
+        setPluginErr(String(err));
+        return;
+      }
+    } else {
+      out = tab === "fx" ? applyProFx(src.previewRgba, src.pw, src.ph, activeFx, strength)
+        : runCustomKernel(src.previewRgba, src.pw, src.ph);
+    }
     if (out) {
       ctx.putImageData(new ImageData(new Uint8ClampedArray(out), src.pw, src.ph), 0, 0);
     }
-  }, [open, loading, tab, activeFx, strength, pluginKind, pluginKernel, primarySliderValue, numericKernelParams]);
+  }, [open, src, tab, activeFx, strength, pluginKind, pluginKernel, primarySliderValue, numericKernelParams]);
 
   if (!open) return null;
 
@@ -851,7 +829,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     setPluginErr(null);
   };
 
-  const handleRunPipeline = async () => {
+  const handleRunPipeline = async (close: () => void) => {
     const steps = parsePipelineSteps();
     if (!steps || !onRunPipelineSteps) return;
     const boundSteps: RecordedSkillStep[] = steps.map((st) => ({
@@ -859,49 +837,22 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       arguments: (resolveTemplateValue(st.arguments ?? {}, paramValues) as Record<string, unknown>) ?? {},
     }));
     const activePerms = pluginPermissions.filter((p) => p !== "pixel:read" && p !== "pixel:write");
-    try {
-      await onRunPipelineSteps(
-        pluginName.trim() || "Plugin Pipeline",
-        boundSteps,
-        activePerms,
-        installedPluginId,
-        paramValues
-      );
-      setPluginErr(null);
-      onClose();
-    } catch (err) {
-      setPluginErr(String(err));
-    }
+    await onRunPipelineSteps(
+      pluginName.trim() || "Plugin Pipeline",
+      boundSteps,
+      activePerms,
+      installedPluginId,
+      paramValues
+    );
+    close();
   };
 
-  const handleCommit = async (asNewLayer: boolean) => {
-    if (tab === "plugins" && pluginKind === "action-pipeline") {
-      await handleRunPipeline();
-      return;
-    }
-    let src = srcRef.current;
-    if (!src) return;
-    // "Commit as New Layer" always sources the photo layer, never a gray copy of the mask.
-    if (asNewLayer && (src.component ?? targetComponent) === "mask") {
-      if (!documentId || incarnation === null || !layer) return;
-      const layerBuf = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 500, "layer");
-      src = {
-        w: layerBuf.w,
-        h: layerBuf.h,
-        revision: layerBuf.revision,
-        session: layerBuf.session,
-        component: "layer",
-        rgba: layerBuf.rgba8,
-        rgbaF32: layerBuf.rgbaF32,
-        pw: layerBuf.pw,
-        ph: layerBuf.ph,
-        prgba: layerBuf.previewRgba,
-      };
-    }
+  const handleCommit = (asNewLayer: boolean) => target.commit(async (close) => {
+    if (!src || target.disabled || (asNewLayer ? src.component !== "layer" : src.component !== targetComponent)) return;
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
-      component: asNewLayer ? "layer" : (src.component ?? targetComponent),
+      component: src.component,
     };
     const label =
       tab === "fx"
@@ -929,14 +880,14 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
         }
       }
       await onCommit(outF32, src.w, src.h, asNewLayer ? label : undefined, commitMeta);
-      onClose();
+      close();
       return;
     }
-    const out = tab === "fx" ? applyProFx(src.rgba, src.w, src.h, activeFx, strength) : runCustomKernel(src.rgba, src.w, src.h);
+    const out = tab === "fx" ? applyProFx(src.rgba8, src.w, src.h, activeFx, strength) : runCustomKernel(src.rgba8, src.w, src.h);
     if (!out) return;
     await onCommit(new Uint8Array(out.buffer), src.w, src.h, asNewLayer ? label : undefined, commitMeta);
-    onClose();
-  };
+    close();
+  }, onClose);
 
   return (
     <dialog
@@ -946,14 +897,14 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       aria-labelledby="creative-fx-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!target.committing || onRecover) onClose();
       }}
     >
       <div className="dialog-header">
         <h2 id="creative-fx-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <MagicWand size={17} weight="duotone" color="#c084fc" aria-hidden="true" />
           Pro Creative FX &amp; Modern Plugin SDK 2.0
-          {targetComponent === "mask" && (
+          {target.editingMask && (
             <span
               style={{
                 fontSize: 10.5,
@@ -969,7 +920,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
             </span>
           )}
         </h2>
-        <button type="button" className="icon-btn" aria-label="Close Pro Creative FX & Plugin SDK" onClick={onClose}>
+        <button type="button" className="icon-btn" aria-label="Close Pro Creative FX & Plugin SDK" disabled={target.committing && !onRecover} onClick={onClose}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
@@ -977,7 +928,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       <div className="dialog-body" style={{ display: "grid", gridTemplateColumns: "1fr 390px", gap: 14, alignItems: "start" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ borderRadius: 10, overflow: "hidden", border: "1px solid var(--border-strong)", background: "#090c12", position: "relative" }}>
-            <canvas ref={canvasRef} style={{ width: "100%", height: "auto", display: "block" }} />
+            <canvas ref={canvasRef} style={{ width: "100%", height: "auto", display: src ? "block" : "none" }} />
             {tab === "plugins" && (
               <div
                 style={{
@@ -1016,10 +967,10 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 
         <div className="enhance-card" style={{ gap: 9, maxHeight: "72vh", overflowY: "auto" }}>
           <div className="segmented-control" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
-            <button type="button" className={tab === "fx" ? "is-active" : ""} style={{ justifyContent: "center" }} onClick={() => setTab("fx")}>
+            <button type="button" disabled={target.committing} className={tab === "fx" ? "is-active" : ""} style={{ justifyContent: "center" }} onClick={() => setTab("fx")}>
               <MagicWand size={12} aria-hidden="true" /> 10 Pro FX
             </button>
-            <button type="button" className={tab === "plugins" ? "is-active" : ""} style={{ justifyContent: "center" }} onClick={() => setTab("plugins")}>
+            <button type="button" disabled={target.committing} className={tab === "plugins" ? "is-active" : ""} style={{ justifyContent: "center" }} onClick={() => setTab("plugins")}>
               <Code size={12} aria-hidden="true" /> Plugin SDK 2.0 ({plugins.length})
             </button>
           </div>
@@ -1029,6 +980,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, maxHeight: 260, overflowY: "auto" }}>
                 {PRO_FX_LIST.map((fx) => (
                   <button
+                    disabled={target.committing}
                     key={fx.id}
                     type="button"
                     className={activeFx === fx.id ? "btn-primary" : "btn-ghost"}
@@ -1066,6 +1018,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                   {SDK_TEMPLATES.map((tpl) => (
                     <button
+                      disabled={target.committing}
                       key={tpl.id}
                       type="button"
                       className="btn-ghost"
@@ -1089,6 +1042,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                           type="button"
                           className="btn-ghost"
                           style={{ fontSize: 10.5, minHeight: 24, padding: "0 7px" }}
+                          disabled={target.committing}
                           onClick={() => loadPluginIntoEditor(pl, pl.id)}
                         >
                           {pl.name}
@@ -1096,6 +1050,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                         <button
                           type="button"
                           className="icon-btn"
+                          disabled={target.committing}
                           aria-label={`Delete plugin ${pl.name}`}
                           onClick={() =>
                             void pluginsDelete(pl.id).then((updated) => {
@@ -1125,6 +1080,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                 />
                 <select
                   className="text-input"
+                  disabled={target.committing}
                   value={pluginKind}
                   onChange={(e) => {
                     const next = e.target.value as PluginKind;
@@ -1334,28 +1290,38 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
       </div>
 
       <div className="dialog-footer">
-        <button type="button" className="btn-ghost" onClick={onClose}>
-          Cancel
+        {target.controls}
+        {onRecover && (
+          <button type="button" className="btn btn-danger" onClick={onRecover}>
+            Cancel &amp; Recover
+          </button>
+        )}
+        <button type="button" className="btn-ghost" disabled={target.committing && !onRecover} onClick={onClose}>
+          {target.committing ? "Close" : "Cancel"}
         </button>
-        {tab === "plugins" && pluginKind === "action-pipeline" ? (
+        {pipelineMode ? (
           <button
             type="button"
             className="btn-primary"
-            disabled={busy || loading || !onRunPipelineSteps}
-            onClick={() => void handleRunPipeline()}
+            disabled={busy || target.loading || target.committing || !onRunPipelineSteps}
+            onClick={() => void target.commit(handleRunPipeline, onClose)}
           >
             <Play size={14} weight="fill" aria-hidden="true" />
             Run Pipeline on Document
           </button>
         ) : (
           <>
-            <button type="button" className="btn-ghost" disabled={busy || loading} onClick={() => void handleCommit(false)}>
-              {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
-            </button>
-            <button type="button" className="btn-primary" disabled={busy || loading} onClick={() => void handleCommit(true)}>
-              <Sparkle size={14} weight="fill" aria-hidden="true" />
-              Commit as New Layer
-            </button>
+            {!target.newLayer && (
+              <button type="button" className="btn-ghost" disabled={target.disabled} onClick={() => void handleCommit(false)}>
+                {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
+              </button>
+            )}
+            {!target.editingMask && (
+              <button type="button" className="btn-primary" disabled={target.disabled} onClick={() => void handleCommit(true)}>
+                <Sparkle size={14} weight="fill" aria-hidden="true" />
+                Commit as New Layer
+              </button>
+            )}
           </>
         )}
       </div>

@@ -63,7 +63,7 @@ vi.mock("react", async (load) => {
     },
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
-      for (const name of ["layer.applyLut", "filter.setVisible", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "assist.insertCandidate"]) {
+      for (const name of ["layer.applyLut", "filter.setVisible", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
       }
       if (source.includes("document.exportImage") && source.includes("defaultPath")) harness.handlers.set("export", callback);
@@ -787,6 +787,35 @@ it("does not close a replacement tab while a previous discard is settling", asyn
   expect(await close).toBe(false);
   expect(tabs.current).toEqual([reopened]);
   expect(harness.invoke).toHaveBeenCalledTimes(2);
+});
+
+it("does not print a prepared PNG after recovery starts during layout", async () => {
+  harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
+    layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "A" } as unknown as DocumentSnapshot;
+  liveApp();
+  const print = vi.fn();
+  let finishLayout!: () => void;
+  Object.assign(window, { print, setTimeout: (fn: () => void) => { finishLayout = fn; } });
+  harness.invoke.mockResolvedValueOnce([1, 2, 3]).mockRejectedValueOnce("NO_ACTIVE_REQUEST");
+  const pending = harness.handlers.get("Print failed:")!();
+  await vi.waitFor(() => expect(finishLayout).toBeDefined());
+  await harness.handlers.get("PENDING_UNCERTAINTY")!(false, true, 42);
+  finishLayout();
+  await pending;
+  expect(print).not.toHaveBeenCalled();
+});
+
+it("keeps the original worker operation ID across cancellation confirmation", async () => {
+  const { a } = liveApp();
+  harness.invoke.mockRejectedValueOnce("PENDING_UNCERTAINTY: " + JSON.stringify({ session: a.session, pending: [] }));
+  const restart = harness.handlers.get("PENDING_UNCERTAINTY")!;
+  await restart(false, true, 312);
+  harness.invoke.mockRejectedValueOnce("NO_ACTIVE_REQUEST");
+  await restart(true);
+  expect(harness.invoke).toHaveBeenLastCalledWith("worker_restart", {
+    force: true, acknowledgedSession: "W1", cancelActiveOnly: true, operationId: 312,
+  });
 });
 
 it("requires confirmation for native uncertainty before the UI learns of it", async () => {
