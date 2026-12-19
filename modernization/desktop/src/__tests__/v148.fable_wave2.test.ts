@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
+import { placementAttributes } from "../utils/documentEdits";
 import { matchLetterShortcut } from "../canvas/shortcuts";
 import protocolSrc from "../protocol.ts?raw";
 import depthStudioSrc from "../components/DepthStudioDialog.tsx?raw";
@@ -81,7 +82,24 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(automationSrc).toContain('busyMode === "run"');
   });
 
-  it("Wave 2b cross-audit polish: opacity cancel loop fix, late-begin tab-switch guards, recovery regex, PSD pixel mask cropToLayer=false, Command Palette gestureId, DepthStudio loadedKey, showcaseBridge binary frame, and TCC paintCommitting queue", () => {
+  it("preserves pixel mask bounds and crops deferred masks to the completed group", async () => {
+    const masks: Record<string, unknown>[] = [];
+    const attributes = placementAttributes(async (command, args) => {
+      if (command === "mask.fromPng") masks.push(args);
+      return { ok: true };
+    }, () => {}, []);
+    for (const kind of ["group", "layer"] as const) {
+      await attributes.apply({
+        kind, id: kind, name: kind, pngPath: "", x: 0, y: 0, width: 8, height: 8,
+        opacity: 1, visible: true, mode: "normal", clipped: false, maskPngPath: "/mask.png", maskDisabled: false,
+      }, kind);
+    }
+    expect(masks).toEqual([{ layerId: "layer", path: "/mask.png", cropToLayer: false }]);
+    await attributes.finish();
+    expect(masks[1]).toEqual({ layerId: "group", path: "/mask.png", cropToLayer: true });
+  });
+
+  it("Wave 2b cross-audit polish: opacity cancel loop fix, late-begin tab-switch guards, recovery regex, Command Palette gestureId, DepthStudio loadedKey, showcaseBridge binary frame, and TCC paintCommitting queue", () => {
     // BLOCKER fix: switchActiveTab marks prevOp.canceling = true & commitOpacityGesture checks opacityGestureRef.current === g && !g.canceling
     expect(appSrc).toContain("prevOp.canceling = true;");
     expect(appSrc).toContain("opacityGestureRef.current === g &&\n      !g.canceling &&\n      (g.flushPromise || g.pendingValue !== null)");
@@ -98,10 +116,6 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(recRegex.test("/users/me/recovery/rec-1-gen1-99421.xcf")).toBe(true);
     expect(recRegex.test("/users/me/recovery/rec-1-gen2-99421-3.xcf")).toBe(true);
     expect(recRegex.test("/users/me/recovery/project.xcf")).toBe(false);
-
-    // PSD pixel layer mask passes cropToLayer: false; group mask keeps cropToLayer: true
-    expect(appSrc).toContain("path: pl.maskPngPath, cropToLayer: false");
-    expect(appSrc).toContain("path: gm.maskPngPath, cropToLayer: true");
 
     // Command Palette opacity passes gestureId & cancels on error
     expect(appSrc).toContain("arguments: { gestureId: gid, opacity: opVal }");

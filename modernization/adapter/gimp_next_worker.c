@@ -15,6 +15,7 @@
 
 #include "gimp_next_session.h"
 
+#include "libgimpbase/gimpbase.h"
 #include "libgimpcolor/gimpcolor.h"
 #include "libgimpmath/gimpmath.h"
 #include "libgimpconfig/gimpconfig.h"
@@ -2283,6 +2284,45 @@ finalize_import_document (Request *r)
 
   if (has_source && ! source_path)
     return invalid (r, "sourcePath");
+
+  if (json_object_has_member (r->args, "exifPath") ||
+      json_object_has_member (r->args, "xmpPath"))
+    {
+      const gchar            *keys[] = { "exifPath", "xmpPath" };
+      g_autoptr (GimpMetadata) metadata = gimp_metadata_new ();
+
+      for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+        {
+          const gchar       *path;
+          g_autofree gchar  *bytes = NULL;
+          g_autoptr (GError) error = NULL;
+          GStatBuf           st;
+          gsize              len;
+          gboolean           loaded;
+
+          if (! json_object_has_member (r->args, keys[i]))
+            continue;
+          path = get_string (r->args, keys[i]);
+          if (! path || ! g_path_is_absolute (path) ||
+              g_stat (path, &st) != 0 || ! S_ISREG (st.st_mode) ||
+              st.st_size <= 0 || st.st_size > MAX_BINARY)
+            return invalid (r, keys[i]);
+          if (! g_file_get_contents (path, &bytes, &len, &error))
+            return fail (r, "FAILED", error->message, keys[i]);
+          if (! len || len > MAX_BINARY)
+            return invalid (r, keys[i]);
+
+          /* Resource 1058 is raw TIFF, without JPEG's APP1 size limit. Open
+           * it first, then merge the XMP packet without replacing the EXIF. */
+          loaded = i == 0 ?
+            gexiv2_metadata_open_buf (GEXIV2_METADATA (metadata), (guchar *) bytes, len, &error) &&
+            gexiv2_metadata_has_exif (GEXIV2_METADATA (metadata)) :
+            gimp_metadata_set_from_xmp (metadata, (guchar *) bytes, len, &error);
+          if (! loaded)
+            return fail (r, "FAILED", error ? error->message : "Invalid Photoshop metadata", keys[i]);
+        }
+      gimp_image_set_metadata (image, metadata, FALSE);
+    }
   if (source_path && *source_path)
     {
       g_autoptr (GFile) src = g_file_new_for_path (source_path);
@@ -2316,6 +2356,7 @@ internal_staging_path (const gchar *path)
           ! g_ascii_strcasecmp (dir, "external-imports") ||
           ! g_ascii_strcasecmp (dir, "vision-work") ||
           ! g_ascii_strcasecmp (dir, "gen-expand-tmp") ||
+          ! g_ascii_strcasecmp (dir, "clipboard") ||
           ! g_ascii_strcasecmp (dir, "window-captures"))
         return TRUE;
     }
@@ -10812,7 +10853,21 @@ layer_command (Request *r)
   if (str_eq (cmd, "layer.setMode"))
     {
       gboolean preview = FALSE;
+      gboolean restore = FALSE;
 
+      if (json_object_has_member (r->args, "restorePreview") &&
+          ! get_bool (r->args, "restorePreview", &restore))
+        return invalid (r, "restorePreview");
+      if (restore)
+        {
+          /* Late pointer leave after undo is a no-op, even if its layer is gone. */
+          if (doc->mode_preview_baselines && g_hash_table_size (doc->mode_preview_baselines))
+            {
+              clear_mode_preview_baselines (doc, TRUE);
+              doc->revision++;
+            }
+          return TRUE;
+        }
       if (! get_bool (r->args, "preview", &preview) || ! preview)
         clear_mode_preview_baselines (doc, TRUE);
     }
@@ -11204,18 +11259,32 @@ dispatch (Request    *r,
     return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
   if (! spec)
     return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
-  if (spec->mode == RUN_IDLE && r->doc->mode_preview_baselines &&
-      g_hash_table_size (r->doc->mode_preview_baselines) > 0 &&
-      (spec->run == save_document || spec->run == save_copy ||
-       spec->run == export_image || spec->run == export_recipe))
-    return fail (r, "BUSY_INTERACTION", "Finish the blend mode preview first", id);
   if (spec->mode == RUN_IDLE)
-    return spec->run (r);
+    {
+      if (r->doc->mode_preview_baselines && g_hash_table_size (r->doc->mode_preview_baselines))
+        {
+          if (spec->run == save_document || spec->run == save_copy ||
+              spec->run == export_image || spec->run == export_recipe ||
+              spec->run == capture_patch || spec->run == layer_command)
+            return fail (r, "BUSY_INTERACTION", "Finish the blend mode preview first", id);
+          if ((spec->effects & MUTATES) || spec->run == finalize_import_document)
+            clear_mode_preview_baselines (r->doc, TRUE);
+        }
+      return spec->run (r);
+    }
 
   before_revision = r->doc->revision;
   if (spec->effects & PUSH_UNDO)
     before_undo = undo_entry_id (gimp_undo_stack_peek (gimp_image_get_undo_stack (r->doc->image)));
   damage = gimp_next_damage_start (r->doc->image);
+  /* Restore before even the first composite read of an edit or gesture. Include
+   * the restoration in the damage regions returned to the renderer. */
+  if ((spec->effects & (MUTATES | PREVIEW)) && ! str_eq (r->command, "layer.setMode") &&
+      r->doc->mode_preview_baselines && g_hash_table_size (r->doc->mode_preview_baselines))
+    {
+      clear_mode_preview_baselines (r->doc, TRUE);
+      flush_projection (r->doc->image);
+    }
   ok = spec->run (r);
   /* A failed history jump can still have moved through part of the stack. */
   if (spec->run != close_document && r->doc && r->doc->image &&

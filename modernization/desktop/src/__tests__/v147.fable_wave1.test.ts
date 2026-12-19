@@ -15,6 +15,8 @@ import lutPopoverSrc from "../components/LutAndRangePopover.tsx?raw";
 import aiCopilotSrc from "../components/AiCopilotDialog.tsx?raw";
 import tccSrc from "../canvas/TileCanvasController.ts?raw";
 import appSrc from "../App.tsx?raw";
+import { openPsdLayers } from "../utils/documentEdits";
+import type { DocumentSnapshot, ImportedPsdLayer } from "../protocol";
 
 describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
   it("B1: StudioSlider unmount cleanup uses onEndRef with [] deps so dragging never commits early", () => {
@@ -113,16 +115,36 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
     expect(tccSrc).toContain("const c0 = this.docToCss(lb.x, lb.y);");
   });
 
-  it("H1, H4, H5, H6, H10, H19, H23 & lifecycle mediums in App.tsx", () => {
+  it("H4/H5/H6: Open applies pass-through and waits for children before masking the group", async () => {
+    const group: ImportedPsdLayer = {
+      kind: "group", id: "g", name: "Folder", pngPath: "", x: 0, y: 0, width: 4, height: 4,
+      opacity: 1, visible: true, mode: "pass-through", clipped: false, maskPngPath: "/mask.png", maskDisabled: false,
+    };
+    const snapshot = { layers: [] } as unknown as DocumentSnapshot;
+    const commands: string[] = [];
+    const { banner } = await openPsdLayers(async (command, args) => {
+      commands.push(command);
+      if (command === "layer.setMode") expect(args.mode).toBe("pass-through");
+      if (command === "mask.fromPng") {
+        expect(args).toEqual({ layerId: "folder", path: "/mask.png", cropToLayer: true });
+        return { ok: false, error: { message: "Group mask unavailable" } };
+      }
+      return { ok: true, data: { snapshot, layerId: command === "layer.create" ? "folder" : "pixel" } };
+    }, snapshot, "/art.psd", {
+      name: "Art", width: 4, height: 4, formatLabel: "PSD", kind: "psd-layers",
+      layers: [group, { ...group, id: "p", parentId: "g", kind: "layer", mode: "normal",
+        maskPngPath: undefined, pngPath: "/pixel.png" }],
+    });
+    expect(commands).toEqual(["layer.create", "layer.setMode", "layer.pastePng", "mask.fromPng", "document.finalizeImport"]);
+    expect(banner).toMatchObject({ severity: "warning", message: expect.stringContaining("Group mask unavailable") });
+  });
+
+  it("H1, H10, H19, H23 & lifecycle mediums in App.tsx", () => {
     // Only switchActiveTab and handleRestartWorker should call setActiveDocId directly
     const rawSetActiveMatches = appSrc.match(/\bsetActiveDocId\(/g) ?? [];
     expect(rawSetActiveMatches.length).toBeLessThanOrEqual(2);
 
-    // H4/H5/H6 PSD deferred group masks + pass-through + warnings
-    expect(appSrc).toContain("pendingGroupMasks");
-    expect(appSrc).toContain("cropToLayer: true");
-    expect(appSrc).not.toContain('!(pl.kind === "group" && pl.mode === "pass-through")');
-    expect(appSrc).toContain("importWarnings");
+    expect(appSrc).toContain("await openPsdLayers(");
 
     // H19 Variant Promote adopts LUT layerId
     expect(appSrc).toContain("if (env.data.layerId) {\n                curLayerId = env.data.layerId;");

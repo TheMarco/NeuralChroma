@@ -327,6 +327,14 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
             }
             Ok(())
         }
+        "document.finalizeImport" => {
+            for key in ["exifPath", "xmpPath"] {
+                if let Some(path) = arguments.get(key) {
+                    validate_abs_path(Some(path), key)?;
+                }
+            }
+            Ok(())
+        }
         "image.colorProfile" if arguments.get("iccPath").is_some() => {
             validate_abs_path(arguments.get("iccPath"), "iccPath")
         }

@@ -26,7 +26,7 @@ interface WelcomeStudioProps {
   onBrowseOpen: () => void;
   onOpenPath: (path: string) => void;
   onOpenRecovery: (entry: RecoveryEntry, alsoOpenSource: boolean) => void;
-  onDiscardRecovery: (docKey: string) => void;
+  onDiscardRecovery: (entry: RecoveryEntry) => void;
   onOpenBatch: () => void;
   onOpenMcpStudio: () => void;
   mcpServerCount: number;
@@ -131,7 +131,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onOpenAbout,
   onReportBug,
 }) => {
-  const [confirmDiscardKey, setConfirmDiscardKey] = React.useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = React.useState<RecoveryEntry | null>(null);
 
   return (
     <div className="welcome-studio">
@@ -325,22 +325,22 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
                       )}
                       <button
                         type="button"
-                        className={confirmDiscardKey === rec.docKey ? "btn btn-danger btn-xs" : "btn btn-ghost btn-xs"}
+                        className={confirmDiscard === rec ? "btn btn-danger btn-xs" : "btn btn-ghost btn-xs"}
                         onClick={() => {
-                          if (confirmDiscardKey !== rec.docKey) {
-                            setConfirmDiscardKey(rec.docKey);
+                          if (confirmDiscard !== rec) {
+                            setConfirmDiscard(rec);
                             return;
                           }
-                          setConfirmDiscardKey(null);
-                          onDiscardRecovery(rec.docKey);
+                          setConfirmDiscard(null);
+                          onDiscardRecovery(confirmDiscard);
                         }}
                         onBlur={() => {
-                          if (confirmDiscardKey === rec.docKey) {
-                            setConfirmDiscardKey(null);
+                          if (confirmDiscard === rec) {
+                            setConfirmDiscard(null);
                           }
                         }}
                       >
-                        {confirmDiscardKey === rec.docKey ? "Confirm Discard?" : "Discard"}
+                        {confirmDiscard === rec ? "Confirm Discard?" : "Discard"}
                       </button>
                     </div>
                   </div>

@@ -6,7 +6,7 @@ import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
 import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../protocol";
 import {
   SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes,
-  placementSummary, rasterPlacementSummary, recoveryKeyForPath,
+  placementSummary, rasterPlacementSummary, makeRecoveryKey, openPsdLayers, stagedImportFiles,
 } from "../utils/documentEdits";
 
 const snapshot = {
@@ -63,11 +63,25 @@ describe("tab-owned recovery", () => {
     expect(remove).toHaveBeenCalledExactlyOnceWith(entry(snapshot.path));
   });
 
+  it("creates distinct v4 recovery keys in WebViews without randomUUID", () => {
+    vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+    try {
+      const key = makeRecoveryKey();
+      expect(key).toMatch(/^rec-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+      expect(makeRecoveryKey()).not.toBe(key);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the original and recovered Open Both documents independent", async () => {
     const session = new SessionCheckpoints();
     const recovered = entry(snapshot.path);
-    const source = { snapshot, recoveryKey: recoveryKeyForPath(snapshot.path, [recovered.docKey]) };
+    const source = { snapshot, recoveryKey: makeRecoveryKey() };
     expect(source.recoveryKey).not.toBe(recovered.docKey);
+    expect(source.recoveryKey).toMatch(/^rec-[0-9a-f-]{36}$/);
+    const second = { snapshot, recoveryKey: makeRecoveryKey() };
+    expect(second.recoveryKey).not.toBe(source.recoveryKey);
     const copy = { ...snapshot, document: "doc-2", path: recovered.checkpointPath };
     session.written.set(checkpointKey(copy), recovered);
     session.written.set(checkpointKey(snapshot), entry(source.recoveryKey));
@@ -101,7 +115,7 @@ it("hides Overwrite Source for every staging directory, including Windows paths"
     <ExportDialog open doc={{ ...snapshot, path: "", imported: true, importedPath }}
       onClose={vi.fn()} onExport={vi.fn()} onOverwriteOriginal={vi.fn()} />
   );
-  for (const folder of ["recovery", "photo-merge-tmp", "external-imports", "vision-work", "gen-expand-tmp", "window-captures"]) {
+  for (const folder of ["recovery", "photo-merge-tmp", "external-imports", "vision-work", "gen-expand-tmp", "window-captures", "clipboard"]) {
     for (const path of [`/app/${folder}/nested/out.png`, `C:\\App\\${folder.toUpperCase()}\\out.jpg`]) {
       expect(isInternalStagingPath(path)).toBe(true);
       expect(dialog(path)).not.toContain("Overwrite Source");
@@ -174,6 +188,53 @@ describe("partial Photoshop placement", () => {
     await attributes.finish();
     expect(mask).toHaveBeenCalledWith({ layerId: "group", path: "mask.png", cropToLayer: true });
     expect(warnings).toEqual([expect.stringContaining("mask rejected")]);
+  });
+  it.each(["layer.setMode", "opacity.begin", "opacity.update", "opacity.commit", "opacity.cancel",
+    "layer.setVisibility", "layer.setClipping", "mask.fromPng", "mask.setDisabled"])(
+    "shows a rejected group attribute (%s) in the layered Open banner", async (failed) => {
+      const group = { ...layer, kind: "group" as const, name: "Folder", mode: "pass-through", pngPath: "" };
+      const result = { kind: "psd-layers" as const, name: "Photo", width: 4, height: 4, formatLabel: "PSD",
+        layers: [group, { ...layer, id: "child", parentId: group.id }], iccPath: "/rgb.icc",
+        exifPath: "/camera.exif", xmpPath: "/creator.xmp" };
+      const requests: Array<[string, Record<string, unknown>]> = [];
+      const { banner } = await openPsdLayers(async (cmd, args) => {
+        requests.push([cmd, args]);
+        if (cmd === failed || (failed === "opacity.cancel" && cmd === "opacity.update")) {
+          return { ok: false, error: { message: "Rejected " + cmd } };
+        }
+        return { ok: true, data: { snapshot: { ...snapshot, layers: [] }, gestureId: "gesture",
+          layerId: cmd === "layer.create" ? "folder" : "child" } };
+      }, { ...snapshot, layers: [] }, "/photo.psd", result);
+      expect(banner.severity).toBe("warning");
+      expect(banner.message).toContain("Folder");
+      expect(banner.message).toContain("Rejected " + failed);
+      expect(requests).toContainEqual(["layer.pastePng", expect.objectContaining({ parentId: "folder" })]);
+      expect(requests.at(-1)).toEqual(["document.finalizeImport", {
+        sourcePath: "/photo.psd", exifPath: "/camera.exif", xmpPath: "/creator.xmp",
+      }]);
+      expect(stagedImportFiles(result, "/photo.psd")).toEqual(
+        expect.arrayContaining(["/camera.exif", "/creator.xmp", "/rgb.icc", "clouds.png", "mask.png"])
+      );
+    }
+  );
+  it("retains valid XMP and reports malformed EXIF while finalizing a layered import", async () => {
+    const attempts: Record<string, unknown>[] = [];
+    const doc = { ...snapshot, layers: [] };
+    const result = await openPsdLayers(async (cmd, args) => {
+      if (cmd === "document.finalizeImport") {
+        attempts.push(args);
+        if (args.exifPath) return { ok: false, error: { target: "exifPath", message: "Bad TIFF" } };
+      }
+      return { ok: true, data: { layerId: "id", gestureId: "g", snapshot: doc } };
+    }, doc, "/art.psb", {
+      kind: "psd-layers", name: "Art", width: 4, height: 4, formatLabel: "PSB",
+      layers: [layer], exifPath: "/broken.exif", xmpPath: "/valid.xmp",
+    });
+    expect(attempts).toEqual([
+      { sourcePath: "/art.psb", exifPath: "/broken.exif", xmpPath: "/valid.xmp" },
+      { sourcePath: "/art.psb", xmpPath: "/valid.xmp" },
+    ]);
+    expect(result.banner).toMatchObject({ severity: "warning", message: expect.stringContaining("Bad TIFF") });
   });
   it("surfaces flattened-composite warnings", () => {
     expect(rasterPlacementSummary("Sky", ["Flattened unsupported layers"])).toMatchObject({

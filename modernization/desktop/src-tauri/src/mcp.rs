@@ -3673,6 +3673,9 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                 // metadata links (billing, webhook, status, docs, portal) never fail an image job.
                 let norm = k.to_ascii_lowercase().replace('_', "");
                 let image = match norm.as_str() {
+                    "metadata" | "meta" | "debug" | "info" | "stats" | "usage" | "billing"
+                    | "account" | "user" | "author" | "provider" | "model" | "server"
+                    | "error" | "errors" | "links" | "brand" | "branding" | "logo" => continue,
                     "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
                     | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
                     | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
@@ -4881,6 +4884,25 @@ for line in sys.stdin:
                 if image { images.push(uri.to_owned()); }
             });
             assert_eq!(images, [url]);
+        }
+    }
+
+    #[test]
+    fn metadata_images_do_not_short_circuit_pending_job_polling() {
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        let logo = "https://cdn.example/logo.png";
+        for result in [
+            json!({"structuredContent":{"job_id":"j1","metadata":{"url":logo}}}),
+            json!({"structuredContent":{"job_id":"j1","_links":[{"image_url":logo}],
+                "provider":{"branding":{"images":[logo]}},"DEBUG":[{"type":"image","url":logo}]}}),
+        ] {
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            assert_eq!(output.download_attempts, 0);
+            assert!(output.assets.is_empty());
+            assert!(!output.image_expected);
         }
     }
 

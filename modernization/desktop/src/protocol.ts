@@ -809,11 +809,12 @@ export async function listRecoverable(): Promise<RecoveryEntry[]> {
   return invoke<RecoveryEntry[]>("recovery_list");
 }
 
-export async function discardRecovery(docKey: string, expected?: RecoveryEntry): Promise<void> {
+export async function discardRecovery(docKey: string, expected: RecoveryEntry): Promise<void> {
   return invoke<void>("recovery_discard", { docKey, expected });
 }
 
 export async function saveRecoveryCheckpoint(params: {
+  expectedPrevious?: RecoveryEntry;
   expectedSession?: string;
   document: string;
   incarnation: number;
@@ -1091,6 +1092,7 @@ export async function docCommand<T = Record<string, unknown>>(
     env.ok &&
     recorderAtDispatch &&
     !QUIET_RECORD_COMMANDS.has(command) &&
+    !(command === "layer.setMode" && (args.preview === true || args.restorePreview === true)) &&
     command !== "filter.previewBegin"
   ) {
     if (command === "filter.commitLive" && commitPreviewSnapshot) {
@@ -1642,6 +1644,8 @@ export interface ExternalImportResult {
   dpiX?: number;
   dpiY?: number;
   iccPath?: string;
+  exifPath?: string;
+  xmpPath?: string;
 }
 
 export async function importExternalImage(path: string): Promise<ExternalImportResult> {

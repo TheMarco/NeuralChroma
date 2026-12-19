@@ -143,7 +143,11 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "document.finalizeImport", "document", false, false, false,
             "Clear import build steps from the undo stack and mark an import clean. An explicitly empty sourcePath detaches staging and protects the unsaved result.",
-            json!({ "sourcePath": "string? (optional original source file path)" }),
+            json!({
+                "sourcePath": "string? (optional original source file path)",
+                "exifPath": "string? (absolute path to raw TIFF EXIF data)",
+                "xmpPath": "string? (absolute path to an XMP packet)"
+            }),
             "{ snapshot }",
             json!({}),
         ),
@@ -525,6 +529,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "layerIds": "string[]? (multi-layer single undo)",
                 "mode": "GIMP layer mode nick valid for the target, e.g. 'normal', 'multiply', 'screen', 'overlay' or 'pass-through' (groups only)",
                 "preview": "bool? (default false)",
+                "restorePreview": "bool? (restore pending hover only, no mode or targets required, safe after undo)",
                 "baselineMode": "string? (original mode when committing a preview)"
             }),
             "{ dirtyRegions, snapshot }",

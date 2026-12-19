@@ -181,8 +181,9 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import {
-  SessionCheckpoints, isInternalStagingPath, recoveryKeyForPath,
+  SessionCheckpoints, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
+  finalizeExternalImport, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
@@ -355,7 +356,7 @@ interface OpenTab {
   /** Shift-click range anchor preserved across repeated Shift+Click operations. */
   selectionAnchorId?: string | null;
   selectedFilterId: string | null;
-  /** Persistent collision-free recovery key (UUID for untitled/imported docs, never session doc-1). */
+  /** Unique to this tab until save, or inherited from the exact checkpoint opened. */
   recoveryKey?: string;
   /** True when opened from a crash-recovery checkpoint — forces Save As so Cmd+S never overwrites recovery/. */
   recoveredFromCheckpoint?: boolean;
@@ -396,14 +397,18 @@ function isInternalRecoveryPath(path: string): boolean {
   return norm.includes("/recovery/") && /-gen\d+(?:-\d+)*\.xcf$/.test(norm);
 }
 
-function makeRecoveryKey(snap: DocumentSnapshot, reserved?: (string | undefined)[]): string {
-  return recoveryKeyForPath(snap.imported || isInternalRecoveryPath(snap.path) ? "" : snap.path, reserved);
+// Local AI recipes for a saved XCF are indexed by its durable path, independently
+// of the checkpoint UUID that rotates on each save.
+function recipeDocumentId(tab: OpenTab): string {
+  const { path, imported, document } = tab.snapshot;
+  return path && !imported && !isInternalRecoveryPath(path) ? path : tab.recoveryKey ?? document;
 }
 
 interface ActionBanner {
   severity: "info" | "warning" | "error";
   code?: string;
   message: string;
+  details?: string;
   unlockTarget?: {
     layerId: string;
     component: "layer" | "mask";
@@ -919,8 +924,6 @@ export const App: React.FC = () => {
   const [exportOpen, setExportOpen] = useState(false);
   const [canvasSizeOpen, setCanvasSizeOpen] = useState(false);
   const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([]);
-  const recoverableRef = useRef(recoverable);
-  recoverableRef.current = recoverable;
   const [lastCheckpointNote, setLastCheckpointNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
@@ -966,9 +969,7 @@ export const App: React.FC = () => {
     docId: string;
     incarnation: number;
     session?: string;
-    layerId: string;
-    mode: string;
-    isRestore: boolean;
+    preview: { layerId: string; mode: string; preview: true } | { restorePreview: true };
   } | null>(null);
   const blendPreviewInFlightRef = useRef<Promise<void> | null>(null);
   const blendPreviewEpochRef = useRef(0);
@@ -3541,7 +3542,7 @@ export const App: React.FC = () => {
     }
     let docKey = tab.recoveryKey;
     if (!docKey) {
-      docKey = makeRecoveryKey(s);
+      docKey = makeRecoveryKey();
       setTabs((prev) =>
         prev.map((t) =>
           t.snapshot.document === s.document && !t.recoveryKey
@@ -3550,14 +3551,16 @@ export const App: React.FC = () => {
         )
       );
     }
+    const previous = checkpointsRef.current.written.get(cpKey) ?? tab.openedCheckpoint;
     const write = saveRecoveryCheckpoint({
+      expectedPrevious: previous?.docKey === docKey ? previous : undefined,
       expectedSession: s.session,
       document: s.document,
       incarnation: s.incarnation,
       docKey,
       displayName: tab.displayNameOverride || s.name,
       sourcePath: tab.recoveredFromCheckpoint
-        ? (tab.suggestedSavePath || "")
+        ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
         : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
       currentPath: s.path,
       revision: s.revision,
@@ -3713,7 +3716,6 @@ export const App: React.FC = () => {
         }
       }
       if (blendPreviewOrigRef.current) {
-        const prevOrig = blendPreviewOrigRef.current;
         blendPreviewOrigRef.current = null;
         blendPreviewDesiredRef.current = null;
         blendPreviewEpochRef.current += 1;
@@ -3727,7 +3729,7 @@ export const App: React.FC = () => {
               expectedSession: oldTab.snapshot.session,
               document: oldTab.snapshot.document,
               incarnation: oldTab.snapshot.incarnation,
-              arguments: { layerId: prevOrig.layerId, mode: prevOrig.mode, preview: true },
+              arguments: { restorePreview: true },
             }
           )
             .then((env) => {
@@ -3852,7 +3854,11 @@ export const App: React.FC = () => {
   );
 
   const openAnyPath = useCallback(
-    async (path: string, opts?: { preserveBusy?: boolean; reservedRecoveryKey?: string }): Promise<boolean> => {
+    async (path: string, opts?: {
+      preserveBusy?: boolean;
+      fromClipboard?: boolean;
+      recovery?: { entry: RecoveryEntry; suggestedSavePath?: string; displayName?: string };
+    }): Promise<boolean> => {
       // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
       const existingTab = tabsRef.current.find(
         (t) =>
@@ -3897,6 +3903,7 @@ export const App: React.FC = () => {
 
       setBusyCmd(true);
       setBanner(null);
+      let stagedPaths: string[] = [];
       try {
         let importPath = path;
         let importedFormatLabel = "";
@@ -3905,6 +3912,7 @@ export const App: React.FC = () => {
 
         if (isExternal) {
           const extRes = await importExternalImage(path);
+          stagedPaths = stagedImportFiles(extRes, path);
           extResForRaster = extRes;
           importedFormatLabel = extRes.formatLabel;
           externalWarnings = extRes.warnings ?? [];
@@ -3938,217 +3946,13 @@ export const App: React.FC = () => {
               handleProtocolFailure("document.create", created);
               return false;
             }
-            const docId = created.data.document;
-            const inc = created.data.incarnation;
-            let latestSnap = created.data.snapshot;
-            const starterLayerId = latestSnap.layers[0]?.id ?? null;
-            const psdIdToWorkerId = new Map<string, string>();
-            const pendingGroupMasks: Array<{
-              layerId: string;
-              maskPngPath: string;
-              maskDisabled: boolean;
-              layerName: string;
-            }> = [];
-            const importWarnings: string[] = [...(extRes.warnings ?? [])];
-
-            for (const pl of extRes.layers) {
-              const mappedParentId = pl.parentId ? psdIdToWorkerId.get(pl.parentId) ?? null : null;
-              let lid: string | undefined;
-
-              if (pl.kind === "group") {
-                const grpArgs: Record<string, unknown> = {
-                  kind: "group",
-                  name: pl.name || "Group",
-                  position: 0,
-                };
-                if (mappedParentId) grpArgs.parentId = mappedParentId;
-                const grp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
-                  "layer.create",
-                  { document: docId, incarnation: inc, arguments: grpArgs }
-                );
-                if (grp.ok && grp.data?.snapshot) {
-                  latestSnap = grp.data.snapshot;
-                  lid = grp.data.layerId;
-                } else {
-                  importWarnings.push(`Group "${pl.name || "Group"}" could not be created.`);
-                }
-              } else {
-                const pasteArgs: Record<string, unknown> = {
-                  path: pl.pngPath,
-                  x: pl.x,
-                  y: pl.y,
-                  name: pl.name || "Layer",
-                  position: 0,
-                };
-                if (mappedParentId) pasteArgs.parentId = mappedParentId;
-                const pasted = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
-                  "layer.pastePng",
-                  { document: docId, incarnation: inc, arguments: pasteArgs }
-                );
-                if (pasted.ok && pasted.data?.snapshot) {
-                  latestSnap = pasted.data.snapshot;
-                  lid = pasted.data.layerId;
-                } else {
-                  importWarnings.push(`Layer "${pl.name || "Layer"}" failed to import.`);
-                }
-              }
-
-              if (lid) {
-                if (pl.id) psdIdToWorkerId.set(pl.id, lid);
-                // H5: Apply all PSD blend modes including group pass-through and surface failures honestly
-                if (pl.mode && pl.mode !== "normal") {
-                  const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
-                    document: docId,
-                    incarnation: inc,
-                    arguments: { layerId: lid, mode: pl.mode },
-                  });
-                  if (m.ok && m.data?.snapshot) {
-                    latestSnap = m.data.snapshot;
-                  } else {
-                    importWarnings.push(
-                      `Blend mode "${pl.mode}" on "${pl.name || "Layer"}" fell back to Normal.`
-                    );
-                  }
-                }
-                if (pl.opacity < 0.995) {
-                  const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
-                    document: docId,
-                    incarnation: inc,
-                    arguments: { layerId: lid },
-                  });
-                  if (ob.ok && ob.data?.gestureId) {
-                    const gid = ob.data.gestureId;
-                    const ou = await docCommand("opacity.update", {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { gestureId: gid, opacity: pl.opacity },
-                    });
-                    if (ou.ok) {
-                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
-                        document: docId,
-                        incarnation: inc,
-                        arguments: { gestureId: gid },
-                      });
-                      if (oc.ok && oc.data?.snapshot) {
-                        latestSnap = oc.data.snapshot;
-                      } else {
-                        await docCommand("opacity.cancel", {
-                          document: docId,
-                          incarnation: inc,
-                          arguments: { gestureId: gid },
-                        }).catch(() => {});
-                      }
-                    } else {
-                      await docCommand("opacity.cancel", {
-                        document: docId,
-                        incarnation: inc,
-                        arguments: { gestureId: gid },
-                      }).catch(() => {});
-                    }
-                  }
-                }
-                if (!pl.visible) {
-                  const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
-                    document: docId,
-                    incarnation: inc,
-                    arguments: { layerId: lid, visible: false },
-                  });
-                  if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
-                }
-                if (pl.clipped) {
-                  const cl = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setClipping", {
-                    document: docId,
-                    incarnation: inc,
-                    arguments: { layerId: lid, clipped: true },
-                  });
-                  if (cl.ok && cl.data?.snapshot) latestSnap = cl.data.snapshot;
-                }
-                if (pl.maskPngPath) {
-                  if (pl.kind === "group") {
-                    // H4: Apply group masks AFTER child layers exist so the group has real bounds & offset!
-                    pendingGroupMasks.push({
-                      layerId: lid,
-                      maskPngPath: pl.maskPngPath,
-                      maskDisabled: pl.maskDisabled,
-                      layerName: pl.name || "Group",
-                    });
-                  } else {
-                    const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { layerId: lid, path: pl.maskPngPath, cropToLayer: false },
-                    });
-                    if (mk.ok && mk.data?.snapshot) {
-                      latestSnap = mk.data.snapshot;
-                      if (pl.maskDisabled) {
-                        const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
-                          document: docId,
-                          incarnation: inc,
-                          arguments: { layerId: lid, disabled: true },
-                        });
-                        if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
-                      }
-                    } else {
-                      importWarnings.push(`Mask on "${pl.name || "Layer"}" could not be applied.`);
-                    }
-                  }
-                }
-              }
-            }
-            for (const gm of pendingGroupMasks) {
-              const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
-                document: docId,
-                incarnation: inc,
-                arguments: { layerId: gm.layerId, path: gm.maskPngPath, cropToLayer: true },
-              });
-              if (mk.ok && mk.data?.snapshot) {
-                latestSnap = mk.data.snapshot;
-                if (gm.maskDisabled) {
-                  const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
-                    document: docId,
-                    incarnation: inc,
-                    arguments: { layerId: gm.layerId, disabled: true },
-                  });
-                  if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
-                }
-              } else {
-                importWarnings.push(`Group mask on "${gm.layerName}" could not be applied.`);
-              }
-            }
-            if (starterLayerId && latestSnap.layers.length > 1) {
-              const del = await docCommand<{ snapshot: DocumentSnapshot }>("layer.delete", {
-                document: docId,
-                incarnation: inc,
-                arguments: { layerId: starterLayerId },
-              });
-              if (del.ok && del.data?.snapshot) latestSnap = del.data.snapshot;
-            }
-            // Assign embedded PSD ICC profile without converting imported sample values
-            if (extRes.iccPath) {
-              const iccRes = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
-                document: docId,
-                incarnation: inc,
-                arguments: { action: "assign", iccPath: extRes.iccPath },
-              });
-              if (iccRes.ok && iccRes.data?.snapshot) latestSnap = iccRes.data.snapshot;
-            }
-            // Clear PSD build steps from the undo stack and mark clean so Cmd+Z never reverts to Background
-            const fin = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
-              document: docId,
-              incarnation: inc,
-              arguments: { sourcePath: path },
-            });
-            if (fin.ok && fin.data?.snapshot) latestSnap = fin.data.snapshot;
-
-            // Clean up staged PSD layer, mask, and ICC files now that the worker holds them in memory
-            const stagedPaths: string[] = [];
-            for (const pl of extRes.layers) {
-              if (pl.pngPath) stagedPaths.push(pl.pngPath);
-              if (pl.maskPngPath) stagedPaths.push(pl.maskPngPath);
-            }
-            if (extRes.iccPath) stagedPaths.push(extRes.iccPath);
-            void cleanupExternalImportFiles(stagedPaths);
-
+            const { document, incarnation, snapshot } = created.data;
+            const { snapshot: latestSnap, banner } = await openPsdLayers(
+              (command, args) => docCommand<PlacementResult>(command, {
+                expectedSession: snapshot.session, document, incarnation, arguments: args,
+              }),
+              snapshot, path, extRes
+            );
             const defaultLayer = pickDefaultLayer(latestSnap.layers);
             const initialTarget: ActiveTarget | null = defaultLayer
               ? { layerId: defaultLayer.id, component: "layer" }
@@ -4160,26 +3964,14 @@ export const App: React.FC = () => {
                 target: initialTarget,
                 selectedIds: initialTarget ? [initialTarget.layerId] : [],
                 selectedFilterId: null,
-                recoveryKey: makeRecoveryKey(latestSnap),
+                recoveryKey: makeRecoveryKey(),
               },
             ]);
             switchActiveTab(latestSnap.document);
             if (!isInternalRecoveryPath(path)) {
               addRecentFile(path, latestSnap.name);
             }
-            if (importWarnings.length > 0) {
-              const previewWarn = importWarnings.slice(0, 3).join(" · ");
-              const more = importWarnings.length > 3 ? ` (+${importWarnings.length - 3} more)` : "";
-              setBanner({
-                severity: "warning",
-                message: `Imported ${extRes.formatLabel} (${extRes.layers.length} layers) with notes: ${previewWarn}${more}`,
-              });
-            } else {
-              setBanner({
-                severity: "info",
-                message: `Imported ${extRes.formatLabel} (${extRes.layers.length} layers)`,
-              });
-            }
+            setBanner(banner);
             announce(`Imported multi-layer PSD ${latestSnap.name} with ${extRes.layers.length} layers`);
             return true;
           }
@@ -4226,47 +4018,52 @@ export const App: React.FC = () => {
             });
             if (iccEnv.ok && iccEnv.data?.snapshot) snap = iccEnv.data.snapshot;
           }
-          const finEnv = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
-            document: snap.document,
-            incarnation: snap.incarnation,
-            arguments: { sourcePath: path },
+          snap = await finalizeExternalImport(
+            (command, args) => docCommand<PlacementResult>(command, {
+              expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation, arguments: args,
+            }),
+            path, extResForRaster, externalWarnings
+          ) ?? snap;
+        } else if (opts?.fromClipboard) {
+          const target = { expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation };
+          const detached = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
+            ...target, arguments: { sourcePath: "" },
           });
-          if (finEnv.ok && finEnv.data?.snapshot) snap = finEnv.data.snapshot;
-
-          const stagedRasterCleanup: string[] = [];
-          if (extResForRaster.rasterPath && extResForRaster.rasterPath !== path) {
-            stagedRasterCleanup.push(extResForRaster.rasterPath);
+          if (!detached.ok || !detached.data?.snapshot?.dirty) {
+            await docCommand("document.close", target).catch(() => {});
+            handleProtocolFailure("document.finalizeImport", detached);
+            return false;
           }
-          if (extResForRaster.iccPath) {
-            stagedRasterCleanup.push(extResForRaster.iccPath);
-          }
-          if (stagedRasterCleanup.length > 0) {
-            void cleanupExternalImportFiles(stagedRasterCleanup);
-          }
+          snap = detached.data.snapshot;
         }
         const defaultLayer = pickDefaultLayer(snap.layers);
         const initialTarget: ActiveTarget | null = defaultLayer
           ? { layerId: defaultLayer.id, component: "layer" }
           : null;
 
-        const openedFromRecovery = isInternalRecoveryPath(snap.path);
-        setTabs((prev) => [
-          ...prev,
-          {
-            snapshot: snap,
-            target: initialTarget,
-            selectedIds: initialTarget ? [initialTarget.layerId] : [],
-            selectedFilterId: null,
-            recoveryKey: makeRecoveryKey(snap, [
-              opts?.reservedRecoveryKey, ...prev.map((t) => t.recoveryKey),
-              ...recoverableRef.current.map((entry) => entry.docKey),
-            ]),
-            recoveredFromCheckpoint: openedFromRecovery,
-            recoveredRevision: openedFromRecovery ? snap.revision : undefined,
-          },
-        ]);
+        const recovery = opts?.recovery;
+        const openedFromRecovery = !!recovery || isInternalRecoveryPath(snap.path);
+        const displayName = recovery?.entry.displayName || recovery?.displayName || undefined;
+        if (recovery) snap = { ...snap, name: displayName || snap.name, dirty: true };
+        const newTab: OpenTab = {
+          snapshot: snap,
+          target: initialTarget,
+          selectedIds: initialTarget ? [initialTarget.layerId] : [],
+          selectedFilterId: null,
+          recoveryKey: recovery?.entry.docKey ?? makeRecoveryKey(),
+          openedCheckpoint: recovery?.entry,
+          suggestedSavePath: recovery?.suggestedSavePath ?? recovery?.entry.sourcePath,
+          displayNameOverride: displayName,
+          recoveredFromCheckpoint: openedFromRecovery,
+          recoveredRevision: openedFromRecovery ? snap.revision : undefined,
+        };
+        setTabs((prev) => [...prev, newTab]);
+        if (opts?.fromClipboard) {
+          latestSnapshotByDocRef.current.set(snap.document, snap);
+          checkpointTab(newTab);
+        }
         switchActiveTab(snap.document);
-        if (!openedFromRecovery) {
+        if (!openedFromRecovery && !opts?.fromClipboard) {
           addRecentFile(path, snap.name);
         }
         if (snap.warnings.length > 0) {
@@ -4291,6 +4088,7 @@ export const App: React.FC = () => {
         setBanner({ severity: "error", message: String(err) });
         return false;
       } finally {
+        if (stagedPaths.length) void cleanupExternalImportFiles(stagedPaths);
         if (!opts?.preserveBusy) {
           setBusyCmd(false);
         }
@@ -4299,6 +4097,7 @@ export const App: React.FC = () => {
     [
       addRecentFile,
       announce,
+      checkpointTab,
       handleProtocolFailure,
       recordCommandTiming,
       refreshWorkerStatus,
@@ -4484,7 +4283,7 @@ export const App: React.FC = () => {
             target: { layerId: "preview-subject", component: "layer" },
             selectedIds: ["preview-subject"],
             selectedFilterId: null,
-            recoveryKey: makeRecoveryKey(previewSnap),
+            recoveryKey: makeRecoveryKey(),
           },
         ]);
         switchActiveTab(previewDocId);
@@ -4559,7 +4358,7 @@ export const App: React.FC = () => {
             target,
             selectedIds: target ? [target.layerId] : [],
             selectedFilterId: null,
-            recoveryKey: makeRecoveryKey(snap),
+            recoveryKey: makeRecoveryKey(),
           },
         ]);
         switchActiveTab(snap.document);
@@ -4616,13 +4415,14 @@ export const App: React.FC = () => {
           expectedSession: req.session,
           document: req.docId,
           incarnation: req.incarnation,
-          arguments: { layerId: req.layerId, mode: req.mode, preview: true },
+          arguments: req.preview,
         });
-        if (epoch !== blendPreviewEpochRef.current) {
+        const restoring = "restorePreview" in req.preview;
+        if (!restoring && epoch !== blendPreviewEpochRef.current) {
           continue;
         }
         if (env.ok && env.data?.snapshot) {
-          if (req.isRestore) {
+          if (restoring) {
             applySnapshot(env.data.snapshot, env.data.dirtyRegions);
           } else {
             const previewSnap = env.data.snapshot;
@@ -4689,21 +4489,16 @@ export const App: React.FC = () => {
           docId: currentDoc.document,
           incarnation: currentDoc.incarnation,
           session: currentDoc.session,
-          layerId: activeLayer.id,
-          mode,
-          isRestore: false,
+          preview: { layerId: activeLayer.id, mode, preview: true },
         };
         void drainBlendModeHoverQueue();
       } else if (blendPreviewOrigRef.current) {
-        const orig = blendPreviewOrigRef.current;
         blendPreviewOrigRef.current = null;
         blendPreviewDesiredRef.current = {
           docId: currentDoc.document,
           incarnation: currentDoc.incarnation,
           session: currentDoc.session,
-          layerId: orig.layerId,
-          mode: orig.mode,
-          isRestore: true,
+          preview: { restorePreview: true },
         };
         void drainBlendModeHoverQueue();
       }
@@ -4713,6 +4508,7 @@ export const App: React.FC = () => {
 
   // A queued restore may still be behind a hover IPC even after pointer leave.
   const cancelBlendModePreview = useCallback(async () => {
+    blendPreviewEpochRef.current += 1;
     handleBlendModeHover(null);
     await blendPreviewInFlightRef.current;
   }, [handleBlendModeHover]);
@@ -5270,6 +5066,7 @@ export const App: React.FC = () => {
           return { ok: false };
         }
         applySnapshot(env.data.snapshot);
+        const recoveryKey = makeRecoveryKey();
         setTabs((prev) =>
           prev.map((t) =>
             t.snapshot.document === targetDoc.document
@@ -5280,12 +5077,7 @@ export const App: React.FC = () => {
                   uncertainDirty: false,
                   suggestedSavePath: undefined,
                   displayNameOverride: undefined,
-                  recoveryKey: targetDoc.path === env.data?.destPath && t.recoveryKey
-                    ? t.recoveryKey
-                    : recoveryKeyForPath(env.data!.destPath, [
-                        ...prev.filter((other) => other !== t).map((other) => other.recoveryKey),
-                        ...recoverableRef.current.map((entry) => entry.docKey),
-                      ]),
+                  recoveryKey,
                 }
               : t
           )
@@ -5818,7 +5610,7 @@ export const App: React.FC = () => {
         announce(msg);
         return null;
       }
-      const recipeDocKey = targetTab.recoveryKey ?? targetDoc.document;
+      const recipeDocKey = recipeDocumentId(targetTab);
       setBusyCmd(true);
       const persistRecipe = async (layerId: string) => {
         const now = Date.now();
@@ -6094,7 +5886,7 @@ export const App: React.FC = () => {
         // Persist updated recipe ONLY after the pixel/link replacement actually succeeded!
         const normalizedRecipe: AiLayerRecipe = {
           ...nextRecipe,
-          documentId: targetTab.recoveryKey ?? targetDoc.document,
+          documentId: recipeDocumentId(targetTab),
         };
         saveAiLayerRecipe(normalizedRecipe);
         setAiRecipesRev((n) => n + 1);
@@ -6209,7 +6001,7 @@ export const App: React.FC = () => {
         costLabel: costEst.label,
       };
       // Build candidate updated recipe WITHOUT mutating storage until pixel replacement succeeds (P8)
-      const tabRecipeKey = activeTab.recoveryKey ?? doc.document;
+      const tabRecipeKey = recipeDocumentId(activeTab);
       const baseRecipe: AiLayerRecipe = {
         ...opts.recipe,
         documentId: tabRecipeKey,
@@ -6240,7 +6032,7 @@ export const App: React.FC = () => {
       if (!doc || !activeTab || variation.id === recipe.activeVariationId) return;
       const candidate: AiLayerRecipe = {
         ...recipe,
-        documentId: activeTab.recoveryKey ?? doc.document,
+        documentId: recipeDocumentId(activeTab),
         prompt: variation.prompt,
         seed: variation.seed,
         activeVariationId: variation.id,
@@ -6257,7 +6049,7 @@ export const App: React.FC = () => {
   const activeAiLayerRecipe = useMemo(() => {
     void aiRecipesRev;
     if (!doc || !activeTab || !activeLayer) return null;
-    const tabKey = activeTab.recoveryKey ?? doc.document;
+    const tabKey = recipeDocumentId(activeTab);
     const fromXcf = parseAiRecipeFromParasite(tabKey, activeLayer.id, activeLayer.aiRecipe);
     const fromLocal = getAiLayerRecipe(tabKey, activeLayer.id);
     if (fromXcf && fromLocal) {
@@ -6269,7 +6061,7 @@ export const App: React.FC = () => {
   const docAiLayerIds = useMemo(() => {
     void aiRecipesRev;
     if (!doc || !activeTab) return new Set<string>();
-    const ids = getAiLayerIdsForDocument(activeTab.recoveryKey ?? doc.document);
+    const ids = getAiLayerIdsForDocument(recipeDocumentId(activeTab));
     const walk = (nodes: LayerNode[]) => {
       for (const n of nodes) {
         if (n.aiRecipe) ids.add(n.id);
@@ -6523,33 +6315,12 @@ export const App: React.FC = () => {
           const cp = source.recovery;
           if (source.lostEdits) lostCount += 1;
           if (cp) {
-            const ok = await openAnyPath(cp.checkpointPath, { preserveBusy: true });
+            const suggested = safeUserPath(cp.sourcePath) || prev.suggestedSavePath || prev.projectPath || prev.reopenPath;
+            const ok = await openAnyPath(cp.checkpointPath, {
+              preserveBusy: true,
+              recovery: { entry: cp, suggestedSavePath: suggestedXcfPath(suggested), displayName: prev.name },
+            });
             if (ok) {
-              const rawSuggested =
-                safeUserPath(cp.sourcePath) ||
-                prev.suggestedSavePath ||
-                prev.projectPath ||
-                prev.reopenPath;
-              const safeSuggested = rawSuggested ? suggestedXcfPath(rawSuggested) : "";
-              setTabs((cur) =>
-                cur.map((t) =>
-                  t.snapshot.path === cp.checkpointPath
-                    ? {
-                        ...t,
-                        recoveredFromCheckpoint: true,
-                        suggestedSavePath: safeSuggested,
-                        recoveryKey: cp.docKey,
-                        openedCheckpoint: cp,
-                        displayNameOverride: cp.displayName || prev.name || undefined,
-                        snapshot: {
-                          ...t.snapshot,
-                          name: cp.displayName || prev.name || t.snapshot.name,
-                          dirty: true,
-                        },
-                      }
-                    : t
-                )
-              );
               reopenedCount += 1;
               recoveredCount += 1;
             } else {
@@ -7066,6 +6837,7 @@ export const App: React.FC = () => {
 
   const handleStampVisible = useCallback(async () => {
     if (!doc) return;
+    await cancelBlendModePreview();
     const env = await docCommand<{
       layerId?: string;
       snapshot: DocumentSnapshot;
@@ -7073,7 +6845,7 @@ export const App: React.FC = () => {
     }>("layer.stampVisible", {
       document: doc.document,
       incarnation: doc.incarnation,
-      baseRevision: doc.revision,
+      baseRevision: latestDocument(doc, latestSnapshotByDocRef.current).revision,
       arguments: { name: "Stamped Visible" },
     });
     recordCommandTiming("layer.stampVisible", env);
@@ -7087,7 +6859,7 @@ export const App: React.FC = () => {
     } else {
       handleProtocolFailure("layer.stampVisible", env);
     }
-  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+  }, [cancelBlendModePreview, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
   const handleFlattenImage = useCallback(async () => {
     if (!doc) return;
@@ -7952,7 +7724,7 @@ export const App: React.FC = () => {
               target: firstL ? { layerId: firstL.id, component: "layer" } : null,
               selectedIds: firstL ? [firstL.id] : [],
               selectedFilterId: null,
-              recoveryKey: makeRecoveryKey(importedSnap),
+              recoveryKey: makeRecoveryKey(),
             };
             latestSnapshotByDocRef.current.set(importedSnap.document, importedSnap);
             setTabs((prev) => [...prev, newTab]);
@@ -8158,8 +7930,9 @@ export const App: React.FC = () => {
         });
         return;
       }
-      await openAnyPath(clipPath);
-      announce("Created new document directly from system clipboard");
+      if (await openAnyPath(clipPath, { fromClipboard: true })) {
+        announce("Created new document directly from system clipboard");
+      }
     } catch (err) {
       setBanner({ severity: "error", message: String(err) });
     } finally {
@@ -8177,13 +7950,7 @@ export const App: React.FC = () => {
         const isExternal = /\.(psd|psb|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
         if (isExternal) {
           const imp = await importExternalImage(filePath);
-          const stagedPaths: string[] = [];
-          if (imp.rasterPath && imp.rasterPath !== filePath) stagedPaths.push(imp.rasterPath);
-          if (imp.iccPath) stagedPaths.push(imp.iccPath);
-          for (const pl of imp.layers) {
-            if (pl.pngPath) stagedPaths.push(pl.pngPath);
-            if (pl.maskPngPath) stagedPaths.push(pl.maskPngPath);
-          }
+          const stagedPaths = stagedImportFiles(imp, filePath);
           try {
             if (imp.kind === "psd-layers" && imp.layers.length > 0) {
               const docId = currentDoc.document;
@@ -8621,7 +8388,7 @@ export const App: React.FC = () => {
           target: firstL ? { layerId: firstL.id, component: "layer" } : null,
           selectedIds: firstL ? [firstL.id] : [],
           selectedFilterId: null,
-          recoveryKey: makeRecoveryKey(snap),
+          recoveryKey: makeRecoveryKey(),
         },
       ]);
       switchActiveTab(snap.document);
@@ -9028,7 +8795,7 @@ export const App: React.FC = () => {
               target,
               selectedIds: target ? [target.layerId] : [],
               selectedFilterId: null,
-              recoveryKey: makeRecoveryKey(effectiveSnap),
+              recoveryKey: makeRecoveryKey(),
             },
           ];
         });
@@ -10770,6 +10537,7 @@ export const App: React.FC = () => {
   // Undo / Redo
   const handleUndo = useCallback(async () => {
     if (!doc) return;
+    await cancelBlendModePreview();
     if (await controllerRef.current?.cancelActiveStroke()) return;
     if (await cancelOpacityGesture()) return;
     if (await handleAbortBlurPreview()) return;
@@ -10792,6 +10560,7 @@ export const App: React.FC = () => {
   }, [
     announce,
     applyHistorySnapshot,
+    cancelBlendModePreview,
     cancelOpacityGesture,
     doc,
     handleAbortBlurPreview,
@@ -10801,6 +10570,7 @@ export const App: React.FC = () => {
 
   const handleRedo = useCallback(async () => {
     if (!doc || !doc.history.canRedo) return;
+    await cancelBlendModePreview();
     if (blurPreviewRef.current) {
       await handleAbortBlurPreview();
     }
@@ -10824,6 +10594,7 @@ export const App: React.FC = () => {
   }, [
     announce,
     applyHistorySnapshot,
+    cancelBlendModePreview,
     cancelOpacityGesture,
     doc,
     handleAbortBlurPreview,
@@ -10834,6 +10605,7 @@ export const App: React.FC = () => {
   const handleHistoryJump = useCallback(
     async (direction: "undo" | "redo", steps: number) => {
       if (!doc || steps <= 0) return;
+      await cancelBlendModePreview();
       if (blurPreviewRef.current) {
         await handleAbortBlurPreview();
       }
@@ -10859,6 +10631,7 @@ export const App: React.FC = () => {
     [
       announce,
       applyHistorySnapshot,
+      cancelBlendModePreview,
       cancelOpacityGesture,
       doc,
       handleAbortBlurPreview,
@@ -14540,36 +14313,16 @@ export const App: React.FC = () => {
                   // D5 fix: open recovery checkpoint flagged as recoveredFromCheckpoint so Cmd+S triggers Save As to rec.sourcePath!
                   const openRec = async () => {
                     if (alsoSource && rec.sourcePath) {
-                      await openAnyPath(rec.sourcePath, { reservedRecoveryKey: rec.docKey });
+                      await openAnyPath(rec.sourcePath);
                     }
-                    await openAnyPath(rec.checkpointPath);
-                    setTabs((prev) =>
-                      prev.map((t) =>
-                        t.snapshot.path === rec.checkpointPath
-                          ? {
-                              ...t,
-                              recoveredFromCheckpoint: true,
-                              suggestedSavePath: rec.sourcePath || "",
-                              recoveryKey: rec.docKey,
-                              openedCheckpoint: rec,
-                              displayNameOverride: rec.displayName || undefined,
-                              snapshot: {
-                                ...t.snapshot,
-                                name: rec.displayName || t.snapshot.name,
-                                dirty: true,
-                              },
-                            }
-                          : t
-                      )
-                    );
+                    await openAnyPath(rec.checkpointPath, { recovery: { entry: rec } });
                   };
                   void openRec();
                 }}
-                onDiscardRecovery={(docKey) =>
-                  void discardRecovery(docKey)
-                    .then(() =>
-                      setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
-                    )
+                onDiscardRecovery={(entry) =>
+                  void discardRecovery(entry.docKey, entry)
+                    .then(listRecoverable)
+                    .then(setRecoverable)
                     .catch((err) =>
                       setBanner({
                         severity: "warning",
@@ -15075,7 +14828,7 @@ export const App: React.FC = () => {
                   role={banner.severity === "error" ? "alert" : "status"}
                   className={`action-banner floating-pill-banner is-${banner.severity}`}
                 >
-                  <span className="banner-msg">{banner.message}</span>
+                  <span className="banner-msg" title={banner.details}>{banner.message}</span>
                   <div className="banner-actions">
                     {banner.visionConflict && (
                       <>
@@ -18301,7 +18054,7 @@ export const App: React.FC = () => {
             target: initialTarget,
             selectedIds: initialTarget ? [initialTarget.layerId] : [],
             selectedFilterId: null,
-            recoveryKey: makeRecoveryKey(snap),
+            recoveryKey: makeRecoveryKey(),
           };
           latestSnapshotByDocRef.current.set(snap.document, snap);
           setTabs((prev) => [...prev.filter((t) => t.snapshot.document !== snap.document), merged]);

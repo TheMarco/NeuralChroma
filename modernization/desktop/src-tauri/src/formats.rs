@@ -97,6 +97,10 @@ pub struct ExternalImportResult {
     pub dpi_y: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icc_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exif_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmp_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1295,13 +1299,17 @@ struct PsdResourceMeta {
     dpi_x: Option<f64>,
     dpi_y: Option<f64>,
     icc_path: Option<String>,
+    exif_path: Option<String>,
+    xmp_path: Option<String>,
+    warnings: Vec<String>,
 }
 
-/// Parses Photoshop Image Resources (`8BIM`) for ResolutionInfo (0x03ED) and Embedded ICC Profile (0x040F).
+/// Parse resolution and stage binary Photoshop resources in the private import directory.
 fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
     let mut meta = PsdResourceMeta::default();
     let mut pos = 0usize;
     const MAX_ICC_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
 
     while pos + 12 <= res.len() {
         if &res[pos..pos + 4] != b"8BIM" {
@@ -1337,10 +1345,23 @@ fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
                 meta.dpi_x = Some(dx);
                 meta.dpi_y = Some(dy);
             }
-        } else if res_id == 0x040F && !payload.is_empty() && payload.len() <= MAX_ICC_BYTES && meta.icc_path.is_none() {
-            let icc_file = out_dir.join("psd-embedded.icc");
-            if fs::write(&icc_file, payload).is_ok() {
-                meta.icc_path = Some(icc_file.to_string_lossy().into_owned());
+        } else if !payload.is_empty() {
+            let resource = match res_id {
+                1039 => Some(("icc", &mut meta.icc_path)),
+                1058 => Some(("exif", &mut meta.exif_path)),
+                1060 => Some(("xmp", &mut meta.xmp_path)),
+                _ => None,
+            };
+            if let Some((kind, slot)) = resource.filter(|(_, slot)| slot.is_none()) {
+                let path = out_dir.join(format!("psd-embedded.{kind}"));
+                let limit = if res_id == 1039 { MAX_ICC_BYTES } else { MAX_METADATA_BYTES };
+                if payload.len() > limit {
+                    meta.warnings.push(format!("Embedded {kind} exceeds the resource limit."));
+                } else if let Err(err) = fs::write(&path, payload) {
+                    meta.warnings.push(format!("Could not stage embedded {kind}: {err}"));
+                } else {
+                    *slot = Some(path.to_string_lossy().into_owned());
+                }
             }
         }
         let padded = (data_len + 1) & !1;
@@ -1437,7 +1458,7 @@ fn read_psd_layers(
     // Skip Color Mode Data
     let color_len = read_u32_be(&data, &mut pos)? as usize;
     pos = pos.checked_add(color_len).ok_or("PSD color mode overflow")?;
-    // Parse Image Resources (DPI 0x03ED + ICC profile 0x040F)
+    // Parse Image Resources (DPI, ICC, EXIF and XMP)
     let res_len = read_u32_be(&data, &mut pos)? as usize;
     let res_end = pos.checked_add(res_len).ok_or("PSD resource overflow")?;
     let res_meta = data
@@ -2248,7 +2269,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             kind: "raster".into(), name: stem, width: 0, height: 0, bit_depth: 32,
             raster_path: Some(src.to_string_lossy().into_owned()), layers: Vec::new(),
             warnings: Vec::new(), format_label: "Radiance HDR".into(),
-            dpi_x: None, dpi_y: None, icc_path: None,
+            dpi_x: None, dpi_y: None, icc_path: None, exif_path: None, xmp_path: None,
         });
     }
     let ts = std::time::SystemTime::now()
@@ -2264,6 +2285,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         let mut fallback_meta: Option<PsdResourceMeta> = None;
         match read_psd_layers(src, &job_dir, &mut warnings) {
             Ok((w, h, bit_depth, layers, res_meta)) if !layers.is_empty() => {
+                warnings.extend(res_meta.warnings);
                 let label = if ext == "psb" {
                     "Photoshop PSB (Multi-Layer)"
                 } else {
@@ -2282,6 +2304,8 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     dpi_x: res_meta.dpi_x,
                     dpi_y: res_meta.dpi_y,
                     icc_path: res_meta.icc_path,
+                    exif_path: res_meta.exif_path,
+                    xmp_path: res_meta.xmp_path,
                 });
             }
             Ok((_, _, _, _, res_meta)) => {
@@ -2292,6 +2316,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             Err(PsdLayerError::Decode(err)) => warnings.push(format!("PSD layers could not be imported. Using the flat composite. {err}")),
         }
         let res_meta = fallback_meta.unwrap_or_else(|| extract_psd_resource_meta_from_file(src, &job_dir));
+        warnings.extend(res_meta.warnings);
         // Pure-Rust merged composite fallback for flattened PSD/PSB (works on macOS, Linux, Windows!)
         let out_png = job_dir.join(format!("{stem}.png"));
         if decode_psd_composite_to_png(src, &out_png).is_err() {
@@ -2317,6 +2342,8 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             dpi_x: res_meta.dpi_x,
             dpi_y: res_meta.dpi_y,
             icc_path: res_meta.icc_path,
+            exif_path: res_meta.exif_path,
+            xmp_path: res_meta.xmp_path,
         });
     }
 
@@ -2352,7 +2379,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     layers: Vec::new(),
                     warnings,
                     format_label: "SVG Vector (2048px)".into(),
-                    dpi_x: None, dpi_y: None, icc_path: None,
+                    dpi_x: None, dpi_y: None, icc_path: None, exif_path: None, xmp_path: None,
                 });
             }
         }
@@ -2367,7 +2394,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             layers: Vec::new(),
             warnings,
             format_label: "SVG Vector".into(),
-            dpi_x: None, dpi_y: None, icc_path: None,
+            dpi_x: None, dpi_y: None, icc_path: None, exif_path: None, xmp_path: None,
         });
     }
 
@@ -2408,7 +2435,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     layers: Vec::new(),
                     warnings,
                     format_label: "PDF Page 1 (300 DPI)".into(),
-                    dpi_x: Some(300.0), dpi_y: Some(300.0), icc_path: None,
+                    dpi_x: Some(300.0), dpi_y: Some(300.0), icc_path: None, exif_path: None, xmp_path: None,
                 });
             }
         }
@@ -2423,7 +2450,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             layers: Vec::new(),
             warnings,
             format_label: "PDF Document".into(),
-            dpi_x: None, dpi_y: None, icc_path: None,
+            dpi_x: None, dpi_y: None, icc_path: None, exif_path: None, xmp_path: None,
         });
     }
 
@@ -2443,7 +2470,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         layers: Vec::new(),
         warnings,
         format_label: ext.to_uppercase(),
-        dpi_x: None, dpi_y: None, icc_path: None,
+        dpi_x: None, dpi_y: None, icc_path: None, exif_path: None, xmp_path: None,
     })
 }
 

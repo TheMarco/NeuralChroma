@@ -1,5 +1,5 @@
 import type { TextUpdatePayload } from "../components/TextInspector";
-import type { DocumentSnapshot, ImportedPsdLayer, LayerNode, RecoveryEntry } from "../protocol";
+import type { DocumentSnapshot, ExternalImportResult, ImportedPsdLayer, LayerNode, RecoveryEntry } from "../protocol";
 
 type Identity = Pick<DocumentSnapshot, "document" | "incarnation" | "session" | "revision">;
 
@@ -23,15 +23,17 @@ export function checkpointKey(s: Identity): string {
 }
 
 export function isInternalStagingPath(path: string): boolean {
-  return /(?:^|[\\/])(?:recovery|photo-merge-tmp|external-imports|vision-work|gen-expand-tmp|window-captures)[\\/]/i.test(path);
+  return /(?:^|[\\/])(?:recovery|photo-merge-tmp|external-imports|vision-work|gen-expand-tmp|window-captures|clipboard)[\\/]/i.test(path);
 }
 
-export function recoveryKeyForPath(path: string, reserved: (string | undefined)[] = []): string {
-  if (path && !reserved.includes(path)) return path;
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `rec-${crypto.randomUUID()}`;
-  }
-  return `rec-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+export function makeRecoveryKey(): string {
+  if (typeof crypto.randomUUID === "function") return `rec-${crypto.randomUUID()}`;
+  // WebViews can expose getRandomValues without the secure-context UUID API.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `rec-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /** Ownership starts when the host publishes a verified checkpoint, never on open.
@@ -148,12 +150,13 @@ export function psdPasteArguments(
 }
 
 export interface PlacementResult {
+  layerId?: string;
   snapshot?: DocumentSnapshot;
   gestureId?: string;
 }
 
 type PlacementCommand = (command: string, args: Record<string, unknown>) => Promise<{
-  ok: boolean; data?: PlacementResult; error?: { message: string };
+  ok: boolean; data?: PlacementResult; error?: { message: string; target?: string };
 }>;
 
 export function placementAttributes(
@@ -203,6 +206,80 @@ export function placementAttributes(
     }
   }
   return { apply, async finish() { for (const mask of deferredMasks) await mask(); } };
+}
+
+export function stagedImportFiles(result: ExternalImportResult, source: string): string[] {
+  return [
+    result.rasterPath, result.iccPath, result.exifPath, result.xmpPath,
+    ...result.layers.flatMap((layer) => [layer.pngPath, layer.maskPngPath]),
+  ].filter((p): p is string => !!p && p !== source);
+}
+
+export async function finalizeExternalImport(
+  run: PlacementCommand, sourcePath: string, result: ExternalImportResult, warnings: string[]
+) {
+  const args: Record<string, string> = { sourcePath };
+  if (result.exifPath) args.exifPath = result.exifPath;
+  if (result.xmpPath) args.xmpPath = result.xmpPath;
+  // Metadata is optional. A malformed packet must not lose the other resource
+  // or leave a document pointing at its temporary raster after cleanup.
+  for (;;) {
+    const { ok, data, error } = await run("document.finalizeImport", { ...args });
+    if (ok && data?.snapshot) return data.snapshot;
+    const field = error?.target;
+    if ((field === "exifPath" || field === "xmpPath") && args[field]) {
+      warnings.push((field === "exifPath" ? "EXIF" : "XMP") + " could not be loaded. " + error?.message);
+      delete args[field];
+      continue;
+    }
+    warnings.push(error?.message || "Could not finalize the imported document.");
+    return;
+  }
+}
+
+export async function openPsdLayers(
+  run: PlacementCommand, created: DocumentSnapshot, source: string, result: ExternalImportResult
+) {
+  let snapshot = created;
+  const starter = created.layers[0]?.id;
+  const ids = new Map<string, string>();
+  const warnings: string[] = [];
+  const attributes = placementAttributes(run, (next) => { snapshot = next; }, warnings);
+  for (const layer of result.layers) {
+    const parentId = layer.parentId ? ids.get(layer.parentId) : undefined;
+    const group = layer.kind === "group";
+    const name = layer.name || (group ? "Group" : "Layer");
+    const { ok, data, error } = await run(group ? "layer.create" : "layer.pastePng", {
+      name, position: 0, ...(parentId ? { parentId } : {}),
+      ...(group ? { kind: "group" } : { path: layer.pngPath, x: layer.x, y: layer.y }),
+    });
+    if (!ok || !data?.snapshot || !data.layerId) {
+      warnings.push(name + " could not be imported. " + (error?.message ?? ""));
+      continue;
+    }
+    snapshot = data.snapshot;
+    if (layer.id) ids.set(layer.id, data.layerId);
+    await attributes.apply(layer, data.layerId);
+  }
+  await attributes.finish();
+  if (starter && snapshot.layers.length > 1) {
+    const del = await run("layer.delete", { layerId: starter });
+    if (del.ok && del.data?.snapshot) snapshot = del.data.snapshot;
+    else warnings.push(del.error?.message || "Could not remove the initial background.");
+  }
+  if (result.iccPath) {
+    const profile = await run("image.colorProfile", { action: "assign", iccPath: result.iccPath });
+    if (profile.ok && profile.data?.snapshot) snapshot = profile.data.snapshot;
+    else warnings.push(profile.error?.message || "Could not assign the embedded color profile.");
+  }
+  snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
+  warnings.push(...(result.warnings ?? []));
+  const title = "Imported " + result.formatLabel + " (" + result.layers.length + " layers)";
+  const details = warnings.slice(0, 3).join(" · ") + (warnings.length > 3 ? " (+" + (warnings.length - 3) + " more)" : "");
+  const banner = warnings.length
+    ? { severity: "warning" as const, message: title + " with notes: " + details, details: warnings.join("\n") }
+    : { severity: "info" as const, message: title };
+  return { snapshot, banner };
 }
 
 export function rasterPlacementSummary(name: string, warnings: string[] = []) {

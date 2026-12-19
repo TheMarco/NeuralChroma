@@ -58,7 +58,7 @@ use prefs::{
 };
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
-    begin_checkpoint_write, discard_doc, list_recoverable, record_checkpoint, RecoveryEntry,
+    begin_checkpoint_write, list_recoverable, record_checkpoint, RecoveryEntry,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -2834,13 +2834,10 @@ async fn recovery_list(app: AppHandle) -> Vec<RecoveryEntry> {
 }
 
 #[tauri::command]
-async fn recovery_discard(app: AppHandle, doc_key: String, expected: Option<RecoveryEntry>) -> Result<(), String> {
+async fn recovery_discard(app: AppHandle, doc_key: String, expected: RecoveryEntry) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app);
-        match expected {
-            Some(entry) => recovery::discard_if_current(&dir, &doc_key, Some(&entry)),
-            None => discard_doc(&dir, &doc_key),
-        }
+        recovery::discard_if_current(&dir, &doc_key, Some(&expected))
     })
     .await
     .map_err(|e| format!("Discarding recovery data failed: {e}"))?
@@ -2893,6 +2890,7 @@ async fn recovery_checkpoint(
     incarnation: u64,
     expected_session: Option<String>,
     doc_key: String,
+    expected_previous: Option<RecoveryEntry>,
     display_name: String,
     source_path: String,
     current_path: Option<String>,
@@ -2908,7 +2906,7 @@ async fn recovery_checkpoint(
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let lease = begin_checkpoint_write(&config_dir, &doc_key, &avoid)?;
+        let lease = begin_checkpoint_write(&config_dir, &doc_key, &avoid, expected_previous.as_ref())?;
         let cp_path = lease.path().to_path_buf();
 
         let mut host = worker
@@ -2945,6 +2943,7 @@ async fn recovery_checkpoint(
             width,
             height,
             &cp_path,
+            expected_previous.as_ref(),
         )?;
         drop(lease);
         Ok(entry)
@@ -9734,6 +9733,7 @@ mod m3_recovery_rehearsal {
             width,
             height,
             &cp_path,
+            None,
         )
         .expect("record manifest");
         assert_eq!(rec.revision, rev);
@@ -9768,7 +9768,7 @@ mod m3_recovery_rehearsal {
         let after_sha = recovery::sha256_hex(&fs::read(&fixtures.f0_path).unwrap());
         assert_eq!(orig_sha, after_sha);
 
-        discard_doc(&cfg_dir, "f0-rehearsal").expect("discard");
+        recovery::discard_doc(&cfg_dir, "f0-rehearsal").expect("discard");
         assert!(list_recoverable(&cfg_dir).is_empty());
         host.shutdown();
         let _ = fs::remove_dir_all(&cfg_dir);
@@ -10904,6 +10904,12 @@ mod unit_tests {
         }
         let path = std::env::temp_dir().join("profile.icc");
         validate_command_arguments(cmd, &json!({"iccPath": path})).unwrap();
+        for key in ["exifPath", "xmpPath"] {
+            let cmd = "document.finalizeImport";
+            assert!(validate_command_arguments(cmd, &json!({key:"relative"})).is_err());
+            validate_command_arguments(cmd, &json!({key:path})).unwrap();
+            assert!(enforce_external_agent_command_policy(cmd, &json!({key:path})).is_err());
+        }
     }
 
     #[test]
@@ -13841,6 +13847,36 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn real_worker_clipboard_staging_is_protected_before_and_after_detach() {
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let root = std::env::temp_dir().join(unique_work_stem("clipboard-test"));
+        let dir = root.join("clipboard");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paste-1.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([80, 120, 200, 255])).save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let opened = host.request("document.importImage", None, None, None, json!({"path":path})).unwrap().0;
+        let snap = &opened["data"]["snapshot"];
+        let mut call = |cmd, args| host.request(cmd, snap["document"].as_str(),
+            snap["incarnation"].as_u64(), None, args).unwrap().0;
+        assert_eq!(snap["importedPath"], json!(path));
+        let overwrite = json!({"destPath":path,"format":"png","allowOverwriteSource":true});
+        assert_eq!(call("document.exportImage", overwrite.clone())["error"]["code"], "INVALID_ARGUMENT");
+        let detached = call("document.finalizeImport", json!({"sourcePath":""}));
+        let result = &detached["data"]["snapshot"];
+        assert_eq!(result["dirty"], true);
+        assert_eq!(result["imported"], false);
+        assert_eq!(result["importedPath"], "");
+        assert_eq!(result["path"], "");
+        assert_eq!(call("document.exportImage", overwrite)["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let cp = root.join("checkpoint.xcf");
+        assert_eq!(call("document.saveCopy", json!({"destPath":cp}))["ok"], true);
+        assert!(cp.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn real_worker_photo_merge_is_dirty_detached_and_checkpointable() {
         let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
         let dir = std::env::temp_dir().join(format!("merge-{}", std::process::id())).join("photo-merge-tmp");
@@ -13872,6 +13908,39 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn real_worker_late_hover_restore_after_undo_is_a_noop_and_save_succeeds() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let id = &snap["layers"][0]["id"];
+        call("layer.setMode", json!({"layerId":id,"mode":"multiply"}));
+        call("layer.setMode", json!({"layerId":id,"mode":"screen","preview":true}));
+        let undone = call("history.undo", json!({}));
+        assert_eq!(undone["snapshot"]["layers"][0]["mode"], "normal");
+        let late = call("layer.setMode", json!({"restorePreview":true}));
+        assert_eq!(late["snapshot"]["layers"][0]["mode"], "normal");
+        assert_eq!(late["snapshot"]["revision"], undone["snapshot"]["revision"]);
+        let mut temps = TempFileGuard::default();
+        let dest = temps.path(&std::env::temp_dir(), "nc-after-undo", "xcf");
+        call("document.save", json!({"destPath":dest,"expectedRevision":undone["snapshot"]["revision"]}));
+        assert!(dest.exists());
+    }
+
+    #[test]
+    fn real_worker_stamp_visible_uses_committed_pixels_during_hover() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16,"background":"black"}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let top = call("layer.create", json!({"fill":"white"}))["layerId"].clone();
+        let sample = || call("color.sample", json!({"x":4,"y":4,"scope":"merged"}))["documentRgba"].clone();
+        let committed = sample();
+        call("layer.setMode", json!({"layerId":top,"mode":"multiply","preview":true}));
+        assert_ne!(sample(), committed, "the preview must visibly change the composite");
+        let stamp = call("layer.stampVisible", json!({}));
+        assert_eq!(stamp["snapshot"]["layers"][1]["mode"], "normal");
+        let pixels = call("color.sample", json!({"x":4,"y":4,"scope":"layer","layerId":stamp["layerId"]}));
+        assert_eq!(pixels["documentRgba"], committed);
+    }
+
+    #[test]
     fn real_worker_hover_blocks_serialization_until_restore() {
         let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
         let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
@@ -13893,7 +13962,7 @@ mod real_worker_tests {
             assert_eq!(env["error"]["code"], "BUSY_INTERACTION", "{cmd}: {env}");
             assert!(!xcf.exists() && !png.exists());
         }
-        let restored = call("layer.setMode", json!({"layerId":id,"mode":"normal","preview":true}));
+        let restored = call("layer.setMode", json!({"restorePreview":true}));
         call("document.save", json!({"destPath":xcf,"expectedRevision":restored["snapshot"]["revision"]}));
         let opened = worker.lock().unwrap().request("document.open", None, None, None, json!({"path":xcf})).unwrap().0;
         assert_eq!(opened["data"]["snapshot"]["layers"][0]["mode"], "normal", "{opened}");
@@ -13967,19 +14036,7 @@ mod real_worker_tests {
         }
     }
 
-    #[test]
-    fn real_worker_wave5_metadata_icc_dpi_overwrite_float_and_finalize() {
-        let mut host = WorkerHost::new();
-        if host.restart().is_err() {
-            if std::env::var_os("GIMP_NEXT_REQUIRE_WORKER").is_some() {
-                panic!("GIMP_NEXT_REQUIRE_WORKER set but worker failed to spawn");
-            }
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("nc-wave5-formats-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir wave5");
-
+    fn tagged_jpeg(dir: &Path) -> PathBuf {
         // 1. Build a real baseline JPEG carrying EXIF Make="NeuralCam", 144 DPI, and XMP creator="NeuralCreator"
         let base_jpg = dir.join("seed.jpg");
         {
@@ -14051,6 +14108,89 @@ mod real_worker_tests {
             stitched.extend_from_slice(&raw[2..]);
             std::fs::write(&base_jpg, stitched).expect("write seed jpg");
         }
+
+        base_jpg
+    }
+
+    #[test]
+    fn real_worker_layered_psd_psb_roundtrip_preserves_metadata() {
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let dir = std::env::temp_dir().join(unique_work_stem("psd-roundtrip"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = tagged_jpeg(&dir);
+        let opened = host.request("document.importImage", None, None, None, json!({"path":seed})).unwrap().0;
+        let doc = opened["data"]["document"].as_str().unwrap();
+        let inc = opened["data"]["incarnation"].as_u64().unwrap();
+        let profile = host.request("image.colorProfile", Some(doc), Some(inc), None,
+            json!({"action":"assign","preset":"adobe-rgb"})).unwrap().0;
+        assert_eq!(profile["ok"], true, "{profile}");
+        let added = host.request("layer.create", Some(doc), Some(inc), None,
+            json!({"name":"Top","fill":"white"})).unwrap().0;
+        assert_eq!(added["ok"], true, "{added}");
+
+        for (ext, depth) in [("psd", 8), ("psb", 16)] {
+            let path = dir.join(format!("original.{ext}"));
+            export_document_psd_internal(&mut host, doc, inc, &path, ext == "psb",
+                Some(depth), &dir, now_millis() as u128).unwrap();
+            let imported = prepare_external_import(&path, &dir.join(ext)).unwrap();
+            assert_eq!(imported.kind, "psd-layers");
+            assert_eq!(imported.layers.len(), 2);
+            let icc = std::fs::read(imported.icc_path.as_ref().unwrap()).unwrap();
+            assert_eq!(&icc[36..40], b"acsp");
+            let created = host.request("document.create", None, None, None, json!({
+                "width":imported.width,"height":imported.height,"background":"transparent",
+                "precision":if depth == 16 { "u16-non-linear" } else { "u8-non-linear" },
+                "resolutionX":imported.dpi_x,"resolutionY":imported.dpi_y
+            })).unwrap().0;
+            let id = created["data"]["document"].as_str().unwrap();
+            let epoch = created["data"]["incarnation"].as_u64().unwrap();
+            let mut apply = |cmd, args| {
+                let env = host.request(cmd, Some(id), Some(epoch), None, args).unwrap().0;
+                assert_eq!(env["ok"], true, "{cmd}: {env}");
+                env["data"]["snapshot"].clone()
+            };
+            for layer in &imported.layers {
+                apply("layer.pastePng", json!({"path":layer.png_path,"name":layer.name,
+                    "x":layer.x,"y":layer.y,"position":0}));
+            }
+            apply("layer.delete", json!({"layerId":created["data"]["snapshot"]["layers"][0]["id"]}));
+            apply("image.colorProfile", json!({"action":"assign","iccPath":imported.icc_path}));
+            let ready = apply("document.finalizeImport", json!({
+                "sourcePath":path,"exifPath":imported.exif_path,"xmpPath":imported.xmp_path
+            }));
+            assert_eq!(ready["dirty"], false);
+            assert_eq!(ready["layers"].as_array().unwrap().len(), 2);
+            // Re-export after cleanup to prove the worker retained the actual metadata.
+            std::fs::remove_dir_all(dir.join(ext)).unwrap();
+            let output = dir.join(format!("rebuilt.{ext}"));
+            export_document_psd_internal(&mut host, id, epoch, &output, ext == "psb",
+                Some(depth), &dir, now_millis() as u128).unwrap();
+            let result = prepare_external_import(&output, &dir.join("verify")).unwrap();
+            assert_eq!(result.layers.len(), 2);
+            assert!((result.dpi_x.unwrap() - 144.0).abs() < 0.01);
+            assert!((result.dpi_y.unwrap() - 72.0).abs() < 0.01);
+            assert_eq!(std::fs::read(result.icc_path.unwrap()).unwrap(), icc);
+            let exif = std::fs::read(result.exif_path.unwrap()).unwrap();
+            assert!(exif.windows(9).any(|bytes| bytes == b"NeuralCam"));
+            assert!(std::fs::read_to_string(result.xmp_path.unwrap()).unwrap().contains("NeuralCreator"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_worker_wave5_metadata_icc_dpi_overwrite_float_and_finalize() {
+        let mut host = WorkerHost::new();
+        if host.restart().is_err() {
+            if std::env::var_os("GIMP_NEXT_REQUIRE_WORKER").is_some() {
+                panic!("GIMP_NEXT_REQUIRE_WORKER set but worker failed to spawn");
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nc-wave5-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir wave5");
+
+        let base_jpg = tagged_jpeg(&dir);
 
         // 2. Import seed JPEG -> verify DPI=144, imported=true, path="", importedPath=base_jpg
         let (imp, _, _) = host

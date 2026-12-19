@@ -227,6 +227,12 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
 }
 
 impl RecoveryEntry {
+    fn same_checkpoint(&self, other: &Self) -> bool {
+        self.doc_key == other.doc_key && self.generation == other.generation
+            && self.checkpoint_path == other.checkpoint_path && self.saved_at_ms == other.saved_at_ms
+            && self.sha256 == other.sha256
+    }
+
     fn owned_elsewhere(&self) -> bool {
         match self.owner_pid {
             Some(pid) => pid != std::process::id() && crate::worker::process_is_alive(pid),
@@ -242,6 +248,17 @@ fn ensure_writable(manifest: &RecoveryManifest, key: &str) -> Result<(), String>
     Ok(())
 }
 
+// None means create only. Check under both locks before allocating and again
+// after saveCopy, since another instance can publish and exit during the write.
+fn check_previous(manifest: &RecoveryManifest, key: &str, expected: Option<&RecoveryEntry>) -> Result<u64, String> {
+    ensure_writable(manifest, key)?;
+    match (manifest.entries.iter().find(|entry| entry.doc_key == key), expected) {
+        (None, None) => Ok(0),
+        (Some(current), Some(previous)) if current.same_checkpoint(previous) => Ok(current.generation),
+        _ => Err("Recovery checkpoint changed in another session. Save your work to a new project.".into()),
+    }
+}
+
 /// Atomically allocates a unique, non-colliding checkpoint destination under
 /// `MANIFEST_LOCK`, avoiding open source paths, currently registered manifest
 /// paths, and any concurrent in-flight checkpoint writes.
@@ -249,19 +266,14 @@ pub fn begin_checkpoint_write(
     config_dir: &Path,
     doc_key: &str,
     avoid_paths: &[&str],
+    expected_previous: Option<&RecoveryEntry>,
 ) -> Result<CheckpointWriteLease, String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
     let _lock = ManifestLock::acquire(&root)?;
     let manifest = load_manifest_raw(&root);
-    ensure_writable(&manifest, doc_key)?;
-    let prev_gen = manifest
-        .entries
-        .iter()
-        .find(|e| e.doc_key == doc_key)
-        .map(|e| e.generation)
-        .unwrap_or(0);
+    let prev_gen = check_previous(&manifest, doc_key, expected_previous)?;
     let safe = sanitize_key(doc_key);
     let mut in_flight = in_flight_checkpoints()
         .lock()
@@ -495,13 +507,14 @@ pub fn record_checkpoint(
     width: u32,
     height: u32,
     checkpoint_path: &Path,
+    expected_previous: Option<&RecoveryEntry>,
 ) -> Result<RecoveryEntry, String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     // Recheck under the cross-process manifest lock after the worker write.
     let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
-    ensure_writable(&manifest, &doc_key)?;
+    let prev_gen = check_previous(&manifest, &doc_key, expected_previous)?;
     if manifest.entries.iter().any(|e| same_file_path(Path::new(&e.checkpoint_path), checkpoint_path) && e.owned_elsewhere()) {
         return Err("Another running instance owns this checkpoint file".into());
     }
@@ -512,13 +525,6 @@ pub fn record_checkpoint(
         return Err("Checkpoint file is not a valid XCF archive".to_string());
     }
     let digest = sha256_hex(&bytes);
-
-    let prev_gen = manifest
-        .entries
-        .iter()
-        .find(|e| e.doc_key == doc_key)
-        .map(|e| e.generation)
-        .unwrap_or(0);
 
     let (source_saved_at_ms, source_sha256) = if source_path.is_empty() {
         (None, None)
@@ -553,6 +559,7 @@ pub fn record_checkpoint(
     Ok(entry)
 }
 
+#[cfg(test)]
 pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     discard_if_current(config_dir, doc_key, None)
 }
@@ -568,9 +575,7 @@ pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&Re
     let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
     if let Some(written) = expected {
-        if !manifest.entries.iter().any(|e| e.doc_key == doc_key && written.doc_key == doc_key
-            && e.generation == written.generation && e.checkpoint_path == written.checkpoint_path
-            && e.saved_at_ms == written.saved_at_ms && e.sha256 == written.sha256) {
+        if written.doc_key != doc_key || !manifest.entries.iter().any(|e| e.same_checkpoint(written)) {
             return Ok(());
         }
     }
@@ -649,7 +654,7 @@ mod tests {
         let root = recovery_root(&dir);
         let cp = next_checkpoint_path(&dir, "project", 0).unwrap();
         fs::write(&cp, b"gimp xcf v014 original").unwrap();
-        let record = |path: &Path| record_checkpoint(&dir, "project".into(), "a".into(), String::new(), 1, 2, 2, path);
+        let record = |path: &Path| record_checkpoint(&dir, "project".into(), "a".into(), String::new(), 1, 2, 2, path, None);
         let mut entry = record(&cp).unwrap();
         assert_eq!(entry.owner_pid, Some(std::process::id()));
         let mut legacy = serde_json::to_value(&entry).unwrap();
@@ -660,7 +665,7 @@ mod tests {
         save_manifest_atomic(&root, &RecoveryManifest { schema: 1, entries: vec![entry] }).unwrap();
         let other = root.join("replacement.xcf");
         fs::write(&other, b"gimp xcf v014 new").unwrap();
-        assert!(begin_checkpoint_write(&dir, "project", &[]).is_err());
+        assert!(begin_checkpoint_write(&dir, "project", &[], None).is_err());
         assert!(record(&other).is_err());
         assert!(discard_doc(&dir, "project").is_err());
         assert!(list_recoverable(&dir).is_empty());
@@ -675,16 +680,60 @@ mod tests {
     }
 
     #[test]
+    fn crashed_writer_cannot_be_overwritten_by_another_recovered_session() {
+        const CHILD_DIR: &str = "NC_RECOVERY_CHILD_DIR";
+        let publish = |dir: &Path, path: &Path, previous: Option<&RecoveryEntry>| {
+            record_checkpoint(dir, "rec-shared".into(), "Project".into(), "/project.xcf".into(),
+                              7, 2, 2, path, previous)
+        };
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = PathBuf::from(dir);
+            let original = list_recoverable(&dir).pop();
+            let lease = begin_checkpoint_write(&dir, "rec-shared", &[], original.as_ref()).unwrap();
+            let bytes: &[u8] = if original.is_some() { b"gimp xcf child edits" } else { b"gimp xcf original" };
+            fs::write(lease.path(), bytes).unwrap();
+            publish(&dir, lease.path(), original.as_ref()).unwrap();
+            std::process::exit(42); // Crash after publication, with no cleanup.
+        }
+
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let publish_and_crash = || {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("crashed_writer_cannot_be_overwritten_by_another_recovered_session")
+                .env(CHILD_DIR, &dir).status().unwrap();
+            assert_eq!(status.code(), Some(42));
+        };
+        publish_and_crash();
+        let original = list_recoverable(&dir).remove(0);
+        let pending = begin_checkpoint_write(&dir, "rec-shared", &[], Some(&original)).unwrap();
+        fs::write(pending.path(), b"gimp xcf stale edits").unwrap();
+        publish_and_crash();
+        let latest = list_recoverable(&dir).remove(0);
+        assert_eq!(latest.generation, original.generation + 1);
+        assert!(begin_checkpoint_write(&dir, "rec-shared", &[], None).is_err());
+        assert!(begin_checkpoint_write(&dir, "rec-shared", &[], Some(&original)).is_err());
+        assert!(publish(&dir, pending.path(), Some(&original)).is_err());
+        assert!(publish(&dir, pending.path(), None).is_err());
+        let mut wrong_digest = latest.clone();
+        wrong_digest.sha256 = original.sha256.clone();
+        assert!(publish(&dir, pending.path(), Some(&wrong_digest)).is_err());
+        discard_if_current(&dir, "rec-shared", Some(&original)).unwrap();
+        assert!(list_recoverable(&dir)[0].same_checkpoint(&latest));
+        assert_eq!(fs::read(&latest.checkpoint_path).unwrap(), b"gimp xcf child edits");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn delayed_discard_cannot_remove_a_replacement_at_the_same_revision() {
         let dir = std::env::temp_dir().join(generate_recovery_uuid());
-        let write = |bytes: &[u8]| {
-            let lease = begin_checkpoint_write(&dir, "project", &[]).unwrap();
+        let write = |bytes: &[u8], previous: Option<&RecoveryEntry>| {
+            let lease = begin_checkpoint_write(&dir, "project", &[], previous).unwrap();
             fs::write(lease.path(), bytes).unwrap();
             record_checkpoint(&dir, "project".into(), "Project".into(), String::new(),
-                7, 2, 2, lease.path()).unwrap()
+                7, 2, 2, lease.path(), previous).unwrap()
         };
-        let old = write(b"gimp xcf old");
-        let new = write(b"gimp xcf replacement");
+        let old = write(b"gimp xcf old", None);
+        let new = write(b"gimp xcf replacement", Some(&old));
         discard_if_current(&dir, "project", Some(&old)).unwrap();
         assert_eq!(list_recoverable(&dir)[0].checkpoint_path, new.checkpoint_path);
         assert_eq!(fs::read(&new.checkpoint_path).unwrap(), b"gimp xcf replacement");
@@ -735,7 +784,7 @@ mod tests {
                     let path = next_checkpoint_path(dir, &key, 0).unwrap();
                     fs::write(&path, b"gimp xcf v014 test").unwrap();
                     barrier.wait();
-                    record_checkpoint(dir, key.clone(), key, String::new(), 1, 32, 32, &path).unwrap();
+                    record_checkpoint(dir, key.clone(), key, String::new(), 1, 32, 32, &path, None).unwrap();
                 });
             }
         });
@@ -759,6 +808,7 @@ mod tests {
             1024,
             768,
             &cp,
+            None,
         )
         .expect("record");
         assert_eq!(list_recoverable(&dir).len(), 1);
@@ -793,6 +843,7 @@ mod tests {
             1024,
             768,
             &cp,
+            None,
         )
         .expect("record");
         assert!(rec.source_exists);
@@ -838,8 +889,8 @@ mod tests {
         fs::write(&cp_a, b"gimp xcf v014 alpha").unwrap();
         fs::write(&cp_b, b"gimp xcf v014 beta").unwrap();
 
-        record_checkpoint(&dir, key_a.into(), "hero_alpha.xcf".into(), key_a.into(), 3, 100, 100, &cp_a).unwrap();
-        record_checkpoint(&dir, key_b.into(), "hero_beta.xcf".into(), key_b.into(), 5, 100, 100, &cp_b).unwrap();
+        record_checkpoint(&dir, key_a.into(), "hero_alpha.xcf".into(), key_a.into(), 3, 100, 100, &cp_a, None).unwrap();
+        record_checkpoint(&dir, key_b.into(), "hero_beta.xcf".into(), key_b.into(), 5, 100, 100, &cp_b, None).unwrap();
 
         let listed = list_recoverable(&dir);
         assert_eq!(listed.len(), 2, "both checkpoints must survive independently");

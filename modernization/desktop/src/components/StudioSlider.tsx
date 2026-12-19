@@ -50,9 +50,9 @@ export function beginRangeDrag(
 /** Window capture-phase listeners also see releases outside the input when
  * native pointer capture is unavailable or a child stops propagation. */
 export function trackRangePointer(
-  input: Pick<HTMLInputElement, "setPointerCapture">,
+  input: Pick<HTMLElement, "setPointerCapture"> & Partial<Pick<HTMLElement, "releasePointerCapture">>,
   pointerId: number,
-  drag: ReturnType<typeof beginRangeDrag>,
+  drag: { move: (x: number, event: PointerEvent) => void; finish: (cancelled: boolean) => void },
   onFinish: () => void,
   events: Window = window
 ) {
@@ -69,6 +69,11 @@ export function trackRangePointer(
     events.removeEventListener("pointermove", handle, options);
     events.removeEventListener("pointerup", handle, options);
     events.removeEventListener("pointercancel", handle, options);
+    try {
+      input.releasePointerCapture?.(pointerId);
+    } catch {
+      // The browser may already have released capture on cancellation.
+    }
     onFinish();
     drag.finish(cancelled);
   };
@@ -76,7 +81,7 @@ export function trackRangePointer(
     if (ev.pointerId !== pointerId) return;
     if (ev.type === "pointercancel") finish(true);
     else if (ev.type === "pointerup" || (ev.buttons & 1) === 0) finish(false);
-    else drag.move(ev.clientX);
+    else drag.move(ev.clientX, ev);
   };
   events.addEventListener("pointermove", handle, options);
   events.addEventListener("pointerup", handle, options);
@@ -121,14 +126,6 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   const dragRef = useRef<ReturnType<typeof trackRangePointer> | null>(null);
   const rangeDragCanceledRef = useRef(false);
   const latestValRef = useRef(value);
-  const scrubRef = useRef<{
-    startX: number;
-    lastClientX: number;
-    accumVal: number;
-    moved: boolean;
-    lastVal: number;
-  } | null>(null);
-
   const clamped = Math.min(max, Math.max(min, Number.isFinite(value) ? value : min));
   latestValRef.current = clamped;
   const pct = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
@@ -206,15 +203,9 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
     e: React.PointerEvent<HTMLElement>,
     allowClickToType: boolean
   ) => {
-    if (disabled || e.button !== 0) return;
+    if (disabled || e.button !== 0 || dragRef.current || rangeDragActiveRef.current) return;
     e.preventDefault();
-    const target = e.currentTarget;
-    try {
-      target.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-    scrubRef.current = {
+    const s = {
       startX: e.clientX,
       lastClientX: e.clientX,
       accumVal: clamped,
@@ -222,19 +213,17 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       lastVal: clamped,
     };
 
-    const onMove = (ev: PointerEvent) => {
-      const s = scrubRef.current;
-      if (!s) return;
-      const totalDx = ev.clientX - s.startX;
+    const move = (clientX: number, ev: PointerEvent) => {
+      const totalDx = clientX - s.startX;
       if (!s.moved && Math.abs(totalDx) >= 3) {
         s.moved = true;
-        s.lastClientX = ev.clientX;
+        s.lastClientX = clientX;
         setScrubbing(true);
         onStart?.();
       }
       if (!s.moved) return;
-      const stepDx = ev.clientX - s.lastClientX;
-      s.lastClientX = ev.clientX;
+      const stepDx = clientX - s.lastClientX;
+      s.lastClientX = clientX;
       const range = max - min;
       const sensitivity = ev.shiftKey ? 2.5 : ev.altKey ? 0.15 : 1.0;
       s.accumVal = Math.min(
@@ -248,23 +237,18 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       }
     };
 
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-      const s = scrubRef.current;
-      scrubRef.current = null;
+    const finish = (cancelled: boolean) => {
       setScrubbing(false);
-      if (s?.moved) {
-        onEnd?.(s.lastVal);
-      } else if (allowClickToType) {
+      if (s.moved) {
+        if (cancelled) onCancel?.();
+        else onEnd?.(s.lastVal);
+      } else if (!cancelled && allowClickToType) {
         beginInlineEdit();
       }
     };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    dragRef.current = trackRangePointer(e.currentTarget, e.pointerId, { move, finish }, () => {
+      dragRef.current = null;
+    });
   };
 
   return (
@@ -347,11 +331,10 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           } as React.CSSProperties
         }
         onPointerDown={(e) => {
-          if (disabled || e.button !== 0) return;
+          if (disabled || e.button !== 0 || dragRef.current || rangeDragActiveRef.current) return;
           rangeDragCanceledRef.current = false;
           if (requireDrag) {
             e.preventDefault();
-            if (dragRef.current) return;
             const input = e.currentTarget;
             input.focus();
             const { left, width } = input.getBoundingClientRect();
