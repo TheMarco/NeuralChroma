@@ -2938,18 +2938,39 @@ async fn doc_command(
             if command == "document.close" {
                 if let (Some(doc), Some(inc)) = (document.as_deref(), incarnation) {
                     handles.agent.forget_document(doc, inc);
+                } else {
+                    handles.agent.set_active_doc(None, None, None);
                 }
-                handles.agent.set_active_doc(None, None, None);
             } else if let Some(snap) = result.pointer("/data/snapshot") {
                 if let (Some(d), Some(inc)) = (
                     snap.get("document").and_then(Value::as_str),
                     snap.get("incarnation").and_then(Value::as_u64),
                 ) {
-                    let keep_lid = handles
-                        .agent
-                        .active_layer()
-                        .or_else(|| snap.pointer("/layers/0/id").and_then(Value::as_str).map(String::from));
-                    handles.agent.set_active_doc(Some(d.to_string()), Some(inc), keep_lid);
+                    let is_bg_cleanup = matches!(
+                        command.as_str(),
+                        "paint.cancel"
+                            | "opacity.cancel"
+                            | "filter.previewAbort"
+                            | "document.snapshot"
+                    ) || (command == "layer.setMode"
+                        && args.get("preview").and_then(Value::as_bool) == Some(true));
+                    if !is_bg_cleanup {
+                        let force_activate = matches!(
+                            command.as_str(),
+                            "document.create" | "document.open" | "document.importImage"
+                        );
+                        let keep_lid = handles
+                            .agent
+                            .active_layer()
+                            .or_else(|| {
+                                snap.pointer("/layers/0/id")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            });
+                        handles
+                            .agent
+                            .sync_active_doc(d.to_string(), inc, keep_lid, force_activate);
+                    }
                     let quiet = matches!(
                         command.as_str(),
                         "session.ping"

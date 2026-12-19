@@ -150,7 +150,7 @@ export interface CanvasCallbacks {
   onBlockedLockedLayer?: (layerName: string, layerId?: string) => void;
   onSelectLayerByHit?: (
     layerId: string,
-    modifiers?: { shift?: boolean; toggle?: boolean }
+    modifiers?: { shift?: boolean; toggle?: boolean; preserveMultiIfSelected?: boolean }
   ) => void;
   onClearLayerSelection?: () => void;
   onDoubleClickLayer?: (layerId: string) => void;
@@ -607,7 +607,7 @@ export class TileCanvasController {
   private paintCommitting = false;
   private wrapStrokeOffsetX = 0;
   private wrapStrokeOffsetY = 0;
-  private queuedStroke: {
+  private queuedStrokes: Array<{
     pointerId: number;
     startCoord: PaintCoord;
     altInverted: boolean;
@@ -621,7 +621,7 @@ export class TileCanvasController {
     stabY: number;
     wrapOffsetX: number;
     wrapOffsetY: number;
-  } | null = null;
+  }> = [];
   private cropPendingCreateOrigin: CropRect | null = null;
   private cropCreateDragged = false;
   private glContextLost = false;
@@ -952,7 +952,7 @@ export class TileCanvasController {
       this.isPainting ||
       this.paintStarting ||
       this.paintCommitting ||
-      this.queuedStroke !== null ||
+      this.queuedStrokes.length > 0 ||
       this.isScrubbingBrush ||
       this.isSamplingColor ||
       this.isDraggingPenHandle
@@ -964,7 +964,7 @@ export class TileCanvasController {
       this.isPainting ||
       this.paintStarting ||
       this.paintCommitting ||
-      this.queuedStroke !== null
+      this.queuedStrokes.length > 0
     );
   }
 
@@ -973,7 +973,7 @@ export class TileCanvasController {
     if (prevTool !== tool) {
       // Cancel any in-flight drag or stroke cleanly on tool switch
       this.cancelActiveGesture();
-      if (this.isPainting || this.paintStarting || this.queuedStroke) {
+      if (this.isPainting || this.paintStarting || this.queuedStrokes.length > 0) {
         void this.cancelActiveStroke();
       }
       if (prevTool === "poly-lasso" && this.polyLassoPoints.length > 0) {
@@ -1697,17 +1697,12 @@ export class TileCanvasController {
       }
       canceled = true;
     }
-    // Always invalidate any in-flight pixel pick even after pointerup released isMoving
-    if (this.movePickPromise) {
-      this.movePickGen += 1;
-      this.movePickPromise = null;
-      this.movePickBlockedLocked = false;
-    }
+    // Always invalidate any in-flight pixel pick even after pointerup cleared movePickPromise
+    this.movePickGen += 1;
+    this.movePickPromise = null;
+    this.movePickBlockedLocked = false;
     if (this.isMoving) {
       this.releaseCaptureSafe(this.movePointerId);
-      this.movePickGen += 1;
-      this.movePickPromise = null;
-      this.movePickBlockedLocked = false;
       this.isMoving = false;
       this.moveDuplicateMode = false;
       this.movePointerId = null;
@@ -2090,10 +2085,12 @@ export class TileCanvasController {
   }
 
   public async cancelActiveStroke(): Promise<boolean> {
-    const hadQueued = this.queuedStroke !== null;
-    if (this.queuedStroke) {
-      this.releaseCaptureSafe(this.queuedStroke.pointerId);
-      this.queuedStroke = null;
+    const hadQueued = this.queuedStrokes.length > 0;
+    if (hadQueued) {
+      for (const q of this.queuedStrokes) {
+        if (!q.finished) this.releaseCaptureSafe(q.pointerId);
+      }
+      this.queuedStrokes = [];
     }
     if (!this.isPainting && !this.paintStarting) {
       if (hadQueued) {
@@ -2602,7 +2599,9 @@ export class TileCanvasController {
                     width: resolvedBox.width,
                     height: resolvedBox.height,
                   };
-                  this.callbacks.onSelectLayerByHit?.(resolvedBox.id, {});
+                  this.callbacks.onSelectLayerByHit?.(resolvedBox.id, {
+                    preserveMultiIfSelected: true,
+                  });
                   this.scheduleDraw();
                 }
                 return resolvedId;
@@ -2617,6 +2616,7 @@ export class TileCanvasController {
             this.callbacks.onSelectLayerByHit?.(hit.id, {
               shift: ev.shiftKey,
               toggle: ev.metaKey || ev.ctrlKey,
+              preserveMultiIfSelected: !ev.shiftKey && !ev.metaKey && !ev.ctrlKey,
             });
             this.activeLayerId = hit.id;
             this.activeLayerBounds = {
@@ -3023,10 +3023,15 @@ export class TileCanvasController {
       const altInverted =
         (this.tool === "dodge" || this.tool === "burn") && ev.altKey;
 
-      // H13: Check paintCommitting FIRST (finishStroke may still be awaiting paintBeginPromise
-      // or flushPaintQueue while isPainting/paintStarting is true) so fast hatching never drops!
-      if (this.paintCommitting) {
-        if (this.queuedStroke) return;
+      // H13: Queue new strokes whenever a previous stroke is committing OR a previously
+      // released queued stroke is awaiting paint.begin so rapid multi-stroke hatching never drops!
+      const canQueueNow =
+        this.paintCommitting ||
+        (this.paintStarting && this.paintPointerId === null) ||
+        this.queuedStrokes.length > 0;
+      if (canQueueNow) {
+        const tail = this.queuedStrokes[this.queuedStrokes.length - 1];
+        if ((tail && !tail.finished) || this.queuedStrokes.length >= 8) return;
         const qCoord: PaintCoord = {
           x: pt.x,
           y: pt.y,
@@ -3035,7 +3040,7 @@ export class TileCanvasController {
           ytilt: (ev.tiltY || 0) / 90,
           timeMs,
         };
-        this.queuedStroke = {
+        this.queuedStrokes.push({
           pointerId: ev.pointerId,
           startCoord: qCoord,
           altInverted,
@@ -3049,7 +3054,7 @@ export class TileCanvasController {
           stabY: pt.y,
           wrapOffsetX: wrapOff.ox,
           wrapOffsetY: wrapOff.oy,
-        };
+        });
         this.provisionalStroke = [{ x: pt.x, y: pt.y }];
         try {
           this.glCanvas.setPointerCapture(ev.pointerId);
@@ -3926,12 +3931,13 @@ export class TileCanvasController {
       this.scheduleDraw();
     }
 
+    const activeQueued = this.queuedStrokes[this.queuedStrokes.length - 1] ?? null;
     if (
-      this.queuedStroke &&
-      !this.queuedStroke.finished &&
-      ev.pointerId === this.queuedStroke.pointerId
+      activeQueued &&
+      !activeQueued.finished &&
+      ev.pointerId === activeQueued.pointerId
     ) {
-      const q = this.queuedStroke;
+      const q = activeQueued;
       const events =
         typeof ev.getCoalescedEvents === "function"
           ? ev.getCoalescedEvents()
@@ -4355,8 +4361,9 @@ export class TileCanvasController {
           }
         };
         if (pendingPick) {
+          const pickGen = this.movePickGen;
           void pendingPick.then((pickedId) => {
-            if (!pickedId || this.movePickBlockedLocked) return;
+            if (pickGen !== this.movePickGen || !pickedId || this.movePickBlockedLocked) return;
             runMove(pickedId);
           });
         } else {
@@ -4369,11 +4376,13 @@ export class TileCanvasController {
         !this.moveDownModifiers.shift &&
         !this.moveDownModifiers.toggle
       ) {
+        const pickGen = this.movePickGen;
         void this.callbacks
           .onPickLayerAt(Math.round(this.moveStartDocX), Math.round(this.moveStartDocY))
           .then((pickedId) => {
+            if (pickGen !== this.movePickGen) return;
             if (pickedId && pickedId !== this.activeLayerId) {
-              this.callbacks.onSelectLayerByHit?.(pickedId, {});
+              this.callbacks.onSelectLayerByHit?.(pickedId, { preserveMultiIfSelected: true });
             }
           });
       }
@@ -4443,12 +4452,13 @@ export class TileCanvasController {
       return;
     }
 
+    const activeQueued = this.queuedStrokes[this.queuedStrokes.length - 1] ?? null;
     if (
-      this.queuedStroke &&
-      !this.queuedStroke.finished &&
-      ev.pointerId === this.queuedStroke.pointerId
+      activeQueued &&
+      !activeQueued.finished &&
+      ev.pointerId === activeQueued.pointerId
     ) {
-      this.queuedStroke.finished = true;
+      activeQueued.finished = true;
       this.releaseCaptureSafe(ev.pointerId);
       return;
     }
@@ -4461,8 +4471,9 @@ export class TileCanvasController {
     }
   };
 
-  private startQueuedStroke(next: NonNullable<TileCanvasController["queuedStroke"]>): void {
+  private startQueuedStroke(next: TileCanvasController["queuedStrokes"][number]): void {
     if (!this.doc || !this.isPaintTool()) {
+      this.queuedStrokes = [];
       this.provisionalStroke = [];
       this.scheduleDraw();
       return;
@@ -4504,12 +4515,17 @@ export class TileCanvasController {
           this.pendingPaintPoints = [];
           this.releaseCaptureSafe(this.paintPointerId);
           this.paintPointerId = null;
-          this.scheduleDraw();
+          const following = this.queuedStrokes.shift();
+          if (following) {
+            this.startQueuedStroke(following);
+          } else {
+            this.scheduleDraw();
+          }
           return false;
         }
         this.isPainting = true;
         if (next.finished) {
-          void this.finishStroke(next.pointerId);
+          void this.finishStroke(null);
         } else if (this.pendingPaintPoints.length > 0) {
           void this.flushPaintQueue();
         }
@@ -4517,8 +4533,10 @@ export class TileCanvasController {
       });
   }
 
-  private async finishStroke(pointerId: number, upEv?: PointerEvent): Promise<void> {
-    this.releaseCaptureSafe(pointerId);
+  private async finishStroke(pointerId: number | null, upEv?: PointerEvent): Promise<void> {
+    if (pointerId !== null) {
+      this.releaseCaptureSafe(pointerId);
+    }
     this.paintPointerId = null;
     this.paintCommitting = true;
 
@@ -4593,8 +4611,7 @@ export class TileCanvasController {
       await this.callbacks.onStrokeCommit(recorded);
     } finally {
       this.paintCommitting = false;
-      const queued = this.queuedStroke;
-      this.queuedStroke = null;
+      const queued = this.queuedStrokes.shift();
       if (queued) {
         this.startQueuedStroke(queued);
       } else {
@@ -4631,13 +4648,14 @@ export class TileCanvasController {
       this.cancelActiveGesture();
       return;
     }
+    const cancelQueued = this.queuedStrokes[this.queuedStrokes.length - 1] ?? null;
     if (
-      this.queuedStroke &&
-      !this.queuedStroke.finished &&
-      ev.pointerId === this.queuedStroke.pointerId
+      cancelQueued &&
+      !cancelQueued.finished &&
+      ev.pointerId === cancelQueued.pointerId
     ) {
       this.releaseCaptureSafe(ev.pointerId);
-      this.queuedStroke = null;
+      this.queuedStrokes.pop();
       this.provisionalStroke = [];
       this.scheduleDraw();
       return;
@@ -4673,12 +4691,13 @@ export class TileCanvasController {
     ) {
       this.cancelActiveGesture();
     }
+    const lostQueued = this.queuedStrokes[this.queuedStrokes.length - 1] ?? null;
     if (
-      this.queuedStroke &&
-      !this.queuedStroke.finished &&
-      ev.pointerId === this.queuedStroke.pointerId
+      lostQueued &&
+      !lostQueued.finished &&
+      ev.pointerId === lostQueued.pointerId
     ) {
-      this.queuedStroke.finished = true;
+      lostQueued.finished = true;
     }
     if (
       (this.isPainting || this.paintStarting) &&

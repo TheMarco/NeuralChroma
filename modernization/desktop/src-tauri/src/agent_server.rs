@@ -334,6 +334,37 @@ impl AgentServerManager {
         }
     }
 
+    pub fn sync_active_doc(
+        &self,
+        document: String,
+        incarnation: u64,
+        layer_id: Option<String>,
+        force: bool,
+    ) {
+        let should_update = if let Ok(mut g) = self.active_doc.lock() {
+            let matches_or_empty = match g.as_ref() {
+                None => true,
+                Some(cur) => cur.document == document && cur.incarnation == incarnation,
+            };
+            if force || matches_or_empty {
+                *g = Some(ActiveDocPointer {
+                    document,
+                    incarnation,
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_update {
+            if let Ok(mut lg) = self.active_layer_id.lock() {
+                *lg = layer_id;
+            }
+        }
+    }
+
     pub fn bind_document(&self, session: Option<&str>, doc: &str, inc: u64) {
         if let Some(id) = session {
             self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
@@ -346,6 +377,21 @@ impl AgentServerManager {
             .retain(|_, (id, generation)| id != doc || *generation != inc);
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
             .retain(|(_, id, generation), _| id != doc || *generation != inc);
+        let cleared = if let Ok(mut g) = self.active_doc.lock() {
+            if g.as_ref().is_some_and(|cur| cur.document == doc && cur.incarnation == inc) {
+                *g = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared {
+            if let Ok(mut lg) = self.active_layer_id.lock() {
+                *lg = None;
+            }
+        }
     }
 
     pub fn record_undo(&self, env: &Value) {
@@ -3053,5 +3099,32 @@ mod tests {
         ] {
             assert!(names.contains(&required_tool), "Missing MCP tool {required_tool}");
         }
+    }
+
+    #[test]
+    fn wave2b_late_outgoing_tab_sync_and_background_close_preserve_active_doc() {
+        let hub = AgentServerManager::new();
+        hub.set_active_doc(Some("doc-2".into()), Some(1), Some("layer-b".into()));
+        // Late non-forced response from outgoing tab doc-1 must NOT overwrite doc-2!
+        hub.sync_active_doc("doc-1".into(), 1, Some("layer-a".into()), false);
+        assert_eq!(
+            hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
+            Some("doc-2")
+        );
+        assert_eq!(hub.active_layer().as_deref(), Some("layer-b"));
+        // Closing background tab doc-1 must NOT clear active_doc doc-2!
+        hub.forget_document("doc-1", 1);
+        assert_eq!(
+            hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
+            Some("doc-2")
+        );
+        // Explicit force (new/open) activates doc-3; closing doc-3 clears active_doc
+        hub.sync_active_doc("doc-3".into(), 1, Some("layer-c".into()), true);
+        assert_eq!(
+            hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
+            Some("doc-3")
+        );
+        hub.forget_document("doc-3", 1);
+        assert!(hub.active_doc.lock().unwrap().is_none());
     }
 }

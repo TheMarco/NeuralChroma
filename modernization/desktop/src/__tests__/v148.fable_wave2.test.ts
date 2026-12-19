@@ -118,14 +118,18 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
 
     // Component-level Wave 2b fixes
     expect(studioSliderSrc).toContain("rangeDragCanceledRef");
+    expect(studioSliderSrc).not.toContain("onBlur={() => {\n          rangeDragCanceledRef.current = false;");
     expect(depthStudioSrc).toContain("loadedKey !== targetKey");
     expect(protocolSrc).toContain("function findRecorderEntry<T>(");
     expect(showcaseBridgeSrc).toContain("packBinaryFrame");
-    expect(tccSrc).toContain("!this.queuedStroke.finished");
-    // paintCommitting check must precede isPainting/paintStarting early return in paint pointerdown
+    expect(tccSrc).toContain("preserveMultiIfSelected: true");
+    expect(tccSrc).toContain("queuedStrokes.push(");
+    expect(appSrc).toContain("modifiers?.preserveMultiIfSelected");
+    expect(appSrc).toContain("q.items.push({");
+    // FIFO stroke queueing check must precede isPainting/paintStarting early return in paint pointerdown
     const ptrDownStart = tccSrc.indexOf("if (this.isPaintTool() && ev.button === 0)");
     const ptrDownSlice = tccSrc.slice(ptrDownStart);
-    const commitIdx = ptrDownSlice.indexOf("if (this.paintCommitting) {");
+    const commitIdx = ptrDownSlice.indexOf("if (canQueueNow) {");
     const paintingIdx = ptrDownSlice.indexOf("if (this.isPainting || this.paintStarting) return;");
     expect(ptrDownStart).toBeGreaterThan(-1);
     expect(commitIdx).toBeGreaterThan(-1);

@@ -960,15 +960,17 @@ export const App: React.FC = () => {
     setSecondaryColor(saved.bg);
   }, []);
   const nudgeQueueRef = useRef<{
-    dx: number;
-    dy: number;
-    kind: "layer" | "selection";
+    items: Array<{
+      dx: number;
+      dy: number;
+      kind: "layer" | "selection";
+      docId: string;
+      incarnation: number;
+      session?: string;
+      layerIds: string[];
+    }>;
     inFlight: boolean;
-    docId: string | null;
-    incarnation: number;
-    session?: string;
-    layerIds: string[];
-  }>({ dx: 0, dy: 0, kind: "layer", inFlight: false, docId: null, incarnation: 0, layerIds: [] });
+  }>({ items: [], inFlight: false });
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.snapshot.document === activeDocId) ?? null,
@@ -1939,14 +1941,16 @@ export const App: React.FC = () => {
       if (!outlineOnly) {
         args.layerId = st.activeLayer.id;
       }
+      const liveDoc = latestSnapshotByDocRef.current.get(st.doc.document) ?? st.doc;
       const env = await docCommand<{
         layerId?: string;
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.moveContent", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
-        baseRevision: st.doc.revision,
+        expectedSession: liveDoc.session,
+        document: liveDoc.document,
+        incarnation: liveDoc.incarnation,
+        baseRevision: liveDoc.revision,
         arguments: args,
       });
       recordCommandTiming("select.moveContent", env);
@@ -2143,7 +2147,7 @@ export const App: React.FC = () => {
     handleLassoSelect,
     setLayerSelected: (
       _layerId: string,
-      _mods?: { shift?: boolean; toggle?: boolean }
+      _mods?: { shift?: boolean; toggle?: boolean; preserveMultiIfSelected?: boolean }
     ) => {},
     clearLayerSelection: () => {},
     toggleVisibility: (
@@ -3558,10 +3562,7 @@ export const App: React.FC = () => {
       const curDocId = activeDocIdRef.current ?? stateRef.current.doc?.document ?? null;
       if (curDocId === nextDocId) return;
       tabSwitchGenRef.current += 1;
-      nudgeQueueRef.current.dx = 0;
-      nudgeQueueRef.current.dy = 0;
-      nudgeQueueRef.current.docId = null;
-      nudgeQueueRef.current.layerIds = [];
+      nudgeQueueRef.current.items = [];
       restorePreMaskColorsIfNeeded();
 
       // Save outgoing tab's camera & backdrop state so switching tabs never resets zoom/pan!
@@ -3722,6 +3723,11 @@ export const App: React.FC = () => {
         setBackdrop(nextTab.backdrop);
       }
       activeDocIdRef.current = nextDocId;
+      void agentSetActiveDoc(
+        nextTab?.snapshot.document ?? null,
+        nextTab?.snapshot.incarnation ?? null,
+        nextTab?.target?.layerId ?? null
+      ).catch(() => {});
       setActiveDocId(nextDocId);
     },
     [applySnapshot, backdrop, closeAllPopovers, restorePreMaskColorsIfNeeded]
@@ -6048,10 +6054,7 @@ export const App: React.FC = () => {
       const status = await restartWorker();
       setWorker(status);
       tabSwitchGenRef.current += 1;
-      nudgeQueueRef.current.dx = 0;
-      nudgeQueueRef.current.dy = 0;
-      nudgeQueueRef.current.docId = null;
-      nudgeQueueRef.current.layerIds = [];
+      nudgeQueueRef.current.items = [];
       restorePreMaskColorsIfNeeded();
       checkpointedRevRef.current = {};
       failedCheckpointBackoffRef.current = {};
@@ -6107,7 +6110,7 @@ export const App: React.FC = () => {
   const handleSelectTarget = useCallback(
     (
       nextTarget: ActiveTarget,
-      modifiers?: { shift?: boolean; toggle?: boolean }
+      modifiers?: { shift?: boolean; toggle?: boolean; preserveMultiIfSelected?: boolean }
     ) => {
       if (!doc) return;
       setTabs((prev) =>
@@ -6141,6 +6144,13 @@ export const App: React.FC = () => {
               nextSelected = flat.slice(lo, hi + 1);
             }
             nextAnchor = anchorId;
+          } else if (
+            modifiers?.preserveMultiIfSelected &&
+            tab.selectedIds.length > 1 &&
+            tab.selectedIds.includes(nextTarget.layerId)
+          ) {
+            nextSelected = tab.selectedIds;
+            nextAnchor = tab.selectionAnchorId ?? nextTarget.layerId;
           } else {
             nextAnchor = nextTarget.layerId;
           }
@@ -7789,7 +7799,9 @@ export const App: React.FC = () => {
             finalSnap = mEnv.data.snapshot;
             finalDirty = mEnv.data.dirtyRegions ?? finalDirty;
           } else if (!mEnv.ok) {
+            applySnapshot(finalSnap, finalDirty);
             handleProtocolFailure("layer.setMode", mEnv);
+            return;
           }
         }
         applySnapshot(finalSnap, finalDirty);
@@ -8482,7 +8494,7 @@ export const App: React.FC = () => {
             const gid = beg.ok ? beg.data?.gestureId : undefined;
             if (!gid) {
               handleProtocolFailure("opacity.begin", beg);
-              break;
+              return { ok: false, summary: beg.error?.message ?? "Failed to begin opacity change" };
             }
             const upd = await docCommand("opacity.update", {
               expectedSession: curSnap.session,
@@ -8498,7 +8510,7 @@ export const App: React.FC = () => {
                 arguments: { gestureId: gid },
               }).catch(() => {});
               handleProtocolFailure("opacity.update", upd);
-              break;
+              return { ok: false, summary: upd.error?.message ?? "Failed to update opacity" };
             }
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "opacity.commit",
@@ -8521,7 +8533,7 @@ export const App: React.FC = () => {
                 arguments: { gestureId: gid },
               }).catch(() => {});
               handleProtocolFailure("opacity.commit", env);
-              break;
+              return { ok: false, summary: env.error?.message ?? "Failed to commit opacity" };
             }
             continue;
           }
@@ -12964,47 +12976,46 @@ export const App: React.FC = () => {
                   : [])
               : [];
           const q = nudgeQueueRef.current;
-          const targetChanged =
-            q.docId !== curSnap.document ||
-            q.incarnation !== curSnap.incarnation ||
-            q.kind !== kind ||
-            q.layerIds.join(",") !== pinnedLayerIds.join(",");
-          if (targetChanged && !q.inFlight) {
-            q.dx = 0;
-            q.dy = 0;
+          const tail = q.items[q.items.length - 1];
+          if (
+            tail &&
+            tail.docId === curSnap.document &&
+            tail.incarnation === curSnap.incarnation &&
+            tail.kind === kind &&
+            tail.layerIds.join(",") === pinnedLayerIds.join(",")
+          ) {
+            tail.dx += dx;
+            tail.dy += dy;
+          } else {
+            q.items.push({
+              docId: curSnap.document,
+              incarnation: curSnap.incarnation,
+              session: curSnap.session,
+              kind,
+              layerIds: pinnedLayerIds,
+              dx,
+              dy,
+            });
           }
-          q.kind = kind;
-          q.docId = curSnap.document;
-          q.incarnation = curSnap.incarnation;
-          q.session = curSnap.session;
-          q.layerIds = pinnedLayerIds;
-          q.dx += dx;
-          q.dy += dy;
           if (q.inFlight) return;
           q.inFlight = true;
           void (async () => {
             try {
-              while (q.dx !== 0 || q.dy !== 0) {
-                const stepDocId = q.docId;
-                const stepIncarnation = q.incarnation;
-                const stepSession = q.session;
-                const stepLayerIds = [...q.layerIds];
-                const stepDx = q.dx;
-                const stepDy = q.dy;
-                const stepKind = q.kind;
-                q.dx = 0;
-                q.dy = 0;
-                if (!stepDocId || activeDocIdRef.current !== stepDocId) {
+              while (q.items.length > 0) {
+                const item = q.items.shift()!;
+                if (item.dx === 0 && item.dy === 0) continue;
+                if (activeDocIdRef.current !== item.docId) {
+                  q.items = [];
                   break;
                 }
-                if (stepKind === "selection") {
-                  await handleMoveSelectionContent(stepDx, stepDy, true, false);
+                if (item.kind === "selection") {
+                  await handleMoveSelectionContent(item.dx, item.dy, true, false);
                 } else {
-                  await stateRef.current.translateActiveLayer(stepDx, stepDy, undefined, {
-                    docId: stepDocId,
-                    incarnation: stepIncarnation,
-                    session: stepSession,
-                    layerIds: stepLayerIds,
+                  await stateRef.current.translateActiveLayer(item.dx, item.dy, undefined, {
+                    docId: item.docId,
+                    incarnation: item.incarnation,
+                    session: item.session,
+                    layerIds: item.layerIds,
                   });
                 }
               }

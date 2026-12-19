@@ -298,9 +298,6 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           window.addEventListener("pointerup", finishRangeDrag);
           window.addEventListener("pointercancel", finishRangeDrag);
         }}
-        onBlur={() => {
-          rangeDragCanceledRef.current = false;
-        }}
         onChange={(e) => {
           if (rangeDragCanceledRef.current) return;
           const next = parseFloat(e.target.value);

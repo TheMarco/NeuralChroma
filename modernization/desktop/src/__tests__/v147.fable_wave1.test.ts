@@ -103,7 +103,7 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
 
   it("H13, H14, H15 & canvas mediums in TileCanvasController", () => {
     expect(tccSrc).toContain("const MAX_CACHED_TILES = 384;");
-    expect(tccSrc).toContain("private queuedStroke:");
+    expect(tccSrc).toContain("private queuedStrokes:");
     expect(tccSrc).toContain("this.startQueuedStroke(queued);");
     expect(tccSrc).toContain("private movePickPromise:");
     expect(tccSrc).toContain("computeWrapStrokeOffset");
