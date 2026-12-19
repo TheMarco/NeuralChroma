@@ -1290,12 +1290,11 @@ fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
         };
         let payload = &res[pos..data_end];
         if res_id == 0x03ED && payload.len() >= 16 {
-            let h_fixed = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as f64 / 65536.0;
-            let h_unit = u16::from_be_bytes([payload[4], payload[5]]);
-            let v_fixed = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as f64 / 65536.0;
-            let v_unit = u16::from_be_bytes([payload[12], payload[13]]);
-            let dx = if h_unit == 2 { h_fixed * 2.54 } else { h_fixed };
-            let dy = if v_unit == 2 { v_fixed * 2.54 } else { v_fixed };
+            // Per Adobe PSD spec & GIMP's psd-image-res-load.c, hRes/vRes in 0x03ED are ALWAYS
+            // stored in pixels/inch (16.16 fixed point); hResUnit/vResUnit (1=ppi, 2=ppcm) only
+            // indicate the UI display unit and must NOT be multiplied by 2.54.
+            let dx = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as f64 / 65536.0;
+            let dy = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as f64 / 65536.0;
             if dx.is_finite() && dy.is_finite() && (1.0..=2400.0).contains(&dx) && (1.0..=2400.0).contains(&dy) {
                 meta.dpi_x = Some(dx);
                 meta.dpi_y = Some(dy);
@@ -3828,6 +3827,23 @@ mod tests {
         assert!((res.dpi_y.expect("dpi_y") - 144.0).abs() < 0.01);
         let icc_path = res.icc_path.expect("icc_path");
         assert_eq!(fs::read(&icc_path).unwrap(), fake_icc);
+
+        // Metric display unit (hResUnit=2, vResUnit=2) still stores hRes/vRes in pixels/inch per PSD spec (must NOT multiply by 2.54!)
+        let mut metric_res = Vec::new();
+        metric_res.extend_from_slice(b"8BIM");
+        metric_res.extend_from_slice(&0x03EDu16.to_be_bytes());
+        metric_res.extend_from_slice(&[0u8, 0u8]);
+        metric_res.extend_from_slice(&16u32.to_be_bytes());
+        metric_res.extend_from_slice(&((300u32) << 16).to_be_bytes());
+        metric_res.extend_from_slice(&2u16.to_be_bytes()); // hResUnit = ppcm display flag
+        metric_res.extend_from_slice(&2u16.to_be_bytes());
+        metric_res.extend_from_slice(&((300u32) << 16).to_be_bytes());
+        metric_res.extend_from_slice(&2u16.to_be_bytes()); // vResUnit = ppcm display flag
+        metric_res.extend_from_slice(&2u16.to_be_bytes());
+        let parsed_metric = parse_psd_image_resources(&metric_res, &dir);
+        assert!((parsed_metric.dpi_x.expect("metric dpi_x") - 300.0).abs() < 0.01);
+        assert!((parsed_metric.dpi_y.expect("metric dpi_y") - 300.0).abs() < 0.01);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

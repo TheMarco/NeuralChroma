@@ -65,6 +65,17 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     }
   }, [doc.document, doc.precision, doc.colorProfile?.isCmykProof, open, supportsSips]);
 
+  const effectiveBitDepth: 8 | 16 | 32 =
+    format === "hdr"
+      ? 32
+      : format === "tiff"
+      ? bitDepth
+      : format === "png" || format === "psd" || format === "psb"
+      ? bitDepth === 32
+        ? 16
+        : bitDepth
+      : 8;
+
   useEffect(() => {
     if (
       !open ||
@@ -83,7 +94,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     let cancelled = false;
     setEstimating(true);
     const timer = window.setTimeout(() => {
-      void onEstimateSize({ format, quality, matteHex, bitDepth })
+      void onEstimateSize({ format, quality, matteHex, bitDepth: effectiveBitDepth })
         .then((bytes) => {
           if (!cancelled) {
             setEstimatedBytes(bytes);
@@ -101,7 +112,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, format, quality, matteHex, bitDepth, doc.revision, onEstimateSize]);
+  }, [open, format, quality, matteHex, effectiveBitDepth, doc.revision, onEstimateSize]);
 
   const resX = doc.resolutionX ?? 300;
   const resY = doc.resolutionY ?? 300;
@@ -131,7 +142,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           if (submitting) return;
           setSubmitting(true);
           try {
-            const ok = await onExport({ format, quality, matteHex, bitDepth });
+            const ok = await onExport({ format, quality, matteHex, bitDepth: effectiveBitDepth });
             if (ok !== false) onClose();
           } finally {
             setSubmitting(false);
@@ -292,7 +303,12 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 }
                 setSubmitting(true);
                 try {
-                  const ok = await onOverwriteOriginal?.({ format, quality, matteHex, bitDepth });
+                  const ok = await onOverwriteOriginal?.({
+                    format,
+                    quality,
+                    matteHex,
+                    bitDepth: effectiveBitDepth,
+                  });
                   if (ok !== false) onClose();
                 } finally {
                   setSubmitting(false);

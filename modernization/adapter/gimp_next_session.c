@@ -1407,6 +1407,22 @@ check_destination (GimpImage  *image,
 }
 
 static gboolean
+has_xcf_extension (const gchar *path)
+{
+  g_autofree gchar *lower = NULL;
+
+  if (! path || ! *path)
+    return FALSE;
+  lower = g_ascii_strdown (path, -1);
+  return g_str_has_suffix (lower, ".xcf") ||
+         g_str_has_suffix (lower, ".xcf.gz") ||
+         g_str_has_suffix (lower, ".xcf.bz2") ||
+         g_str_has_suffix (lower, ".xcf.xz") ||
+         g_str_has_suffix (lower, ".xcfgz") ||
+         g_str_has_suffix (lower, ".xcfbz2");
+}
+
+static gboolean
 write_atomic_ex (GimpImage       *image,
                  const gchar     *dest_path,
                  GimpNextOutput  *options,
@@ -1428,6 +1444,12 @@ write_atomic_ex (GimpImage       *image,
 
   if (! check_destination (image, file, parent, replace_project, allow_overwrite_imported, error))
     return FALSE;
+  if (! options && ! has_xcf_extension (dest_path))
+    {
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "Project save destination must use the .xcf extension");
+      return FALSE;
+    }
 
   /* D11 fix: preserve existing file permissions (e.g. 0644) instead of forcing 0600 on every save! */
   existing_info = g_file_query_info (file, G_FILE_ATTRIBUTE_UNIX_MODE,
@@ -2812,6 +2834,19 @@ gimp_next_estimate_export_size (GimpImage    *image,
   GimpNextOutput         opt = { 0 };
   gboolean               ok;
 
+  /* Validate format dimension/depth limits against full export dimensions before subsampling. */
+  opt.format = format;
+  opt.quality = quality;
+  opt.matte_hex = matte_hex;
+  opt.bit_depth = hdr ? 32 : bit_depth;
+  opt.scale = 1.0;
+  opt.width = full_w;
+  opt.height = full_h;
+  opt.include_metadata = FALSE;
+
+  if (! encoder (&opt, error))
+    return FALSE;
+
   /* Fast subsampled estimate on images > 1 MP to avoid multi-second UI stalls. */
   if (full_px > 1024.0 * 1024.0)
     {
@@ -2820,17 +2855,9 @@ gimp_next_estimate_export_size (GimpImage    *image,
       est_h = MAX (1, (gint) llround (full_h * scale));
     }
 
-  opt.format = format;
-  opt.quality = quality;
-  opt.matte_hex = matte_hex;
-  opt.bit_depth = hdr ? 32 : bit_depth;
   opt.scale = scale;
   opt.width = est_w;
   opt.height = est_h;
-  opt.include_metadata = FALSE;
-
-  if (! encoder (&opt, error))
-    return FALSE;
 
   if (scale < 0.999)
     {

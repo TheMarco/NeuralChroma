@@ -2067,7 +2067,15 @@ fn same_host_for_private_network(url: &tauri::Url, server: &str) -> bool {
     let (Some(uh), Some(sh)) = (url.host_str(), s.host_str()) else {
         return false;
     };
-    uh.eq_ignore_ascii_case(sh) && matches!(url.scheme(), "http" | "https")
+    if !uh.eq_ignore_ascii_case(sh) {
+        return false;
+    }
+    // Never permit downgrading an HTTPS-configured private server to cleartext HTTP.
+    if s.scheme() == "https" {
+        url.scheme() == "https"
+    } else {
+        matches!(url.scheme(), "http" | "https")
+    }
 }
 
 /// Check every address at connect time. Configuring a public HTTPS name
@@ -5195,6 +5203,9 @@ for line in sys.stdin:
         assert!(default_res.check_ip("mcp.corp.example.com:443", IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))).is_err());
         let (_, opt_in_res) = validate_outbound_fetch_url_ex(corp, Some(corp), true).unwrap();
         assert!(opt_in_res.check_ip("mcp.corp.example.com:443", IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))).is_ok());
+        // HTTPS private server MUST NOT downgrade to cleartext HTTP on the same host (e.g., OAuth token endpoint)!
+        assert!(validate_outbound_fetch_url_ex("https://mcp.corp.example.com:8443/oauth/token", Some(corp), true).is_ok());
+        assert!(validate_outbound_fetch_url_ex("http://mcp.corp.example.com:8080/oauth/token", Some(corp), true).is_err());
 
         // 2. Self-hosted OAuth on another port of the same LAN host is blocked by default,
         //    allowed when allow_private_network = true (still NEVER allows arbitrary other hosts!).

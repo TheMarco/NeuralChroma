@@ -460,27 +460,34 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       off.width = src.w;
       off.height = src.h;
       const ctx = initCachedWarpGl(off, { width: src.w, height: src.h, rgba8: src.rgba8 });
-      if (ctx && !ctx.gl.isContextLost()) {
-        drainGlErrors(ctx.gl);
-        drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
-        if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-          const pixels = new Uint8Array(src.w * src.h * 4);
-          ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
-          if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-            const stride = src.w * 4;
-            const rowTmp = new Uint8Array(stride);
-            const halfH = Math.floor(src.h / 2);
-            for (let y = 0; y < halfH; y++) {
-              const topOff = y * stride;
-              const botOff = (src.h - 1 - y) * stride;
-              rowTmp.set(pixels.subarray(topOff, topOff + stride));
-              pixels.copyWithin(topOff, botOff, botOff + stride);
-              pixels.set(rowTmp, botOff);
+      if (ctx) {
+        try {
+          if (!ctx.gl.isContextLost()) {
+            drainGlErrors(ctx.gl);
+            drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
+            if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+              const pixels = new Uint8Array(src.w * src.h * 4);
+              ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
+              if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+                const stride = src.w * 4;
+                const rowTmp = new Uint8Array(stride);
+                const halfH = Math.floor(src.h / 2);
+                for (let y = 0; y < halfH; y++) {
+                  const topOff = y * stride;
+                  const botOff = (src.h - 1 - y) * stride;
+                  rowTmp.set(pixels.subarray(topOff, topOff + stride));
+                  pixels.copyWithin(topOff, botOff, botOff + stride);
+                  pixels.set(rowTmp, botOff);
+                }
+                out = pixels;
+              }
             }
-            out = pixels;
           }
+        } catch {
+          out = null;
+        } finally {
+          disposeCachedWarp(ctx, true);
         }
-        disposeCachedWarp(ctx, true);
       }
       if (!out) {
         // Pure-TS CPU fallback so an 8-bit Mesh/Perspective Warp commit NEVER silently fails on GPU OOM/context loss!

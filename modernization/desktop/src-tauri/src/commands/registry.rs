@@ -62,7 +62,11 @@ impl CommandMeta {
                 }
                 "opacity.commit" => {
                     args.get("gestureId").is_none()
-                        && args.get("layerId").or_else(|| args.get("layer")).is_some()
+                        && args
+                            .get("layerId")
+                            .or_else(|| args.get("layer"))
+                            .or_else(|| args.get("layerIds"))
+                            .is_some()
                         && args["opacity"].as_f64().is_some()
                 }
                 _ => false,

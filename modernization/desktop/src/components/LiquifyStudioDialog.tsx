@@ -449,78 +449,83 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
             }
             gl.getExtension("WEBGL_lose_context")?.loseContext();
           };
-          let ready = Boolean(vao && buf);
-          if (ready) {
-            gl.bindVertexArray(vao);
-            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-            gl.enableVertexAttribArray(0);
-            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-            if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
-          }
-          if (ready) {
-            imgTex = gl.createTexture();
-            if (!imgTex) {
-              ready = false;
-            } else {
-              gl.bindTexture(gl.TEXTURE_2D, imgTex);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-              const premul8 = premultiplyRgba8(src.rgba8);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
+          try {
+            let ready = Boolean(vao && buf);
+            if (ready) {
+              gl.bindVertexArray(vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+              gl.enableVertexAttribArray(0);
+              gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
               if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
             }
-          }
-          if (ready) {
-            dispTex = gl.createTexture();
-            if (!dispTex) {
-              ready = false;
-            } else {
-              gl.bindTexture(gl.TEXTURE_2D, dispTex);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-              const dispFilter = hasFloatLinear ? gl.LINEAR : gl.NEAREST;
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, dispFilter);
-              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, dispFilter);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
-              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
-            }
-          }
-          if (ready) {
-            gl.viewport(0, 0, src.w, src.h);
-            gl.useProgram(prog);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, imgTex);
-            gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
-            gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, dispTex);
-            gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
-            gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
-            gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
-            gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-            if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-              const pixels = new Uint8Array(src.w * src.h * 4);
-              gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-              if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-                const stride = src.w * 4;
-                const rowTmp = new Uint8Array(stride);
-                const halfH = Math.floor(src.h / 2);
-                for (let y = 0; y < halfH; y++) {
-                  const topOff = y * stride;
-                  const botOff = (src.h - 1 - y) * stride;
-                  rowTmp.set(pixels.subarray(topOff, topOff + stride));
-                  pixels.copyWithin(topOff, botOff, botOff + stride);
-                  pixels.set(rowTmp, botOff);
-                }
-                out = pixels;
+            if (ready) {
+              imgTex = gl.createTexture();
+              if (!imgTex) {
+                ready = false;
+              } else {
+                gl.bindTexture(gl.TEXTURE_2D, imgTex);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                const premul8 = premultiplyRgba8(src.rgba8);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
+                if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
               }
             }
+            if (ready) {
+              dispTex = gl.createTexture();
+              if (!dispTex) {
+                ready = false;
+              } else {
+                gl.bindTexture(gl.TEXTURE_2D, dispTex);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                const dispFilter = hasFloatLinear ? gl.LINEAR : gl.NEAREST;
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, dispFilter);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, dispFilter);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+                if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
+              }
+            }
+            if (ready) {
+              gl.viewport(0, 0, src.w, src.h);
+              gl.useProgram(prog);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, imgTex);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+              gl.activeTexture(gl.TEXTURE1);
+              gl.bindTexture(gl.TEXTURE_2D, dispTex);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+              if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+                const pixels = new Uint8Array(src.w * src.h * 4);
+                gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+                  const stride = src.w * 4;
+                  const rowTmp = new Uint8Array(stride);
+                  const halfH = Math.floor(src.h / 2);
+                  for (let y = 0; y < halfH; y++) {
+                    const topOff = y * stride;
+                    const botOff = (src.h - 1 - y) * stride;
+                    rowTmp.set(pixels.subarray(topOff, topOff + stride));
+                    pixels.copyWithin(topOff, botOff, botOff + stride);
+                    pixels.set(rowTmp, botOff);
+                  }
+                  out = pixels;
+                }
+              }
+            }
+          } catch {
+            out = null;
+          } finally {
+            cleanupGl();
           }
-          cleanupGl();
         }
       }
       if (!out) {

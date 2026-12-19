@@ -60,8 +60,56 @@ pub fn active_request_info() -> Option<ActiveRequestInfo> {
     })
 }
 
-/// Sweeps stale orphaned worker temp dirs (`gimp-next-worker-*` / `gimp-3.2-*` older than 2h)
-/// and stale staging subdirs under `config_dir` (older than 24h) so temp dirs never accumulate on disk.
+fn worker_dir_owner_alive(name: &str, dir: &Path) -> bool {
+    // 1. If a live WorkerProfile holds an exclusive OS lock on `.lock`, never delete it.
+    let lock_path = dir.join(".lock");
+    if lock_path.exists() {
+        match std::fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => {
+                    let _ = f.unlock();
+                }
+                Err(_) => return true,
+            },
+            Err(_) => return true,
+        }
+    }
+    // 2. Parse `<pid>` from `gimp-next-worker-<pid>-<seq>` and verify the owning process is dead.
+    let rest = match name.strip_prefix("gimp-next-worker-") {
+        Some(r) => r,
+        None => return true,
+    };
+    let pid_str = rest.split('-').next().unwrap_or("");
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return true;
+    };
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if pid <= i32::MAX as u32 {
+            let rc = unsafe { kill(pid as i32, 0) };
+            if rc == 0 {
+                return true;
+            }
+            if let Some(code) = std::io::Error::last_os_error().raw_os_error() {
+                // EPERM (1) means the process exists under another user.
+                if code == 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sweeps stale orphaned worker temp dirs (`gimp-next-worker-*` whose owning process is dead
+/// and unlocked, older than 2h) and stale staging subdirs under `config_dir` (older than 24h)
+/// so temp dirs never accumulate on disk without ever touching a live worker or standalone GIMP.
 pub fn sweep_stale_temp_dirs(config_dir: &Path) {
     use std::time::Duration;
     let is_older_than = |path: &Path, age: Duration| -> bool {
@@ -82,7 +130,8 @@ pub fn sweep_stale_temp_dirs(config_dir: &Path) {
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if (name.starts_with("gimp-next-worker-") || name.starts_with("gimp-3.2-"))
+            if name.starts_with("gimp-next-worker-")
+                && !worker_dir_owner_alive(name, &p)
                 && is_older_than(&p, two_hours)
             {
                 let _ = std::fs::remove_dir_all(&p);
@@ -475,7 +524,7 @@ pub fn default_fixtures() -> DefaultFixtures {
     }
 }
 
-struct WorkerProfile(PathBuf);
+struct WorkerProfile(PathBuf, Option<std::fs::File>);
 
 impl WorkerProfile {
     fn create() -> Result<Self, HostError> {
@@ -488,12 +537,21 @@ impl WorkerProfile {
         }
         builder.create(&path).map_err(|e| HostError::new(
             "WORKER_SPAWN_FAILED", format!("Cannot create worker profile: {e}")))?;
-        Ok(Self(path))
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path.join(".lock"))
+            .ok()
+            .and_then(|f| if f.try_lock().is_ok() { Some(f) } else { None });
+        Ok(Self(path, lock_file))
     }
 }
 
 impl Drop for WorkerProfile {
     fn drop(&mut self) {
+        // Release the OS lock before deleting the profile directory (required on Windows).
+        self.1.take();
         if let Err(e) = std::fs::remove_dir_all(&self.0) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("Could not remove worker profile: {e}");

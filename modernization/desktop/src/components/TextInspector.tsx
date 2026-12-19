@@ -180,7 +180,25 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
         Math.abs(boxHeight - (t?.boxHeight ?? 0)) > 0.5)) ||
     colorHex.toLowerCase() !== (t?.colorHex ?? "#ffffff").toLowerCase();
 
+  const pendingColorTimerRef = useRef<number | null>(null);
+  const pendingColorHexRef = useRef<string | null>(null);
+  const applyAllRef = useRef<(override?: Partial<TextUpdatePayload>) => void>(() => {});
+
+  const cancelPendingColorDebounce = () => {
+    pendingColorHexRef.current = null;
+    if (pendingColorTimerRef.current !== null) {
+      window.clearTimeout(pendingColorTimerRef.current);
+      pendingColorTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    cancelPendingColorDebounce();
+    return () => cancelPendingColorDebounce();
+  }, [layer.id]);
+
   const applyAll = (override?: Partial<TextUpdatePayload>) => {
+    cancelPendingColorDebounce();
     const nextContent = override?.content ?? content;
     if (!nextContent.trim() || busy) return;
     const nextBoxMode = override?.boxMode ?? boxMode;
@@ -198,29 +216,15 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
       boxHeight: nextBoxMode === "fixed" ? Math.max(20, override?.boxHeight ?? boxHeight) : 0,
     });
   };
-
-  const pendingColorTimerRef = useRef<number | null>(null);
-  const pendingColorHexRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pendingColorTimerRef.current !== null) {
-        window.clearTimeout(pendingColorTimerRef.current);
-      }
-    };
-  }, []);
+  applyAllRef.current = applyAll;
 
   const flushColorHex = (hex: string) => {
-    pendingColorHexRef.current = null;
-    if (pendingColorTimerRef.current !== null) {
-      window.clearTimeout(pendingColorTimerRef.current);
-      pendingColorTimerRef.current = null;
-    }
-    applyAll({ colorHex: hex });
+    cancelPendingColorDebounce();
+    applyAllRef.current({ colorHex: hex });
   };
 
-  // Trailing debounce: commit ONCE after color-well dragging pauses (or on blur) so
-  // dragging <input type="color"> never floods the undo stack or sends overlapping revisions.
+  // Trailing debounce: commit ONCE after color-well dragging pauses (or on blur) using
+  // applyAllRef so the callback never invokes a stale closure or bleeds across layer switches.
   const scheduleColorHex = (hex: string) => {
     pendingColorHexRef.current = hex;
     if (pendingColorTimerRef.current !== null) {
@@ -230,7 +234,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
       pendingColorTimerRef.current = null;
       const latest = pendingColorHexRef.current;
       pendingColorHexRef.current = null;
-      if (latest) applyAll({ colorHex: latest });
+      if (latest) applyAllRef.current({ colorHex: latest });
     }, 260);
   };
 

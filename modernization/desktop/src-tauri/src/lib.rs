@@ -4174,7 +4174,7 @@ pub(crate) fn resolve_vision_conflict_core(
         }
         "open-as-document" => {
             let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
-            let (env, _, _) = host
+            let (mut env, _, _) = host
                 .request_bound(
                     "document.importImage",
                     expected_session,
@@ -4186,6 +4186,27 @@ pub(crate) fn resolve_vision_conflict_core(
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
             if env["ok"] != true {
                 return Err(worker_step_error(&env));
+            }
+            // Detach the internal vision-work/conflicts staging path so Overwrite Source / Restart
+            // never points at the deleted staging file.
+            if let (Some(new_doc), Some(new_inc)) = (
+                env["data"]["document"].as_str().map(str::to_string),
+                env["data"]["incarnation"].as_u64(),
+            ) {
+                if let Ok((fin, _, _)) = host.request_bound(
+                    "document.finalizeImport",
+                    expected_session,
+                    Some(&new_doc),
+                    Some(new_inc),
+                    None,
+                    json!({ "sourcePath": "" }),
+                ) {
+                    if fin["ok"] == true {
+                        if let Some(snap) = fin["data"].get("snapshot").cloned() {
+                            env["data"]["snapshot"] = snap;
+                        }
+                    }
+                }
             }
             let cleanup_warning = std::fs::remove_file(&path)
                 .err()
@@ -6442,8 +6463,11 @@ fn dispatch_native_step(
         "opacity.commit" if args.get("gestureId").is_none() => {
             let opacity = args["opacity"].as_f64().filter(|n| n.is_finite())
                 .ok_or("opacity.commit requires a finite numeric opacity")?.clamp(0.0, 1.0);
-            let mut begin_args = json!({ "layerId": args["layerId"] });
-            if let Some(layer_ids) = args.get("layerIds") {
+            let mut begin_args = json!({});
+            if let Some(layer_id) = args.get("layerId").filter(|v| !v.is_null()) {
+                begin_args["layerId"] = layer_id.clone();
+            }
+            if let Some(layer_ids) = args.get("layerIds").filter(|v| !v.is_null()) {
                 begin_args["layerIds"] = layer_ids.clone();
             }
             let begin = request("opacity.begin", begin_args)?;
@@ -9352,10 +9376,12 @@ pub fn run() {
                     *guard = lock;
                 }
             }
-            let sweep_dir = config_dir.clone();
-            std::thread::spawn(move || {
-                worker::sweep_stale_temp_dirs(&sweep_dir);
-            });
+            if !recovery::is_secondary_instance() {
+                let sweep_dir = config_dir.clone();
+                std::thread::spawn(move || {
+                    worker::sweep_stale_temp_dirs(&sweep_dir);
+                });
+            }
             #[cfg(target_os = "macos")]
             macos_terminate_guard::install(app.handle().clone());
             Ok(())
@@ -14246,7 +14272,53 @@ mod real_worker_tests {
         assert_eq!(locked_res["ok"], false);
         assert_eq!(locked_res["error"]["code"], "TARGET_LOCKED");
 
-        // 7. Vision conflict "open-as-document" preserves candidate even after source doc closes
+        // 7. Wave 7b adversarial regressions:
+        // 7a. document.save refuses non-.xcf destination so recovered rasters can never overwrite a JPEG with XCF bytes!
+        let bad_jpg = dir.join("original.jpg");
+        let (bad_save, _, _) = host
+            .request("document.save", Some(&doc), Some(inc), None, json!({ "destPath": bad_jpg.to_string_lossy() }))
+            .expect("save non-xcf");
+        assert_eq!(bad_save["ok"], false, "document.save must refuse .jpg path: {bad_save}");
+        assert_eq!(bad_save["error"]["code"], "INVALID_ARGUMENT");
+
+        // 7b. Single-step dispatch_native_step opacity.commit works with layerIds ONLY (no layerId)
+        let res_op_only_ids = dispatch_native_step(
+            &mut host,
+            &doc,
+            inc,
+            None,
+            None,
+            "opacity.commit",
+            &json!({ "layerIds": [l1, l2], "opacity": 0.5 }),
+        )
+        .expect("opacity.commit layerIds-only");
+        assert_eq!(res_op_only_ids["ok"], true, "{res_op_only_ids}");
+        assert!((find_layer(&res_op_only_ids["data"]["snapshot"], &l1)["opacity"].as_f64().unwrap() - 0.5).abs() < 0.02);
+        assert!((find_layer(&res_op_only_ids["data"]["snapshot"], &l2)["opacity"].as_f64().unwrap() - 0.5).abs() < 0.02);
+
+        // 7c. Zero-drag multi-layer opacity click-release does NOT overwrite mismatched sibling layer
+        let _ = dispatch_native_step(&mut host, &doc, inc, None, None, "opacity.commit", &json!({ "layerId": l2, "opacity": 1.0 })).unwrap();
+        let (zb, _, _) = host.request("opacity.begin", Some(&doc), Some(inc), None, json!({ "layerId": l1, "layerIds": [l1, l2] })).unwrap();
+        let zgid = zb["data"]["gestureId"].as_str().unwrap().to_string();
+        let (zc, _, _) = host.request("opacity.commit", Some(&doc), Some(inc), None, json!({ "gestureId": zgid })).unwrap();
+        assert_eq!(zc["ok"], true);
+        assert_eq!(zc["data"]["committed"], false);
+        assert!((find_layer(&zc["data"]["snapshot"], &l2)["opacity"].as_f64().unwrap() - 1.0).abs() < 0.02);
+
+        // 7d. Multi-layer setMode preview + baselineMode commit undoes BOTH layers cleanly
+        let (mp, _, _) = host
+            .request("layer.setMode", Some(&doc), Some(inc), None, json!({ "layerIds": [l1, l2], "mode": "multiply", "preview": true }))
+            .unwrap();
+        assert_eq!(mp["ok"], true);
+        let (mc, _, _) = host
+            .request("layer.setMode", Some(&doc), Some(inc), None, json!({ "layerIds": [l1, l2], "mode": "multiply", "baselineMode": "normal" }))
+            .unwrap();
+        assert_eq!(mc["ok"], true);
+        let (mu, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).unwrap();
+        assert_eq!(find_layer(&mu["data"]["snapshot"], &l1)["mode"], "normal");
+        assert_eq!(find_layer(&mu["data"]["snapshot"], &l2)["mode"], "normal");
+
+        // 8. Vision conflict "open-as-document" preserves candidate AND clears internal staging importedPath
         let conflicts_dir = dir.join("conflicts");
         std::fs::create_dir_all(&conflicts_dir).unwrap();
         let cand = conflicts_dir.join("cand-wave7.png");
@@ -14268,6 +14340,8 @@ mod real_worker_tests {
         .expect("open-as-document conflict resolution");
         assert_eq!(opened["ok"], true);
         assert_eq!(opened["envelope"]["ok"], true);
+        assert_eq!(opened["envelope"]["data"]["snapshot"]["imported"], false);
+        assert_eq!(opened["envelope"]["data"]["snapshot"]["importedPath"], "");
         assert!(!cand.exists(), "conflict staging file should be removed after opening as document");
         let new_doc = opened["envelope"]["data"]["document"].as_str().unwrap().to_string();
         let new_inc = opened["envelope"]["data"]["incarnation"].as_u64().unwrap();

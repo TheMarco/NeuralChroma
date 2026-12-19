@@ -1185,10 +1185,22 @@ export const App: React.FC = () => {
     []
   );
 
+  const restartingWorkerRef = useRef(false);
+
   const handleProtocolFailure = useCallback(
     (command: string, env: Envelope<unknown>) => {
       const code = env.error?.code ?? "FAILED";
       const message = env.error?.message ?? `${command} failed`;
+
+      if (
+        restartingWorkerRef.current &&
+        (code === "ENGINE_EXITED" ||
+          code === "WORKER_CRASHED" ||
+          code === "WORKER_NOT_RUNNING" ||
+          code === "WORKER_UNAVAILABLE")
+      ) {
+        return;
+      }
 
       if (env.uncertainOutcome) {
         // H10: Mark the active tab uncertainDirty so Quit/Close/Restart guards
@@ -3809,7 +3821,7 @@ export const App: React.FC = () => {
   );
 
   const openAnyPath = useCallback(
-    async (path: string) => {
+    async (path: string, opts?: { preserveBusy?: boolean }): Promise<boolean> => {
       // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
       const existingTab = tabsRef.current.find(
         (t) =>
@@ -3820,7 +3832,7 @@ export const App: React.FC = () => {
       if (existingTab) {
         switchActiveTab(existingTab.snapshot.document);
         announce(`Switched to open document ${existingTab.snapshot.name}`);
-        return;
+        return true;
       }
 
       const lower = path.toLowerCase();
@@ -3893,7 +3905,7 @@ export const App: React.FC = () => {
             });
             if (!created.ok || !created.data?.snapshot) {
               handleProtocolFailure("document.create", created);
-              return;
+              return false;
             }
             const docId = created.data.document;
             const inc = created.data.incarnation;
@@ -3974,17 +3986,34 @@ export const App: React.FC = () => {
                     arguments: { layerId: lid },
                   });
                   if (ob.ok && ob.data?.gestureId) {
-                    await docCommand("opacity.update", {
+                    const gid = ob.data.gestureId;
+                    const ou = await docCommand("opacity.update", {
                       document: docId,
                       incarnation: inc,
-                      arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
+                      arguments: { gestureId: gid, opacity: pl.opacity },
                     });
-                    const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { gestureId: ob.data.gestureId },
-                    });
-                    if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
+                    if (ou.ok) {
+                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                        document: docId,
+                        incarnation: inc,
+                        arguments: { gestureId: gid },
+                      });
+                      if (oc.ok && oc.data?.snapshot) {
+                        latestSnap = oc.data.snapshot;
+                      } else {
+                        await docCommand("opacity.cancel", {
+                          document: docId,
+                          incarnation: inc,
+                          arguments: { gestureId: gid },
+                        }).catch(() => {});
+                      }
+                    } else {
+                      await docCommand("opacity.cancel", {
+                        document: docId,
+                        incarnation: inc,
+                        arguments: { gestureId: gid },
+                      }).catch(() => {});
+                    }
                   }
                 }
                 if (!pl.visible) {
@@ -4121,7 +4150,7 @@ export const App: React.FC = () => {
               });
             }
             announce(`Imported multi-layer PSD ${latestSnap.name} with ${extRes.layers.length} layers`);
-            return;
+            return true;
           }
           if (extRes.rasterPath) {
             importPath = extRes.rasterPath;
@@ -4136,7 +4165,7 @@ export const App: React.FC = () => {
         await refreshWorkerStatus();
         if (!env.ok || !env.data?.snapshot) {
           handleProtocolFailure(cmd, env);
-          return;
+          return false;
         }
         let snap = env.data.snapshot;
         if (extResForRaster) {
@@ -4222,10 +4251,14 @@ export const App: React.FC = () => {
             importedFormatLabel ? ` (${importedFormatLabel})` : ""
           }`
         );
+        return true;
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
+        return false;
       } finally {
-        setBusyCmd(false);
+        if (!opts?.preserveBusy) {
+          setBusyCmd(false);
+        }
       }
     },
     [
@@ -4677,8 +4710,12 @@ export const App: React.FC = () => {
         quality: req.quality,
         matteHex: req.matteHex,
       };
-      if (req.format === "png" || req.format === "tiff") {
+      if (req.format === "png") {
+        args.bitDepth = req.bitDepth === 32 ? 16 : req.bitDepth;
+      } else if (req.format === "tiff") {
         args.bitDepth = req.bitDepth;
+      } else if (req.format === "hdr") {
+        args.bitDepth = 32;
       }
       const env = await docCommand<{ bytes: number }>("export.estimateSize", {
         document: doc.document,
@@ -4711,7 +4748,9 @@ export const App: React.FC = () => {
           matteHex: req.matteHex,
           allowOverwriteSource: true,
         };
-        if (inferredFormat === "png" || inferredFormat === "tiff") {
+        if (inferredFormat === "png") {
+          exportArgs.bitDepth = req.bitDepth === 32 ? 16 : req.bitDepth;
+        } else if (inferredFormat === "tiff") {
           exportArgs.bitDepth = req.bitDepth;
         }
         const env = await docCommand<{
@@ -5026,9 +5065,14 @@ export const App: React.FC = () => {
         Boolean(targetTab?.recoveredFromCheckpoint) ||
         isInternalRecoveryPath(targetDoc.path);
       if (mustChooseDest) {
-        const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|ps[db])$/i, "");
+        const ensureXcfExtension = (p: string): string => {
+          if (/\.xcf(\.(gz|bz2|xz))?$/i.test(p)) return p;
+          const replaced = p.replace(/\.[a-z0-9]{1,8}$/i, ".xcf");
+          return replaced === p ? `${p}.xcf` : replaced;
+        };
+        const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|tiff?|hdr|exr|ps[db])$/i, "");
         const suggested = targetTab?.suggestedSavePath
-          ? targetTab.suggestedSavePath
+          ? ensureXcfExtension(targetTab.suggestedSavePath)
           : fixtures
           ? `${fixtures.defaultSaveDir}/${stem}.xcf`
           : `${stem}.xcf`;
@@ -6203,12 +6247,19 @@ export const App: React.FC = () => {
   }, [restartConfirmOpen]);
 
   const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
+    const ensureXcfExtension = (p: string): string => {
+      if (!p) return "";
+      if (/\.xcf(\.(gz|bz2|xz))?$/i.test(p)) return p;
+      const replaced = p.replace(/\.[a-z0-9]{1,8}$/i, ".xcf");
+      return replaced === p ? `${p}.xcf` : replaced;
+    };
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) instead of discarding open work!
     const prevTabs = tabsRef.current.map((t) => ({
       recoveryKey: t.recoveryKey,
       name: t.snapshot.name,
-      sourcePath: t.snapshot.path || t.snapshot.importedPath || "",
+      projectPath: t.snapshot.path || "",
+      reopenPath: t.snapshot.path || t.snapshot.importedPath || "",
       dirty: Boolean(t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty),
     }));
     const dirtyTabs = prevTabs.filter((t) => t.dirty);
@@ -6217,6 +6268,7 @@ export const App: React.FC = () => {
       return;
     }
     setRestartConfirmOpen(false);
+    restartingWorkerRef.current = true;
     setBusyCmd(true);
     setBanner(null);
     try {
@@ -6264,6 +6316,7 @@ export const App: React.FC = () => {
       // Reopen previously open documents from their latest verified recovery checkpoint (or clean disk file).
       let reopenedCount = 0;
       let recoveredCount = 0;
+      let failedCount = 0;
       const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (isTauriEnv && prevTabs.length > 0) {
         const checkpoints = await listRecoverable().catch((): RecoveryEntry[] => []);
@@ -6271,41 +6324,54 @@ export const App: React.FC = () => {
         for (const prev of prevTabs) {
           const cp = prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined;
           if (cp && cp.checkpointPath) {
-            await openAnyPath(cp.checkpointPath);
-            setTabs((cur) =>
-              cur.map((t) =>
-                t.snapshot.path === cp.checkpointPath
-                  ? {
-                      ...t,
-                      recoveredFromCheckpoint: true,
-                      suggestedSavePath: cp.sourcePath || prev.sourcePath || "",
-                      recoveryKey: cp.docKey,
-                      displayNameOverride: cp.displayName || prev.name || undefined,
-                      snapshot: {
-                        ...t.snapshot,
-                        name: cp.displayName || prev.name || t.snapshot.name,
-                        dirty: true,
-                      },
-                    }
-                  : t
-              )
-            );
-            reopenedCount += 1;
-            recoveredCount += 1;
-          } else if (prev.sourcePath) {
-            await openAnyPath(prev.sourcePath);
-            reopenedCount += 1;
+            const ok = await openAnyPath(cp.checkpointPath, { preserveBusy: true });
+            if (ok) {
+              const safeSuggested = ensureXcfExtension(cp.sourcePath || prev.projectPath || prev.reopenPath);
+              setTabs((cur) =>
+                cur.map((t) =>
+                  t.snapshot.path === cp.checkpointPath
+                    ? {
+                        ...t,
+                        recoveredFromCheckpoint: true,
+                        suggestedSavePath: safeSuggested,
+                        recoveryKey: cp.docKey,
+                        displayNameOverride: cp.displayName || prev.name || undefined,
+                        snapshot: {
+                          ...t.snapshot,
+                          name: cp.displayName || prev.name || t.snapshot.name,
+                          dirty: true,
+                        },
+                      }
+                    : t
+                )
+              );
+              reopenedCount += 1;
+              recoveredCount += 1;
+            } else {
+              failedCount += 1;
+            }
+          } else if (prev.reopenPath) {
+            const ok = await openAnyPath(prev.reopenPath, { preserveBusy: true });
+            if (ok) {
+              reopenedCount += 1;
+            } else {
+              failedCount += 1;
+            }
           }
         }
       }
 
       setBanner({
-        severity: "info",
+        severity: failedCount > 0 ? "warning" : "info",
         message:
-          reopenedCount > 0
-            ? `Engine worker restarted (PID ${status.pid}) and restored ${reopenedCount} tab${reopenedCount === 1 ? "" : "s"}${
-                recoveredCount > 0 ? ` (${recoveredCount} from recovery checkpoint)` : ""
-              }.`
+          failedCount > 0
+            ? `Engine worker restarted (PID ${status.pid}): restored ${reopenedCount} tab${
+                reopenedCount === 1 ? "" : "s"
+              }, but ${failedCount} tab${failedCount === 1 ? "" : "s"} could not be reopened.`
+            : reopenedCount > 0
+            ? `Engine worker restarted (PID ${status.pid}) and restored ${reopenedCount} tab${
+                reopenedCount === 1 ? "" : "s"
+              }${recoveredCount > 0 ? ` (${recoveredCount} from recovery checkpoint)` : ""}.`
             : `Engine worker restarted cleanly (PID ${status.pid}). Reopen a project to continue.`,
       });
       announce("Engine worker restarted");
@@ -6315,6 +6381,7 @@ export const App: React.FC = () => {
         message: `Restart failed: ${String(err)}`,
       });
     } finally {
+      restartingWorkerRef.current = false;
       setBusyCmd(false);
     }
   }, [announce, openAnyPath, restorePreMaskColorsIfNeeded]);
@@ -7902,7 +7969,7 @@ export const App: React.FC = () => {
       if (!currentDoc) return;
       setBusyCmd(true);
       try {
-        const isExternal = /\.(psd|psb|hdr|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
+        const isExternal = /\.(psd|psb|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
         if (isExternal) {
           const imp = await importExternalImage(filePath);
           const stagedPaths: string[] = [];
@@ -7983,13 +8050,26 @@ export const App: React.FC = () => {
                       document: docId, incarnation: inc, arguments: { layerId: lid },
                     });
                     if (ob.ok && ob.data?.gestureId) {
-                      await docCommand("opacity.update", {
-                        document: docId, incarnation: inc, arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
+                      const gid = ob.data.gestureId;
+                      const ou = await docCommand("opacity.update", {
+                        document: docId, incarnation: inc, arguments: { gestureId: gid, opacity: pl.opacity },
                       });
-                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
-                        document: docId, incarnation: inc, arguments: { gestureId: ob.data.gestureId },
-                      });
-                      if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
+                      if (ou.ok) {
+                        const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                          document: docId, incarnation: inc, arguments: { gestureId: gid },
+                        });
+                        if (oc.ok && oc.data?.snapshot) {
+                          latestSnap = oc.data.snapshot;
+                        } else {
+                          await docCommand("opacity.cancel", {
+                            document: docId, incarnation: inc, arguments: { gestureId: gid },
+                          }).catch(() => {});
+                        }
+                      } else {
+                        await docCommand("opacity.cancel", {
+                          document: docId, incarnation: inc, arguments: { gestureId: gid },
+                        }).catch(() => {});
+                      }
                     }
                   }
                   if (!pl.visible) {
@@ -9607,7 +9687,10 @@ export const App: React.FC = () => {
       if (blendPreviewInFlightRef.current) {
         await blendPreviewInFlightRef.current.catch(() => {});
       }
-      const targetIds = selectedIds.length > 1 ? selectedIds : [activeLayer.id];
+      const targetIds =
+        selectedIds.length > 1 && selectedIds.includes(activeLayer.id)
+          ? selectedIds
+          : [activeLayer.id];
       const isTauri =
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (!isTauri) {
@@ -18403,6 +18486,7 @@ export const App: React.FC = () => {
             type="button"
             className="btn btn-danger btn-xs"
             onClick={() => {
+              restartingWorkerRef.current = true;
               setSlowWorkerReq(null);
               void cancelWorkerRequest()
                 .catch(() => false)

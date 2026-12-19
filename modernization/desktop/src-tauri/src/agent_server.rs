@@ -1864,11 +1864,12 @@ fn loopback_authority_for_port(authority: &str, expected_port: Option<u16>) -> b
     }
     if let Some(exp) = expected_port {
         if let Some((_, port_str)) = authority.rsplit_once(':') {
-            // Only compare port when not bare IPv6 "[::1]"
             if !authority.ends_with(']') {
                 return port_str.parse::<u16>().ok() == Some(exp);
             }
         }
+        // A portless Host header implicitly specifies port 80; reject it on non-80 listeners.
+        return exp == 80;
     }
     true
 }
@@ -2592,6 +2593,16 @@ mod tests {
             "http://localhost/mcp", "http://localhost:abc", "http://localhost:80/mcp?x"] {
             assert!(!valid_stdio_endpoint(url), "{url}");
         }
+        // Strict bound-port Host header checks: portless Host rejected on non-80 listeners.
+        assert!(loopback_authority_for_port("127.0.0.1:47321", Some(47321)));
+        assert!(loopback_authority_for_port("localhost:47321", Some(47321)));
+        assert!(loopback_authority_for_port("[::1]:47321", Some(47321)));
+        assert!(!loopback_authority_for_port("localhost", Some(47321)));
+        assert!(!loopback_authority_for_port("127.0.0.1", Some(47321)));
+        assert!(!loopback_authority_for_port("[::1]", Some(47321)));
+        assert!(!loopback_authority_for_port("127.0.0.1:9999", Some(47321)));
+        assert!(loopback_authority_for_port("localhost", Some(80)));
+        assert!(loopback_authority_for_port("localhost", None));
     }
 
     #[test]

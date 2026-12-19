@@ -623,27 +623,34 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       off.height = sImg.height;
       const ctx = initDepthGl(off, sImg, dImg);
       let out: Uint8Array | null = null;
-      if (ctx && !ctx.gl.isContextLost()) {
-        drainGlErrors(ctx.gl);
-        drawDepthGl(ctx, off, sImg, true);
-        if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-          const pixels = new Uint8Array(sImg.width * sImg.height * 4);
-          ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
-          if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-            const stride = sImg.width * 4;
-            const rowTmp = new Uint8Array(stride);
-            const halfH = Math.floor(sImg.height / 2);
-            for (let y = 0; y < halfH; y++) {
-              const topOff = y * stride;
-              const botOff = (sImg.height - 1 - y) * stride;
-              rowTmp.set(pixels.subarray(topOff, topOff + stride));
-              pixels.copyWithin(topOff, botOff, botOff + stride);
-              pixels.set(rowTmp, botOff);
+      if (ctx) {
+        try {
+          if (!ctx.gl.isContextLost()) {
+            drainGlErrors(ctx.gl);
+            drawDepthGl(ctx, off, sImg, true);
+            if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+              const pixels = new Uint8Array(sImg.width * sImg.height * 4);
+              ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
+              if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+                const stride = sImg.width * 4;
+                const rowTmp = new Uint8Array(stride);
+                const halfH = Math.floor(sImg.height / 2);
+                for (let y = 0; y < halfH; y++) {
+                  const topOff = y * stride;
+                  const botOff = (sImg.height - 1 - y) * stride;
+                  rowTmp.set(pixels.subarray(topOff, topOff + stride));
+                  pixels.copyWithin(topOff, botOff, botOff + stride);
+                  pixels.set(rowTmp, botOff);
+                }
+                out = pixels;
+              }
             }
-            out = pixels;
           }
+        } catch {
+          out = null;
+        } finally {
+          disposeDepthGl(ctx, true);
         }
-        disposeDepthGl(ctx, true);
       }
       if (!out) {
         setLoadError("WebGL2 depth render failed (context lost or out of GPU memory).");

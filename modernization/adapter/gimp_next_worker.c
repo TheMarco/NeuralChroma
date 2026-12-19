@@ -134,6 +134,7 @@ typedef struct
   GimpNextOpacity    *opacity;
   GimpLayer          *opacity_layer; /* borrowed from the gesture */
   gdouble             baseline;
+  gboolean            opacity_updated;
   GArray             *opacity_targets; /* extra OpacityTarget entries for multi-select */
   GimpNextPaint      *paint;
   GimpDrawable       *paint_drawable;
@@ -1812,6 +1813,7 @@ cancel_interaction (Document *doc)
   clear_opacity_targets (doc, TRUE);
   g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
   doc->opacity_layer = NULL;
+  doc->opacity_updated = FALSE;
   g_clear_pointer (&doc->paint, gimp_next_paint_cancel);
   doc->paint_drawable = NULL;
   g_clear_pointer (&doc->paint_color, g_free);
@@ -2109,13 +2111,22 @@ finalize_import_document (Request *r)
 {
   Document    *doc = r->doc;
   GimpImage   *image = doc->image;
-  const gchar *source_path = optional_string (r->args, "sourcePath", NULL);
+  gboolean     has_source = json_object_has_member (r->args, "sourcePath");
+  const gchar *source_path = has_source ? get_string (r->args, "sourcePath") : NULL;
 
+  if (has_source && ! source_path)
+    return invalid (r, "sourcePath");
   if (source_path && *source_path)
     {
       g_autoptr (GFile) src = g_file_new_for_path (source_path);
       gimp_image_set_imported_file (image, src);
       doc->imported = TRUE;
+    }
+  else if (has_source)
+    {
+      /* Explicitly detaching an internal staging path creates a clean untitled document. */
+      gimp_image_set_imported_file (image, NULL);
+      doc->imported = FALSE;
     }
   gimp_image_undo_free (image);
   gimp_image_clean_all (image);
@@ -2952,14 +2963,34 @@ change_layer (Request   *r,
         }
       if (! preview_only && json_object_has_member (r->args, "baselineMode"))
         {
-          GimpLayer           *base_layer = layer ? layer : g_ptr_array_index (targets, 0);
-          GimpLayerModeContext base_ctx = GIMP_IS_GROUP_LAYER (base_layer) ?
-                                          GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
-          if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "baselineMode"), &baseline) ||
-              ! (gimp_layer_mode_get_context (baseline) & base_ctx))
+          if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "baselineMode"), &baseline))
             {
               g_ptr_array_unref (targets);
               return invalid (r, "baselineMode");
+            }
+          if (layer)
+            {
+              GimpLayerModeContext base_ctx = GIMP_IS_GROUP_LAYER (layer) ?
+                                              GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
+              if (! (gimp_layer_mode_get_context (baseline) & base_ctx))
+                {
+                  g_ptr_array_unref (targets);
+                  return invalid (r, "baselineMode");
+                }
+            }
+          else
+            {
+              for (i = 0; i < targets->len; i++)
+                {
+                  GimpLayer           *l = g_ptr_array_index (targets, i);
+                  GimpLayerModeContext ctx = GIMP_IS_GROUP_LAYER (l) ?
+                                             GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
+                  if (! (gimp_layer_mode_get_context (baseline) & ctx))
+                    {
+                      g_ptr_array_unref (targets);
+                      return invalid (r, "baselineMode");
+                    }
+                }
             }
           has_baseline = TRUE;
         }
@@ -2986,9 +3017,29 @@ change_layer (Request   *r,
 
           if (has_baseline)
             {
-              GimpLayer *base_layer = layer ? layer : g_ptr_array_index (targets, 0);
-              if (gimp_layer_get_mode (base_layer) != baseline)
-                gimp_layer_set_mode (base_layer, baseline, FALSE);
+              if (layer)
+                {
+                  gboolean in_targets = FALSE;
+                  for (i = 0; i < targets->len; i++)
+                    {
+                      if (g_ptr_array_index (targets, i) == layer)
+                        {
+                          in_targets = TRUE;
+                          break;
+                        }
+                    }
+                  if (in_targets && gimp_layer_get_mode (layer) != baseline)
+                    gimp_layer_set_mode (layer, baseline, FALSE);
+                }
+              else
+                {
+                  for (i = 0; i < targets->len; i++)
+                    {
+                      GimpLayer *l = g_ptr_array_index (targets, i);
+                      if (gimp_layer_get_mode (l) != baseline)
+                        gimp_layer_set_mode (l, baseline, FALSE);
+                    }
+                }
             }
           for (i = 0; i < targets->len; i++)
             {
@@ -3344,6 +3395,7 @@ opacity_command (Request *r)
 
       if (! get_number (r->args, "opacity", &value) || value < 0.0 || value > 1.0)
         return invalid (r, "opacity");
+      doc->opacity_updated = TRUE;
       gimp_next_opacity_update (doc->opacity, value);
       if (doc->opacity_targets)
         {
@@ -3364,6 +3416,13 @@ opacity_command (Request *r)
     }
   else
     {
+      if (! doc->opacity_updated)
+        {
+          /* Zero-drag click-release: never overwrite non-primary layers or push a spurious undo step. */
+          cancel_interaction (doc);
+          json_object_set_boolean_member (r->data, "committed", FALSE);
+          return TRUE;
+        }
       if (doc->opacity_targets && doc->opacity_targets->len > 0)
         {
           GimpLayer *primary = doc->opacity_layer;
@@ -3410,6 +3469,7 @@ opacity_command (Request *r)
             }
           clear_opacity_targets (doc, FALSE);
           doc->opacity_layer = NULL;
+          doc->opacity_updated = FALSE;
           g_clear_pointer (&doc->interaction, g_free);
           json_object_set_boolean_member (r->data, "committed", changed_count > 0);
         }
@@ -3419,6 +3479,7 @@ opacity_command (Request *r)
 
           g_clear_pointer (&doc->opacity, gimp_next_opacity_commit);
           doc->opacity_layer = NULL;
+          doc->opacity_updated = FALSE;
           g_clear_pointer (&doc->interaction, g_free);
           if (changed)
             doc->revision++;
@@ -10527,7 +10588,8 @@ layer_command (Request *r)
        str_eq (cmd, "layer.setMode") || str_eq (cmd, "layer.translate") ||
        str_eq (cmd, "opacity.begin")) &&
       json_object_has_member (r->args, "layerIds") &&
-      ! json_object_has_member (r->args, "layerId"))
+      (! json_object_has_member (r->args, "layerId") ||
+       json_node_is_null (json_object_get_member (r->args, "layerId"))))
     {
       layer = NULL;
     }
@@ -10582,14 +10644,30 @@ layer_command (Request *r)
   if (str_eq (cmd, "opacity.begin"))
     {
       GPtrArray *targets = resolve_target_layers (r, layer, FALSE);
-      GimpLayer *primary;
+      GimpLayer *primary = NULL;
       guint      i;
 
       if (! targets)
         return FALSE;
-      primary = layer ? layer : g_ptr_array_index (targets, 0);
+      /* When layerIds is provided, only pick `layer` as primary if it is a member of `targets`
+       * so an unrelated layerId can never be mutated alongside or instead of layerIds.
+       */
+      if (layer)
+        {
+          for (i = 0; i < targets->len; i++)
+            {
+              if (g_ptr_array_index (targets, i) == layer)
+                {
+                  primary = layer;
+                  break;
+                }
+            }
+        }
+      if (! primary)
+        primary = g_ptr_array_index (targets, 0);
       doc->opacity_layer = primary;
       doc->baseline = gimp_layer_get_opacity (primary);
+      doc->opacity_updated = FALSE;
       doc->opacity = gimp_next_opacity_begin (primary);
       clear_opacity_targets (doc, FALSE);
       if (targets->len > 1)
