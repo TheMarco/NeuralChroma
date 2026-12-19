@@ -501,7 +501,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const pixels = showDepth ? imagePixels(depth, w, h) : renderDepthU8(
           () => null, () => imagePixels(src, w, h), w, h,
           () => imagePixels(depth), depth.width, depth.height,
-          { ...params, aperture: aperture * w / src.width }
+          { ...params, aperture: aperture * w / src.width, sourceWidth: src.width, sourceHeight: src.height }
         );
         const frame = ctx.createImageData(w, h);
         frame.data.set(pixels);

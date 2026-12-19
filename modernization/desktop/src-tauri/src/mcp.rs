@@ -3643,18 +3643,18 @@ fn is_windows_drive_path(s: &str) -> bool {
         && matches!(s.as_bytes()[2], b'\\' | b'/')
 }
 
+fn has_image_extension(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext))
+}
+
 fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnMut(&str, bool)) {
     match val {
         Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            let has_image_ext = lower.ends_with(".png")
-                || lower.ends_with(".jpg")
-                || lower.ends_with(".jpeg")
-                || lower.ends_with(".webp");
             if s.starts_with("https://")
                 || s.starts_with("http://")
                 || s.starts_with("file://")
-                || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_ext)
+                || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
             {
                 visit(s, image_context);
             }
@@ -3682,9 +3682,10 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                     | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
                     | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
                     | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => true,
-                    "url" | "uri" | "href" | "src" | "link" | "data" | "result" | "results"
-                    | "items" | "files" | "artifacts" | "media" | "content" | "payload" => image_object,
-                    _ if v.is_object() || v.is_array() => image_object,
+                    "url" | "uri" | "href" | "src" | "link" =>
+                        image_object || v.as_str().is_some_and(has_image_extension),
+                    "data" | "result" | "results" | "items" | "files" | "artifacts" | "media"
+                    | "content" | "payload" => image_object,
                     _ => false,
                 };
                 collect_urls_from_json(v, image, visit);
@@ -3738,8 +3739,7 @@ fn collect_uri_asset(
     }
 
     if uri.starts_with("https://") || uri.starts_with("http://") {
-        let path = uri.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext)) {
+        if has_image_extension(uri) {
             output.image_expected = true;
         }
         #[cfg(test)]
@@ -4872,6 +4872,19 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn untyped_image_urls_are_collected_even_with_query_or_fragment() {
+        for url in ["https://example.com/render.png", "https://example.com/render.JPEG?q=1#thumb",
+                    "https://example.com/render.jpg#xyz", "https://example.com/render.webp"] {
+            let result = json!({"structuredContent":{"url":url, "link":"https://example.com/info?ref=.png"}});
+            let mut images = Vec::new();
+            collect_urls_from_json(&result["structuredContent"], false, &mut |uri, image| {
+                if image { images.push(uri.to_owned()); }
+            });
+            assert_eq!(images, [url]);
+        }
+    }
+
+    #[test]
     fn metadata_links_in_structured_and_json_text_results_never_fetch_or_warn() {
         let server: McpServerConfig = serde_json::from_value(json!({
             "id":"image", "name":"Image", "url":"https://studio.example/mcp"
@@ -4881,6 +4894,8 @@ for line in sys.stdin:
         let uri = "http://example.com/meta.png";
         let meta = json!({"type":"image","custom_metadata_link":uri});
         for result in [
+            json!({"structuredContent":{"images":[{"metadata":{"url":"http://example.com/info"},
+                "debug":[{"href":"http://example.com/log"}], "links":{"href":"http://example.com/info"}}]}}),
             json!({"structuredContent":meta}),
             json!({"content":[{"type":"text","text":meta.to_string()}]}),
         ] {
@@ -4936,7 +4951,7 @@ for line in sys.stdin:
             json!({"structuredContent":{"file_url":uri}}),
             json!({"structuredContent":{"images":[uri]}}),
             json!({"structuredContent":{"images":[{"download_url":uri}]}}),
-            json!({"structuredContent":{"images":[{"links":{"href":uri}}]}}),
+            json!({"structuredContent":{"images":[{"payload":{"href":uri}}]}}),
             json!({"structuredContent":{"outputs":[{"src":uri}]}}),
             json!({"structuredContent":{"outputs":[{"url":uri}]}}),
             json!({"content":[{"type":"resource","resource":{"uri":uri,"mimeType":"image/png"}}]}),

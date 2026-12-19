@@ -47,6 +47,43 @@ export function beginRangeDrag(
   };
 }
 
+/** Window capture-phase listeners also see releases outside the input when
+ * native pointer capture is unavailable or a child stops propagation. */
+export function trackRangePointer(
+  input: Pick<HTMLInputElement, "setPointerCapture">,
+  pointerId: number,
+  drag: ReturnType<typeof beginRangeDrag>,
+  onFinish: () => void,
+  events: Window = window
+) {
+  try {
+    input.setPointerCapture(pointerId);
+  } catch {
+    // Window listeners remain authoritative.
+  }
+  const options = { capture: true };
+  let active = true;
+  const finish = (cancelled: boolean) => {
+    if (!active) return;
+    active = false;
+    events.removeEventListener("pointermove", handle, options);
+    events.removeEventListener("pointerup", handle, options);
+    events.removeEventListener("pointercancel", handle, options);
+    onFinish();
+    drag.finish(cancelled);
+  };
+  const handle = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return;
+    if (ev.type === "pointercancel") finish(true);
+    else if (ev.type === "pointerup" || (ev.buttons & 1) === 0) finish(false);
+    else drag.move(ev.clientX);
+  };
+  events.addEventListener("pointermove", handle, options);
+  events.addEventListener("pointerup", handle, options);
+  events.addEventListener("pointercancel", handle, options);
+  return { finish };
+}
+
 /**
  * Tactile studio range slider with:
  *  - Live CSS accent progress fill
@@ -81,7 +118,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
   const rangeDragActiveRef = useRef(false);
-  const dragRef = useRef<ReturnType<typeof beginRangeDrag> | null>(null);
+  const dragRef = useRef<ReturnType<typeof trackRangePointer> | null>(null);
   const rangeDragCanceledRef = useRef(false);
   const latestValRef = useRef(value);
   const scrubRef = useRef<{
@@ -314,17 +351,16 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           rangeDragCanceledRef.current = false;
           if (requireDrag) {
             e.preventDefault();
+            if (dragRef.current) return;
             const input = e.currentTarget;
             input.focus();
-            try {
-              input.setPointerCapture(e.pointerId);
-            } catch {
-              // ignore synthetic or unsupported pointer capture
-            }
             const { left, width } = input.getBoundingClientRect();
-            dragRef.current = beginRangeDrag(e.clientX, clamped,
+            const drag = beginRangeDrag(e.clientX, clamped,
               (x) => snapValue(min + ((x - left) / Math.max(1, width)) * (max - min)),
               { onStart, onChange, onEnd, onCancel });
+            dragRef.current = trackRangePointer(input, e.pointerId, drag, () => {
+              dragRef.current = null;
+            });
             return;
           }
           rangeDragActiveRef.current = true;
@@ -343,15 +379,6 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           window.addEventListener("pointerup", finishRangeDrag);
           window.addEventListener("pointercancel", finishRangeDrag);
         }}
-        onPointerMove={(e) => dragRef.current?.move(e.clientX)}
-        onPointerUp={() => {
-          dragRef.current?.finish(false);
-          dragRef.current = null;
-        }}
-        onLostPointerCapture={() => {
-          dragRef.current?.finish(true);
-          dragRef.current = null;
-        }}
         onChange={(e) => {
           if (dragRef.current || rangeDragCanceledRef.current) return;
           const next = parseFloat(e.target.value);
@@ -362,7 +389,10 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
-            dragRef.current = null;
+            if (dragRef.current) {
+              dragRef.current.finish(true);
+              return;
+            }
             if (rangeDragActiveRef.current) {
               rangeDragActiveRef.current = false;
               rangeDragCanceledRef.current = true;

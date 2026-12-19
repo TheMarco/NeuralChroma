@@ -512,6 +512,28 @@ pub fn write_psd_or_psb_multilayer(
     composite_rgba8: &[u8],
     composite_rgba16: Option<&[u16]>,
 ) -> Result<(), String> {
+    write_psd_multilayer_with_metadata(dest, width, height, opts, layers,
+        composite_rgba8, composite_rgba16, PsdMetadata::default())
+}
+
+#[derive(Default)]
+pub struct PsdMetadata<'a> {
+    pub icc: &'a [u8],
+    pub exif: &'a [u8],
+    pub xmp: &'a [u8],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_psd_multilayer_with_metadata(
+    dest: &Path,
+    width: u32,
+    height: u32,
+    opts: PsdWriteOptions,
+    layers: &[PsdExportLayer],
+    composite_rgba8: &[u8],
+    composite_rgba16: Option<&[u16]>,
+    metadata: PsdMetadata<'_>,
+) -> Result<(), String> {
     let max_dim = if opts.is_psb { 300_000 } else { 30_000 };
     if width == 0 || height == 0 || width > max_dim || height > max_dim {
         return Err(format!(
@@ -546,9 +568,25 @@ pub fn write_psd_or_psb_multilayer(
     // 2. Color Mode Data Section (empty for RGB)
     psd.extend_from_slice(&0u32.to_be_bytes());
 
-    // 3. Image Resources Section (ResolutionInfo ID 1005)
-    let res_block = build_resolution_resource(opts.dpi_x, opts.dpi_y);
-    psd.extend_from_slice(&(res_block.len() as u32).to_be_bytes());
+    // 3. PSB also uses 32-bit resource lengths. The even-byte padding is
+    // included in the section length but excluded from each payload length.
+    let mut res_block = build_resolution_resource(opts.dpi_x, opts.dpi_y);
+    for (id, payload) in [(1039u16, metadata.icc), (1058, metadata.exif), (1060, metadata.xmp)] {
+        if payload.is_empty() {
+            continue;
+        }
+        let len = u32::try_from(payload.len()).map_err(|_| "PSD resource too large")?;
+        res_block.extend_from_slice(b"8BIM");
+        res_block.extend_from_slice(&id.to_be_bytes());
+        res_block.extend_from_slice(&[0, 0]); // Empty padded Pascal name
+        res_block.extend_from_slice(&len.to_be_bytes());
+        res_block.extend_from_slice(payload);
+        if len % 2 != 0 {
+            res_block.push(0);
+        }
+    }
+    let resource_len = u32::try_from(res_block.len()).map_err(|_| "PSD resource section too large")?;
+    psd.extend_from_slice(&resource_len.to_be_bytes());
     psd.extend_from_slice(&res_block);
 
     // 4. Layer and Mask Information Section
@@ -3815,7 +3853,7 @@ mod tests {
             opacity: 1.0, visible: true, mode: "normal".into(), clipped: false,
             rgba: comp.clone(), rgba16: None, mask: None,
         }];
-        write_psd_or_psb_multilayer(
+        write_psd_multilayer_with_metadata(
             &psd_path,
             4,
             4,
@@ -3823,30 +3861,9 @@ mod tests {
             &layers,
             &comp,
             None,
+            PsdMetadata { icc: fake_icc, ..Default::default() },
         )
         .unwrap();
-        // Splice a Photoshop 0x040F Embedded ICC Profile block into Section 3 (Image Resources)
-        let mut raw = fs::read(&psd_path).unwrap();
-        let color_len = u32::from_be_bytes([raw[26], raw[27], raw[28], raw[29]]) as usize;
-        let res_len_off = 30 + color_len;
-        let orig_res_len = u32::from_be_bytes([
-            raw[res_len_off], raw[res_len_off + 1], raw[res_len_off + 2], raw[res_len_off + 3],
-        ]) as usize;
-        let mut icc_block = Vec::new();
-        icc_block.extend_from_slice(b"8BIM");
-        icc_block.extend_from_slice(&0x040Fu16.to_be_bytes());
-        icc_block.extend_from_slice(&[0u8, 0u8]); // empty padded pascal name
-        icc_block.extend_from_slice(&(fake_icc.len() as u32).to_be_bytes());
-        icc_block.extend_from_slice(fake_icc);
-        if fake_icc.len() % 2 == 1 {
-            icc_block.push(0);
-        }
-        let new_res_len = (orig_res_len + icc_block.len()) as u32;
-        raw[res_len_off..res_len_off + 4].copy_from_slice(&new_res_len.to_be_bytes());
-        let insert_at = res_len_off + 4 + orig_res_len;
-        raw.splice(insert_at..insert_at, icc_block);
-        fs::write(&psd_path, &raw).unwrap();
-
         let res = prepare_external_import(&psd_path, &dir.join("work")).unwrap();
         assert_eq!(res.kind, "psd-layers");
         assert!((res.dpi_x.expect("dpi_x") - 144.0).abs() < 0.01);

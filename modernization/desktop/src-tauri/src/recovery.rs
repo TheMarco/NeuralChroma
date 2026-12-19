@@ -554,6 +554,12 @@ pub fn record_checkpoint(
 }
 
 pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
+    discard_if_current(config_dir, doc_key, None)
+}
+
+/// Compare while holding both manifest locks. A queued cleanup must never
+/// remove another tab's replacement, even if its revision happens to match.
+pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&RecoveryEntry>) -> Result<(), String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     if !root.exists() {
@@ -561,6 +567,13 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     }
     let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
+    if let Some(written) = expected {
+        if !manifest.entries.iter().any(|e| e.doc_key == doc_key && written.doc_key == doc_key
+            && e.generation == written.generation && e.checkpoint_path == written.checkpoint_path
+            && e.saved_at_ms == written.saved_at_ms && e.sha256 == written.sha256) {
+            return Ok(());
+        }
+    }
     ensure_writable(&manifest, doc_key)?;
     let to_remove: Vec<String> = manifest
         .entries
@@ -658,6 +671,26 @@ mod tests {
         assert_eq!(list_recoverable(&dir).len(), 1);
         discard_doc(&dir, "project").unwrap();
         assert!(!cp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_discard_cannot_remove_a_replacement_at_the_same_revision() {
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let write = |bytes: &[u8]| {
+            let lease = begin_checkpoint_write(&dir, "project", &[]).unwrap();
+            fs::write(lease.path(), bytes).unwrap();
+            record_checkpoint(&dir, "project".into(), "Project".into(), String::new(),
+                7, 2, 2, lease.path()).unwrap()
+        };
+        let old = write(b"gimp xcf old");
+        let new = write(b"gimp xcf replacement");
+        discard_if_current(&dir, "project", Some(&old)).unwrap();
+        assert_eq!(list_recoverable(&dir)[0].checkpoint_path, new.checkpoint_path);
+        assert_eq!(fs::read(&new.checkpoint_path).unwrap(), b"gimp xcf replacement");
+        discard_if_current(&dir, "project", Some(&new)).unwrap();
+        assert!(list_recoverable(&dir).is_empty());
+        assert!(!Path::new(&new.checkpoint_path).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

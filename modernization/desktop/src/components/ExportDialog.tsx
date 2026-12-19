@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { DocumentSnapshot, PlatformCapabilities } from "../protocol";
+import { isInternalStagingPath } from "../utils/documentEdits";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
@@ -122,6 +123,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const canOverwriteSource = Boolean(
     doc.imported &&
       sourcePath &&
+      !isInternalStagingPath(sourcePath) &&
       /\.(png|jpe?g|webp|tiff?|hdr)$/i.test(sourcePath) &&
       onOverwriteOriginal
   );
@@ -281,6 +283,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
               <strong>Color &amp; Alpha:</strong>{" "}
               {format === "cmyk-tiff" || format === "cmyk-jpeg"
                 ? `${doc.colorProfile?.name ?? "sRGB"} → 4-Channel CMYK (Generic CMYK ICC · Opaque)`
+                : format === "psd" || format === "psb"
+                ? `${doc.colorProfile?.baseType === "grayscale" ? "Converted to sRGB" : doc.colorProfile?.name ?? "sRGB"} · ICC and DPI included · EXIF and XMP included when present`
                 : format === "hdr" || (format === "tiff" && bitDepth === 32)
                 ? `${doc.colorProfile?.name ?? "Linear"} → 32-bit Scene-Referred Linear Float HDR`
                 : `${doc.colorProfile?.name ?? "sRGB"} (ICC + EXIF/XMP/DPI preserved) · ${

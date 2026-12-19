@@ -39,7 +39,7 @@ use automation::{
 use commands::registry::{self, AliasEffect, PluginCapability};
 use formats::{
     convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import,
-    write_psd_or_psb_multilayer, ExternalImportResult, PsdExportLayer, PsdExportMask,
+    write_psd_multilayer_with_metadata, PsdMetadata, ExternalImportResult, PsdExportLayer, PsdExportMask,
     PsdLayerKind, PsdWriteOptions,
 };
 use mcp::{
@@ -857,34 +857,7 @@ fn photo_merge_files_sync(
 
     // Import merged PNG as a new document (document.open is XCF-only) and upgrade HDR Merge to float-linear!
     let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-    let (mut open_env, _, _) = host
-        .request(
-            "document.importImage",
-            None,
-            None,
-            None,
-            json!({ "path": out_png.to_string_lossy() }),
-        )
-        .map_err(|e| e.message)?;
-
-    if mode == "hdr-bracket" && open_env.get("ok").and_then(Value::as_bool) == Some(true) {
-        if let (Some(doc_id), Some(inc)) = (
-            open_env.pointer("/data/snapshot/document").and_then(Value::as_str),
-            open_env.pointer("/data/snapshot/incarnation").and_then(Value::as_u64),
-        ) {
-            if let Ok((hdr_env, _, _)) = host.request(
-                "image.convertPrecision",
-                Some(doc_id),
-                Some(inc),
-                None,
-                json!({ "precision": "float-linear" }),
-            ) {
-                if hdr_env.get("ok").and_then(Value::as_bool) == Some(true) {
-                    open_env = hdr_env;
-                }
-            }
-        }
-    }
+    let open_env = open_photo_merge(&mut host, &out_png, mode == "hdr-bracket")?;
 
     Ok(json!({
         "mode": mode_label,
@@ -893,6 +866,36 @@ fn photo_merge_files_sync(
         "path": out_png.to_string_lossy(),
         "envelope": open_env
     }))
+}
+
+fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<Value, String> {
+    let (opened, _, _) = host.request("document.importImage", None, None, None,
+        json!({"path": out_png})).map_err(|e| e.message)?;
+    if opened["ok"] != true {
+        return Err(worker_step_error(&opened));
+    }
+    let id = opened["data"]["snapshot"]["document"].as_str().ok_or("Missing merge document")?;
+    let inc = opened["data"]["snapshot"]["incarnation"].as_u64().ok_or("Missing merge incarnation")?;
+    let mut run = |cmd, args| {
+        let (env, _, _) = host.request(cmd, Some(id), Some(inc), None, args).map_err(|e| e.message)?;
+        if env["ok"] != true { return Err(worker_step_error(&env)); }
+        Ok(env)
+    };
+    let result = (|| {
+        if hdr {
+            run("image.convertPrecision", json!({"precision":"f32"}))?;
+        }
+        let detached = run("document.finalizeImport", json!({"sourcePath":""}))?;
+        let snap = &detached["data"]["snapshot"];
+        if snap["dirty"] != true || snap["importedPath"] != "" || snap["path"] != "" {
+            return Err("Could not detach the unsaved photo merge".to_owned());
+        }
+        Ok(detached)
+    })();
+    if result.is_err() {
+        let _ = run("document.close", json!({}));
+    }
+    result
 }
 
 #[tauri::command]
@@ -2831,10 +2834,16 @@ async fn recovery_list(app: AppHandle) -> Vec<RecoveryEntry> {
 }
 
 #[tauri::command]
-async fn recovery_discard(app: AppHandle, doc_key: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || discard_doc(&resolve_config_dir(&app), &doc_key))
-        .await
-        .map_err(|e| format!("Discarding recovery data failed: {e}"))?
+async fn recovery_discard(app: AppHandle, doc_key: String, expected: Option<RecoveryEntry>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app);
+        match expected {
+            Some(entry) => recovery::discard_if_current(&dir, &doc_key, Some(&entry)),
+            None => discard_doc(&dir, &doc_key),
+        }
+    })
+    .await
+    .map_err(|e| format!("Discarding recovery data failed: {e}"))?
 }
 
 fn busy_worker_status_snapshot() -> WorkerStatus {
@@ -3455,6 +3464,7 @@ fn export_psd_nodes_bottom_up(
                     "layerId": lid,
                     "path": raw_path.to_string_lossy(),
                     "raw": true,
+                    "psd": true,
                     "bitDepth": bit_depth
                 }),
             )
@@ -3515,12 +3525,21 @@ fn export_document_psd_internal(
     work_dir: &Path,
     ts: u128,
 ) -> Result<Value, String> {
-    let (snap_env, _, _) = host
-        .request("document.snapshot", Some(document), Some(incarnation), None, json!({}))
+    let (snap_env, metadata, _) = host
+        .request("document.snapshot", Some(document), Some(incarnation), None, json!({"psdMetadata":true}))
         .map_err(|e| e.message)?;
     if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err("Could not read document snapshot for PSD/PSB export".into());
+        return Err(format!("Cannot read PSD/PSB export snapshot: {}", worker_step_error(&snap_env)));
     }
+    let length = |key: &str| snap_env["data"][key].as_u64()
+        .and_then(|n| usize::try_from(n).ok()).ok_or("Missing PSD metadata length");
+    let icc_len = length("iccLength")?;
+    let exif_len = length("exifLength")?;
+    if icc_len == 0 || icc_len > metadata.len() || exif_len > metadata.len() - icc_len {
+        return Err("Incomplete PSD metadata payload".into());
+    }
+    let (icc, rest) = metadata.split_at(icc_len);
+    let (exif, xmp) = rest.split_at(exif_len);
     let snap = snap_env
         .get("data")
         .and_then(|d| d.get("snapshot"))
@@ -3580,7 +3599,7 @@ fn export_document_psd_internal(
                     Some(document),
                     Some(incarnation),
                     None,
-                    json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0, "bitDepth": bit_depth }),
+                    json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0, "bitDepth": bit_depth, "psd": true }),
                 )
                 .map_err(|e| e.message)?;
             if tile_env["ok"] != true {
@@ -3618,7 +3637,7 @@ fn export_document_psd_internal(
         .count();
     let mask_count = psd_layers.iter().filter(|l| l.mask.is_some()).count();
 
-    write_psd_or_psb_multilayer(
+    write_psd_multilayer_with_metadata(
         dest,
         doc_w,
         doc_h,
@@ -3631,6 +3650,7 @@ fn export_document_psd_internal(
         &psd_layers,
         &composite8,
         if bit_depth == 16 { Some(&composite16) } else { None },
+        PsdMetadata { icc, exif, xmp },
     )?;
     let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     Ok(json!({
@@ -3666,6 +3686,22 @@ async fn export_external_format(
     .map_err(|e| format!("External export task failed: {e}"))?
 }
 
+fn validate_external_destination(dest: &Path, format: &str) -> Result<(), String> {
+    let extensions: &[&str] = match format {
+        "psd" | "psb" | "pdf" | "svg" | "gif" | "bmp" | "avif" | "exr" => &[format],
+        "heic" => &["heic", "heif"],
+        "cmyk-tiff" | "cmyk" => &["tif", "tiff"],
+        "cmyk-jpeg" => &["jpg", "jpeg"],
+        _ => return Err(format!("Unsupported external export format: {format}")),
+    };
+    if dest.extension().and_then(|e| e.to_str())
+        .is_some_and(|ext| extensions.iter().any(|want| ext.eq_ignore_ascii_case(want))) {
+        Ok(())
+    } else {
+        Err(format!("A {format} destination must end in .{}", extensions.join(" or .")))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_external_format_sync(
     app: AppHandle,
@@ -3678,6 +3714,7 @@ fn export_external_format_sync(
     bit_depth: Option<u32>,
 ) -> Result<Value, String> {
     let fmt = format.to_ascii_lowercase();
+    validate_external_destination(Path::new(&dest_path), &fmt)?;
     let work_dir = resolve_config_dir(&app).join("external-exports");
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("Failed creating export scratch dir: {e}"))?;
@@ -3701,7 +3738,7 @@ fn export_external_format_sync(
         );
     }
 
-    if fmt == "cmyk-tiff" || fmt == "cmyk-jpeg" {
+    if matches!(fmt.as_str(), "cmyk-tiff" | "cmyk" | "cmyk-jpeg") {
         // Export opaque matte-flattened RGB first (lossless BMP/high-Q JPEG), then match to CMYK ICC via Apple ColorSync
         let tmp_rgb = work_dir.join(format!("export-cmyk-src-{ts}.jpg"));
         {
@@ -13786,6 +13823,113 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn external_destinations_require_matching_extensions() {
+        for (fmt, exts) in [
+            ("psd", "psd"), ("psb", "psb"), ("heic", "heic heif"), ("pdf", "pdf"),
+            ("cmyk-tiff", "tif tiff"), ("cmyk", "tif tiff"), ("cmyk-jpeg", "jpg jpeg"),
+            ("svg", "svg"), ("gif", "gif"), ("bmp", "bmp"), ("avif", "avif"), ("exr", "exr"),
+        ] {
+            for ext in exts.split_whitespace() {
+                validate_external_destination(Path::new(&format!("image.{}", ext.to_uppercase())), fmt).unwrap();
+            }
+            for path in ["project.xcf", "missing", "image.", "image.png", "image.psd.xcf"] {
+                assert!(validate_external_destination(Path::new(path), fmt).is_err(), "{fmt}: {path}");
+            }
+        }
+        assert!(validate_external_destination(Path::new("project.psb"), "psd").is_err());
+        assert!(validate_external_destination(Path::new("project.xcf"), "xcf").is_err());
+    }
+
+    #[test]
+    fn real_worker_photo_merge_is_dirty_detached_and_checkpointable() {
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let dir = std::env::temp_dir().join(format!("merge-{}", std::process::id())).join("photo-merge-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("merged.png");
+        image::RgbaImage::new(8, 8).save(&input).unwrap();
+        for hdr in [false, true] {
+            let env = open_photo_merge(&mut host, &input, hdr).unwrap();
+            let s = &env["data"]["snapshot"];
+            assert_eq!(s["dirty"], true);
+            assert_eq!(s["imported"], false);
+            assert_eq!(s["importedPath"], "");
+            assert_eq!(s["path"], "");
+            if hdr { assert_eq!(s["precision"], "float-linear"); }
+            let original = std::fs::read(&input).unwrap();
+            let overwrite = host.request("document.exportImage", s["document"].as_str(),
+                s["incarnation"].as_u64(), None, json!({
+                    "destPath":input, "format":"png", "allowOverwriteSource":true
+                })).unwrap().0;
+            assert_eq!(overwrite["error"]["code"], "INVALID_ARGUMENT", "{overwrite}");
+            assert_eq!(std::fs::read(&input).unwrap(), original);
+            let dest = dir.join(format!("merged-{hdr}.xcf"));
+            let cp = host.request("document.saveCopy", s["document"].as_str(),
+                s["incarnation"].as_u64(), None, json!({"destPath":dest})).unwrap().0;
+            assert_eq!(cp["ok"], true, "{cp}");
+            assert!(dest.exists());
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn real_worker_hover_blocks_serialization_until_restore() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let id = &snap["layers"][0]["id"];
+        let dir = std::env::temp_dir().join(format!("nc-hover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xcf = dir.join("saved.xcf");
+        let png = dir.join("image.png");
+        call("layer.setMode", json!({"layerId":id,"mode":"multiply","preview":true}));
+        for (cmd, args) in [
+            ("document.save", json!({"destPath":xcf})),
+            ("document.saveCopy", json!({"destPath":xcf})),
+            ("document.exportImage", json!({"destPath":png,"format":"png"})),
+            ("export.recipeRun", json!({"source":{"kind":"document"},"outputs":[{"destPath":png,"scale":1.0}]})),
+            ("document.snapshot", json!({"psdMetadata":true})),
+        ] {
+            let env = worker.lock().unwrap().request(cmd, snap["document"].as_str(),
+                snap["incarnation"].as_u64(), None, args).unwrap().0;
+            assert_eq!(env["error"]["code"], "BUSY_INTERACTION", "{cmd}: {env}");
+            assert!(!xcf.exists() && !png.exists());
+        }
+        let restored = call("layer.setMode", json!({"layerId":id,"mode":"normal","preview":true}));
+        call("document.save", json!({"destPath":xcf,"expectedRevision":restored["snapshot"]["revision"]}));
+        let opened = worker.lock().unwrap().request("document.open", None, None, None, json!({"path":xcf})).unwrap().0;
+        assert_eq!(opened["data"]["snapshot"]["layers"][0]["mode"], "normal", "{opened}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_worker_pass_through_and_clipping_are_mutually_exclusive() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let reject = |cmd, args, code| {
+            let env = worker.lock().unwrap().request(cmd, snap["document"].as_str(),
+                snap["incarnation"].as_u64(), None, args).unwrap().0;
+            assert_eq!(env["error"]["code"], code, "{env}");
+        };
+        let group = call("layer.create", json!({"kind":"group","name":"Group"}))["layerId"].clone();
+        call("layer.setMode", json!({"layerId":group,"mode":"pass-through"}));
+        reject("layer.setClipping", json!({"layerId":group,"clipped":true}), "INVALID_TARGET");
+        call("layer.setMode", json!({"layerId":group,"mode":"normal"}));
+        let before = call("layer.setClipping", json!({"layerId":group,"clipped":true}));
+        call("layer.setMode", json!({"layerId":group,"mode":"multiply","preview":true}));
+        reject("layer.setMode", json!({"layerId":group,"mode":"pass-through"}), "INVALID_ARGUMENT");
+        let after = call("document.snapshot", json!({}));
+        assert_eq!(after["snapshot"]["layers"][0]["mode"], "normal");
+        assert_eq!(after["snapshot"]["layers"][0]["clipped"], true);
+        assert_eq!(after["snapshot"]["history"]["undoDepth"], before["snapshot"]["history"]["undoDepth"]);
+
+        let other = call("layer.create", json!({"kind":"group","name":"Other"}))["layerId"].clone();
+        call("layer.setMode", json!({"layerId":other,"mode":"screen"}));
+        reject("layer.setMode", json!({"layerIds":[other,group],"mode":"pass-through"}), "INVALID_ARGUMENT");
+        let after = call("document.snapshot", json!({}));
+        assert_eq!(after["snapshot"]["layers"][0]["mode"], "screen");
+        assert_eq!(after["snapshot"]["layers"][1]["clipped"], true);
+    }
+
+    #[test]
     fn real_worker_hover_restores_clipping_mixed_modes_and_rejected_group_commit() {
         let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
         let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
@@ -13956,6 +14100,39 @@ mod real_worker_tests {
             .expect("assign adobe rgb");
         assert_eq!(cp["ok"], true, "assign adobe-rgb failed: {cp}");
 
+        // Exercise the production writer and re-import the files without patching any resources.
+        let mut layered_profiles = Vec::new();
+        for (ext, depth) in [("psd", 8), ("psb", 16)] {
+            let dest = dir.join(format!("tagged.{ext}"));
+            export_document_psd_internal(&mut host, &doc_id, inc, &dest, ext == "psb",
+                Some(depth), &dir, now_millis() as u128).unwrap();
+            let imported = prepare_external_import(&dest, &dir.join(ext)).unwrap();
+            assert!((imported.dpi_x.unwrap() - 144.0).abs() < 0.5);
+            assert!((imported.dpi_y.unwrap() - 72.0).abs() < 0.5);
+            let icc = std::fs::read(imported.icc_path.unwrap()).unwrap();
+            assert_eq!(&icc[36..40], b"acsp");
+            let bytes = std::fs::read(dest).unwrap();
+            let mut section = &bytes[34..34 + u32::from_be_bytes(bytes[30..34].try_into().unwrap()) as usize];
+            for id in [1005u16, 1039, 1058, 1060] {
+                assert_eq!(&section[..4], b"8BIM");
+                assert_eq!(&section[4..6], &id.to_be_bytes());
+                let len = u32::from_be_bytes(section[8..12].try_into().unwrap()) as usize;
+                let data = &section[12..12 + len];
+                match id {
+                    1039 => assert_eq!(data, icc),
+                    1058 => {
+                        assert!(data.starts_with(b"II*\0") || data.starts_with(b"MM\0*"));
+                        assert!(data.windows(9).any(|w| w == b"NeuralCam"));
+                    }
+                    1060 => assert!(std::str::from_utf8(data).unwrap().contains("NeuralCreator")),
+                    _ => {}
+                }
+                section = &section[12 + len + len % 2..];
+            }
+            assert!(section.is_empty());
+            layered_profiles.push((ext, icc));
+        }
+
         // 3. Export to JPEG, PNG, TIFF, and WebP -> verify EXIF, XMP, DPI, and ICC survive across ALL FOUR!
         for (fmt, fname) in [("jpeg", "out.jpg"), ("png", "out.png"), ("tiff", "out.tif"), ("webp", "out.webp")] {
             let out_path = dir.join(fname);
@@ -14012,7 +14189,12 @@ mod real_worker_tests {
             use image::ImageDecoder;
             let mut decoder = image::ImageReader::open(dir.join("out.jpg")).unwrap().into_decoder().unwrap();
             let profile = dir.join("adobe.icc");
-            std::fs::write(&profile, decoder.icc_profile().unwrap().unwrap()).unwrap();
+            let adobe_rgb = decoder.icc_profile().unwrap().unwrap();
+            for (ext, icc) in layered_profiles {
+                assert_eq!(icc, adobe_rgb,
+                    "{ext} profile differs from the assigned Adobe RGB profile");
+            }
+            std::fs::write(&profile, adobe_rgb).unwrap();
             let png = dir.join("layer.png");
             image::RgbaImage::from_pixel(8, 8, image::Rgba([160, 80, 50, 255])).save(&png).unwrap();
             let target = host.request("document.create", None, None, None,

@@ -1374,6 +1374,9 @@ export function rasterizeWarpTrianglesFloat32(
 // 9. Depth Studio — Full 32-bit Float Bokeh + 3D Relight + Atmospheric Fog
 // ---------------------------------------------------------------------------
 export interface DepthStudioFloatParams {
+  /** Original dimensions for the shader's three-source-pixel normal offset. */
+  sourceWidth?: number;
+  sourceHeight?: number;
   focusDepth: number;
   aperture: number;
   fogDensity: number;
@@ -1398,6 +1401,8 @@ export function renderDepthStudioFloat32(
   const [lr, lg, lb] = hexToRgb01(p.lightColor);
   const texelX = 1 / Math.max(1, w);
   const texelY = 1 / Math.max(1, h);
+  const normalStepX = 3 / Math.max(1, p.sourceWidth ?? w);
+  const normalStepY = 3 / Math.max(1, p.sourceHeight ?? h);
   const tmpPx = new Float32Array(4);
 
   const sampleDepth = (u: number, v: number): number => {
@@ -1455,8 +1460,8 @@ export function renderDepthStudioFloat32(
       let cb = pa > 1e-6 ? pb / pa : coc <= 0.35 ? src[o + 2] : 0;
 
       if (p.lightIntensity > 0.01 && ca > 1e-6) {
-        const dx = sampleDepth(u + texelX * 3, v) - sampleDepth(u - texelX * 3, v);
-        const dy = sampleDepth(u, v + texelY * 3) - sampleDepth(u, v - texelY * 3);
+        const dx = sampleDepth(u + normalStepX, v) - sampleDepth(u - normalStepX, v);
+        const dy = sampleDepth(u, v + normalStepY) - sampleDepth(u, v - normalStepY);
         const nx0 = -dx * 4.5;
         const ny0 = -dy * 4.5;
         const nz0 = 0.38;

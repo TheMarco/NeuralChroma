@@ -9,6 +9,7 @@
 #include <string.h>
 #include <cairo.h>
 #include <glib/gstdio.h>
+#include <gexiv2/gexiv2.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <json-glib/json-glib.h>
 
@@ -53,6 +54,7 @@
 #include "core/gimpimage-crop.h"
 #include "core/gimpimage-flip.h"
 #include "core/gimpimage-merge.h"
+#include "core/gimpimage-metadata.h"
 #include "core/gimpimage-private.h"
 #include "core/gimpimage-resize.h"
 #include "core/gimpimage-rotate.h"
@@ -1520,6 +1522,78 @@ snapshot (Request *r)
   return TRUE;
 }
 
+/* The writer always produces RGB. Gray inputs are converted to sRGB. */
+static GimpColorProfile *
+psd_color_profile (GimpImage *image)
+{
+  GimpColorProfile *profile = gimp_image_get_color_profile (image);
+
+  if (gimp_image_get_base_type (image) == GIMP_GRAY)
+    return gimp_babl_get_builtin_color_profile (GIMP_RGB, GIMP_TRC_NON_LINEAR);
+  return profile ? profile : gimp_image_get_builtin_color_profile (image);
+}
+
+/* Only the layered exporter requests the binary ICC | TIFF EXIF | UTF-8 XMP
+ * payload. Ordinary snapshots stay small and never include private metadata. */
+static gboolean
+snapshot_query (Request *r)
+{
+  GimpImage          *image = r->doc->image;
+  GimpColorProfile   *profile;
+  GExiv2Metadata     *meta;
+  const guint8       *icc;
+  g_autoptr (GBytes)  exif = NULL;
+  g_autofree gchar   *xmp = NULL;
+  gsize               icc_len = 0, exif_len = 0, xmp_len = 0;
+  gboolean            export_metadata = FALSE;
+
+  if (json_object_has_member (r->args, "psdMetadata") &&
+      ! get_bool (r->args, "psdMetadata", &export_metadata))
+    return invalid (r, "psdMetadata");
+  if (! export_metadata)
+    return snapshot (r);
+  if (r->doc->interaction || (r->doc->mode_preview_baselines &&
+                              g_hash_table_size (r->doc->mode_preview_baselines) > 0))
+    return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", r->doc->id);
+
+  profile = psd_color_profile (image);
+  icc = profile ? gimp_color_profile_get_icc_profile (profile, &icc_len) : NULL;
+  if (! icc || ! icc_len)
+    return fail (r, "FAILED", "Cannot encode the document color profile", "psdMetadata");
+
+  meta = GEXIV2_METADATA (gimp_image_get_metadata (image));
+  if (meta && gexiv2_metadata_has_exif (meta))
+    {
+      exif = gexiv2_metadata_get_exif_data (meta, GEXIV2_BYTE_ORDER_LITTLE, NULL);
+      if (! exif || !(exif_len = g_bytes_get_size (exif)))
+        return fail (r, "FAILED", "Cannot encode EXIF metadata", "psdMetadata");
+    }
+  if (meta && gexiv2_metadata_has_xmp (meta))
+    {
+#if GEXIV2_CHECK_VERSION(0,16,0)
+      xmp = gexiv2_metadata_generate_xmp_packet (meta, GEXIV2_USE_COMPACT_FORMAT, 0, NULL);
+#else
+      xmp = gexiv2_metadata_try_generate_xmp_packet (meta, GEXIV2_USE_COMPACT_FORMAT, 0, NULL);
+#endif
+      if (! xmp || !(xmp_len = strlen (xmp)))
+        return fail (r, "FAILED", "Cannot encode XMP metadata", "psdMetadata");
+    }
+  if (icc_len > MAX_BINARY || exif_len > MAX_BINARY - icc_len ||
+      xmp_len > MAX_BINARY - icc_len - exif_len)
+    return fail (r, "FRAME_TOO_LARGE", "PSD metadata exceeds 32 MiB", "psdMetadata");
+
+  r->length = icc_len + exif_len + xmp_len;
+  r->pixels = g_malloc (r->length);
+  memcpy (r->pixels, icc, icc_len);
+  if (exif_len)
+    memcpy (r->pixels + icc_len, g_bytes_get_data (exif, NULL), exif_len);
+  if (xmp_len)
+    memcpy (r->pixels + icc_len + exif_len, xmp, xmp_len);
+  json_object_set_int_member (r->data, "iccLength", icc_len);
+  json_object_set_int_member (r->data, "exifLength", exif_len);
+  return snapshot (r);
+}
+
 static void
 flush_projection (GimpImage *image)
 {
@@ -1672,6 +1746,20 @@ sample_color (Request *r)
   return TRUE;
 }
 
+/* Tagged PSD pixels must use the same primaries and transfer curve as the ICC. */
+static const Babl *
+psd_rgba_format (GimpImage *image,
+                 gint64     depth)
+{
+  gboolean linear = gimp_color_profile_is_linear (psd_color_profile (image));
+  const Babl *space = gimp_image_get_base_type (image) == GIMP_GRAY
+                      ? NULL : gimp_image_get_layer_space (image);
+
+  if (linear)
+    return babl_format_with_space (depth == 16 ? "RGBA u16" : "RGBA u8", space);
+  return babl_format_with_space (depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8", space);
+}
+
 static gboolean
 read_rect (Request *r)
 {
@@ -1683,7 +1771,10 @@ read_rect (Request *r)
   GeglRectangle  rect;
   guint64        length;
   gsize          bpp;
+  gboolean       psd = FALSE;
 
+  if (json_object_has_member (r->args, "psd") && ! get_bool (r->args, "psd", &psd))
+    return invalid (r, "psd");
   if (! get_int (r->args, "x", &x) || ! get_int (r->args, "y", &y) ||
       ! get_int (r->args, "width", &width) || ! get_int (r->args, "height", &height) ||
       x < G_MININT || x > G_MAXINT || y < G_MININT || y > G_MAXINT ||
@@ -1714,14 +1805,15 @@ read_rect (Request *r)
     {
       r->pixels = g_malloc (length);
       r->length = length;
-      if (bit_depth == 16)
+      if (psd || bit_depth == 16)
         {
           GimpPickable *proj = GIMP_PICKABLE (gimp_image_get_projection (image));
           GeglBuffer   *buf;
 
           gimp_pickable_flush (proj);
           buf = gimp_pickable_get_buffer (proj);
-          gegl_buffer_get (buf, &rect, scale, babl_format ("R'G'B'A u16"),
+          gegl_buffer_get (buf, &rect, scale, psd ? psd_rgba_format (image, bit_depth) :
+                                                    babl_format ("R'G'B'A u16"),
                            r->pixels, rect.width * (gint) bpp, GEGL_ABYSS_NONE);
         }
       else
@@ -2211,6 +2303,26 @@ finalize_import_document (Request *r)
 }
 
 static gboolean
+internal_staging_path (const gchar *path)
+{
+  g_auto (GStrv) parts = g_strsplit_set (path, "/\\", -1);
+
+  for (guint i = 0; parts[i] && parts[i + 1]; i++)
+    {
+      const gchar *dir = parts[i];
+
+      if (! g_ascii_strcasecmp (dir, "recovery") ||
+          ! g_ascii_strcasecmp (dir, "photo-merge-tmp") ||
+          ! g_ascii_strcasecmp (dir, "external-imports") ||
+          ! g_ascii_strcasecmp (dir, "vision-work") ||
+          ! g_ascii_strcasecmp (dir, "gen-expand-tmp") ||
+          ! g_ascii_strcasecmp (dir, "window-captures"))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static gboolean
 export_image (Request *r)
 {
   GimpImage      *image = r->doc->image;
@@ -2224,6 +2336,8 @@ export_image (Request *r)
   if (json_object_has_member (r->args, "allowOverwriteSource") &&
       ! get_bool (r->args, "allowOverwriteSource", &allow_overwrite_source))
     return invalid (r, "allowOverwriteSource");
+  if (allow_overwrite_source && internal_staging_path (out.dest_path))
+    return fail (r, "INVALID_ARGUMENT", "Cannot overwrite an internal staging file", "destPath");
   if (! gimp_next_export_image_ex (image, out.dest_path, out.format, out.quality, out.matte_hex,
                                    out.bit_depth, allow_overwrite_source, out.include_metadata,
                                    &out.bytes, &error))
@@ -3032,6 +3146,13 @@ change_layer (Request   *r,
           GimpLayer           *l = g_ptr_array_index (targets, i);
           GimpLayerModeContext ctx = GIMP_IS_GROUP_LAYER (l) ?
                                      GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
+          if (mode == GIMP_LAYER_MODE_PASS_THROUGH &&
+              gimp_layer_get_composite_mode (l) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP)
+            {
+              g_ptr_array_unref (targets);
+              return fail (r, "INVALID_ARGUMENT",
+                           "Disable clipping before switching a group to Pass Through", "mode");
+            }
           if (! (gimp_layer_mode_get_context (mode) & ctx))
             {
               g_ptr_array_unref (targets);
@@ -7267,6 +7388,7 @@ export_layer_png_cmd (Request   *r,
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
   gboolean     want_mask = FALSE;
+  gboolean     psd = FALSE;
   gboolean     preserve = FALSE;
   gint64       bit_depth = 8;
   gint         ox = 0, oy = 0, w, h;
@@ -7275,6 +7397,8 @@ export_layer_png_cmd (Request   *r,
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
+  if (json_object_has_member (r->args, "psd") && ! get_bool (r->args, "psd", &psd))
+    return invalid (r, "psd");
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
   if (json_object_has_member (r->args, "preserveDepth") &&
@@ -7286,6 +7410,9 @@ export_layer_png_cmd (Request   *r,
     return invalid (r, "mask");
   if (json_object_has_member (r->args, "bitDepth") &&
       (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16 && ! (raw && bit_depth == 32))))
+    return invalid (r, "bitDepth");
+
+  if (psd && bit_depth == 32)
     return invalid (r, "bitDepth");
 
   json_object_set_int_member (r->data, "revision", r->doc->revision);
@@ -7310,7 +7437,8 @@ export_layer_png_cmd (Request   *r,
         {
           const Babl *format = mask ? babl_format (bit_depth == 32 ? "Y float" :
                                                    bit_depth == 16 ? "Y u16" : "Y u8")
-                                    : raw_rgba_format (bit_depth);
+                                    : psd ? psd_rgba_format (r->doc->image, bit_depth)
+                                          : raw_rgba_format (bit_depth);
           gsize       nbytes = (gsize) w * h * babl_format_get_bytes_per_pixel (format);
           g_autofree gchar *pixels = g_malloc (nbytes);
 
@@ -7742,6 +7870,8 @@ set_clipping_cmd (Request   *r,
 
   if (! get_bool (r->args, "clipped", &clipped))
     return invalid (r, "clipped");
+  if (clipped && gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH)
+    return fail (r, "INVALID_TARGET", "Pass-through groups cannot be clipped to backdrop", "layerId");
   if (clipped && ! GIMP_IS_GROUP_LAYER (layer) &&
       ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
     gimp_layer_add_alpha (layer);
@@ -10868,7 +10998,7 @@ static const CommandSpec commands[] =
   { "document.open",          RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.importImage",   RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.create",        RUN_SESSION, create_document,     0,        { NULL } },
-  { "document.snapshot",      RUN_QUERY,   snapshot,            0,        { "read:document" } },
+  { "document.snapshot",      RUN_QUERY,   snapshot_query,      0,        { "read:document" } },
   { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
   { "document.saveCopy",      RUN_IDLE,    save_copy,           0,        { "read:document", "write:destination" } },
   { "document.exportImage",   RUN_IDLE,    export_image,        0,        { "read:document", "write:destination" } },
@@ -11074,6 +11204,11 @@ dispatch (Request    *r,
     return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", id);
   if (! spec)
     return fail (r, "UNKNOWN_COMMAND", "Unknown protocol v1 command", "command");
+  if (spec->mode == RUN_IDLE && r->doc->mode_preview_baselines &&
+      g_hash_table_size (r->doc->mode_preview_baselines) > 0 &&
+      (spec->run == save_document || spec->run == save_copy ||
+       spec->run == export_image || spec->run == export_recipe))
+    return fail (r, "BUSY_INTERACTION", "Finish the blend mode preview first", id);
   if (spec->mode == RUN_IDLE)
     return spec->run (r);
 

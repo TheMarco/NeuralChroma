@@ -809,8 +809,8 @@ export async function listRecoverable(): Promise<RecoveryEntry[]> {
   return invoke<RecoveryEntry[]>("recovery_list");
 }
 
-export async function discardRecovery(docKey: string): Promise<void> {
-  return invoke<void>("recovery_discard", { docKey });
+export async function discardRecovery(docKey: string, expected?: RecoveryEntry): Promise<void> {
+  return invoke<void>("recovery_discard", { docKey, expected });
 }
 
 export async function saveRecoveryCheckpoint(params: {
