@@ -270,6 +270,15 @@ pub fn save_assist_config(config_dir: &Path, config: AssistConfig) -> Result<Ass
     Ok(clean)
 }
 
+const LOAD_IMAGE: &str = "LoadImage";
+const INPAINT_TEMPLATE: &str = "GimpNextInpaintTemplate";
+
+fn missing_workflow_nodes(nodes: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+    [LOAD_IMAGE, INPAINT_TEMPLATE].into_iter()
+        .filter(|name| !nodes.is_some_and(|obj| obj.contains_key(*name)))
+        .map(str::to_owned).collect()
+}
+
 pub fn test_connection(config: &AssistConfig) -> ConnectionTestResult {
     let target = match parse_loopback_endpoint(&config.endpoint_url) {
         Ok(t) => t,
@@ -289,26 +298,16 @@ pub fn test_connection(config: &AssistConfig) -> ConnectionTestResult {
     let timeout = Duration::from_secs(config.timeout_seconds.min(10));
     match loopback_http_request(&target, "GET", "/system_stats", None, b"", timeout, 1024 * 1024) {
         Ok(resp) if (200..300).contains(&resp.status) => {
-            let mut missing_nodes = Vec::new();
-            if let Ok(info) = loopback_http_request(
-                &target,
-                "GET",
-                "/object_info",
-                None,
-                b"",
-                timeout,
-                4 * 1024 * 1024,
-            ) {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&info.body) {
-                    if let Some(obj) = parsed.as_object() {
-                        for required in ["LoadImage", "KSampler", "SaveImage"] {
-                            if !obj.contains_key(required) {
-                                missing_nodes.push(required.to_string());
-                            }
-                        }
-                    }
+            let nodes = loopback_http_request(
+                &target, "GET", "/object_info", None, b"", timeout, 4 * 1024 * 1024,
+            ).and_then(|info| {
+                if !(200..300).contains(&info.status) {
+                    return Err(format!("GET /object_info failed with HTTP {}", info.status));
                 }
-            }
+                serde_json::from_slice::<serde_json::Map<String, Value>>(&info.body)
+                    .map_err(|e| format!("Invalid /object_info response: {e}"))
+            });
+            let missing_nodes = missing_workflow_nodes(nodes.as_ref().ok());
             let summary = serde_json::from_slice::<Value>(&resp.body)
                 .ok()
                 .and_then(|v| {
@@ -325,7 +324,7 @@ pub fn test_connection(config: &AssistConfig) -> ConnectionTestResult {
                 server_info: summary,
                 missing_nodes,
                 trust_boundary_notice: TRUST_BOUNDARY_NOTICE.to_string(),
-                error: None,
+                error: nodes.err(),
             }
         }
         Ok(resp) => ConnectionTestResult {
@@ -605,10 +604,10 @@ fn run_comfyui_job(
     let payload = json!({
         "client_id": format!("gimp-next-{job_id}"),
         "prompt": {
-            "1": { "class_type": "LoadImage", "inputs": { "image": uploaded_crop } },
-            "2": { "class_type": "LoadImage", "inputs": { "image": uploaded_mask } },
+            "1": { "class_type": LOAD_IMAGE, "inputs": { "image": uploaded_crop } },
+            "2": { "class_type": LOAD_IMAGE, "inputs": { "image": uploaded_mask } },
             "3": {
-                "class_type": "GimpNextInpaintTemplate",
+                "class_type": INPAINT_TEMPLATE,
                 "inputs": {
                     "template": cfg.workflow_template,
                     "prompt": prompt,
@@ -712,6 +711,14 @@ fn run_comfyui_job(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn wave2_assist_requires_the_submitted_template_class() {
+        let generic = json!({"LoadImage":{}, "KSampler":{}, "SaveImage":{}});
+        assert_eq!(missing_workflow_nodes(generic.as_object()), ["GimpNextInpaintTemplate"]);
+        let actual = json!({"LoadImage":{}, "GimpNextInpaintTemplate":{}});
+        assert!(missing_workflow_nodes(actual.as_object()).is_empty());
+    }
 
     fn tiny_valid_png() -> Vec<u8> {
         // Minimal 1x1 valid RGBA PNG header + IEND
@@ -823,7 +830,7 @@ mod tests {
                         let (ct, body): (&str, Vec<u8>) = if first.starts_with("GET /system_stats") {
                             ("application/json", br#"{"system":{"comfyui_version":"0.3.test"}}"#.to_vec())
                         } else if first.starts_with("GET /object_info") {
-                            ("application/json", br#"{"LoadImage":{},"KSampler":{},"SaveImage":{}}"#.to_vec())
+                            ("application/json", br#"{"LoadImage":{},"GimpNextInpaintTemplate":{}}"#.to_vec())
                         } else if first.starts_with("POST /upload/image") {
                             ("application/json", br#"{"name":"uploaded.png"}"#.to_vec())
                         } else if first.starts_with("POST /prompt") {

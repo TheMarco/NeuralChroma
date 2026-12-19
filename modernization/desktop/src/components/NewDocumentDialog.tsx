@@ -157,6 +157,13 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     resolvedPxH <= 32768;
   const validRes =
     Number.isFinite(resolution) && resolution >= 1 && resolution <= 2400;
+  // Memory budget guard: block single-layer buffers exceeding 2 GiB (e.g. 32768² @ 32-bit float = 16 GiB)
+  const bytesPerPixel =
+    precision.startsWith("float") ? 16 : precision.startsWith("u16") || precision.startsWith("half") ? 8 : 4;
+  const estLayerBytes = validDims ? resolvedPxW * resolvedPxH * bytesPerPixel : 0;
+  const MAX_NEW_DOC_LAYER_BYTES = 2 * 1024 * 1024 * 1024;
+  const withinMemoryBudget = !validDims || estLayerBytes <= MAX_NEW_DOC_LAYER_BYTES;
+  const estMb = estLayerBytes / (1024 * 1024);
 
   const handleUnitChange = (nextUnit: "px" | "in" | "mm" | "cm") => {
     const safeRes = validRes ? resolution : 300;
@@ -205,7 +212,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validDims || !validRes) return;
+    if (!validDims || !validRes || !withinMemoryBudget) return;
     onCreate({
       name: name.trim() || "Untitled.xcf",
       width: resolvedPxW,
@@ -391,10 +398,12 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
             </select>
           </div>
 
-          <p className={`resolved-note tabular ${validDims && validRes ? "" : "is-error"}`}>
-            {validDims && validRes
-              ? `Resolves to ${resolvedPxW.toLocaleString()} × ${resolvedPxH.toLocaleString()} px at ${resolution} ppi (${precision})`
-              : "Dimensions must resolve between 1 and 32,768 px; resolution between 1 and 2,400 ppi."}
+          <p className={`resolved-note tabular ${validDims && validRes && withinMemoryBudget ? "" : "is-error"}`}>
+            {!validDims || !validRes
+              ? "Dimensions must resolve between 1 and 32,768 px; resolution between 1 and 2,400 ppi."
+              : !withinMemoryBudget
+              ? `Estimated layer buffer (${(estMb / 1024).toFixed(2)} GiB) exceeds the 2.0 GiB safe memory limit. Lower dimensions or bit depth.`
+              : `Resolves to ${resolvedPxW.toLocaleString()} × ${resolvedPxH.toLocaleString()} px at ${resolution} ppi (${precision} · ~${estMb >= 1024 ? `${(estMb / 1024).toFixed(2)} GiB` : `${estMb.toFixed(1)} MiB`}/layer)`}
           </p>
         </div>
 
@@ -405,7 +414,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={!validDims || !validRes}
+            disabled={!validDims || !validRes || !withinMemoryBudget}
           >
             Create Document
           </button>

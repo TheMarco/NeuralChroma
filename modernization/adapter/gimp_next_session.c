@@ -793,6 +793,8 @@ gimp_next_raster_format (const gchar *path)
 
   if (! ext)
     return NULL;
+  if (! g_ascii_strcasecmp (ext, ".hdr"))
+    return "hdr";
   if (! g_ascii_strcasecmp (ext, ".png"))
     return "png";
   if (! g_ascii_strcasecmp (ext, ".jpg") || ! g_ascii_strcasecmp (ext, ".jpeg"))
@@ -860,11 +862,12 @@ gimp_next_import_image (GimpNextSession  *session,
   if (! format)
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
-                           "Expected a PNG, JPEG, TIFF or WebP path");
+                           "Expected a PNG, JPEG, TIFF, HDR or WebP path");
       return NULL;
     }
   op = g_str_equal (format, "png") ? "gegl:png-load" :
        g_str_equal (format, "jpeg") ? "gegl:jpg-load" :
+       g_str_equal (format, "hdr") ? "gegl:rgbe-load" :
        g_str_equal (format, "tiff") ? "gegl:tiff-load" : "gegl:webp-load";
   *ext = '\0';
   if (! gegl_has_operation (op) || ! g_file_test (path, G_FILE_TEST_IS_REGULAR))
@@ -2580,6 +2583,27 @@ gimp_next_capture_patch (GimpImage           *image,
       ! write_atomic (image, mask_path, &png, mask, FALSE, error))
     return NULL;
   return g_steal_pointer (&digest);
+}
+
+/* Internal worker entry point for uncomposited 16-bit layer exports. */
+gboolean gimp_next_save_buffer_png (GimpImage   *image,
+                                    GeglBuffer  *buffer,
+                                    const gchar *path,
+                                    GError     **error);
+
+gboolean
+gimp_next_save_buffer_png (GimpImage   *image,
+                           GeglBuffer  *buffer,
+                           const gchar *path,
+                           GError     **error)
+{
+  GimpNextOutput png = { 0 };
+
+  png.format = "png";
+  png.bit_depth = 16;
+  png.width = gegl_buffer_get_width (buffer);
+  png.height = gegl_buffer_get_height (buffer);
+  return write_atomic (image, path, &png, buffer, FALSE, error);
 }
 
 GeglBuffer *

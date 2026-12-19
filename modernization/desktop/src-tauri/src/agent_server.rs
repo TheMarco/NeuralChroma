@@ -1729,7 +1729,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_vision_action",
-            "description": "Runs local Apple Neural Engine / Metal CoreImage operations on a layer (lift-subject, select-sky, auto-enhance, super-res). Accepts layer name, layerId, or 'active'.",
+            "description": "Runs local image processing on a layer (lift-subject, select-sky, auto-enhance, super-res). Accepts layer name, layerId, or 'active'.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -1799,35 +1799,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_allowed_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+fn loopback_authority(authority: &str, require_port: bool) -> bool {
+    let bare = |host: &str| matches!(host, "127.0.0.1" | "[::1]") || host.eq_ignore_ascii_case("localhost");
+    if !require_port && bare(authority) {
         return true;
     }
-    let bare = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        trimmed.split(':').next().unwrap_or("")
-    };
-    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+    authority.rsplit_once(':').is_some_and(|(host, port)| {
+        bare(host) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+    })
 }
 
 fn is_allowed_origin(origin: &str) -> bool {
-    let trimmed = origin.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed == "tauri://localhost" || trimmed == "https://tauri.localhost" {
-        return true;
-    }
-    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            if rest.is_empty() || rest.starts_with(':') {
-                return true;
-            }
-        }
-    }
-    false
+    let origin = origin.to_ascii_lowercase();
+    matches!(origin.as_str(), "tauri://localhost" | "https://tauri.localhost")
+        || origin.strip_prefix("http://").is_some_and(|host| loopback_authority(host, false))
+}
+
+fn valid_stdio_endpoint(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    loopback_authority(authority, true) && matches!(path, "" | "mcp")
 }
 
 /// Validates file paths supplied by external MCP agents so they cannot touch sensitive dot-config files
@@ -1932,48 +1923,6 @@ fn serve_http_request<F>(
 where
     F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String),
 {
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let method = parts[0];
-    let path = parts[1];
-    let mut content_len = 0usize;
-    let mut auth_header: Option<String> = None;
-    let mut host_header: Option<String> = None;
-    let mut origin_header: Option<String> = None;
-    let mut session_id = None;
-    let mut header_count = 0usize;
-    loop {
-        header_count += 1;
-        if header_count > 128 {
-            break;
-        }
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let k = name.trim().to_ascii_lowercase();
-            let v = val.trim().to_string();
-            match k.as_str() {
-                "content-length" => content_len = v.parse().unwrap_or(0),
-                "authorization" => auth_header = Some(v),
-                "mcp-session-id" => session_id = Some(v),
-                "host" => host_header = Some(v),
-                "origin" => origin_header = Some(v),
-                _ => {}
-            }
-        }
-    }
-
     let write_resp = |stream: &mut dyn Write, code: u16, ctype: &str, resp_body: &str, extra_hdr: &str| -> std::io::Result<()> {
         let status_text = match code {
             200 => "OK",
@@ -1982,6 +1931,8 @@ where
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
+            405 => "Method Not Allowed",
+            431 => "Request Header Fields Too Large",
             413 => "Payload Too Large",
             _ => "Internal Server Error",
         };
@@ -1994,17 +1945,56 @@ where
         stream.flush()
     };
 
-    // 1. Reject DNS rebinding (non-loopback Host header)
-    if let Some(ref host) = host_header {
-        if !is_allowed_loopback_host(host) {
-            return write_resp(
-                &mut stream,
-                403,
-                "application/json",
-                r#"{"error":"Forbidden Host header — loopback only"}"#,
-                "",
-            );
+    // Bound even a single unterminated line before growing any header strings.
+    let mut headers = std::io::Read::take(&mut reader, 64 * 1024);
+    let mut req_line = String::new();
+    if headers.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return write_resp(&mut stream, 400, "text/plain", "Invalid request", "");
+    };
+    let mut content_len = None;
+    let mut auth_header = None;
+    let mut host_header = None;
+    let mut origin_header = None;
+    let mut session_id = None;
+    let mut count = 0;
+    loop {
+        let mut line = String::new();
+        headers.read_line(&mut line)?;
+        if line == "\r\n" || line == "\n" {
+            break;
         }
+        count += 1;
+        if headers.limit() == 0 || count > 128 {
+            return write_resp(&mut stream, 431, "text/plain", "Headers too large", "");
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return write_resp(&mut stream, 400, "text/plain", "Incomplete HTTP headers", "");
+        };
+        let value = value.trim();
+        let invalid = match name.trim().to_ascii_lowercase().as_str() {
+            "authorization" => auth_header.replace(value.to_owned()).is_some(),
+            "host" => host_header.replace(value.to_owned()).is_some(),
+            "origin" => origin_header.replace(value.to_owned()).is_some(),
+            "mcp-session-id" => session_id.replace(value.to_owned()).is_some(),
+            "content-length" => match value.parse::<usize>() {
+                Ok(len) => content_len.replace(len).is_some(),
+                Err(_) => true,
+            },
+            "transfer-encoding" => true,
+            _ => false,
+        };
+        if invalid {
+            return write_resp(&mut stream, 400, "text/plain", "Invalid or duplicate HTTP header", "");
+        }
+    }
+    let content_len = content_len.unwrap_or(0);
+    if !host_header.as_deref().is_some_and(|h| loopback_authority(h, false)) {
+        return write_resp(&mut stream, 403, "application/json",
+            r#"{"error":"Forbidden Host header — loopback only"}"#, "");
     }
 
     // 2. Reject cross-origin browser requests (no wildcard CORS!)
@@ -2122,7 +2112,7 @@ pub fn discover_local_mcp_endpoint(config_dir: &Path) -> String {
     if let Ok(raw) = std::fs::read_to_string(config_dir.join(CONNECTION_META_FILE)) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(ep) = val.get("endpoint").and_then(Value::as_str) {
-                if ep.starts_with("http://127.0.0.1:") || ep.starts_with("http://localhost:") {
+                if valid_stdio_endpoint(ep) {
                     return ep.to_string();
                 }
             }
@@ -2162,6 +2152,11 @@ pub(crate) fn forward_stdio_jsonrpc_request(
     trimmed_body: &str,
     session_id: &str,
 ) -> String {
+    if !valid_stdio_endpoint(endpoint) {
+        return json!({"jsonrpc":"2.0", "id":req_id, "error":{
+            "code":-32002, "message":"Invalid local MCP endpoint"
+        }}).to_string();
+    }
     let resp_res = agent
         .post(endpoint)
         .set("Authorization", &format!("Bearer {token}"))
@@ -2232,6 +2227,7 @@ pub fn run_stdio_mcp_bridge() {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout_read(std::time::Duration::from_secs(180))
+        .redirects(0)
         .build();
 
     // One stdio bridge process represents one MCP client session.
@@ -2504,6 +2500,34 @@ mod tests {
         assert!(pct > 15.0 && delta > 5.0);
         assert_eq!(bbox, [12, 10, 28, 20]);
         assert!(diff_png.starts_with(&[137, 80, 78, 71]));
+    }
+
+    #[test]
+    fn wave2_stdio_only_accepts_exact_loopback_authorities() {
+        for host in ["127.0.0.1", "[::1]", "localhost"] {
+            assert!(valid_stdio_endpoint(&format!("http://{host}:47321/mcp")));
+        }
+        for url in ["http://127.0.0.1:1@evil.example/", "https://localhost:42/mcp",
+            "http://localhost:42/mcp/../evil", "http://[::1]:65536", "http://localhost:0",
+            "http://localhost/mcp", "http://localhost:abc", "http://localhost:80/mcp?x"] {
+            assert!(!valid_stdio_endpoint(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn wave2_http_rejects_oversized_or_unauthorized_headers_before_body() {
+        let status = |headers: &str| {
+            // No body supplied. Any attempt to read it would return UnexpectedEof.
+            let raw = format!("POST /mcp HTTP/1.1\r\n{headers}\r\nContent-Length: 26214400\r\n\r\n");
+            let mut out = Vec::new();
+            serve_http_request(raw.as_bytes(), &mut out, &Mutex::new(Some("token".into())),
+                &|_, _, _, _| panic!("unexpected dispatch")).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(status("Host: localhost").starts_with("HTTP/1.1 401"));
+        assert!(status("Host: localhost:42@evil\r\nAuthorization: Bearer token").starts_with("HTTP/1.1 403"));
+        assert!(status("Host: localhost\r\nOrigin: http://localhost:1@evil\r\nAuthorization: Bearer token").starts_with("HTTP/1.1 403"));
+        assert!(status(&format!("Host: localhost\r\nX: {}", "a".repeat(65536))).starts_with("HTTP/1.1 431"));
     }
 
     #[test]

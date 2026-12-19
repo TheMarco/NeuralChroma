@@ -195,6 +195,19 @@ impl McpOAuthManager {
     }
 }
 
+// Only a deliberately configured local MCP service may discover loopback endpoints.
+fn validate_oauth_url(url: &str, server: &str) -> Result<(), String> {
+    validate_http_url(url, false)?;
+    // Use URL-standard host normalization (including alternate IPv4 spellings)
+    // before applying the shared IP and DNS checks.
+    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OAuth URL must not contain credentials".into());
+    }
+    let local = crate::mcp::is_loopback_url(server) && crate::mcp::is_loopback_url(url);
+    crate::mcp::validate_outbound_fetch_url(parsed.as_str(), local)
+}
+
 /// Discovers OAuth 2.1 authorization server metadata via RFC 9728 + RFC 8414 + OIDC fallback.
 pub fn discover_oauth_metadata(
     server_url: &str,
@@ -202,7 +215,7 @@ pub fn discover_oauth_metadata(
 ) -> Result<OAuthMetadata, String> {
     let url = server_url.trim();
     // S4 fix: require strict https:// (or exact loopback http://) and zero control chars on MCP server URL
-    validate_http_url(url, false)?;
+    validate_oauth_url(url, url)?;
     let origin = url_origin(url)
         .ok_or_else(|| "Invalid MCP server URL for OAuth discovery".to_string())?;
     let empty_hdrs = HashMap::new();
@@ -212,7 +225,7 @@ pub fn discover_oauth_metadata(
     if let Some(wa) = www_authenticate {
         if let Some(rm) = extract_www_auth_param(wa, "resource_metadata") {
             // S4 fix: only accept resource_metadata on HTTPS/loopback and matching server origin
-            if validate_http_url(&rm, false).is_ok()
+            if validate_oauth_url(&rm, url).is_ok()
                 && url_origin(&rm)
                     .map(|o| o.eq_ignore_ascii_case(&origin))
                     .unwrap_or(false)
@@ -233,12 +246,13 @@ pub fn discover_oauth_metadata(
     let mut prm_scopes: Option<String> = None;
 
     for cand in &prm_candidates {
+        validate_oauth_url(cand, url)?;
         if let Ok((status, _, body)) = http_get_raw(cand, &empty_hdrs, 10) {
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
                     if let Some(res) = val.get("resource").and_then(Value::as_str) {
                         // S4 fix: advertised RFC 9728 `resource` MUST match configured server origin!
-                        if validate_http_url(res, false).is_err()
+                        if validate_oauth_url(res, url).is_err()
                             || !url_origin(res)
                                 .map(|o| o.eq_ignore_ascii_case(&origin))
                                 .unwrap_or(false)
@@ -260,7 +274,7 @@ pub fn discover_oauth_metadata(
                             if let Some(base) = item.as_str() {
                                 let clean_base = base.trim().trim_end_matches('/');
                                 // S1/S4 fix: strictly validate every authorization_server URL before querying
-                                if validate_http_url(clean_base, false).is_ok() {
+                                if validate_oauth_url(clean_base, url).is_ok() {
                                     auth_server_bases.push(clean_base.to_string());
                                 }
                             }
@@ -298,6 +312,7 @@ pub fn discover_oauth_metadata(
         as_urls.push(format!("{base}/.well-known/openid-configuration"));
 
         for as_url in as_urls {
+            validate_oauth_url(&as_url, url)?;
             if let Ok((status, _, body)) = http_get_raw(&as_url, &empty_hdrs, 10) {
                 if (200..300).contains(&status) {
                     if let Ok(val) = serde_json::from_str::<Value>(&body) {
@@ -316,12 +331,12 @@ pub fn discover_oauth_metadata(
                             .get("authorization_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| validate_http_url(u, false).is_ok());
+                            .filter(|u| validate_oauth_url(u, url).is_ok());
                         let tok_ep = val
                             .get("token_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| validate_http_url(u, false).is_ok());
+                            .filter(|u| validate_oauth_url(u, url).is_ok());
                         if let (Some(authorization_endpoint), Some(token_endpoint)) =
                             (auth_ep, tok_ep)
                         {
@@ -329,7 +344,7 @@ pub fn discover_oauth_metadata(
                                 .get("registration_endpoint")
                                 .and_then(Value::as_str)
                                 .map(|s| s.trim().to_string())
-                                .filter(|u| validate_http_url(u, false).is_ok());
+                                .filter(|u| validate_oauth_url(u, url).is_ok());
                             let as_scopes = val
                                 .get("scopes_supported")
                                 .and_then(Value::as_array)
@@ -367,6 +382,7 @@ fn run_oauth_browser_flow<F>(
 where
     F: FnMut(&str, Option<String>, String),
 {
+    validate_oauth_url(&server.url, &server.url)?;
     // 1. Lightweight probe to harvest any WWW-Authenticate header
     let empty_hdrs = HashMap::new();
     let probe_wa = if server.url.trim_end_matches('/').ends_with("/sse") {
@@ -416,6 +432,7 @@ where
         .and_then(|o| o.client_secret.clone());
 
     if let Some(reg_ep) = &meta.registration_endpoint {
+        validate_oauth_url(reg_ep, &server.url)?;
         let reg_body = json!({
             "client_name": "NeuralChroma",
             "redirect_uris": [redirect_uri],
@@ -590,6 +607,7 @@ where
         }
     }
 
+    validate_oauth_url(&meta.token_endpoint, &server.url)?;
     let (status, _, body) = http_post_form_raw(&meta.token_endpoint, &empty_hdrs, &form, 20)?;
     if !(200..300).contains(&status) {
         let preview: String = body.chars().take(260).collect();
@@ -675,6 +693,9 @@ pub fn maybe_refresh_oauth_token(
     }
 
     let empty = HashMap::new();
+    if validate_oauth_url(&tok_ep, &server.url).is_err() {
+        return false;
+    }
     let Ok((status, _, body)) = http_post_form_raw(&tok_ep, &empty, &form, 15) else {
         return false;
     };
@@ -1241,6 +1262,18 @@ fn parse_query_string(q: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave2_oauth_rejects_private_discovery_and_token_urls() {
+        let local = "http://127.0.0.1:8181/mcp";
+        assert!(validate_oauth_url("http://localhost:8181/token", local).is_ok());
+        assert!(validate_oauth_url(local, "https://example.com").is_err());
+        for url in ["https://169.254.169.254/metadata", "https://10.0.0.1/token",
+            "https://[::ffff:192.168.1.1]/register", "https://[fd00::1]/oauth", "https://0x0a000001/token"] {
+            assert!(validate_oauth_url(url, local).is_err());
+            assert!(discover_oauth_metadata(url, None).is_err());
+        }
+    }
 
     #[test]
     fn oauth_2_1_pkce_dynamic_registration_and_token_refresh_end_to_end() {

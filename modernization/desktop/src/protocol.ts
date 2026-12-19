@@ -901,6 +901,13 @@ let skillRecorderHook: ((step: RecordedSkillStep) => void) | null = null;
 // Keyed by `${session}::${document}::${incarnation}::${previewId}` so
 // overlapping live previews across tabs never corrupt each other (M1).
 const activePreviewFilterArgs = new Map<string, Record<string, unknown>>();
+const activeOpacityGestureArgs = new Map<string, { layerId?: string; opacity?: number }>();
+
+function stripGestureId(args: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...args };
+  delete out.gestureId;
+  return out;
+}
 
 function makePreviewKey(
   opts: { expectedSession?: string; document?: string; incarnation?: number },
@@ -948,6 +955,7 @@ const QUIET_RECORD_COMMANDS = new Set([
 
 export function resetSkillRecorderPreviewState(): void {
   activePreviewFilterArgs.clear();
+  activeOpacityGestureArgs.clear();
 }
 
 export async function docCommand<T = Record<string, unknown>>(
@@ -967,9 +975,15 @@ export async function docCommand<T = Record<string, unknown>>(
   const recorderAtDispatch = skillRecorderHook;
   const dispatchPreviewId =
     typeof args.previewId === "string" ? args.previewId : null;
+  const dispatchGestureId =
+    typeof args.gestureId === "string" ? args.gestureId : null;
   const commitPreviewSnapshot =
     command === "filter.commitLive" && dispatchPreviewId
       ? activePreviewFilterArgs.get(makePreviewKey(opts, dispatchPreviewId)) ?? null
+      : null;
+  const commitOpacitySnapshot =
+    command === "opacity.commit" && dispatchGestureId
+      ? activeOpacityGestureArgs.get(makePreviewKey(opts, dispatchGestureId)) ?? null
       : null;
 
   const env = await invoke<Envelope<T>>("doc_command", {
@@ -1014,6 +1028,26 @@ export async function docCommand<T = Record<string, unknown>>(
       activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
     } else if (command === "filter.commitLive" && dispatchPreviewId) {
       activePreviewFilterArgs.delete(makePreviewKey(opts, dispatchPreviewId));
+    } else if (command === "opacity.begin") {
+      const gid =
+        env.data &&
+        typeof env.data === "object" &&
+        typeof (env.data as Record<string, unknown>).gestureId === "string"
+          ? ((env.data as Record<string, unknown>).gestureId as string)
+          : null;
+      if (gid) {
+        activeOpacityGestureArgs.set(makePreviewKey(opts, gid), {
+          layerId: typeof args.layerId === "string" ? args.layerId : undefined,
+        });
+      }
+    } else if (command === "opacity.update" && dispatchGestureId) {
+      const key = makePreviewKey(opts, dispatchGestureId);
+      const existing = activeOpacityGestureArgs.get(key);
+      if (existing && typeof args.opacity === "number") {
+        activeOpacityGestureArgs.set(key, { ...existing, opacity: args.opacity });
+      }
+    } else if ((command === "opacity.cancel" || command === "opacity.commit") && dispatchGestureId) {
+      activeOpacityGestureArgs.delete(makePreviewKey(opts, dispatchGestureId));
     }
   }
 
@@ -1030,9 +1064,29 @@ export async function docCommand<T = Record<string, unknown>>(
         arguments: cleanArgs,
         label: String(cleanArgs.name ?? cleanArgs.operation ?? "Live Filter"),
       });
+    } else if (command === "opacity.commit" && commitOpacitySnapshot) {
+      const cleanArgs: Record<string, unknown> = {
+        ...stripGestureId(args),
+        ...(commitOpacitySnapshot.layerId ? { layerId: commitOpacitySnapshot.layerId } : {}),
+        ...(typeof commitOpacitySnapshot.opacity === "number"
+          ? { opacity: commitOpacitySnapshot.opacity }
+          : {}),
+      };
+      recorderAtDispatch({
+        command: "opacity.commit",
+        arguments: cleanArgs,
+        label:
+          typeof cleanArgs.opacity === "number"
+            ? `Layer Opacity ${Math.round(cleanArgs.opacity * 100)}%`
+            : "Layer Opacity",
+      });
     } else {
       const cleanArgs =
-        command === "filter.commitLive" ? stripPreviewId(args) : { ...args };
+        command === "filter.commitLive"
+          ? stripPreviewId(args)
+          : command === "opacity.commit"
+          ? stripGestureId(args)
+          : { ...args };
       recorderAtDispatch({
         command,
         arguments: cleanArgs,
@@ -1043,7 +1097,18 @@ export async function docCommand<T = Record<string, unknown>>(
   return env;
 }
 
+const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
+
+function encodePackedBinary(meta: unknown, payload: Uint8Array): Uint8Array {
+  const metaBytes = textEncoder.encode(JSON.stringify(meta));
+  const out = new Uint8Array(4 + metaBytes.byteLength + payload.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, metaBytes.byteLength, true);
+  out.set(metaBytes, 4);
+  out.set(payload, 4 + metaBytes.byteLength);
+  return out;
+}
 
 function decodePackedBinary<M>(raw: ArrayBuffer | Uint8Array): {
   meta: M;
@@ -1701,34 +1766,69 @@ export async function layerExportPngBytes(
   incarnation: number,
   layerId: string
 ): Promise<{ width: number; height: number; offsetX: number; offsetY: number; png: Uint8Array }> {
-  const res = await invoke<{
+  const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_png_bytes", {
+    document,
+    incarnation,
+    layerId,
+  });
+  const { meta, pixels } = decodePackedBinary<{
     width: number;
     height: number;
     offsetX: number;
     offsetY: number;
-    png: number[];
-  }>("layer_export_png_bytes", { document, incarnation, layerId });
-  return { ...res, png: new Uint8Array(res.png) };
+  }>(raw);
+  return { ...meta, png: pixels };
 }
 
 export async function layerCommitRgbaBytes(params: {
   document: string;
   incarnation: number;
-  layerId: string;
+  layerId?: string;
   width: number;
   height: number;
   rgba: Uint8Array;
   asNewLayerName?: string;
+  offsetX?: number;
+  offsetY?: number;
+  placeAtOrigin?: boolean;
 }): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; layerId?: string }>> {
-  return invoke("layer_commit_rgba_bytes", {
+  const packed = encodePackedBinary(
+    {
+      document: params.document,
+      incarnation: params.incarnation,
+      layerId: params.layerId,
+      width: params.width,
+      height: params.height,
+      asNewLayerName: params.asNewLayerName,
+      offsetX: params.offsetX,
+      offsetY: params.offsetY,
+      placeAtOrigin: params.placeAtOrigin,
+    },
+    params.rgba
+  );
+  return invoke("layer_commit_rgba_bytes", packed);
+}
+
+export async function localDepthMapBytes(params: {
+  document: string;
+  incarnation: number;
+  expectedSession?: string;
+  layerId: string;
+}): Promise<{ meta: Record<string, unknown>; depthPng: Uint8Array; sourcePng: Uint8Array }> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>("local_depth_map_bytes", {
     document: params.document,
     incarnation: params.incarnation,
+    expectedSession: params.expectedSession,
     layerId: params.layerId,
-    width: params.width,
-    height: params.height,
-    rgba: Array.from(params.rgba),
-    asNewLayerName: params.asNewLayerName,
   });
+  const { meta, pixels } = decodePackedBinary<{
+    meta: Record<string, unknown>;
+    depthLen: number;
+    srcLen: number;
+  }>(raw);
+  const depthPng = pixels.subarray(0, meta.depthLen);
+  const sourcePng = pixels.subarray(meta.depthLen, meta.depthLen + meta.srcLen);
+  return { meta: meta.meta, depthPng, sourcePng };
 }
 
 export interface ImportedBrushSet {

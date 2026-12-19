@@ -41,7 +41,7 @@ pub fn force_kill_active_worker() {
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("/bin/kill")
+        let _ = Command::new("kill")
             .args(["-9", &pid.to_string()])
             .status();
     }
@@ -375,7 +375,35 @@ pub fn default_fixtures() -> DefaultFixtures {
     }
 }
 
+struct WorkerProfile(PathBuf);
+
+impl WorkerProfile {
+    fn create() -> Result<Self, HostError> {
+        let path = env::temp_dir().join(crate::unique_work_stem("gimp-next-worker"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).map_err(|e| HostError::new(
+            "WORKER_SPAWN_FAILED", format!("Cannot create worker profile: {e}")))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WorkerProfile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Could not remove worker profile: {e}");
+            }
+        }
+    }
+}
+
 pub struct WorkerHost {
+    profile: Option<WorkerProfile>,
     #[cfg(test)]
     pub(crate) max_undo_levels: Option<u32>,
     child: Option<Child>,
@@ -399,6 +427,7 @@ impl WorkerHost {
             #[cfg(test)]
             max_undo_levels: None,
             child: None,
+            profile: None,
             stdin: None,
             stdout: None,
             stderr_log: Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY))),
@@ -459,6 +488,7 @@ impl WorkerHost {
         if let Some(note) = exited {
             ACTIVE_WORKER_PID.store(0, Ordering::SeqCst);
             self.child = None;
+            self.profile = None;
             self.stdin = None;
             self.stdout = None;
             self.session_id = None;
@@ -487,6 +517,7 @@ impl WorkerHost {
                 }
             }
         }
+        self.profile = None;
         self.session_id = None;
     }
 
@@ -574,6 +605,8 @@ impl WorkerHost {
             }
         }
 
+        let profile = WorkerProfile::create()?;
+        cmd.arg("--gimpdir").arg(&profile.0);
         let mut child = cmd.spawn().map_err(|err| {
             HostError::new(
                 "WORKER_SPAWN_FAILED",
@@ -611,6 +644,7 @@ impl WorkerHost {
         }
 
         ACTIVE_WORKER_PID.store(child.id(), Ordering::SeqCst);
+        self.profile = Some(profile);
         self.child = Some(child);
         self.stdin = Some(BufWriter::new(stdin));
         self.stdout = Some(BufReader::new(stdout));
@@ -807,7 +841,7 @@ impl WorkerHost {
                     timed_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     #[cfg(unix)]
                     {
-                        let _ = Command::new("/bin/kill")
+                        let _ = Command::new("kill")
                             .args(["-9", &pid.to_string()])
                             .status();
                     }
@@ -894,6 +928,7 @@ impl WorkerHost {
             "no active process".to_string()
         };
 
+        self.profile = None;
         self.session_id = None;
         self.crashed = true;
         let note = format!("{reason} [{exit_detail}]");
@@ -920,11 +955,17 @@ pub fn pack_tile_response(
         obj.insert("bytes".to_string(), json!(pixels.len()));
     }
 
-    let meta_bytes = serde_json::to_vec(&meta)
+    pack_binary_frame(&meta, pixels)
+}
+
+pub fn pack_binary_frame(meta: &Value, pixels: &[u8]) -> Result<Vec<u8>, HostError> {
+    let meta_bytes = serde_json::to_vec(meta)
         .map_err(|e| HostError::new("SERIALIZE_ERROR", e.to_string()))?;
 
     let mut packed = Vec::with_capacity(4 + meta_bytes.len() + pixels.len());
-    packed.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(meta_bytes.len())
+        .map_err(|_| HostError::new("SERIALIZE_ERROR", "Frame metadata too large"))?;
+    packed.extend_from_slice(&len.to_le_bytes());
     packed.extend_from_slice(&meta_bytes);
     packed.extend_from_slice(pixels);
     Ok(packed)
@@ -1214,6 +1255,8 @@ mod tests {
             )
             .expect("opacity begin");
 
+        let profile = host.profile.as_ref().unwrap().0.clone();
+        assert!(profile.is_dir());
         // Simulate abrupt worker crash (SIGKILL)
         if let Some(child) = host.child.as_mut() {
             child.kill().expect("kill worker child");
@@ -1229,6 +1272,7 @@ mod tests {
         let crashed_status = host.status();
         assert!(!crashed_status.running);
         assert!(crashed_status.crashed);
+        assert!(!profile.exists());
 
         // Subsequent requests stay refused until explicit restart
         let err2 = host
@@ -1262,7 +1306,9 @@ mod tests {
             .expect("transport succeeds with structured protocol error");
         assert_eq!(bad_save["ok"], false);
 
+        let restarted_profile = host.profile.as_ref().unwrap().0.clone();
         host.shutdown();
+        assert!(!restarted_profile.exists());
     }
 
     #[test]

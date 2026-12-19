@@ -358,6 +358,56 @@ interface EditorDraft {
   timeoutSeconds: number;
 }
 
+function formatShellArgs(args: string[]): string {
+  return args
+    .map((a) => (/[\s"']/.test(a) ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : a))
+    .join(" ");
+}
+
+function parseShellArgs(text: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let escaping = false;
+  let hasToken = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaping) {
+      cur += ch;
+      escaping = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        out.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) out.push(cur);
+  return out;
+}
+
 function mapToLines(map: Record<string, string>): string {
   return Object.entries(map)
     .map(([k, v]) => `${k}=${v}`)
@@ -1066,7 +1116,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       transport: srv.transport,
       url: srv.url,
       command: srv.command,
-      argsText: srv.args.join(" "),
+      argsText: formatShellArgs(srv.args),
       headersText: mapToLines(srv.headers),
       envText: mapToLines(srv.env),
       timeoutSeconds: srv.timeoutSeconds || 120,
@@ -1091,10 +1141,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         enabled: true,
         url: editingServer.url.trim(),
         command: editingServer.command.trim(),
-        args: editingServer.argsText
-          .trim()
-          .split(/\s+/)
-          .filter(Boolean),
+        args: parseShellArgs(editingServer.argsText),
         headers: linesToMap(editingServer.headersText),
         env: linesToMap(editingServer.envText),
         oauth: existing?.oauth ?? null,

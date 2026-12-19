@@ -565,6 +565,36 @@ async fn local_generative_expand(
     .map_err(|e| format!("Generative expand task failed: {e}"))?
 }
 
+fn outpaint_border(
+    src: &[u8], (sw, sh): (usize, usize), (cw, ch): (usize, usize),
+    (nw, nh): (usize, usize), (cx, cy): (i32, i32), (lx, ly): (i32, i32),
+) -> (Vec<u8>, Vec<bool>) {
+    let mut expanded = vec![0; nw * nh * 4];
+    let mut mask = vec![false; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = x as i64 - i64::from(lx);
+            let sy = y as i64 - i64::from(ly);
+            let inside = (0..sw as i64).contains(&sx) && (0..sh as i64).contains(&sy);
+            let i = y * nw + x;
+            if !inside {
+                // Preserve transparent gaps within the old canvas, including offset layers.
+                if (0..cw as i64).contains(&(x as i64 - i64::from(cx)))
+                    && (0..ch as i64).contains(&(y as i64 - i64::from(cy))) {
+                    continue;
+                }
+                mask[i] = true;
+            }
+            let j = sy.clamp(0, sh as i64 - 1) as usize * sw + sx.clamp(0, sw as i64 - 1) as usize;
+            expanded[i*4..i*4+4].copy_from_slice(&src[j*4..j*4+4]);
+            if mask[i] {
+                expanded[i*4+3] = 255;
+            }
+        }
+    }
+    (expanded, mask)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn local_generative_expand_sync(
     app: AppHandle,
@@ -578,8 +608,8 @@ fn local_generative_expand_sync(
     width: i32,
     height: i32,
 ) -> Result<Value, String> {
-    if width < 8 || height < 8 {
-        return Err("Expanded canvas dimensions must be at least 8x8".into());
+    if !(8..=32768).contains(&width) || !(8..=32768).contains(&height) {
+        return Err("Expanded canvas dimensions must be between 8 and 32768".into());
     }
     let work_dir = resolve_config_dir(&app).join("gen-expand-tmp");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -596,53 +626,17 @@ fn local_generative_expand_sync(
         &in_png,
         false,
     )?;
-    let (old_w, old_h) = (export.width, export.height);
-
-    let (dec_w, dec_h, src_rgba) = formats::decode_png_to_rgba(&in_png)?;
-    let sw = dec_w as usize;
-    let sh = dec_h as usize;
-
-    // Build the expanded buffer and mask every pixel outside the original image.
-    let nw = width as usize;
-    let nh = height as usize;
-    let mut expanded = vec![0u8; nw * nh * 4];
-    let mut mask = vec![true; nw * nh];
-    let off_x = -x;
-    let off_y = -y;
-
-    for sy in 0..sh {
-        let dy = sy as i32 + off_y;
-        if dy < 0 || dy >= height {
-            continue;
-        }
-        for sx in 0..sw {
-            let dx = sx as i32 + off_x;
-            if dx < 0 || dx >= width {
-                continue;
-            }
-            let si = (sy * sw + sx) * 4;
-            let di = (dy as usize * nw + dx as usize) * 4;
-            expanded[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
-            if src_rgba[si + 3] > 16 {
-                mask[dy as usize * nw + dx as usize] = false;
-            }
-        }
+    let (_, _, src_rgba) = formats::decode_png_to_rgba(&in_png)?;
+    let (nw, nh) = (width as usize, height as usize);
+    let off_x = x.checked_neg().ok_or("Invalid canvas X offset")?;
+    let off_y = y.checked_neg().ok_or("Invalid canvas Y offset")?;
+    let layer_x = off_x.checked_add(export.x).ok_or("Invalid layer X offset")?;
+    let layer_y = off_y.checked_add(export.y).ok_or("Invalid layer Y offset")?;
+    if !(-32768..=32768).contains(&layer_x) || !(-32768..=32768).contains(&layer_y) {
+        return Err("Expanded layer offset out of range".into());
     }
-
-    // Seed expanded borders via edge mirror/clamp first so multi-scale border diffusion converges crisply on large expansions
-    for dy in 0..nh {
-        let clamp_sy = (dy as i32 - off_y).clamp(0, (old_h as i32 - 1).max(0)) as usize;
-        for dx in 0..nw {
-            if !mask[dy * nw + dx] {
-                continue;
-            }
-            let clamp_sx = (dx as i32 - off_x).clamp(0, (old_w as i32 - 1).max(0)) as usize;
-            let si = (clamp_sy.min(sh.saturating_sub(1)) * sw + clamp_sx.min(sw.saturating_sub(1))) * 4;
-            let di = (dy * nw + dx) * 4;
-            expanded[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
-            expanded[di + 3] = 255;
-        }
-    }
+    let (mut expanded, mask) = outpaint_border(&src_rgba, (export.width, export.height),
+        (export.canvas_width, export.canvas_height), (nw, nh), (off_x, off_y), (layer_x, layer_y));
     vision::patchmatch_inpaint_rgba(&mut expanded, &mask, nw, nh);
 
     let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
@@ -654,8 +648,8 @@ fn local_generative_expand_sync(
             "width": width, "height": height, "offsetX": off_x, "offsetY": off_y, "fill": "transparent",
         }))?;
         let mut env = batch.commit("layer.replacePixels", json!({ "layerId": layer_id, "path": out_png }))?;
-        if off_x != 0 || off_y != 0 {
-            env = batch.commit("layer.translate", json!({ "layerId": layer_id, "dx": -off_x, "dy": -off_y }))?;
+        if layer_x != 0 || layer_y != 0 {
+            env = batch.commit("layer.translate", json!({ "layerId": layer_id, "dx": -layer_x, "dy": -layer_y }))?;
         }
         Ok(env)
     })?;
@@ -709,6 +703,17 @@ async fn photo_merge_files(
     .map_err(|e| format!("Photo merge task failed: {e}"))?
 }
 
+fn decode_oriented_photo(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path).map_err(|e| e.to_string())?
+        .with_guessed_format().map_err(|e| e.to_string())?
+        .into_decoder().map_err(|e| format!("Decode photo: {e}"))?;
+    let orientation = decoder.orientation().map_err(|e| format!("Read EXIF orientation: {e}"))?;
+    let mut photo = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    photo.apply_orientation(orientation);
+    Ok((photo.width(), photo.height(), photo.into_rgba8().into_raw()))
+}
+
 fn photo_merge_files_sync(
     app: AppHandle,
     state: AsyncHandles,
@@ -730,8 +735,8 @@ fn photo_merge_files_sync(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (w, h, rgba) = if ext == "png" {
-            formats::decode_png_to_rgba(&pb)?
+        let (w, h, rgba) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+            decode_oriented_photo(&pb)?
         } else if matches!(ext.as_str(), "psd" | "psb") {
             let tmp_comp = work_dir.join(format!("pm-psd-{}-{}.png", now_millis(), decoded_frames.len()));
             formats::decode_psd_composite_to_png(&pb, &tmp_comp)?;
@@ -744,8 +749,10 @@ fn photo_merge_files_sync(
                 .raster_path
                 .or_else(|| imp.layers.first().map(|l| l.png_path.clone()))
                 .ok_or_else(|| format!("Failed decoding '{p}'"))?;
-            let res = formats::decode_png_to_rgba(Path::new(&rpath))?;
-            let _ = std::fs::remove_file(&rpath);
+            let res = decode_oriented_photo(Path::new(&rpath))?;
+            if Path::new(&rpath) != pb {
+                let _ = std::fs::remove_file(&rpath);
+            }
             for l in &imp.layers {
                 let _ = std::fs::remove_file(&l.png_path);
                 if let Some(ref mp) = l.mask_png_path {
@@ -1519,24 +1526,11 @@ fn ai_batch_folder_run_sync(
             }
         } else if !active_lid.is_empty() {
             let run_local = |act: &str, sc: Option<f32>| -> Result<(), String> {
-                let ts = now_millis();
-                let in_p = work_dir.join(format!("b-in-{ts}.png"));
-                let out_p = work_dir.join(format!("b-out-{ts}.png"));
-                {
-                    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                    let (env, _, _) = host
-                        .request(
-                            "layer.exportPng",
-                            Some(&doc_id),
-                            Some(inc),
-                            None,
-                            json!({ "layerId": active_lid, "path": in_p.to_string_lossy() }),
-                        )
-                        .map_err(|e| e.message)?;
-                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
-                        return Err("Failed exporting layer for batch AI".into());
-                    }
-                }
+                let mut temps = TempFileGuard::default();
+                let in_p = temps.path(&work_dir, "b-in", "png");
+                let out_p = temps.path(&work_dir, "b-out", "png");
+                let export = LayerExport::capture(&state.worker, None, &doc_id, inc, None,
+                    &active_lid, &in_p, false)?;
                 let in_s = in_p.to_string_lossy().to_string();
                 let out_s = out_p.to_string_lossy().to_string();
                 let helper_ok = match act {
@@ -1565,22 +1559,16 @@ fn ai_batch_folder_run_sync(
                     let png = formats::encode_rgba_png(ow, oh, &out_rgba);
                     std::fs::write(&out_p, png).map_err(|e| format!("write fallback png: {e}"))?;
                 }
-                {
-                    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-                    let (cmd, args) = if act == "lift-subject" {
-                        ("mask.fromPng", json!({ "layerId": active_lid, "path": out_s, "cropToLayer": false, "invert": false }))
-                    } else {
-                        ("layer.replacePixels", json!({ "layerId": active_lid, "path": out_s }))
-                    };
-                    let (env, _, _) = host
-                        .request(cmd, Some(&doc_id), Some(inc), None, args)
-                        .map_err(|e| e.message)?;
-                    if env.get("ok").and_then(Value::as_bool) != Some(true) {
-                        return Err("Worker failed applying batch AI output".into());
-                    }
+                if act == "lift-subject" {
+                    export.commit("mask.fromPng", json!({
+                        "layerId": active_lid, "path": out_p, "cropToLayer": false, "invert": false
+                    }))?;
+                } else {
+                    export.commit("layer.replacePixels", json!({
+                        "layerId": active_lid, "path": out_p,
+                        "resizeCanvas": export.should_resize_canvas(act, &out_p)
+                    }))?;
                 }
-                let _ = std::fs::remove_file(&in_p);
-                let _ = std::fs::remove_file(&out_p);
                 Ok(())
             };
 
@@ -3714,6 +3702,66 @@ async fn local_vision_action(
     .map_err(|e| format!("Local vision task failed: {e}"))?
 }
 
+struct DepthMap {
+    meta: Value,
+    depth: Vec<u8>,
+    source: Vec<u8>,
+}
+
+impl DepthMap {
+    fn frame(self) -> Result<Vec<u8>, String> {
+        let header = json!({"meta":self.meta, "depthLen":self.depth.len(), "srcLen":self.source.len()});
+        let mut frame = worker::pack_binary_frame(&header, &self.depth).map_err(host_error)?;
+        frame.extend_from_slice(&self.source);
+        Ok(frame)
+    }
+}
+
+fn capture_depth_map(
+    dir: &Path, worker: &Mutex<WorkerHost>, document: &str, incarnation: u64,
+    expected_session: Option<&str>, layer_id: &str,
+) -> Result<DepthMap, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Create depth map directory: {e}"))?;
+    let mut temps = TempFileGuard::default();
+    let native = vision::find_macos_helper().is_some();
+    let src = temps.path(dir, "depth-src", if native { "png" } else { "rgba" });
+    let export = LayerExport::capture(worker, expected_session, document, incarnation, None,
+        layer_id, &src, !native)?;
+    let bytes = std::fs::read(&src).map_err(|e| format!("Read depth source: {e}"))?;
+    if native {
+        let out = temps.path(dir, "depth", "png");
+        let meta = vision::run_macos_helper(&["depth-map", &src.to_string_lossy(), &out.to_string_lossy()])?;
+        let depth = std::fs::read(out).map_err(|e| format!("Read depth PNG: {e}"))?;
+        Ok(DepthMap {meta, depth, source: bytes})
+    } else {
+        let (w, h) = (export.width, export.height);
+        let d = vision::fallback_depth_map_rgba(&bytes, w, h);
+        Ok(DepthMap {
+            meta: json!({"ok":true,"engine":"Offline Cross-Platform Engine"}),
+            depth: formats::encode_rgba_png(w as u32, h as u32, &d),
+            source: formats::encode_rgba_png(w as u32, h as u32, &bytes),
+        })
+    }
+}
+
+#[tauri::command]
+async fn local_depth_map_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    document: String,
+    incarnation: u64,
+    expected_session: Option<String>,
+    layer_id: String,
+) -> Result<Response, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_depth_map(&resolve_config_dir(&app).join("vision-work"), &state.worker, &document,
+            incarnation, expected_session.as_deref(), &layer_id)?.frame().map(Response::new)
+    })
+    .await
+    .map_err(|e| format!("Depth map task failed: {e}"))?
+}
+
 #[allow(clippy::too_many_arguments)]
 fn local_vision_action_sync(
     app: AppHandle,
@@ -3728,6 +3776,11 @@ fn local_vision_action_sync(
     invert_mask: Option<bool>,
 ) -> Result<Value, String> {
     let dir = resolve_config_dir(&app).join("vision-work");
+    if action == "depth-map" {
+        let map = capture_depth_map(&dir, &state.worker, &document, incarnation,
+            expected_session.as_deref(), &layer_id)?;
+        return Ok(json!({"meta":map.meta,"depthPng":map.depth,"sourcePng":map.source}));
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
     let mut temps = TempFileGuard::default();
     let in_png = temps.path(&dir, "in", "png");
@@ -3760,16 +3813,6 @@ fn local_vision_action_sync(
                 let dn = format!("{:.2}", denoise.unwrap_or(0.35));
                 vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
             }
-            "depth-map" => {
-                let m = vision::run_macos_helper(&["depth-map", &in_s, &out_s])?;
-                let bytes = std::fs::read(&out_png).map_err(|e| format!("Failed reading depth PNG: {e}"))?;
-                let src_bytes = std::fs::read(&in_png).map_err(|e| format!("Failed reading src PNG: {e}"))?;
-                return Ok(json!({
-                    "meta": m,
-                    "depthPng": bytes,
-                    "sourcePng": src_bytes,
-                }));
-            }
             _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
     } else {
@@ -3779,7 +3822,7 @@ fn local_vision_action_sync(
                 let m = vision::fallback_lift_subject_matte(&rgba, lw, lh);
                 std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &m))
                     .map_err(|e| format!("write matte: {e}"))?;
-                json!({ "ok": true, "engine": "cross-platform-rust", "note": "Saliency matte (Apple Neural accelerated on macOS)" })
+                json!({ "ok": true, "engine": "cross-platform-rust", "note": "Offline saliency matte" })
             }
             "select-sky" => {
                 let m = vision::fallback_select_sky_matte(&rgba, lw, lh);
@@ -3798,16 +3841,6 @@ fn local_vision_action_sync(
                 std::fs::write(&out_png, formats::encode_rgba_png(sw as u32, sh as u32, &up))
                     .map_err(|e| format!("write upscaled: {e}"))?;
                 json!({ "ok": true, "engine": "cross-platform-rust", "width": sw, "height": sh })
-            }
-            "depth-map" => {
-                let d = vision::fallback_depth_map_rgba(&rgba, lw, lh);
-                let depth_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &d);
-                let src_bytes = formats::encode_rgba_png(lw as u32, lh as u32, &rgba);
-                return Ok(json!({
-                    "meta": { "ok": true, "engine": "cross-platform-rust" },
-                    "depthPng": depth_bytes,
-                    "sourcePng": src_bytes,
-                }));
             }
             _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
@@ -3871,7 +3904,10 @@ fn commit_local_vision(
         export
             .request("mask.fromPng", json!({ "layerId": layer_id, "path": out_png, "cropToLayer": false, "invert": invert_mask }))?
     } else {
-        export.request("layer.replacePixels", json!({ "layerId": layer_id, "path": out_png }))?
+        let resize = export.should_resize_canvas(action, out_png);
+        export.request("layer.replacePixels", json!({
+            "layerId": layer_id, "path": out_png, "resizeCanvas": resize
+        }))?
     };
     if env["ok"] == true {
         return Ok(json!({ "meta": meta, "envelope": env }));
@@ -4469,13 +4505,13 @@ async fn local_portrait_retouch(
         (detected, "apple-vision".to_string(), detail)
     } else {
         // Offline-first fallback: use loopback Ollama or explicit cloud opt-in if enabled;
-        // otherwise stay 100% offline with the pure-Rust centered portrait ellipse fallback.
+        // never assume the center of an image contains a face.
         let cfg = llm::load_llm_config(&resolve_config_dir(&app));
         let allow_cloud = allow_cloud_fallback.unwrap_or(false);
         let can_use_local_ollama = is_loopback_llm_endpoint(&cfg);
         let can_use_cloud_llm = allow_cloud && !cfg.api_key.trim().is_empty();
         let mut fallback_faces = Vec::new();
-        let mut engine = "local-rust".to_string();
+        let engine = if can_use_local_ollama { "local-ollama" } else { "vision-llm" };
         if can_use_local_ollama || can_use_cloud_llm {
             if let Ok(png_bytes) = std::fs::read(&in_png) {
                 let b64 = agent_server::encode_base64_str(&png_bytes);
@@ -4489,11 +4525,6 @@ async fn local_portrait_retouch(
                         if let Some(arr) = v.get("faces").and_then(Value::as_array) {
                             if !arr.is_empty() {
                                 fallback_faces = arr.clone();
-                                engine = if can_use_local_ollama {
-                                    "local-ollama".to_string()
-                                } else {
-                                    "vision-llm".to_string()
-                                };
                             }
                         }
                     }
@@ -4501,18 +4532,14 @@ async fn local_portrait_retouch(
             }
         }
         if fallback_faces.is_empty() {
-            // Gentle centered portrait ellipse fallback so Portrait Retouch stays 100% offline on Linux/Windows
-            fallback_faces.push(json!({
-                "faceBox": [(w / 4) as i64, (h / 6) as i64, (w / 2) as i64, (h * 2 / 3) as i64]
+            return Ok(json!({
+                "faceCount": 0, "facesDetected": 0, "faces": [],
+                "engine": "Offline Cross-Platform Engine",
+                "note": "No face detector returned a face. Retouch skipped and the layer is unchanged."
             }));
-            engine = "local-rust".to_string();
         }
-        let detail = match engine.as_str() {
-            "local-ollama" => format!("Detected {} face(s) via local loopback Ollama", fallback_faces.len()),
-            "vision-llm" => format!("Detected {} face(s) via opted-in cloud Vision-LLM", fallback_faces.len()),
-            _ => format!("Applied offline pure-Rust portrait retouch fallback ({} region)", fallback_faces.len()),
-        };
-        (fallback_faces, engine, detail)
+        let detail = format!("Detected {} face(s) via {engine}", fallback_faces.len());
+        (fallback_faces, engine.to_string(), detail)
     };
     if faces.is_empty() {
         return Err("No faces detected in this layer.".into());
@@ -4536,6 +4563,7 @@ async fn local_portrait_retouch(
     });
     Ok(json!({
         "faceCount": faces.len(),
+        "facesDetected": faces.len(),
         "faces": faces,
         "engine": portrait_engine,
         "envelope": env,
@@ -4691,133 +4719,106 @@ async fn layer_export_png_bytes(
     document: String,
     incarnation: u64,
     layer_id: String,
-) -> Result<Value, String> {
+) -> Result<Response, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp = dir.join(format!("lbytes-{ts}.png"));
-    let (w, h, ox, oy) = {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request(
-                "layer.exportPng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": tmp.to_string_lossy() }),
-            )
-            .map_err(|e| e.message)?;
-        if env.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err("Failed exporting layer image".into());
-        }
-        let d = env.get("data").and_then(Value::as_object).ok_or("Missing data")?;
-        (
-            d.get("width").and_then(Value::as_u64).unwrap_or(0),
-            d.get("height").and_then(Value::as_u64).unwrap_or(0),
-            d.get("x").and_then(Value::as_i64).unwrap_or(0),
-            d.get("y").and_then(Value::as_i64).unwrap_or(0),
-        )
-    };
-    let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
-    Ok(json!({ "width": w, "height": h, "offsetX": ox, "offsetY": oy, "png": bytes }))
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let tmp = temps.path(&dir, "lbytes", "png");
+        let layer = LayerExport::capture(&state.worker, None, &document, incarnation, None,
+            &layer_id, &tmp, false)?;
+        let meta = json!({"width":layer.width, "height":layer.height, "offsetX":layer.x, "offsetY":layer.y});
+        let bytes = std::fs::read(tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
+        worker::pack_binary_frame(&meta, &bytes).map(Response::new).map_err(host_error)
     })
     .await
     .map_err(|e| format!("Layer export PNG task failed: {e}"))?
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioCommit {
+    document: String,
+    incarnation: u64,
+    layer_id: Option<String>,
+    width: u32,
+    height: u32,
+    as_new_layer_name: Option<String>,
+    offset_x: Option<i32>,
+    offset_y: Option<i32>,
+    place_at_origin: Option<bool>,
+}
+
+fn unpack_studio_commit(body: &tauri::ipc::InvokeBody) -> Result<(StudioCommit, Vec<u8>), String> {
+    use tauri::ipc::InvokeBody;
+    let (meta, rgba): (StudioCommit, Vec<u8>) = match body {
+        InvokeBody::Raw(bytes) => {
+            let (prefix, rest) = bytes.split_first_chunk::<4>().ok_or("Missing frame length")?;
+            let (header, data) = rest.split_at_checked(u32::from_le_bytes(*prefix) as usize)
+                .ok_or("Truncated frame metadata")?;
+            (serde_json::from_slice(header).map_err(|e| format!("Invalid frame metadata: {e}"))?,
+             data.to_vec())
+        }
+        InvokeBody::Json(val) => (
+            serde::Deserialize::deserialize(val).map_err(|e| format!("Invalid commit metadata: {e}"))?,
+            serde::Deserialize::deserialize(&val["rgba"]).map_err(|e| format!("Invalid RGBA array: {e}"))?,
+        ),
+    };
+    if meta.as_new_layer_name.is_none() && meta.layer_id.as_deref().unwrap_or("").trim().is_empty() {
+        return Err("Replacing pixels requires a layerId".into());
+    }
+    if !(1..=32768).contains(&meta.width) || !(1..=32768).contains(&meta.height)
+        || u64::from(meta.width) * u64::from(meta.height) * 4 != rgba.len() as u64 {
+        return Err("Invalid dimensions or RGBA byte count".into());
+    }
+    Ok((meta, rgba))
+}
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn layer_commit_rgba_bytes(
     app: AppHandle,
     state: State<'_, AppState>,
-    document: String,
-    incarnation: u64,
-    layer_id: String,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    as_new_layer_name: Option<String>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Value, String> {
+    let (meta, rgba) = unpack_studio_commit(request.body())?;
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-    let dir = resolve_config_dir(&app).join("vision-work");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-    if let Some(name) = as_new_layer_name {
-        // Preserve source layer offset when committing a WebGL/studio edit as a new layer
-        let (ox, oy) = host
-            .request("document.snapshot", Some(&document), Some(incarnation), None, json!({}))
-            .ok()
-            .and_then(|(s_env, _, _)| {
-                fn find_offset(layers: &[Value], target_id: &str) -> Option<(i64, i64)> {
-                    for l in layers {
-                        if l.get("id").and_then(Value::as_str) == Some(target_id) {
-                            let x = l.get("offsetX").and_then(Value::as_i64).unwrap_or(0);
-                            let y = l.get("offsetY").and_then(Value::as_i64).unwrap_or(0);
-                            return Some((x, y));
-                        }
-                        if let Some(ch) = l.get("children").and_then(Value::as_array) {
-                            if let Some(found) = find_offset(ch, target_id) {
-                                return Some(found);
-                            }
-                        }
-                    }
-                    None
-                }
-                s_env
-                    .pointer("/data/snapshot/layers")
-                    .and_then(Value::as_array)
-                    .and_then(|layers| find_offset(layers, &layer_id))
-            })
-            .unwrap_or((0, 0));
-
-        let png_path = dir.join(format!("commit-{ts}.png"));
-        let png = formats::encode_rgba_png(width, height, &rgba);
-        std::fs::write(&png_path, &png).map_err(|e| format!("Failed writing PNG: {e}"))?;
-        let (env, _, _) = host
-            .request(
-                "layer.pastePng",
-                Some(&document),
-                Some(incarnation),
-                None,
-                json!({ "path": png_path.to_string_lossy(), "name": name, "x": ox, "y": oy }),
-            )
-            .map_err(|e| e.message)?;
-        let _ = std::fs::remove_file(&png_path);
-        return Ok(env);
-    }
-    let raw_path = dir.join(format!("commit-{ts}.rgba"));
-    std::fs::write(&raw_path, &rgba).map_err(|e| format!("Failed writing raw RGBA: {e}"))?;
-    let (env, _, _) = host
-        .request(
-            "layer.replacePixels",
-            Some(&document),
-            Some(incarnation),
-            None,
-            json!({
-                "layerId": layer_id,
-                "path": raw_path.to_string_lossy(),
-                "raw": true,
-                "width": width,
-                "height": height
-            }),
-        )
-        .map_err(|e| e.message)?;
-    let _ = std::fs::remove_file(&raw_path);
-    Ok(env)
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        commit_studio_pixels(&state.worker, &dir, meta, rgba)
     })
     .await
     .map_err(|e| format!("Layer commit RGBA task failed: {e}"))?
+}
+
+fn commit_studio_pixels(
+    worker: &Mutex<WorkerHost>, dir: &Path, meta: StudioCommit, rgba: Vec<u8>,
+) -> Result<Value, String> {
+    let StudioCommit {document, incarnation, layer_id, width, height, as_new_layer_name,
+        offset_x, offset_y, place_at_origin} = meta;
+    let mut temps = TempFileGuard::default();
+    let layer_id = layer_id.unwrap_or_default();
+    let new_layer = as_new_layer_name.is_some();
+    let path = temps.path(dir, "commit", if new_layer { "png" } else { "rgba" });
+    let pixels = if new_layer { formats::encode_rgba_png(width, height, &rgba) } else { rgba };
+    std::fs::write(&path, pixels).map_err(|e| format!("Writing studio pixels: {e}"))?;
+    let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+    let (cmd, args) = if let Some(name) = as_new_layer_name {
+        let (x, y) = if place_at_origin == Some(true) || offset_x.is_some() || offset_y.is_some()
+            || layer_id.is_empty() {
+            (offset_x.unwrap_or(0), offset_y.unwrap_or(0))
+        } else {
+            let snap = fetch_snapshot_locked(&mut host, None, &document, incarnation)?;
+            find_layer_bounds(&snap, &layer_id).map(|(x, y, _, _)| (x as i32, y as i32)).unwrap_or_default()
+        };
+        ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y}))
+    } else {
+        ("layer.replacePixels", json!({"layerId":layer_id, "path":path, "raw":true,
+            "width":width, "height":height}))
+    };
+    host.request(cmd, Some(&document), Some(incarnation), None, args)
+        .map(|(env, _, _)| env).map_err(host_error)
 }
 
 #[tauri::command]
@@ -5098,7 +5099,12 @@ fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn clipboard_write_png(app: AppHandle, path: String) -> Result<bool, String> {
+async fn clipboard_write_png(app: AppHandle, path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || clipboard_write_png_sync(app, path))
+        .await.map_err(|e| format!("Clipboard write task failed: {e}"))?
+}
+
+fn clipboard_write_png_sync(app: AppHandle, path: String) -> Result<bool, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
     let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -5107,95 +5113,145 @@ fn clipboard_write_png(app: AppHandle, path: String) -> Result<bool, String> {
     if !canon_path.starts_with(&canon_dir) {
         return Err("Clipboard PNG path outside app clipboard directory".into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let escaped = canon_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)"
-        );
-        let status = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .status()
-            .map_err(|e| format!("osascript failed: {e}"))?;
-        Ok(status.success())
+    if !canon_path.is_file() {
+        return Err("Clipboard PNG must be a file".into());
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = canon_path;
-        Ok(false)
-    }
+    transfer_clipboard_png(&canon_path, true)
 }
 
 #[tauri::command]
-fn clipboard_read_png(app: AppHandle) -> Result<Option<String>, String> {
-    let dir = resolve_config_dir(&app).join("clipboard");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let out_png = dir.join(format!("paste-{ts}.png"));
-    #[cfg(target_os = "macos")]
-    {
-        let escaped = out_png.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        // Try reading PNG directly first; if pasteboard holds TIFF (e.g. Preview/Safari), convert via sips
-        let png_script = format!(
-            "try\n\
-               set d to the clipboard as «class PNGf»\n\
-               set f to open for access (POSIX file \"{escaped}\") with write permission\n\
-               set eof f to 0\n\
-               write d to f\n\
-               close access f\n\
-               return \"ok\"\n\
-             on error\n\
-               return \"none\"\n\
-             end try"
-        );
-        if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &png_script])
-            .output()
-        {
-            if String::from_utf8_lossy(&out.stdout).trim() == "ok" && out_png.is_file() {
-                return Ok(Some(out_png.to_string_lossy().to_string()));
+async fn clipboard_read_png(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app).join("clipboard");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
+        let mut temps = TempFileGuard::default();
+        let png = temps.path(&dir, "paste", "png");
+        if !transfer_clipboard_png(&png, false)? {
+            return Ok(None);
+        }
+        image::image_dimensions(&png).map_err(|e| format!("Invalid clipboard PNG: {e}"))?;
+        temps.keep(&png);
+        Ok(Some(png.to_string_lossy().into_owned()))
+    }).await.map_err(|e| format!("Clipboard read task failed: {e}"))?
+}
+
+#[cfg(target_os = "windows")]
+fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        if ($env:NC_COPY -eq '1') {
+            $image = [System.Drawing.Image]::FromFile($env:NC_CLIPBOARD_PNG)
+            try { [System.Windows.Forms.Clipboard]::SetImage($image) } finally { $image.Dispose() }
+        } else {
+            if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) { exit 3 }
+            $image = [System.Windows.Forms.Clipboard]::GetImage()
+            try { $image.Save($env:NC_CLIPBOARD_PNG, [System.Drawing.Imaging.ImageFormat]::Png) }
+            finally { $image.Dispose() }
+        }
+    "#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("NC_CLIPBOARD_PNG", path)
+        .env("NC_COPY", if write { "1" } else { "0" })
+        .output().map_err(|e| format!("Cannot launch PowerShell for clipboard access: {e}"))?;
+    if !write && output.status.code() == Some(3) {
+        return Ok(false);
+    }
+    if !output.status.success() {
+        return Err(format!("PowerShell clipboard operation failed: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+    use std::process::{Command, Stdio};
+    let mut commands: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+        if write {
+            commands.push(("wl-copy", &["--type", "image/png"]));
+        } else {
+            commands.push(("wl-paste", &["--no-newline", "--type", "image/png"]));
+        }
+    }
+    let xclip_args = ["-selection", "clipboard", "-t", "image/png", if write { "-i" } else { "-o" }];
+    commands.push(("xclip", &xclip_args));
+    let mut errors = Vec::new();
+    for (utility, args) in commands {
+        let mut cmd = Command::new(utility);
+        cmd.args(args);
+        // Direct file redirection avoids waiting on pipes held by the X11 clipboard owner.
+        if write {
+            cmd.stdin(std::fs::File::open(path).map_err(|e| format!("Open clipboard PNG: {e}"))?)
+                .stdout(Stdio::null());
+        } else {
+            cmd.stdin(Stdio::null())
+                .stdout(std::fs::File::create(path).map_err(|e| format!("Create clipboard PNG: {e}"))?);
+        }
+        match cmd.status() {
+            Ok(status) if status.success() && (write || image::image_dimensions(path).is_ok()) => return Ok(true),
+            Ok(status) => errors.push(format!("{utility} returned {status} without a usable image")),
+            Err(e) => errors.push(format!("{utility}: {e}")),
+        }
+    }
+    Err(format!("PNG clipboard unavailable. Install wl-clipboard or xclip. {}", errors.join(", ")))
+}
+
+#[cfg(target_os = "macos")]
+fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+    let script = if write {
+        r#"on run argv
+            set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)
+            return "ok"
+        end run"#
+    } else {
+        r#"on run argv
+            try
+                set d to the clipboard as «class PNGf»
+                set kind to "png"
+            on error
+                try
+                    set d to the clipboard as «class TIFF»
+                    set kind to "tiff"
+                on error number -1700
+                    return "none"
+                end try
+            end try
+            set f to open for access (POSIX file (item 1 of argv)) with write permission
+            set eof f to 0
+            write d to f
+            close access f
+            return kind
+        end run"#
+    };
+    let out = std::process::Command::new("/usr/bin/osascript").args(["-e", script]).arg(path)
+        .output().map_err(|e| format!("Cannot launch osascript: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Clipboard operation failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "none" => return Ok(false),
+        "tiff" => {
+            let tmp = path.with_extension("tiff");
+            std::fs::rename(path, &tmp).map_err(|e| format!("Stage clipboard TIFF: {e}"))?;
+            let result = std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png"]).arg(&tmp).arg("--out").arg(path).output();
+            let _ = std::fs::remove_file(tmp);
+            let result = result.map_err(|e| format!("Cannot launch sips: {e}"))?;
+            if !result.status.success() {
+                return Err(format!("Clipboard TIFF conversion failed: {}", String::from_utf8_lossy(&result.stderr)));
             }
         }
-        let tmp_tiff = dir.join(format!("paste-{ts}.tiff"));
-        let escaped_tiff = tmp_tiff.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let tiff_script = format!(
-            "try\n\
-               set d to the clipboard as «class TIFF»\n\
-               set f to open for access (POSIX file \"{escaped_tiff}\") with write permission\n\
-               set eof f to 0\n\
-               write d to f\n\
-               close access f\n\
-               return \"ok\"\n\
-             on error\n\
-               return \"none\"\n\
-             end try"
-        );
-        if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &tiff_script])
-            .output()
-        {
-            if String::from_utf8_lossy(&out.stdout).trim() == "ok" && tmp_tiff.is_file() {
-                let conv = std::process::Command::new("/usr/bin/sips")
-                    .args(["-s", "format", "png", tmp_tiff.to_string_lossy().as_ref(), "--out", out_png.to_string_lossy().as_ref()])
-                    .output();
-                let _ = std::fs::remove_file(&tmp_tiff);
-                if let Ok(c) = conv {
-                    if c.status.success() && out_png.is_file() {
-                        return Ok(Some(out_png.to_string_lossy().to_string()));
-                    }
-                }
-            }
-        }
-        Ok(None)
+        _ => {}
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = out_png;
-        Ok(None)
-    }
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn transfer_clipboard_png(_: &Path, _: bool) -> Result<bool, String> {
+    Err("Image clipboard is unavailable on this platform".into())
 }
 
 // --- Agent-Native Local MCP Server, Macro Skills, Edit Provenance Ledger & Multimodal Vision-LLM ---
@@ -5261,6 +5317,8 @@ struct LayerExport<'a> {
     incarnation: u64,
     session: String,
     revision: i64,
+    canvas_width: usize,
+    canvas_height: usize,
     width: usize,
     height: usize,
     x: i32,
@@ -5302,11 +5360,22 @@ impl<'a> LayerExport<'a> {
             incarnation,
             session,
             revision,
+            canvas_width: data["canvasWidth"].as_u64().unwrap_or(0) as usize,
+            canvas_height: data["canvasHeight"].as_u64().unwrap_or(0) as usize,
             width: data["width"].as_u64().ok_or("Missing layer width")? as usize,
             height: data["height"].as_u64().ok_or("Missing layer height")? as usize,
             x: data["x"].as_i64().unwrap_or(0) as i32,
             y: data["y"].as_i64().unwrap_or(0) as i32,
         })
+    }
+
+    fn should_resize_canvas(&self, action: &str, output: &Path) -> bool {
+        action == "super-res" && self.x == 0 && self.y == 0
+            && (self.width, self.height) == (self.canvas_width, self.canvas_height)
+            && image::image_dimensions(output).is_ok_and(|(w, h)| {
+                w as usize >= self.width && h as usize >= self.height
+                    && (w as usize > self.width || h as usize > self.height)
+            })
     }
 
     fn request(&self, cmd: &str, args: Value) -> Result<Value, String> {
@@ -5430,28 +5499,8 @@ fn run_vision_action_impl(
     let mut temps = TempFileGuard::default();
     let in_png = temps.path(work_dir, "av-in", "png");
     let out_png = temps.path(work_dir, "av-out", "png");
-    let (session, revision) = {
-        let mut host = worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
-        let (env, _, _) = host
-            .request_bound(
-                "layer.exportPng",
-                expected_session,
-                Some(document),
-                Some(incarnation),
-                None,
-                json!({ "layerId": layer_id, "path": in_png.to_string_lossy() }),
-            )
-            .map_err(host_error)?;
-        if worker_outcome_uncertain(&env) {
-            return Ok(env);
-        }
-        if env["ok"] != true {
-            return Err(worker_step_error(&env));
-        }
-        let session = host.session_id().ok_or("Missing worker session")?.to_owned();
-        let revision = export_revision_locked(&mut host, &env["data"], &session, document, incarnation)?;
-        (session, Some(revision))
-    };
+    let export = LayerExport::capture(worker, expected_session, document, incarnation, None,
+        layer_id, &in_png, false)?;
     let in_s = in_png.to_string_lossy().to_string();
     let out_s = out_png.to_string_lossy().to_string();
     let _meta = match action {
@@ -5476,18 +5525,15 @@ fn run_vision_action_impl(
         }
         _ => return Err(format!("Unsupported Vision action '{action}'")),
     };
-    {
-        let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
-        let (cmd, args) = match action {
-            "lift-subject" | "select-sky" => (
-                "mask.fromPng",
-                json!({ "layerId": layer_id, "path": out_s, "cropToLayer": false, "invert": invert_mask.unwrap_or(false) }),
-            ),
-            _ => ("layer.replacePixels", json!({ "layerId": layer_id, "path": out_s })),
-        };
-        host.request_bound(cmd, Some(&session), Some(document), Some(incarnation), revision, args)
-            .map(|(env, _, _)| env)
-            .map_err(host_error)
+    if matches!(action, "lift-subject" | "select-sky") {
+        export.request("mask.fromPng", json!({
+            "layerId": layer_id, "path": out_png, "cropToLayer": false, "invert": invert_mask.unwrap_or(false)
+        }))
+    } else {
+        export.request("layer.replacePixels", json!({
+            "layerId": layer_id, "path": out_png,
+            "resizeCanvas": export.should_resize_canvas(action, &out_png)
+        }))
     }
 }
 
@@ -6140,8 +6186,9 @@ fn dispatch_native_step(
             let id = preview["data"]["previewId"].as_str().ok_or("Missing preview ID")?;
             request(cmd, json!({ "previewId": id }))
         }
-        "opacity.commit" if args.get("layerId").is_some() && args.get("opacity").is_some() => {
-            let opacity = args["opacity"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+        "opacity.commit" if args.get("gestureId").is_none() => {
+            let opacity = args["opacity"].as_f64().filter(|n| n.is_finite())
+                .ok_or("opacity.commit requires a finite numeric opacity")?.clamp(0.0, 1.0);
             let begin = request("opacity.begin", json!({ "layerId": args["layerId"] }))?;
             if begin["ok"] != true {
                 return Ok(begin);
@@ -7923,7 +7970,7 @@ fn handle_neuralchroma_mcp_rpc(
                     agent.record_provenance(agent_server::ProvenanceEntry {
                         timestamp_ms: now_millis(),
                         document_id: doc.clone(),
-                        actor: "apple-vision".into(),
+                        actor: "local-vision".into(),
                         action: format!("vision.{action}"),
                         detail: format!("External agent triggered {action}"),
                         layer_id: Some(lid.clone()),
@@ -8259,7 +8306,7 @@ async fn agent_semantic_mask(
         state.agent.record_provenance(agent_server::ProvenanceEntry {
             timestamp_ms: now_millis(),
             document_id: document,
-            actor: "apple-vision".into(),
+            actor: "local-vision".into(),
             action: "semantic-mask".into(),
             detail: format!("Grounded box [{:.2},{:.2},{:.2},{:.2}]", box_norm[0], box_norm[1], box_norm[2], box_norm[3]),
             layer_id: Some(layer_id),
@@ -8401,10 +8448,11 @@ async fn llm_execute_and_verify(
     goal: String,
     steps: Vec<Value>,
     run_verify: bool,
+    see_canvas: Option<bool>,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        llm_execute_and_verify_sync(app, state, document, incarnation, goal, steps, run_verify)
+        llm_execute_and_verify_sync(app, state, document, incarnation, goal, steps, run_verify, see_canvas)
     })
     .await
     .map_err(|e| format!("LLM execute/verify task failed: {e}"))?
@@ -8418,10 +8466,13 @@ fn llm_execute_and_verify_sync(
     goal: String,
     steps: Vec<Value>,
     run_verify: bool,
+    see_canvas: Option<bool>,
 ) -> Result<Value, String> {
     let cfg_dir = resolve_config_dir(&app);
     let work_dir = cfg_dir.join("agent-work");
-    let (bw, bh, before_rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+    let before = see_canvas.unwrap_or(run_verify)
+        .then(|| capture_document_rgba(&state.worker, &work_dir, &document, incarnation))
+        .transpose()?;
     let exec = execute_agent_steps_impl(
         &app,
         &state.worker,
@@ -8437,7 +8488,9 @@ fn llm_execute_and_verify_sync(
     let mut diff_preview_b64: Option<String> = None;
     let mut changed_pct = 0.0f64;
 
-    if let Ok((aw, ah, after_rgba)) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation) {
+    if let Some(((bw, bh, before_rgba), (aw, ah, after_rgba))) = before.and_then(|before| {
+        capture_document_rgba(&state.worker, &work_dir, &document, incarnation).ok().map(|after| (before, after))
+    }) {
         if (bw, bh) == (aw, ah) {
             let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(bw, bh, &before_rgba, &after_rgba);
             changed_pct = (pct * 100.0).round() / 100.0;
@@ -9110,6 +9163,7 @@ pub fn run() {
             prepare_print_png,
             get_platform_capabilities,
             local_vision_action,
+            local_depth_map_bytes,
             local_vision_resolve_conflict,
             local_content_aware_fill,
             local_ocr_derasterize_text,
@@ -11260,6 +11314,259 @@ mod real_worker_tests {
             .unwrap();
         assert_eq!(env["ok"], true, "{cmd}: {env}");
         env["data"].clone()
+    }
+
+    fn wave2_document(args: Value) -> (Mutex<WorkerHost>, Value) {
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let env = host.request("document.create", None, None, None, args).unwrap().0;
+        assert_eq!(env["ok"], true, "{env}");
+        (Mutex::new(host), env["data"]["snapshot"].clone())
+    }
+
+    #[test]
+    fn wave2_studio_frames_legacy_and_generator_offsets() {
+        use tauri::ipc::InvokeBody;
+        let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
+        let mut meta = json!({"document":snap["document"], "incarnation":snap["incarnation"],
+            "width":2, "height":1, "asNewLayerName":"Warp ✓"});
+        let pixels = [1, 2, 3, 255, 4, 5, 6, 255];
+        let raw = |header: &Value| InvokeBody::Raw(worker::pack_binary_frame(header, &pixels).unwrap());
+        let commit = |body: InvokeBody| {
+            let (args, rgba) = unpack_studio_commit(&body).unwrap();
+            assert_eq!(rgba, pixels);
+            let env = commit_studio_pixels(&worker, &std::env::temp_dir(), args, rgba).unwrap();
+            assert_eq!(env["ok"], true, "{env}");
+            env["data"]["snapshot"]["layers"][0].clone()
+        };
+        let generated = commit(raw(&meta));
+        assert_eq!(generated["offsetX"], 0);
+        assert_eq!(generated["name"], "Warp ✓");
+        meta["layerId"] = generated["id"].clone();
+        protected_test_request(&worker, &snap, "layer.translate",
+            json!({"layerId":meta["layerId"], "dx":7, "dy":9}));
+        assert_eq!(commit(raw(&meta))["offsetY"], 9);
+        meta["placeAtOrigin"] = json!(true);
+        assert_eq!(commit(raw(&meta))["offsetY"], 0);
+        meta["placeAtOrigin"] = json!(false);
+        meta["offsetX"] = json!(-2);
+        meta["rgba"] = json!(pixels);
+        let legacy = commit(InvokeBody::Json(meta));
+        assert_eq!(legacy["offsetX"], -2);
+        assert_eq!(legacy["offsetY"], 0);
+        assert!(unpack_studio_commit(&InvokeBody::Raw(vec![255; 5])).is_err());
+    }
+
+    #[test]
+    fn wave2_depth_frame_splits_png_payloads() {
+        let depth = formats::encode_rgba_png(1, 1, &[11, 11, 11, 255]);
+        let source = formats::encode_rgba_png(1, 1, &[100, 6, 18, 255]);
+        let frame = DepthMap { meta:json!({"ok":true}), depth:depth.clone(), source:source.clone() }
+            .frame().unwrap();
+        let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&frame[4..4+n]).unwrap();
+        assert_eq!(header, json!({"meta":{"ok":true}, "depthLen":depth.len(), "srcLen":source.len()}));
+        assert_eq!(frame[4+n..], [depth, source].concat());
+    }
+
+    #[test]
+    fn wave2_super_res_full_canvas_resizes_and_undo_restores() {
+        let (worker, snap) = wave2_document(json!({"width":20,"height":16}));
+        let id = snap["layers"][0]["id"].as_str().unwrap();
+        let mut temps = TempFileGuard::default();
+        let dir = std::env::temp_dir();
+        let source = temps.path(&dir, "nc-source", "png");
+        let output = temps.path(&dir, "nc-upscale", "png");
+        let export = LayerExport::capture(&worker, None, snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), None, id, &source, false).unwrap();
+        image::RgbaImage::new(40, 32).save(&output).unwrap();
+        let result = commit_local_vision(&export, &dir, &output, json!({}), id, "super-res",
+            false, Some(2.0), None).unwrap();
+        let after = &result["envelope"]["data"]["snapshot"];
+        assert_eq!(after["width"], 40);
+        assert_eq!(after["layers"][0]["height"], 32);
+        let undo = protected_test_request(&worker, &snap, "history.undo", json!({}));
+        assert_eq!(undo["snapshot"]["width"], 20);
+        assert_eq!(undo["snapshot"]["layers"][0]["height"], 16);
+    }
+
+    #[test]
+    fn wave2_expand_protects_offset_transparency_and_gaps() {
+        let src = [1, 2, 3, 0, 10, 20, 30, 255];
+        let (mut data, mask) = outpaint_border(&src, (2, 1), (6, 4), (10, 8), (2, 2), (4, 3));
+        assert_eq!(mask.iter().filter(|&&m| m).count(), 80 - 24);
+        vision::patchmatch_inpaint_rgba(&mut data, &mask, 10, 8);
+        assert_eq!(data[34*4..36*4], src);
+        assert_eq!(data[32*4+3], 0);
+    }
+
+    #[test]
+    fn wave2_photo_merge_applies_exif_orientation() {
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "nc-orientation", "jpg");
+        image::RgbImage::new(6, 3).save(&path).unwrap();
+        let jpg = std::fs::read(&path).unwrap();
+        // EXIF APP1 with a little-endian TIFF directory, orientation 6 (90° CW).
+        let exif = b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        std::fs::write(&path, [&jpg[..2], exif, &jpg[2..]].concat()).unwrap();
+        let (w, h, _) = decode_oriented_photo(&path).unwrap();
+        assert_eq!((w, h), (3, 6));
+    }
+
+    #[test]
+    fn wave2_hdr_passthrough_imports_linear_float() {
+        let mut temps = TempFileGuard::default();
+        let dir = std::env::temp_dir();
+        let path = temps.path(&dir, "nc-float", "hdr");
+        let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        hdr.extend([128, 64, 32, 130].repeat(8));
+        std::fs::write(&path, hdr).unwrap();
+        let import = prepare_external_import(&path, &dir).unwrap();
+        assert_eq!(import.bit_depth, 32);
+        assert_eq!(import.raster_path.as_deref(), path.to_str());
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let env = host.request("document.importImage", None, None, None, json!({"path":path})).unwrap().0;
+        assert_eq!(env["data"]["snapshot"]["precision"], "float-linear", "{env}");
+    }
+
+    #[test]
+    fn wave2_raw_deep_rgba_and_mask_keep_fractional_samples() {
+        let (worker, snap) = wave2_document(json!({"width":4,"height":2,"precision":"float-linear"}));
+        let id = &snap["layers"][0]["id"];
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let mut temps = TempFileGuard::default();
+        let raw = temps.path(&std::env::temp_dir(), "nc-deep", "rgba");
+        let png = temps.path(&std::env::temp_dir(), "nc-deep", "png");
+        let sample = || request("color.sample", json!({"scope":"layer","layerId":id,"x":0,"y":0}))
+            ["documentRgba"][0].as_f64().unwrap();
+        let replace = |depth| request("layer.replacePixels",
+            json!({"layerId":id,"path":raw,"width":4,"height":2,"bitDepth":depth,"raw":true}));
+        std::fs::write(&raw, [1.25_f32, 0.25, 0.0, 1.0].repeat(8)
+            .into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>()).unwrap();
+        replace(32);
+        assert!((sample() - 1.25).abs() < 0.001);
+        request("layer.applyLut", json!({"layerId":id,"preset":"matte-film","asNewLayer":false,"strength":0.01}));
+        assert!(sample() > 1.2);
+        std::fs::write(&raw, [30001_u16, 30001, 30001, 65535].repeat(8)
+            .into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>()).unwrap();
+        replace(16);
+        assert!((sample() - 30001.0 / 65535.0).abs() < 0.00002);
+        request("layer.exportPng", json!({"layerId":id,"path":png,"bitDepth":16}));
+        request("mask.fromPng", json!({"layerId":id, "path":png}));
+        request("layer.exportPng", json!({"layerId":id,"path":raw,"mask":true,"raw":true,"bitDepth":16}));
+        let mask = std::fs::read(raw).unwrap();
+        assert!(u16::from_ne_bytes([mask[0], mask[1]]).abs_diff(30001) <= 1);
+    }
+
+    #[test]
+    fn wave2_invalid_layer_id_array_types() {
+        let (worker, snap) = wave2_document(json!({"width":32,"height":32}));
+        for command in ["layer.align", "layer.groupSelected", "layer.mergeSelected"] {
+            let env = worker.lock().unwrap().request(command, snap["document"].as_str(),
+                snap["incarnation"].as_u64(), None, json!({"alignment":"left","layerIds":[{}]})).unwrap().0;
+            assert_eq!(env["error"]["code"], "INVALID_ARGUMENT", "{env}");
+        }
+    }
+
+    #[test]
+    fn wave2_group_lut_rejected_without_losing_worker() {
+        let (worker, snap) = wave2_document(json!({"width":1024,"height":768,"precision":"u16-linear"}));
+        let group = protected_test_request(&worker, &snap, "layer.create", json!({"kind":"group"}));
+        let env = worker.lock().unwrap().request("layer.applyLut", snap["document"].as_str(),
+            snap["incarnation"].as_u64(), None, json!({"layerId":group["layerId"],
+                "preset":"matte-film","asNewLayer":false})).unwrap().0;
+        assert_eq!(env["error"]["code"], "UNSUPPORTED_TARGET", "{env}");
+        let after = protected_test_request(&worker, &snap, "document.snapshot", json!({}));
+        assert_eq!(after["snapshot"]["revision"], group["snapshot"]["revision"]);
+    }
+
+    #[test]
+    fn wave2_gradient_keeps_u16_levels() {
+        let (worker, snap) = wave2_document(json!({"width":2000,"height":16,"precision":"u16-non-linear"}));
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let id = &snap["layers"][0]["id"];
+        let mut temps = TempFileGuard::default();
+        let png = temps.path(&std::env::temp_dir(), "nc-gradient", "png");
+        let input = image::ImageBuffer::from_fn(2000, 16, |x, _| {
+            let v = (x * 65535 / 1999) as u16;
+            image::Rgba([v, v, v, 65535])
+        });
+        input.save(&png).unwrap();
+        request("layer.replacePixels", json!({"layerId":id,"path":png}));
+        let levels = |layer: &Value, stage: &str| {
+            request("layer.exportPng", json!({"layerId":layer,"path":png,"preserveDepth":true}));
+            let img = image::open(&png).unwrap();
+            assert_eq!(img.color(), image::ColorType::Rgba16);
+            let distinct: std::collections::HashSet<_> =
+                img.to_rgba16().rows().next().unwrap().map(|p| p[0]).collect();
+            assert!(distinct.len() > 1000, "{stage}: only {} levels", distinct.len());
+        };
+        levels(id, "before");
+        let adj = request("layer.addAdjustment", json!({"afterLayerId":id,
+            "kind":"exposure","clipToBelow":true}));
+        levels(&adj["layerId"], "adjustment backdrop");
+        let fx = request("layer.applyStyle", json!({"layerId":id, "styles":{"gradientOverlay":{
+            "enabled":true, "angle":0, "opacity":1, "startColor":"#000000", "endColor":"#ffffff"}}}));
+        levels(&fx["fxLayerId"], "FX gradient");
+        let pasted = request("layer.pastePng", json!({"path":png}));
+        levels(&pasted["layerId"], "paste");
+        request("select.all", json!({}));
+        let copy = request("layer.viaCopy", json!({"layerId":id}));
+        levels(&copy["layerId"], "viaCopy");
+        let freq = request("image.frequencySeparation", json!({"layerId":copy["layerId"]}));
+        let low = &freq["lowLayerId"];
+        levels(low, "frequency separation");
+        request("layer.applyLut", json!({"layerId":low,"preset":"matte-film","strength":0.01,"asNewLayer":false}));
+        levels(low, "LUT");
+        let cut = request("layer.viaCopy", json!({"layerId":id, "cut":true}));
+        levels(&cut["layerId"], "viaCut");
+    }
+
+    #[test]
+    fn wave2_contours_survive_visibility_clear_and_undo() {
+        let (worker, snap) = wave2_document(json!({"width":128,"height":96}));
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let rect = json!({"x":5,"y":7,"width":80,"height":70});
+        let first = request("select.rect", rect.clone());
+        let contours = &first["snapshot"]["selection"]["contours"];
+        assert_eq!(contours[0].as_array().unwrap().len(), 8);
+        let toggled = request("layer.setVisibility", json!({"layerId":snap["layers"][0]["id"],"visible":false}));
+        assert_eq!(toggled["snapshot"]["selection"]["contours"], *contours);
+        let cleared = request("select.clear", json!({}));
+        assert_eq!(cleared["snapshot"]["selection"]["empty"], true);
+        assert!(cleared["snapshot"]["selection"]["contours"].is_null());
+        assert_eq!(request("history.undo", json!({}))["snapshot"]["selection"]["contours"], *contours);
+        assert_ne!(request("select.ellipse", rect)["snapshot"]["selection"]["contours"], *contours);
+    }
+
+    #[test]
+    fn wave2_rotate_rgb_single_undo() {
+        let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
+        let mut temps = TempFileGuard::default();
+        let png = temps.path(&std::env::temp_dir(), "nc-rotate", "png");
+        image::RgbImage::new(40, 24).save(&png).unwrap();
+        let env = host.request("document.importImage", None, None, None, json!({"path":png})).unwrap().0;
+        let snap = &env["data"]["snapshot"];
+        let worker = Mutex::new(host);
+        assert_eq!(snap["layers"][0]["hasAlpha"], false, "{env}");
+        let rotated = protected_test_request(&worker, snap, "layer.rotate",
+            json!({"layerId":snap["layers"][0]["id"],"angleDeg":30}));
+        assert_eq!(rotated["snapshot"]["layers"][0]["hasAlpha"], true);
+        assert_eq!(rotated["snapshot"]["history"]["undoDepth"], 1);
+        let undo = protected_test_request(&worker, snap, "history.undo", json!({}));
+        assert_eq!(undo["snapshot"]["layers"][0]["hasAlpha"], false);
+        assert_eq!(undo["snapshot"]["layers"][0]["width"], 40);
+    }
+
+    #[test]
+    fn wave2_atomic_opacity_requires_finite_number() {
+        let mut host = WorkerHost::new();
+        for value in [Value::Null, json!("0.8"), json!(false), json!(f64::NAN), json!(f64::INFINITY)] {
+            let err = dispatch_native_step(&mut host, "unused", 1, None, None, "opacity.commit",
+                &json!({"layerId":"layer-1","opacity":value})).unwrap_err();
+            assert!(err.contains("finite"), "{err}");
+        }
+        assert!(dispatch_native_step(&mut host, "unused", 1, None, None, "opacity.commit",
+            &json!({"layerId":"layer-1"})).unwrap_err().contains("finite"));
     }
 
     #[test]

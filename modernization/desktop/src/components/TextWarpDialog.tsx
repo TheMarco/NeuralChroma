@@ -204,7 +204,7 @@ export const TextWarpDialog: React.FC<TextWarpDialogProps> = ({
   const handleCommit = async () => {
     const rawW = Math.max(256, Math.round(docWidth || 1024));
     const rawH = Math.max(256, Math.round(docHeight || 768));
-    const clampScale = Math.min(1, 2048 / Math.max(rawW, rawH));
+    const clampScale = Math.min(1, 8192 / Math.max(rawW, rawH));
     const outW = Math.max(1, Math.round(rawW * clampScale));
     const outH = Math.max(1, Math.round(rawH * clampScale));
     const scale = outW / 500;

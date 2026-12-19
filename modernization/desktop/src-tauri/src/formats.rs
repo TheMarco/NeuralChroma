@@ -69,6 +69,7 @@ pub struct ImportedPsdLayer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalImportResult {
+    pub bit_depth: u16,
     pub kind: String, // "raster" | "psd-layers"
     pub name: String,
     pub width: u32,
@@ -931,7 +932,7 @@ fn is_psb_long_block(key: &[u8]) -> bool {
     )
 }
 
-fn decode_psd_channel_to_u8(
+fn decode_psd_channel(
     ch_slice: &[u8],
     width: usize,
     height: usize,
@@ -1054,17 +1055,9 @@ fn decode_psd_channel_to_u8(
         }
     }
 
-    // Down-convert 16-bit and 32-bit float channels cleanly to 8-bit sRGB u8
+    // Keep 16-bit planes in PSD big-endian byte order until interleaving.
     match depth {
-        8 => Ok(raw),
-        16 => {
-            let mut out = Vec::with_capacity(npix);
-            for chunk in raw.chunks_exact(2).take(npix) {
-                let v = u16::from_be_bytes([chunk[0], chunk[1]]);
-                out.push(((v as u32 * 255 + 32768) / 65535) as u8);
-            }
-            Ok(out)
-        }
+        8 | 16 => Ok(raw),
         32 => {
             let mut out = Vec::with_capacity(npix);
             for chunk in raw.chunks_exact(4).take(npix) {
@@ -1077,6 +1070,37 @@ fn decode_psd_channel_to_u8(
         }
         _ => Err(format!("Unsupported PSD bit depth {depth}")),
     }
+}
+
+fn write_psd_pixels(
+    path: &Path, width: u32, height: u32, depth: u16, mode: u16,
+    planes: [Option<&[u8]>; 5],
+) -> Result<(), String> {
+    let n = width as usize * height as usize;
+    if depth != 16 {
+        let [r, g, b, k, a] = planes;
+        return write_rgba_png(path, width, height, &channels_to_rgba(n, mode, r, g, b, k, a));
+    }
+    let mut pixels = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let sample = |channel: usize, default: u16| {
+            planes[channel].map_or(default, |p| u16::from_be_bytes([p[2 * i], p[2 * i + 1]]))
+        };
+        let rgb = match mode {
+            1 => [sample(0, 0); 3],
+            4 => {
+                // PSD stores inverted ink coverage, including the black plane.
+                let black = u32::from(sample(3, 65535));
+                [0, 1, 2].map(|c| ((u32::from(sample(c, 65535)) * black + 32767) / 65535) as u16)
+            }
+            _ => [0, 1, 2].map(|c| sample(c, 0)),
+        };
+        for v in rgb.into_iter().chain([sample(4, 65535)]) {
+            pixels.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    image::save_buffer_with_format(path, &pixels, width, height,
+        image::ExtendedColorType::Rgba16, image::ImageFormat::Png).map_err(|e| e.to_string())
 }
 
 fn channels_to_rgba(
@@ -1172,7 +1196,7 @@ fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, 
 
 #[cfg(test)]
 fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
-    read_psd_layers(path, dir, &mut Vec::new()).map_err(|err| match err {
+    read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers)| (w, h, layers)).map_err(|err| match err {
         PsdLayerError::Limit(reason) => reason.to_owned(),
         PsdLayerError::Decode(reason) => reason,
     })
@@ -1190,7 +1214,7 @@ fn read_psd_layers(
     psd_path: &Path,
     out_dir: &Path,
     warnings: &mut Vec<String>,
-) -> Result<(u32, u32, Vec<ImportedPsdLayer>), PsdLayerError> {
+) -> Result<(u32, u32, u16, Vec<ImportedPsdLayer>), PsdLayerError> {
     let data = fs::read(psd_path).map_err(|e| format!("Failed to read PSD: {e}"))?;
     if data.len() < 26 || &data[0..4] != b"8BPS" {
         return Err("Not a valid PSD/PSB file (missing 8BPS header)".into());
@@ -1212,7 +1236,7 @@ fn read_psd_layers(
     if doc_width == 0 || doc_height == 0 || doc_width > max_dim || doc_height > max_dim {
         return Err(PsdLayerError::Limit("Invalid PSD/PSB document dimensions"));
     }
-    if depth > 8 {
+    if depth == 32 {
         warnings.push(format!("{depth}-bit PSD/PSB data is converted to 8 bits per channel on import."));
     }
     if channels == 0 || (channels as usize) > MAX_PSD_CHANNELS {
@@ -1237,7 +1261,7 @@ fn read_psd_layers(
     let lm_end = pos.checked_add(lm_len).ok_or("PSD layer section overflow")?;
     let lm = data.get(pos..lm_end).ok_or("PSD layer section truncated")?;
     let Some((offset, effective_depth)) = psd_layer_info(lm, is_psb, depth)? else {
-        return Ok((doc_width, doc_height, Vec::new()));
+        return Ok((doc_width, doc_height, depth, Vec::new()));
     };
     pos += offset;
     let raw_count = read_i16_be(&data, &mut pos)?;
@@ -1510,7 +1534,7 @@ fn read_psd_layers(
                     let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
                     let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
                     if mw > 0 && mh > 0 && clen >= 2 {
-                        mask_raw = Some(decode_psd_channel_to_u8(ch_slice, mw, mh, effective_depth, is_psb)?);
+                        mask_raw = Some(decode_psd_channel(ch_slice, mw, mh, effective_depth, is_psb)?);
                     }
                 }
                 continue;
@@ -1518,7 +1542,7 @@ fn read_psd_layers(
             if npix == 0 || clen < 2 {
                 continue;
             }
-            let plane = decode_psd_channel_to_u8(ch_slice, lw, lh, effective_depth, is_psb)?;
+            let plane = decode_psd_channel(ch_slice, lw, lh, effective_depth, is_psb)?;
             match cid {
                 0 => ch0 = Some(plane),
                 1 => ch1 = Some(plane),
@@ -1531,17 +1555,9 @@ fn read_psd_layers(
 
         let mut png_path = None;
         if rec.divider_type == 0 && lw > 0 && lh > 0 {
-            let rgba = channels_to_rgba(
-                npix,
-                color_mode,
-                ch0.as_deref(),
-                ch1.as_deref(),
-                ch2.as_deref(),
-                ch3.as_deref(),
-                alpha.as_deref(),
-            );
             let p = out_dir.join(format!("psd-layer-{idx:03}.png"));
-            write_rgba_png(&p, lw as u32, lh as u32, &rgba)?;
+            write_psd_pixels(&p, lw as u32, lh as u32, effective_depth, color_mode,
+                [ch0.as_deref(), ch1.as_deref(), ch2.as_deref(), ch3.as_deref(), alpha.as_deref()])?;
             png_path = Some(p.to_string_lossy().to_string());
         }
 
@@ -1552,7 +1568,9 @@ fn read_psd_layers(
             let mask_inverted = (mi.flags & 4) != 0;
             let relative = (mi.flags & 1) != 0;
             if target_w > 0 && target_h > 0 && (mask_raw.is_some() || mi.default_color != 255) {
-                let mut proj = vec![mi.default_color; projected];
+                // Keep each mask sample in the same big-endian representation as its plane.
+                let bytes = if effective_depth == 16 { 2 } else { 1 };
+                let mut proj = vec![mi.default_color; projected * bytes];
                 if let Some(ref mbytes) = mask_raw {
                     let mw = (mi.right - mi.left).max(0) as usize;
                     let mh = (mi.bottom - mi.top).max(0) as usize;
@@ -1568,7 +1586,9 @@ fn read_psd_layers(
                             if dx < 0 || dx >= target_w as i64 {
                                 continue;
                             }
-                            proj[(dy as usize) * target_w + (dx as usize)] = mbytes[my * mw + mx];
+                            let dst = (dy as usize * target_w + dx as usize) * bytes;
+                            let src = (my * mw + mx) * bytes;
+                            proj[dst..dst + bytes].copy_from_slice(&mbytes[src..src + bytes]);
                         }
                     }
                 }
@@ -1577,16 +1597,9 @@ fn read_psd_layers(
                         *v = 255u8.saturating_sub(*v);
                     }
                 }
-                let mut m_rgba = vec![255u8; projected.checked_mul(4).ok_or("PSD mask byte overflow")?];
-                for (i, &g) in proj.iter().enumerate() {
-                    let o = i * 4;
-                    m_rgba[o] = g;
-                    m_rgba[o + 1] = g;
-                    m_rgba[o + 2] = g;
-                    m_rgba[o + 3] = 255;
-                }
                 let mp = out_dir.join(format!("psd-mask-{idx:03}.png"));
-                write_rgba_png(&mp, target_w as u32, target_h as u32, &m_rgba)?;
+                write_psd_pixels(&mp, target_w as u32, target_h as u32, effective_depth, 1,
+                    [Some(&proj), None, None, None, None])?;
                 mask_png_path = Some(mp.to_string_lossy().to_string());
             }
         }
@@ -1723,7 +1736,7 @@ fn read_psd_layers(
     if count != 0 && ordered.is_empty() {
         return Err("PSD had no usable layer previews".into());
     }
-    Ok((doc_width, doc_height, ordered))
+    Ok((doc_width, doc_height, if effective_depth == 16 { 16 } else { 8 }, ordered))
 }
 
 /// Pure-Rust decoder for Section 5 (Merged Composite Image Data) of flattened `.psd`/`.psb` files.
@@ -1840,20 +1853,14 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         let mut ch_blob = Vec::with_capacity(2 + slice.len());
         ch_blob.extend_from_slice(&0u16.to_be_bytes());
         ch_blob.extend_from_slice(slice);
-        planes.push(decode_psd_channel_to_u8(&ch_blob, w, h, depth, is_psb)?);
+        planes.push(decode_psd_channel(&ch_blob, w, h, depth, is_psb)?);
     }
 
-    let alpha = planes.get(colors).map(Vec::as_slice);
-    let rgba = channels_to_rgba(
-        npix,
-        color_mode,
-        planes.first().map(|v| v.as_slice()),
-        planes.get(1).map(|v| v.as_slice()),
-        planes.get(2).map(|v| v.as_slice()),
-        planes.get(3).map(|v| v.as_slice()),
-        alpha,
-    );
-    write_rgba_png(dst_png, width, height, &rgba)?;
+    write_psd_pixels(dst_png, width, height, depth, color_mode, [
+        planes.first().map(Vec::as_slice), planes.get(1).map(Vec::as_slice),
+        planes.get(2).map(Vec::as_slice), planes.get(3).map(Vec::as_slice),
+        planes.get(colors).map(Vec::as_slice),
+    ])?;
     Ok((width, height))
 }
 
@@ -1892,9 +1899,18 @@ fn sips_to_png(src: &Path, _dst_png: &Path) -> Result<(), String> {
     ))
 }
 
+fn png_depth(path: &Path) -> Result<u16, String> {
+    let mut header = [0; 25];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).map_err(|e| e.to_string())?;
+    Ok(if header[24] == 16 { 16 } else { 8 })
+}
+
 fn decode_with_image_crate_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
     let img = image::open(src)
         .map_err(|e| format!("Built-in decoder could not read {}: {e}", src.display()))?;
+    if img.color().bytes_per_pixel() == img.color().channel_count() * 2 {
+        return img.to_rgba16().save(dst_png).map_err(|e| e.to_string());
+    }
     let rgba = img.to_rgba8();
     write_rgba_png(dst_png, rgba.width(), rgba.height(), rgba.as_raw())
 }
@@ -1912,6 +1928,14 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         .and_then(|s| s.to_str())
         .unwrap_or("Imported")
         .to_string();
+    if ext == "hdr" {
+        // The Radiance decoder in document.importImage returns linear float pixels.
+        return Ok(ExternalImportResult {
+            kind: "raster".into(), name: stem, width: 0, height: 0, bit_depth: 32,
+            raster_path: Some(src.to_string_lossy().into_owned()), layers: Vec::new(),
+            warnings: Vec::new(), format_label: "Radiance HDR".into(),
+        });
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1923,13 +1947,14 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
 
     if ext == "psd" || ext == "psb" {
         match read_psd_layers(src, &job_dir, &mut warnings) {
-            Ok((w, h, layers)) if !layers.is_empty() => {
+            Ok((w, h, bit_depth, layers)) if !layers.is_empty() => {
                 let label = if ext == "psb" {
                     "Photoshop PSB (Multi-Layer)"
                 } else {
                     "Photoshop PSD (Multi-Layer)"
                 };
                 return Ok(ExternalImportResult {
+                    bit_depth,
                     kind: "psd-layers".into(),
                     name: stem,
                     width: w,
@@ -1953,6 +1978,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             return Err(format!("Could not decode PSD/PSB composite from {}", src.display()));
         }
         return Ok(ExternalImportResult {
+            bit_depth: png_depth(&out_png)?,
             kind: "raster".into(),
             name: stem,
             width: 0,
@@ -1991,6 +2017,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         if let Ok(out) = status {
             if out.status.success() && out_png.is_file() {
                 return Ok(ExternalImportResult {
+                    bit_depth: png_depth(&out_png)?,
                     kind: "raster".into(),
                     name: stem,
                     width: 0,
@@ -2004,6 +2031,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         }
         sips_to_png(src, &out_png)?;
         return Ok(ExternalImportResult {
+            bit_depth: png_depth(&out_png)?,
             kind: "raster".into(),
             name: stem,
             width: 0,
@@ -2043,6 +2071,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         if let Ok(out) = status {
             if out.status.success() && out_png.is_file() {
                 return Ok(ExternalImportResult {
+                    bit_depth: png_depth(&out_png)?,
                     kind: "raster".into(),
                     name: stem,
                     width: 0,
@@ -2056,6 +2085,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         }
         sips_to_png(src, &out_png)?;
         return Ok(ExternalImportResult {
+            bit_depth: png_depth(&out_png)?,
             kind: "raster".into(),
             name: stem,
             width: 0,
@@ -2074,6 +2104,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         sips_to_png(src, &out_png)?;
     }
     Ok(ExternalImportResult {
+        bit_depth: png_depth(&out_png)?,
         kind: "raster".into(),
         name: stem,
         width: 0,
@@ -2479,7 +2510,7 @@ mod tests {
     }
 
     #[test]
-    fn psd_import_warns_for_high_depth_and_non_pixel_features() {
+    fn psd_import_warns_for_non_pixel_features_without_false_depth_loss() {
         let dir = std::env::temp_dir().join(format!("nc-features-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("features.psd");
@@ -2504,7 +2535,9 @@ mod tests {
         data.extend_from_slice(&info);
         fs::write(&path, data).unwrap();
         let imported = prepare_external_import(&path, &dir).unwrap();
-        for feature in ["16-bit", "adjustment", "fill", "shape"] {
+        assert_eq!(imported.bit_depth, 16);
+        assert!(!imported.warnings.iter().any(|w| w.contains("converted to 8 bits")));
+        for feature in ["adjustment", "fill", "shape"] {
             assert!(imported.warnings.iter().any(|w| w.contains(feature)), "{imported:?}");
         }
         fs::remove_dir_all(dir).unwrap();
@@ -2731,22 +2764,53 @@ mod tests {
         let mut ch8 = Vec::with_capacity(2 + z8.len());
         ch8.extend_from_slice(&3u16.to_be_bytes());
         ch8.extend_from_slice(&z8);
-        let dec8 = decode_psd_channel_to_u8(&ch8, 4, 2, 8, false).expect("decode comp=3 8-bit");
+        let dec8 = decode_psd_channel(&ch8, 4, 2, 8, false).expect("decode comp=3 8-bit");
         assert_eq!(dec8, orig8);
 
-        // 2. Test 16-bit raw channel downconversion (0xFFFF -> 255, 0x8000 -> 128, 0x0000 -> 0)
+        // 2. Raw 16-bit samples retain both bytes, in PSD byte order.
         let mut ch16 = vec![0u8, 0u8];
         for v in [0xFFFFu16, 0x8000u16, 0x0000u16, 0x4000u16] {
             ch16.extend_from_slice(&v.to_be_bytes());
         }
-        let dec16 = decode_psd_channel_to_u8(&ch16, 2, 2, 16, false).expect("decode 16-bit");
-        assert_eq!(dec16[0], 255);
-        assert_eq!(dec16[1], 128);
-        assert_eq!(dec16[2], 0);
+        let dec16 = decode_psd_channel(&ch16, 2, 2, 16, false).expect("decode 16-bit");
+        assert_eq!(dec16, ch16[2..]);
 
         // 3. Test CMYK inverted channel conversion (pure cyan C=100% -> ch0=0, ch1=255, ch2=255, ch3=255 -> RGB(0,255,255))
         let rgba = channels_to_rgba(1, 4, Some(&[0]), Some(&[255]), Some(&[255]), Some(&[255]), Some(&[255]));
         assert_eq!(rgba, vec![0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn wave2_deep_psd_and_psb_keep_low_bits_in_layer_and_composite() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-depth"));
+        fs::create_dir_all(&dir).unwrap();
+        let pixels = [31000u16, 31001, 31002, 65535, 40000, 40001, 40002, 65535];
+        let layers = [PsdExportLayer {
+            kind: PsdLayerKind::Pixel, name: "Gradient".into(), x: 0, y: 0, width: 2, height: 1,
+            opacity: 1.0, visible: true, mode: "normal".into(), clipped: false,
+            rgba: Vec::new(), rgba16: Some(pixels.to_vec()), mask: Some(PsdExportMask {
+                x: 0, y: 0, width: 2, height: 1, disabled: false,
+                gray: Vec::new(), gray16: Some(vec![30000, 30001]),
+            }),
+        }];
+        for is_psb in [false, true] {
+            let path = dir.join(if is_psb { "test.psb" } else { "test.psd" });
+            write_psd_or_psb_multilayer(&path, 2, 1, PsdWriteOptions {
+                is_psb, bit_depth: 16, dpi_x: 72.0, dpi_y: 72.0,
+            }, &layers, &[], Some(&pixels)).unwrap();
+            let import = prepare_external_import(&path, &dir).unwrap();
+            assert_eq!(serde_json::to_value(&import).unwrap()["bitDepth"], 16);
+            let mask = image::open(import.layers[0].mask_png_path.as_ref().unwrap()).unwrap();
+            assert_eq!(mask.into_luma16().into_raw(), [30000, 30001]);
+            let comp = dir.join("composite.png");
+            decode_psd_composite_to_png(&path, &comp).unwrap();
+            for png in [Path::new(&import.layers[0].png_path), &comp] {
+                let img = image::open(png).unwrap();
+                assert_eq!(img.color(), image::ColorType::Rgba16);
+                assert_eq!(img.into_rgba16().into_raw(), pixels);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

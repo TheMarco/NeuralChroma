@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Aperture, CloudFog, Sun, X } from "@phosphor-icons/react";
-import { LayerNode, localVisionAction } from "../protocol";
+import { LayerNode, localDepthMapBytes } from "../protocol";
 
 interface DepthStudioDialogProps {
   open: boolean;
@@ -261,18 +261,17 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     let alive = true;
     const urls: string[] = [];
     setLoading(true);
-    void localVisionAction({
+    void localDepthMapBytes({
       document: documentId,
       incarnation,
       layerId: layer.id,
-      action: "depth-map",
     })
       .then((res) => {
-        if (!alive || !res.depthPng || !res.sourcePng) return;
-        const sArr = new Uint8Array(res.sourcePng);
-        const dArr = new Uint8Array(res.depthPng);
-        const sUrl = URL.createObjectURL(new Blob([sArr], { type: "image/png" }));
-        const dUrl = URL.createObjectURL(new Blob([dArr], { type: "image/png" }));
+        if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) return;
+        const sArr = res.sourcePng;
+        const dArr = res.depthPng;
+        const sUrl = URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
+        const dUrl = URL.createObjectURL(new Blob([new Uint8Array(dArr)], { type: "image/png" }));
         urls.push(sUrl, dUrl);
         const sImg = new Image();
         const dImg = new Image();

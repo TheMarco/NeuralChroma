@@ -401,6 +401,24 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     }
   }, [open]);
 
+  const visionPlanOriginRef = useRef<{ documentId: string; incarnation: number } | null>(null);
+  const refPlanOriginRef = useRef<{ documentId: string; incarnation: number } | null>(null);
+
+  // Clear document-scoped Vision-LLM & Reverse-Look plans on document/tab switch so
+  // a plan generated for Document A can never execute against Document B!
+  useEffect(() => {
+    visionPlanOriginRef.current = null;
+    refPlanOriginRef.current = null;
+    setVisionSteps([]);
+    setVisionCritique(null);
+    setVisionSummary(null);
+    setVerifyDiffB64(null);
+    setVerifyPct(null);
+    setVerifyReport(null);
+    setRefSteps([]);
+    setRefAnalysis(null);
+  }, [documentId, incarnation]);
+
   const plannedSteps = useMemo(() => planNaturalLanguageEdits(prompt), [prompt]);
 
   if (!open) return null;
@@ -434,12 +452,16 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
       const effectivePrompt = styleLock
         ? `${prompt.trim()}\n\nFollow active Brand Style Lock: ${styleLock}`
         : prompt.trim();
+      const planDocId = documentId;
+      const planInc = incarnation;
       const res = await llmArtDirectorPlan({
-        document: documentId,
-        incarnation,
+        document: planDocId,
+        incarnation: planInc,
         prompt: effectivePrompt,
         includeImage: seeCanvas,
       });
+      if (documentId !== planDocId || incarnation !== planInc) return;
+      visionPlanOriginRef.current = { documentId: planDocId, incarnation: planInc };
       setVisionCritique(res.plan.critique ?? null);
       setVisionSummary(res.plan.summary ?? `Plan via ${res.provider}/${res.model}`);
       setVisionSteps(Array.isArray(res.plan.steps) ? res.plan.steps : []);
@@ -451,17 +473,27 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     }
   };
 
-  const executeVisionSteps = async (stepsToRun: LlmPlanStep[], goalLabel: string, verify: boolean) => {
+  const executeVisionSteps = async (
+    stepsToRun: LlmPlanStep[],
+    goalLabel: string,
+    verify: boolean,
+    origin: { documentId: string; incarnation: number } | null
+  ) => {
     if (!documentId || incarnation === null || stepsToRun.length === 0) return;
+    if (origin && (origin.documentId !== documentId || origin.incarnation !== incarnation)) {
+      setErrorMsg("This plan was generated for another document. Re-run planning on the active document.");
+      return;
+    }
     setRunning(true);
     setErrorMsg(null);
     try {
+      const effectiveVerify = Boolean(verify && seeCanvas);
       const res = await llmExecuteAndVerify({
         document: documentId,
         incarnation,
         goal: goalLabel,
         steps: stepsToRun,
-        runVerify: verify,
+        runVerify: effectiveVerify,
       });
       if (res.execution?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.execution.snapshot);
@@ -497,7 +529,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
       }
       const [x, y, w, h] = res.box;
       setSemResult(
-        `Masked "${res.grounded.label ?? semQuery}" at box [${(x * 100).toFixed(0)}%, ${(y * 100).toFixed(0)}%, ${(w * 100).toFixed(0)}%×${(h * 100).toFixed(0)}%] with Apple Vision foreground matting.`
+        `Masked "${res.grounded.label ?? semQuery}" at box [${(x * 100).toFixed(0)}%, ${(y * 100).toFixed(0)}%, ${(w * 100).toFixed(0)}%×${(h * 100).toFixed(0)}%] with foreground matting.`
       );
     } catch (e) {
       setErrorMsg(String(e));
@@ -527,12 +559,16 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     setRunning(true);
     setErrorMsg(null);
     try {
+      const planDocId = documentId;
+      const planInc = incarnation;
       const res = await llmReverseEngineerLook({
-        document: documentId,
-        incarnation,
+        document: planDocId,
+        incarnation: planInc,
         layerId: activeLayerId,
         referencePath: refPath,
       });
+      if (documentId !== planDocId || incarnation !== planInc) return;
+      refPlanOriginRef.current = { documentId: planDocId, incarnation: planInc };
       setRefAnalysis(res.look.analysis ?? null);
       setRefSteps(Array.isArray(res.look.steps) ? res.look.steps : []);
       setStatusMsg(`Reverse-engineered "${res.look.summary ?? "Reference Look"}" (${(res.look.steps ?? []).length} editable steps).`);
@@ -587,6 +623,29 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
         ? "locally (0600 file — OS Keychain unavailable)"
         : "saved";
       setStatusMsg(`Saved ${PROVIDER_DEFAULTS[saved.provider].label} (${saved.model}) config (${storageLabel}).`);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const clearStoredLlmKey = async () => {
+    setRunning(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const saved = await llmSaveConfig({
+        provider,
+        model,
+        baseUrl,
+        apiKey: "",
+        keepExistingKey: false,
+        temperature,
+      });
+      setLlmCfg(saved);
+      setApiKeyInput("");
+      setStatusMsg(`Removed stored API key for ${PROVIDER_DEFAULTS[saved.provider].label}.`);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -685,8 +744,13 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                     <input type="checkbox" checked={seeCanvas} onChange={(e) => setSeeCanvas(e.target.checked)} />
                     See SoM Canvas
                   </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={selfVerify} onChange={(e) => setSelfVerify(e.target.checked)} />
+                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: seeCanvas ? "pointer" : "not-allowed", opacity: seeCanvas ? 1 : 0.55 }}>
+                    <input
+                      type="checkbox"
+                      checked={seeCanvas && selfVerify}
+                      disabled={!seeCanvas}
+                      onChange={(e) => setSelfVerify(e.target.checked)}
+                    />
                     Visual Self-Verify
                   </label>
                 </div>
@@ -812,7 +876,8 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                           void executeVisionSteps(
                             verifyReport.refinementSteps ?? [],
                             `${prompt} (refinement)`,
-                            false
+                            false,
+                            visionPlanOriginRef.current
                           )
                         }
                       >
@@ -907,7 +972,14 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                   type="button"
                   className="btn btn-primary"
                   disabled={running}
-                  onClick={() => void executeVisionSteps(refSteps, "Apply reverse-engineered reference look", false)}
+                  onClick={() =>
+                    void executeVisionSteps(
+                      refSteps,
+                      "Apply reverse-engineered reference look",
+                      false,
+                      refPlanOriginRef.current
+                    )
+                  }
                 >
                   <Play size={14} weight="fill" aria-hidden="true" /> Apply {refSteps.length} Non-Destructive Steps
                 </button>
@@ -1011,6 +1083,16 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
               </label>
             </div>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              {llmCfg?.hasApiKey && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={running}
+                  onClick={() => void clearStoredLlmKey()}
+                >
+                  Remove Stored Key
+                </button>
+              )}
               <button type="button" className="btn btn-secondary" disabled={running} onClick={() => void testLlmSettings()}>
                 Test Connection
               </button>
@@ -1052,10 +1134,17 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                 type="button"
                 className="btn btn-primary"
                 disabled={busy || running || !hasDoc}
-                onClick={() => void executeVisionSteps(visionSteps, prompt, selfVerify)}
+                onClick={() =>
+                  void executeVisionSteps(
+                    visionSteps,
+                    prompt,
+                    seeCanvas && selfVerify,
+                    visionPlanOriginRef.current
+                  )
+                }
               >
                 <Play size={14} weight="fill" aria-hidden="true" />{" "}
-                {selfVerify ? `Execute & Self-Verify (${visionSteps.length})` : `Execute ${visionSteps.length} Steps`}
+                {seeCanvas && selfVerify ? `Execute & Self-Verify (${visionSteps.length})` : `Execute ${visionSteps.length} Steps`}
               </button>
             )}
           </div>

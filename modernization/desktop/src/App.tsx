@@ -346,6 +346,24 @@ interface OpenTab {
   uncertainDirty?: boolean;
 }
 
+function pruneSelectedDescendants(layers: LayerNode[], ids: string[]): string[] {
+  const selected = new Set(ids);
+  const kept: string[] = [];
+  const walk = (nodes: LayerNode[], ancestorSelected: boolean) => {
+    for (const n of nodes) {
+      const isSel = selected.has(n.id);
+      if (isSel && !ancestorSelected) {
+        kept.push(n.id);
+      }
+      if (n.children && n.children.length > 0) {
+        walk(n.children, ancestorSelected || isSel);
+      }
+    }
+  };
+  walk(layers, false);
+  return kept.length > 0 ? kept : ids;
+}
+
 function isInternalRecoveryPath(path: string): boolean {
   if (!path) return false;
   const norm = path.replace(/\\/g, "/").toLowerCase();
@@ -916,6 +934,14 @@ export const App: React.FC = () => {
   const visibilityQueueRef = useRef<Promise<void>>(Promise.resolve());
   const switchActiveTabRef = useRef<(nextDocId: string | null) => void>(() => {});
   const lastViewportDocKeyRef = useRef<string | null>(null);
+  const freshTextLayerIdRef = useRef<string | null>(null);
+  const preMaskColorsRef = useRef<{ fg: string; bg: string } | null>(null);
+  const nudgeQueueRef = useRef<{
+    dx: number;
+    dy: number;
+    kind: "layer" | "selection";
+    inFlight: boolean;
+  }>({ dx: 0, dy: 0, kind: "layer", inFlight: false });
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.snapshot.document === activeDocId) ?? null,
@@ -1242,7 +1268,7 @@ export const App: React.FC = () => {
           : [primaryId];
       if (ids.length === 0) return;
 
-      let curDoc = st.doc;
+      let curDoc = latestSnapshotByDocRef.current.get(st.doc.document) ?? st.doc;
       for (const layerId of ids) {
         const env = await docCommand<{
           snapshot: DocumentSnapshot;
@@ -1749,6 +1775,7 @@ export const App: React.FC = () => {
           component: "layer",
         });
         // Immediately enter inline on-canvas typing mode (Photoshop parity!)
+        freshTextLayerIdRef.current = env.data.layerId;
         setInlineTextEditId(env.data.layerId);
         announce("Created live text layer — start typing");
       } else {
@@ -3439,6 +3466,7 @@ export const App: React.FC = () => {
       setDraftPathPoints([]);
       controllerRef.current?.setDraftPathPoints([]);
       setInlineTextEditId(null);
+      freshTextLayerIdRef.current = null;
       setSplitCompareActive(false);
       controllerRef.current?.setSplitCompare(false);
       setCloneSource(null);
@@ -3510,7 +3538,6 @@ export const App: React.FC = () => {
       const isExternal =
         lower.endsWith(".psd") ||
         lower.endsWith(".psb") ||
-        lower.endsWith(".hdr") ||
         lower.endsWith(".exr") ||
         lower.endsWith(".heic") ||
         lower.endsWith(".heif") ||
@@ -3528,6 +3555,7 @@ export const App: React.FC = () => {
         lower.endsWith(".raf");
       const isRaster =
         isExternal ||
+        lower.endsWith(".hdr") ||
         lower.endsWith(".png") ||
         lower.endsWith(".jpg") ||
         lower.endsWith(".jpeg") ||
@@ -3555,7 +3583,12 @@ export const App: React.FC = () => {
                 width: Math.max(1, extRes.width),
                 height: Math.max(1, extRes.height),
                 background: "transparent",
-                precision: "u8-non-linear",
+                precision:
+                  extRes.bitDepth === 16
+                    ? "u16-non-linear"
+                    : extRes.bitDepth === 32
+                    ? "float-linear"
+                    : "u8-non-linear",
               },
             });
             if (!created.ok || !created.data?.snapshot) {
@@ -4585,7 +4618,7 @@ export const App: React.FC = () => {
         !targetDoc.path ||
         targetDoc.imported ||
         Boolean(targetTab?.recoveredFromCheckpoint) ||
-        targetDoc.path.includes("/recovery/");
+        isInternalRecoveryPath(targetDoc.path);
       if (mustChooseDest) {
         const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|ps[db])$/i, "");
         const suggested = targetTab?.suggestedSavePath
@@ -5301,6 +5334,18 @@ export const App: React.FC = () => {
           }
         }
 
+        // H17: Fit Full Canvas and Active Layer MCP/Inline AI results to exact target bounds
+        // and place at the captured region's offset instead of raw provider dimensions at (0, 0).
+        const placeX = job.capturedRegion ? job.capturedRegion.x : 0;
+        const placeY = job.capturedRegion ? job.capturedRegion.y : 0;
+        const fitW = Math.max(1, job.capturedRegion ? job.capturedRegion.width : targetDoc.width);
+        const fitH = Math.max(1, job.capturedRegion ? job.capturedRegion.height : targetDoc.height);
+        const fittedUnmaskedPath = await fitMcpCandidate({
+          assetPath: asset.path,
+          width: fitW,
+          height: fitH,
+        }).catch(() => asset.path);
+
         const env = await docCommand<{
           layerId: string;
           snapshot: DocumentSnapshot;
@@ -5309,7 +5354,7 @@ export const App: React.FC = () => {
           expectedSession: targetDoc.session,
           document: targetDoc.document,
           incarnation: targetDoc.incarnation,
-          arguments: { path: asset.path, x: 0, y: 0 },
+          arguments: { path: fittedUnmaskedPath, x: placeX, y: placeY },
         });
         recordCommandTiming("layer.placeLinked", env);
         if (env.ok && env.data?.snapshot) {
@@ -5690,6 +5735,24 @@ export const App: React.FC = () => {
       }
       const remaining = tabsRef.current.filter((t) => t.snapshot.document !== targetDocId);
       const nextDoc = closingActive ? (remaining[0]?.snapshot.document ?? null) : null;
+      // Clean up any orphaned stale-vision candidate bound to the closing document
+      setBanner((prev) => {
+        if (prev?.visionConflict?.document === targetDocId) {
+          const c = prev.visionConflict;
+          void localVisionResolveConflict({
+            resolution: "discard",
+            document: c.document,
+            incarnation: c.incarnation,
+            expectedSession: c.session,
+            layerId: c.layerId,
+            action: c.action,
+            candidatePath: c.candidatePath,
+            invertMask: c.invertMask,
+          }).catch(() => {});
+          return null;
+        }
+        return prev;
+      });
       if (closingActive) {
         switchActiveTab(nextDoc);
         setCompatOpen(false);
@@ -5765,6 +5828,7 @@ export const App: React.FC = () => {
       setDraftPathPoints([]);
       controllerRef.current?.setDraftPathPoints([]);
       setInlineTextEditId(null);
+      freshTextLayerIdRef.current = null;
       setSplitCompareActive(false);
       controllerRef.current?.setSplitCompare(false);
       setBanner({
@@ -5832,8 +5896,19 @@ export const App: React.FC = () => {
         })
       );
       if (nextTarget.component === "mask") {
+        if (!preMaskColorsRef.current) {
+          preMaskColorsRef.current = {
+            fg: stateRef.current.brushColor,
+            bg: stateRef.current.secondaryColor,
+          };
+        }
         setBrushColor("#ffffff");
         setSecondaryColor("#000000");
+      } else if (preMaskColorsRef.current) {
+        const saved = preMaskColorsRef.current;
+        preMaskColorsRef.current = null;
+        setBrushColor(saved.fg);
+        setSecondaryColor(saved.bg);
       }
       setBanner((prev) => (prev?.code === "TARGET_LOCKED" ? null : prev));
     },
@@ -5886,10 +5961,11 @@ export const App: React.FC = () => {
   const handleDuplicateLayer = useCallback(
     async (layerId: string) => {
       if (!doc) return;
-      const targetIds =
+      const rawTargets =
         selectedIds.length > 1 && selectedIds.includes(layerId)
           ? [...selectedIds]
           : [layerId];
+      const targetIds = pruneSelectedDescendants(doc.layers, rawTargets);
       let curDoc = doc;
       let lastCreatedId = layerId;
       let lastDirty: DirtyRect[] | undefined;
@@ -5930,10 +6006,11 @@ export const App: React.FC = () => {
   const handleDeleteLayer = useCallback(
     async (layerId: string, singleOnly = false) => {
       if (!doc) return;
-      const targetIds =
+      const rawTargets =
         !singleOnly && selectedIds.length > 1 && selectedIds.includes(layerId)
           ? [...selectedIds]
           : [layerId];
+      const targetIds = pruneSelectedDescendants(doc.layers, rawTargets);
       // Section 6: choose nearest surviving sibling, then parent
       const targetSet = new Set(targetIds);
       const loc = findLayerLocation(doc.layers, layerId);
@@ -6078,7 +6155,8 @@ export const App: React.FC = () => {
 
   const handleGroupSelected = useCallback(async () => {
     if (!doc) return;
-    if (selectedIds.length >= 2) {
+    const prunedIds = pruneSelectedDescendants(doc.layers, selectedIds);
+    if (prunedIds.length >= 2) {
       const env = await docCommand<{
         groupId: string;
         snapshot: DocumentSnapshot;
@@ -6087,7 +6165,7 @@ export const App: React.FC = () => {
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
-        arguments: { layerIds: selectedIds, name: "Group" },
+        arguments: { layerIds: prunedIds, name: "Group" },
       });
       recordCommandTiming("layer.groupSelected", env);
       if (env.ok && env.data?.snapshot) {
@@ -6973,16 +7051,17 @@ export const App: React.FC = () => {
         if (res.envelope?.ok && res.envelope.data?.snapshot) {
           applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
         }
+        const engineLabel = platformCaps?.engineLabel ?? "Local Engine";
         const msg =
           action === "lift-subject"
             ? opts?.invertMask
-              ? "Masked subject via Apple Neural Engine"
-              : "Isolated subject matte via Apple Neural Engine"
+              ? `Masked subject via ${engineLabel}`
+              : `Isolated subject matte via ${engineLabel}`
             : action === "select-sky"
-            ? "Isolated sky matte locally"
+            ? `Isolated sky matte via ${engineLabel}`
             : action === "auto-enhance"
-            ? "Applied Apple ML Auto-Enhance"
-            : `Upscaled layer ${opts?.scale ?? 2}× via Apple Metal GPU`;
+            ? `Applied Auto-Enhance via ${engineLabel}`
+            : `Upscaled layer ${opts?.scale ?? 2}× via ${engineLabel}`;
         announce(msg);
         return "applied";
       } catch (err) {
@@ -6992,7 +7071,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, applySnapshot]
+    [announce, applySnapshot, platformCaps?.engineLabel]
   );
 
   const handleLocalVision = useCallback(
@@ -7401,27 +7480,60 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
-  // Pillar 3: Commit full-resolution WebGL2 Liquify or Mesh/Perspective Warp pixels cleanly back to layer
+  // Pillar 3: Commit full-resolution WebGL2 Liquify, Mesh/Perspective Warp, or Generator pixels cleanly back to layer
   const handleCommitWebglLayerPixels = useCallback(
-    async (rgba: Uint8Array, width: number, height: number, label: string, asNewLayerName?: string) => {
-      if (!doc || !activeLayer) return;
+    async (
+      rgba: Uint8Array,
+      width: number,
+      height: number,
+      label: string,
+      asNewLayerName?: string,
+      opts?: { placeAtOrigin?: boolean; offsetX?: number; offsetY?: number; blendMode?: string }
+    ) => {
+      if (!doc) return;
+      if (!asNewLayerName && !activeLayer) return;
       setBusyCmd(true);
       try {
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
-          layerId: activeLayer.id,
+          layerId: activeLayer?.id,
           width,
           height,
           rgba,
           asNewLayerName,
+          offsetX: opts?.offsetX,
+          offsetY: opts?.offsetY,
+          placeAtOrigin: opts?.placeAtOrigin,
         });
         if (!env.ok || !env.data?.snapshot) {
           const msg = env.error?.message ?? `Failed to commit ${label}`;
           setBanner({ severity: "error", message: msg });
           throw new Error(msg);
         }
-        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        let finalSnap = env.data.snapshot;
+        let finalDirty = env.data.dirtyRegions;
+        if (opts?.blendMode && opts.blendMode !== "normal" && env.data.layerId) {
+          const mEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
+            "layer.setMode",
+            {
+              document: finalSnap.document,
+              incarnation: finalSnap.incarnation,
+              arguments: { layerId: env.data.layerId, mode: opts.blendMode },
+            }
+          );
+          if (mEnv.ok && mEnv.data?.snapshot) {
+            finalSnap = mEnv.data.snapshot;
+            finalDirty = mEnv.data.dirtyRegions ?? finalDirty;
+          }
+        }
+        applySnapshot(finalSnap, finalDirty);
+        if (doc.precision !== "u8-non-linear") {
+          setBanner({
+            severity: "info",
+            message: `Committed ${label} via 8-bit GPU studio buffer on ${doc.precision} document.`,
+          });
+        }
         announce(`Committed ${label} to layer`);
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
@@ -11031,17 +11143,17 @@ export const App: React.FC = () => {
       },
       {
         id: "vision.liftSubject",
-        label: "Select Subject / Remove Background (Local Apple Neural Engine)",
+        label: `Mask Subject / Remove Background (${platformCaps?.engineLabel ?? "Local AI"})`,
         category: "Selection",
-        synonyms: ["select subject", "remove background", "cutout", "matting", "apple vision", "neural", "pixelmator"],
+        synonyms: ["select subject", "mask subject", "remove background", "cutout", "matting", "apple vision", "neural", "pixelmator"],
         enabled: !!activeLayer && activeLayer.kind !== "group",
         run: () => void handleLocalVision("lift-subject", { invertMask: false }),
       },
       {
         id: "vision.selectSky",
-        label: "Select Sky (Local Horizon Mask)",
+        label: `Mask Sky (${platformCaps?.engineLabel ?? "Local AI"} Horizon Mask)`,
         category: "Selection",
-        synonyms: ["select sky", "sky replacement", "landscape", "mask sky"],
+        synonyms: ["select sky", "mask sky", "sky replacement", "landscape"],
         enabled: !!activeLayer && activeLayer.kind !== "group",
         run: () => void handleLocalVision("select-sky"),
       },
@@ -11982,7 +12094,12 @@ export const App: React.FC = () => {
         if (isEditableField(e.target)) {
           if (inlineTextEditId) {
             e.preventDefault();
+            const cancelId = inlineTextEditId;
             setInlineTextEditId(null);
+            if (freshTextLayerIdRef.current === cancelId) {
+              freshTextLayerIdRef.current = null;
+              void handleDeleteLayer(cancelId, true);
+            }
           }
           return;
         }
@@ -12095,7 +12212,7 @@ export const App: React.FC = () => {
       if (isEditableField(e.target)) return;
 
       // Cmd/Ctrl+W webview close-tab fallback
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "w")) {
         if (doc) {
           e.preventDefault();
           handleRequestCloseDoc(doc.document);
@@ -12104,7 +12221,7 @@ export const App: React.FC = () => {
       }
 
       // Windows/Linux Ctrl+Y Redo support
-      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "y") {
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "y")) {
         e.preventDefault();
         void handleRedo();
         return;
@@ -12239,7 +12356,7 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && !e.altKey && e.key.toLowerCase() === "u") {
+      if (mod && !e.altKey && matchLetterShortcut(e, "u")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
           if (e.shiftKey) {
@@ -12250,14 +12367,14 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "i") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "i")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
           void handleApplyInstantEffect(activeLayer.id, "gegl:invert-gamma", "Invert Colors", {});
         }
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "t") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "t")) {
         e.preventDefault();
         if (doc && activeLayer) {
           setTool("move");
@@ -12265,22 +12382,22 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === "a") {
+      if (mod && matchLetterShortcut(e, "a")) {
         e.preventDefault();
         void handleSelectAction("select.all");
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "d") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "d")) {
         e.preventDefault();
         void handleSelectAction("select.clear");
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "i") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "i")) {
         e.preventDefault();
         void handleSelectAction("select.invert");
         return;
       }
-      if (mod && e.key.toLowerCase() === "j") {
+      if (mod && matchLetterShortcut(e, "j")) {
         e.preventDefault();
         if (activeLayer) void handleLayerViaCopy(e.shiftKey);
         return;
@@ -12392,7 +12509,7 @@ export const App: React.FC = () => {
         }
       }
 
-      if (mod && e.key.toLowerCase() === "z") {
+      if (mod && matchLetterShortcut(e, "z")) {
         e.preventDefault();
         if (e.shiftKey) void handleRedo();
         else void handleUndo();
@@ -12435,48 +12552,78 @@ export const App: React.FC = () => {
           tool === "lasso" ||
           tool === "poly-lasso" ||
           tool === "wand";
+        const enqueueNudge = (kind: "layer" | "selection") => {
+          const q = nudgeQueueRef.current;
+          if (q.kind !== kind && !q.inFlight) {
+            q.dx = 0;
+            q.dy = 0;
+          }
+          q.kind = kind;
+          q.dx += dx;
+          q.dy += dy;
+          if (q.inFlight) return;
+          q.inFlight = true;
+          void (async () => {
+            try {
+              while (q.dx !== 0 || q.dy !== 0) {
+                const stepDx = q.dx;
+                const stepDy = q.dy;
+                const stepKind = q.kind;
+                q.dx = 0;
+                q.dy = 0;
+                if (stepKind === "selection") {
+                  await handleMoveSelectionContent(stepDx, stepDy, true, false);
+                } else {
+                  await stateRef.current.translateActiveLayer(stepDx, stepDy);
+                }
+              }
+            } finally {
+              q.inFlight = false;
+            }
+          })();
+        };
         if (isSelTool && doc?.selection && !doc.selection.empty) {
           e.preventDefault();
-          void handleMoveSelectionContent(dx, dy, true, false);
+          enqueueNudge("selection");
           return;
         }
         if (tool === "move" && activeLayer) {
           e.preventDefault();
-          void translateActiveLayer(dx, dy);
+          enqueueNudge("layer");
           return;
         }
       }
 
       // Single-key tool & brush shortcuts: ignore while actively dragging/painting!
+      // Uses matchLetterShortcut + e.code bracket fallbacks so Cyrillic/Greek/Hebrew/Arabic & ISO keyboards work!
       if (!mod && !e.altKey && !controllerRef.current?.isGestureActive()) {
-        const k = e.key.toLowerCase();
-        if (k === "v") setTool("move");
-        else if (k === "u") setTool("shape");
-        else if (k === "m") {
+        if (matchLetterShortcut(e, "v")) setTool("move");
+        else if (matchLetterShortcut(e, "u")) setTool("shape");
+        else if (matchLetterShortcut(e, "m")) {
           setTool((cur) => (cur === "rect-select" ? "ellipse-select" : "rect-select"));
-        } else if (k === "l") {
+        } else if (matchLetterShortcut(e, "l")) {
           setTool((cur) => (cur === "lasso" ? "poly-lasso" : "lasso"));
-        } else if (k === "g") {
+        } else if (matchLetterShortcut(e, "g")) {
           setTool((cur) => (cur === "bucket" ? "gradient" : "bucket"));
-        } else if (k === "w") setTool("wand");
-        else if (e.key === "\\") handleToggleSplitCompare();
-        else if (k === "c") setTool("crop");
-        else if (k === "b") setTool("brush");
-        else if (k === "e") setTool("eraser");
-        else if (k === "p") setTool("pencil");
-        else if (k === "s") setTool("clone");
-        else if (k === "j") {
+        } else if (matchLetterShortcut(e, "w")) setTool("wand");
+        else if (e.key === "\\" || e.code === "Backslash") handleToggleSplitCompare();
+        else if (matchLetterShortcut(e, "c")) setTool("crop");
+        else if (matchLetterShortcut(e, "b")) setTool("brush");
+        else if (matchLetterShortcut(e, "e")) setTool("eraser");
+        else if (matchLetterShortcut(e, "p")) setTool("pencil");
+        else if (matchLetterShortcut(e, "s")) setTool("clone");
+        else if (matchLetterShortcut(e, "j")) {
           if (e.shiftKey) setClippingOverlay((v) => !v);
           else setTool("heal");
-        } else if (k === "o") {
+        } else if (matchLetterShortcut(e, "o")) {
           setTool((cur) => (cur === "dodge" ? "burn" : "dodge"));
-        } else if (k === "r") setTool("smudge");
-        else if (k === "n") setTool("pen");
-        else if (k === "i") setTool("eyedropper");
-        else if (k === "t") setTool("text");
-        else if (k === "h") setTool("hand");
-        else if (k === "z") setTool("zoom");
-        else if (k === "q" && doc) {
+        } else if (matchLetterShortcut(e, "r")) setTool("smudge");
+        else if (matchLetterShortcut(e, "n")) setTool("pen");
+        else if (matchLetterShortcut(e, "i")) setTool("eyedropper");
+        else if (matchLetterShortcut(e, "t")) setTool("text");
+        else if (matchLetterShortcut(e, "h")) setTool("hand");
+        else if (matchLetterShortcut(e, "z")) setTool("zoom");
+        else if (matchLetterShortcut(e, "q") && doc) {
           const curPt = lastCursorClientRef.current;
           setRadialPalettePos((prev) =>
             prev
@@ -12486,25 +12633,25 @@ export const App: React.FC = () => {
                   y: curPt.y || window.innerHeight * 0.48,
                 }
           );
-        } else if (k === "x") swapColors();
-        else if (k === "d") resetColorsBW();
-        else if (e.key === "[") {
+        } else if (matchLetterShortcut(e, "x")) swapColors();
+        else if (matchLetterShortcut(e, "d")) resetColorsBW();
+        else if (e.key === "[" || (!e.shiftKey && e.code === "BracketLeft")) {
           setBrushSize((s) => {
             const step = s <= 10 ? 1 : s <= 30 ? 2 : s <= 100 ? 5 : Math.max(10, Math.round(s * 0.12));
             return Math.max(1, s - step);
           });
-        } else if (e.key === "]") {
+        } else if (e.key === "]" || (!e.shiftKey && e.code === "BracketRight")) {
           setBrushSize((s) => {
             const step = s < 10 ? 1 : s < 30 ? 2 : s < 100 ? 5 : Math.max(10, Math.round(s * 0.12));
             return Math.min(500, s + step);
           });
-        } else if (e.key === "{") {
+        } else if (e.key === "{" || (e.shiftKey && e.code === "BracketLeft")) {
           setBrushHardness((h) => {
             const next = Math.max(0.0, Number((h - 0.1).toFixed(2)));
             controllerRef.current?.setBrushHardness(next, true);
             return next;
           });
-        } else if (e.key === "}") {
+        } else if (e.key === "}" || (e.shiftKey && e.code === "BracketRight")) {
           setBrushHardness((h) => {
             const next = Math.min(1.0, Number((h + 0.1).toFixed(2)));
             controllerRef.current?.setBrushHardness(next, true);
@@ -13251,13 +13398,26 @@ export const App: React.FC = () => {
                     screenRect={rect}
                     zoom={viewport.zoom}
                     onCommit={(nextContent) => {
+                      const wasFresh = freshTextLayerIdRef.current === textLayer.id;
+                      freshTextLayerIdRef.current = null;
                       setInlineTextEditId(null);
+                      if (wasFresh && !nextContent.trim()) {
+                        void handleDeleteLayer(textLayer.id, true);
+                        return;
+                      }
                       void handleUpdateText({
                         layerId: textLayer.id,
                         content: nextContent,
                       });
                     }}
-                    onCancel={() => setInlineTextEditId(null)}
+                    onCancel={() => {
+                      const wasFresh = freshTextLayerIdRef.current === textLayer.id;
+                      freshTextLayerIdRef.current = null;
+                      setInlineTextEditId(null);
+                      if (wasFresh) {
+                        void handleDeleteLayer(textLayer.id, true);
+                      }
+                    }}
                   />
                 );
               })()}
@@ -16833,7 +16993,9 @@ export const App: React.FC = () => {
             ctx.fillRect(0, 0, doc.width, doc.height);
           }
           const rgba = new Uint8Array(ctx.getImageData(0, 0, doc.width, doc.height).data);
-          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Pattern Fill", `Pattern: ${pat.name}`);
+          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Pattern Fill", `Pattern: ${pat.name}`, {
+            placeAtOrigin: true,
+          });
         }}
         onApplyGradientFill={async (grad: ImportedGradient) => {
           if (!doc) return;
@@ -16849,7 +17011,9 @@ export const App: React.FC = () => {
           ctx.fillStyle = lg;
           ctx.fillRect(0, 0, doc.width, doc.height);
           const rgba = new Uint8Array(ctx.getImageData(0, 0, doc.width, doc.height).data);
-          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Gradient Fill", `Gradient: ${grad.name}`);
+          await handleCommitWebglLayerPixels(rgba, doc.width, doc.height, "Gradient Fill", `Gradient: ${grad.name}`, {
+            placeAtOrigin: true,
+          });
         }}
         onRunCompiledSkill={async (skill: SavedAgentSkill) => {
           if (!doc || !activeLayer) return;
@@ -16911,7 +17075,7 @@ export const App: React.FC = () => {
           busy={busyCmd}
           onClose={() => setProceduralStudioOpen(false)}
           onCommitLayer={(rgba, w, h, layerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, { placeAtOrigin: true })
           }
         />
       )}
@@ -16924,7 +17088,7 @@ export const App: React.FC = () => {
           busy={busyCmd}
           onClose={() => setTextWarpOpen(false)}
           onCommitLayer={(rgba, w, h, layerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, { placeAtOrigin: true })
           }
         />
       )}
@@ -16982,7 +17146,7 @@ export const App: React.FC = () => {
           busy={busyCmd}
           onClose={() => setVectorPathfinderOpen(false)}
           onCommitLayer={(rgba, w, h, layerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, { placeAtOrigin: true })
           }
         />
       )}
@@ -16997,8 +17161,11 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setSmartMockupOpen(false)}
-          onCommitLayer={(rgba, w, h, layerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName)
+          onCommitLayer={(rgba, w, h, layerName, blendMode) =>
+            handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, {
+              placeAtOrigin: true,
+              blendMode,
+            })
           }
         />
       )}

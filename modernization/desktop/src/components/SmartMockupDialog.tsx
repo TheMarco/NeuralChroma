@@ -148,7 +148,7 @@ interface SmartMockupDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommitLayer: (rgba: Uint8Array, w: number, h: number, layerName: string) => Promise<void>;
+  onCommitLayer: (rgba: Uint8Array, w: number, h: number, layerName: string, blendMode?: string) => Promise<void>;
 }
 
 export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
@@ -272,7 +272,7 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
   const handleCommit = async () => {
     const rawW = Math.max(256, Math.round(docWidth || 1280));
     const rawH = Math.max(256, Math.round(docHeight || 720));
-    const clampScale = Math.min(1, 2048 / Math.max(rawW, rawH));
+    const clampScale = Math.min(1, 8192 / Math.max(rawW, rawH));
     const outW = Math.max(1, Math.round(rawW * clampScale));
     const outH = Math.max(1, Math.round(rawH * clampScale));
     const c = document.createElement("canvas");
@@ -283,7 +283,8 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
       drawQuadWarp(ctx, artRef.current, corners, outW, outH, bend, sheen, "source-over", opacity);
     }
     const data = ctx.getImageData(0, 0, outW, outH).data;
-    await onCommitLayer(new Uint8Array(data.buffer), outW, outH, `Smart Mockup (${sourceFileLabel})`);
+    const gimpBlend = blend === "source-over" ? "normal" : blend;
+    await onCommitLayer(new Uint8Array(data.buffer), outW, outH, `Smart Mockup (${sourceFileLabel})`, gimpBlend);
     onClose();
   };
 

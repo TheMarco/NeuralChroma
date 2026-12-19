@@ -485,8 +485,15 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         activeLayerId: activeLayer?.id ?? null,
         hasSelection,
       });
+      // If user clicked Cancel during "Preparing…" or switched tabs before executeInlineAiTarget
+      // resolved, immediately cancel the newly created backend job so paid generation stops!
+      if (!mountedRef.current || runGenRef.current !== genId) {
+        if (isTauri && job?.jobId) {
+          void cancelMcpJob(job.jobId).catch(() => {});
+        }
+        return;
+      }
       recordSessionSpend(costEst);
-      if (!mountedRef.current || runGenRef.current !== genId) return;
       autoAppliedJobIdRef.current = null;
       setActiveJob(job);
       setActiveAssetIdx(0);
@@ -560,6 +567,17 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setActiveJob(null);
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [onDiscardLayer, previewLayerId]);
+
+  const activeJobIdRef = useRef<string | null>(null);
+  activeJobIdRef.current = activeJob?.state === "running" ? activeJob.jobId : null;
+  useEffect(() => {
+    return () => {
+      runGenRef.current += 1;
+      if (isTauri && activeJobIdRef.current) {
+        void cancelMcpJob(activeJobIdRef.current).catch(() => {});
+      }
+    };
+  }, [isTauri]);
 
   const handleCancelRunning = useCallback(() => {
     runGenRef.current += 1;

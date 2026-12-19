@@ -199,6 +199,37 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
     });
   };
 
+  const pendingColorTimerRef = useRef<number | null>(null);
+  const pendingColorHexRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingColorTimerRef.current !== null) {
+        window.clearTimeout(pendingColorTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flushColorHex = (hex: string) => {
+    pendingColorHexRef.current = null;
+    if (pendingColorTimerRef.current !== null) {
+      window.clearTimeout(pendingColorTimerRef.current);
+      pendingColorTimerRef.current = null;
+    }
+    applyAll({ colorHex: hex });
+  };
+
+  const scheduleColorHex = (hex: string) => {
+    pendingColorHexRef.current = hex;
+    if (pendingColorTimerRef.current !== null) return;
+    pendingColorTimerRef.current = window.setTimeout(() => {
+      pendingColorTimerRef.current = null;
+      const latest = pendingColorHexRef.current;
+      pendingColorHexRef.current = null;
+      if (latest) applyAll({ colorHex: latest });
+    }, 90);
+  };
+
   return (
     <section className="inspector-section typo-inspector" aria-label="Typography Inspector">
       <div className="section-header">
@@ -446,8 +477,14 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
             value={colorHex}
             disabled={busy}
             onChange={(e) => {
-              setColorHex(e.target.value);
-              applyAll({ colorHex: e.target.value });
+              const nextHex = e.target.value;
+              setColorHex(nextHex);
+              scheduleColorHex(nextHex);
+            }}
+            onBlur={(e) => {
+              if (pendingColorHexRef.current) {
+                flushColorHex(e.target.value);
+              }
             }}
           />
           <span className="tabular">{colorHex.toUpperCase()}</span>

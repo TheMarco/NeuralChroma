@@ -1012,7 +1012,7 @@ pub fn detect_platform_capabilities() -> PlatformCapabilities {
     let engine_label = if has_apple {
         "Apple Neural Engine & Metal".to_string()
     } else {
-        "Cross-Platform Native Rust Engine".to_string()
+        "Offline Cross-Platform Engine".to_string()
     };
     PlatformCapabilities {
         os: std::env::consts::OS.to_string(),

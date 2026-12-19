@@ -11,6 +11,58 @@ const MAX_GENERATIONS: usize = 2;
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// Serialize the entire read/modify/rename cycle across app instances. A live
+// writer keeps an OS lock too, so a long checksum cannot be mistaken for a crash.
+struct ManifestLock {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl ManifestLock {
+    fn acquire(root: &Path) -> Result<Self, String> {
+        use std::time::{Duration, Instant};
+        fs::create_dir_all(root).map_err(|e| format!("Create recovery directory: {e}"))?;
+        let path = root.join("manifest.lock");
+        let stale = |metadata: std::io::Result<fs::Metadata>| {
+            metadata.and_then(|m| m.modified()).ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age >= Duration::from_secs(60))
+        };
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(5);
+        loop {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    let guard = Self { path, file };
+                    guard.file.try_lock().map_err(|e| format!("Lock recovery manifest: {e}"))?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+                        if stale(file.metadata()) && file.try_lock().is_ok()
+                            && stale(fs::metadata(&path))
+                            && fs::remove_file(&path).is_ok() {
+                            continue;
+                        }
+                    }
+                    if start.elapsed() >= Duration::from_secs(10) {
+                        return Err("Timed out waiting for the recovery manifest lock".into());
+                    }
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(100));
+                }
+                Err(e) => return Err(format!("Create recovery manifest lock: {e}")),
+            }
+        }
+    }
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn in_flight_checkpoints() -> &'static Mutex<HashSet<PathBuf>> {
     static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
@@ -146,6 +198,7 @@ pub fn begin_checkpoint_write(
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
+    let _lock = ManifestLock::acquire(&root)?;
     let manifest = load_manifest_raw(&root);
     let prev_gen = manifest
         .entries
@@ -172,7 +225,8 @@ pub fn begin_checkpoint_write(
     let mut chosen = None;
     for offset in 0..max_slots {
         let slot = ((prev_gen + offset) % max_slots) + 1;
-        let candidate = root.join(format!("{safe}-gen{slot}.xcf"));
+        // The manifest lock is released while the worker writes the checkpoint.
+        let candidate = root.join(format!("{safe}-gen{slot}-{}.xcf", std::process::id()));
         if !avoid.iter().any(|p| same_file_path(&candidate, p)) {
             chosen = Some(candidate);
             break;
@@ -327,6 +381,13 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     if !root.exists() {
         return Vec::new();
     }
+    let lock = match ManifestLock::acquire(&root) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            eprintln!("Skipping recovery cleanup: {e}");
+            None
+        }
+    };
     let mut manifest = load_manifest_raw(&root);
     let mut valid = Vec::new();
     let mut changed = false;
@@ -347,7 +408,7 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
         if verify_xcf_checksum(&cp, &entry.sha256) {
             refresh_source_status(&mut entry);
             valid.push(entry);
-        } else {
+        } else if lock.is_some() {
             quarantine_file(&root, &cp);
             changed = true;
         }
@@ -384,6 +445,7 @@ pub fn record_checkpoint(
     }
     let digest = sha256_hex(&bytes);
 
+    let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
     let prev_gen = manifest
         .entries
@@ -430,6 +492,7 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }
+    let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
     let to_remove: Vec<String> = manifest
         .entries
@@ -444,6 +507,8 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
         .iter()
         .map(|e| e.checkpoint_path.as_str())
         .collect();
+    // Publish the new manifest before removing any files it used to reference.
+    save_manifest_atomic(&root, &manifest)?;
     for cp in &to_remove {
         if !still_referenced.contains(cp.as_str()) {
             let _ = fs::remove_file(cp);
@@ -451,11 +516,17 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     }
     let safe = sanitize_key(doc_key);
     let prefix = format!("{safe}-gen");
+    let in_flight = in_flight_checkpoints().lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                if fname.starts_with(&prefix) && fname.ends_with(".xcf") {
+                let Some(slot) = fname.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".xcf")) else {
+                    continue;
+                };
+                // Other instances may still be writing a new unregistered generation.
+                let ours = slot.split('-').nth(1).is_none_or(|pid| pid.parse() == Ok(std::process::id()));
+                if ours && !in_flight.contains(&p) {
                     let cand_s = p.display().to_string();
                     if !still_referenced.contains(cand_s.as_str()) {
                         let _ = fs::remove_file(&p);
@@ -464,7 +535,7 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
             }
         }
     }
-    save_manifest_atomic(&root, &manifest)
+    Ok(())
 }
 
 /// Hardware-accelerated FIPS 180-4 SHA-256 returning 32 raw digest bytes (via `sha2` crate).
@@ -496,6 +567,27 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn wave2_manifest_lock_serializes_writers_and_reaps_stale_files() {
+        let root = std::env::temp_dir().join(generate_recovery_uuid());
+        let lock = ManifestLock::acquire(&root).unwrap();
+        let path = root.join("manifest.lock");
+        let old = SystemTime::now() - std::time::Duration::from_secs(90);
+        lock.file.set_modified(old).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| ManifestLock::acquire(&root).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "live writer was evicted");
+            drop(lock);
+            drop(waiter.join().unwrap());
+        });
+        assert!(!path.exists());
+        fs::File::create(&path).unwrap().set_modified(old).unwrap();
+        drop(ManifestLock::acquire(&root).unwrap());
+        assert!(!path.exists());
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

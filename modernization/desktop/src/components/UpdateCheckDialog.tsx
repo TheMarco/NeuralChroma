@@ -286,7 +286,7 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
               <div className="update-hero-meta">
                 {result.publishedAt && (
                   <span>
-                    Published {new Date(result.publishedAt).toLocaleDateString()} · Signed &amp; verified on GitHub Releases
+                    Published {new Date(result.publishedAt).toLocaleDateString()} · GitHub Releases
                   </span>
                 )}
                 {result.downloadAssetName && (

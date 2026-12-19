@@ -27,7 +27,8 @@ export const AutomationDialog: React.FC<AutomationDialogProps> = ({
   const [allowOverwrite, setAllowOverwrite] = useState(false);
   const [summary, setSummary] = useState<BatchSummary | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyMode, setBusyMode] = useState<"idle" | "dry-run" | "run">("idle");
+  const busy = busyMode !== "idle";
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -79,27 +80,27 @@ export const AutomationDialog: React.FC<AutomationDialogProps> = ({
 
   const handleDryRun = async () => {
     setErrorMsg(null);
-    setBusy(true);
+    setBusyMode("dry-run");
     try {
       const res = await planBatchExport(buildCfg());
       setSummary(res);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusy(false);
+      setBusyMode("idle");
     }
   };
 
   const handleRun = async () => {
     setErrorMsg(null);
-    setBusy(true);
+    setBusyMode("run");
     try {
       const res = await runBatchExport(buildCfg());
       setSummary(res);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusy(false);
+      setBusyMode("idle");
     }
   };
 
@@ -288,7 +289,7 @@ export const AutomationDialog: React.FC<AutomationDialogProps> = ({
       </div>
 
       <div className="dialog-footer">
-        {busy && (
+        {busyMode === "run" && (
           <button
             type="button"
             className="btn btn-secondary"
@@ -303,7 +304,7 @@ export const AutomationDialog: React.FC<AutomationDialogProps> = ({
           disabled={busy || inputs.length === 0 || !outputDir}
           onClick={() => void handleDryRun()}
         >
-          Dry Run Preview
+          {busyMode === "dry-run" ? "Planning…" : "Dry Run Preview"}
         </button>
         <button
           type="button"

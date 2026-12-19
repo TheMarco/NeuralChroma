@@ -131,6 +131,8 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onOpenAbout,
   onReportBug,
 }) => {
+  const [confirmDiscardKey, setConfirmDiscardKey] = React.useState<string | null>(null);
+
   return (
     <div className="welcome-studio">
       <div className="welcome-shell">
@@ -323,10 +325,22 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
                       )}
                       <button
                         type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() => onDiscardRecovery(rec.docKey)}
+                        className={confirmDiscardKey === rec.docKey ? "btn btn-danger btn-xs" : "btn btn-ghost btn-xs"}
+                        onClick={() => {
+                          if (confirmDiscardKey !== rec.docKey) {
+                            setConfirmDiscardKey(rec.docKey);
+                            return;
+                          }
+                          setConfirmDiscardKey(null);
+                          onDiscardRecovery(rec.docKey);
+                        }}
+                        onBlur={() => {
+                          if (confirmDiscardKey === rec.docKey) {
+                            setConfirmDiscardKey(null);
+                          }
+                        }}
                       >
-                        Discard
+                        {confirmDiscardKey === rec.docKey ? "Confirm Discard?" : "Discard"}
                       </button>
                     </div>
                   </div>
