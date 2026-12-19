@@ -44,7 +44,8 @@ import {
 } from "../utils/mcpIntelligence";
 
 interface McpWorkflowChainsTabProps {
-  doc: DocumentSnapshot | null;
+  workerSession: string;
+  doc: DocumentSnapshot;
   activeLayer: LayerNode | null;
   servers: McpServerConfig[];
   onInsertAssetAsLayer: (
@@ -53,6 +54,7 @@ interface McpWorkflowChainsTabProps {
     masked: boolean,
     closeAfter?: boolean
   ) => Promise<string | null>;
+  onProtocolFailure: (command: string, env: import("../protocol").Envelope<unknown>) => void;
   onApplySnapshot?: (snapshot: DocumentSnapshot, dirtyRegions?: DirtyRect[]) => void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onSpendUpdated?: () => void;
@@ -164,10 +166,12 @@ function autoBindStepTool(
 }
 
 export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
+  workerSession,
   doc,
   activeLayer,
   servers,
   onInsertAssetAsLayer,
+  onProtocolFailure,
   onApplySnapshot,
   onOpenAssetAsDocument,
   onSpendUpdated,
@@ -438,6 +442,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
             throw new Error(`Step ${i + 1} (${step.label}) requires an active document layer.`);
           }
           const visRes = await localVisionAction({
+            expectedSession: workerSession,
             document: doc.document,
             incarnation: doc.incarnation,
             layerId: targetLayerId,
@@ -445,6 +450,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
             scale: step.localAction === "super-res" ? 2 : undefined,
           });
           if (!visRes.envelope?.ok) {
+            if (visRes.envelope) onProtocolFailure("local_vision_action", visRes.envelope);
             throw new Error(visRes.envelope?.error?.message || `Local vision step "${step.label}" failed.`);
           }
           if (visRes.envelope.data?.snapshot) {
@@ -494,8 +500,9 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
           toolName: tool.name,
           arguments: args,
           bindings: canvasBindings,
-          document: doc?.document ?? null,
-          incarnation: doc?.incarnation ?? null,
+          workerSession,
+          document: doc.document,
+          incarnation: doc.incarnation,
           activeLayerId: activeLayer?.id ?? null,
         });
         activeJobIdRef.current = started.jobId;

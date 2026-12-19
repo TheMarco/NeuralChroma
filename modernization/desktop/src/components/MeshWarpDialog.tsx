@@ -19,6 +19,7 @@ type WarpMode = "perspective" | "mesh";
 
 interface MeshWarpDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
@@ -256,6 +257,7 @@ const IDENTITY_CORNERS: Array<[number, number]> = [
 
 export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -297,7 +299,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     if (!isTauri) return;
     let alive = true;
     srcBufRef.current = null;
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 720).then((buf) => {
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 720).then((buf) => {
       if (!alive) return;
       srcBufRef.current = buf;
       setDims({ w: buf.w, h: buf.h });
@@ -321,7 +323,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       disposeCachedWarp(glCacheRef.current, true);
       glCacheRef.current = null;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   useEffect(() => {
     if (open && glCacheRef.current && canvasRef.current) {

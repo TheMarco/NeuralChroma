@@ -2121,6 +2121,75 @@ create_document (Request *r)
   return register_document (r, image, name, FALSE);
 }
 
+/* Never send a truncated path that could be mistaken for a destination.
+ * Budget for JSON escaping even for control characters in imported names. */
+static const gchar *
+bounded_label (const gchar *value,
+               gsize        budget)
+{
+  const guchar *p = (const guchar *) value;
+
+  if (! p)
+    return "";
+  for (; *p; p++)
+    {
+      gsize cost = *p < 32 ? 6 : (*p == '"' || *p == '\\') ? 2 : 1;
+
+      if (cost > budget)
+        return "";
+      budget -= cost;
+    }
+  return value;
+}
+
+static void
+compact_state (Request    *r,
+               JsonObject *state)
+{
+  Document  *doc = r->doc;
+  GimpImage *image = doc->image;
+
+  json_object_set_string_member (state, "document", doc->id);
+  json_object_set_int_member (state, "incarnation", doc->incarnation);
+  json_object_set_string_member (state, "session", r->worker->session_id);
+  json_object_set_int_member (state, "revision", doc->revision);
+  json_object_set_boolean_member (state, "dirty", doc->metadata_dirty || gimp_image_is_dirty (image));
+  json_object_set_string_member (state, "path", bounded_label (doc->path, 1024));
+  json_object_set_string_member (state, "name", bounded_label (doc->name, 320));
+  json_object_set_int_member (state, "width", gimp_image_get_width (image));
+  json_object_set_int_member (state, "height", gimp_image_get_height (image));
+}
+
+static gboolean
+state_query (Request *r)
+{
+  GimpImage  *image = r->doc->image;
+  JsonObject *history = json_object_new ();
+
+  compact_state (r, r->data);
+  json_object_set_int_member (history, "undoDepth", gimp_undo_stack_get_depth (gimp_image_get_undo_stack (image)));
+  json_object_set_int_member (history, "redoDepth", gimp_undo_stack_get_depth (gimp_image_get_redo_stack (image)));
+  json_object_set_object_member (r->data, "history", history);
+  return TRUE;
+}
+
+static void
+save_ack (Request  *r,
+          gboolean  compact)
+{
+  json_object_set_int_member (r->data, "savedRevision", r->doc->revision);
+  if (compact)
+    {
+      JsonObject *state = json_object_new ();
+
+      json_object_remove_member (r->data, "snapshot");
+      compact_state (r, state);
+      json_object_set_object_member (r->data, "state", state);
+    }
+  else
+    snapshot (r);
+}
+
 static gboolean
 check_save_revision (Request *r)
 {
@@ -2143,6 +2212,11 @@ save_document (Request *r)
   gboolean     save_as = json_object_has_member (r->args, "destPath");
   const gchar *path = optional_string (r->args, "destPath", doc->path);
   GError      *error = NULL;
+  gboolean     compact = FALSE;
+
+  if (json_object_has_member (r->args, "compact") &&
+      ! get_bool (r->args, "compact", &compact))
+    return invalid (r, "compact");
 
   if (! save_as && doc->protected_open)
     return fail (r, "PROTECTED_DOCUMENT", "Save the converted project to a new file", "destPath");
@@ -2165,8 +2239,7 @@ save_document (Request *r)
       doc->protected_open = FALSE;
     }
   json_object_set_string_member (r->data, "destPath", doc->path);
-  json_object_set_int_member (r->data, "savedRevision", doc->revision);
-  snapshot (r);
+  save_ack (r, compact);
   return TRUE;
 }
 
@@ -2175,6 +2248,11 @@ save_copy (Request *r)
 {
   const gchar *path = get_string (r->args, "destPath");
   GError      *error = NULL;
+  gboolean     compact = FALSE;
+
+  if (json_object_has_member (r->args, "compact") &&
+      ! get_bool (r->args, "compact", &compact))
+    return invalid (r, "compact");
 
   if (! path || ! *path)
     return invalid (r, "destPath");
@@ -2184,7 +2262,7 @@ save_copy (Request *r)
     return native_error (r, error, "destPath");
 
   json_object_set_string_member (r->data, "destPath", path);
-  snapshot (r);
+  save_ack (r, compact);
   return TRUE;
 }
 
@@ -11065,6 +11143,7 @@ static const CommandSpec commands[] =
   { "document.open",          RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.importImage",   RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.create",        RUN_SESSION, create_document,     0,        { NULL } },
+  { "document.state",         RUN_QUERY,   state_query,         0,        { "read:document" } },
   { "document.snapshot",      RUN_QUERY,   snapshot_query,      0,        { "read:document" } },
   { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
   { "document.saveCopy",      RUN_IDLE,    save_copy,           0,        { "read:document", "write:destination" } },
@@ -11289,6 +11368,10 @@ dispatch (Request    *r,
     return invalid (r, "arguments");
   r->args = json_node_get_object (args);
 
+  /* A client-selected identity must also fit the bounded state response.
+   * Reject an oversized ID during negotiation, never truncate a live ID. */
+  if (! worker->session_id && session && *session && ! *bounded_label (session, 128))
+    return invalid (r, "session");
   if (! worker->session_id)
     worker->session_id = session && *session ? g_strdup (session) : g_uuid_string_random ();
   if (session && *session && ! str_eq (session, worker->session_id))
@@ -11509,6 +11592,13 @@ handle_frame (Worker      *worker,
 
   elapsed = (g_get_monotonic_time () - start) / 1000.0;
   response = encode_response (&r, request_id, elapsed, &length);
+  if (length > MAX_JSON && ! r.error && r.doc &&
+      (str_eq (r.command, "document.save") || str_eq (r.command, "document.saveCopy")))
+    {
+      g_free (response);
+      save_ack (&r, TRUE);
+      response = encode_response (&r, request_id, elapsed, &length);
+    }
   if (length > MAX_JSON)
     {
       gboolean restored = FALSE;

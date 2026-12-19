@@ -426,6 +426,7 @@ export async function executeInlineAiTarget(params: {
   target: InlineAiTarget;
   prompt: string;
   scope: InlineAiScope;
+  workerSession?: string;
   documentId: string | null;
   incarnation: number | null;
   activeLayerId: string | null;
@@ -499,6 +500,7 @@ export async function executeInlineAiTarget(params: {
         parameters: modelParams,
       },
       bindings,
+      workerSession: params.workerSession,
       document: documentId,
       incarnation,
       activeLayerId,
@@ -533,6 +535,7 @@ export async function executeInlineAiTarget(params: {
     toolName: tool.name,
     arguments: args,
     bindings,
+    workerSession: params.workerSession,
     document: documentId,
     incarnation,
     activeLayerId,

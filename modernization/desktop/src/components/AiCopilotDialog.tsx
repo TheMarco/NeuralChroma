@@ -528,10 +528,10 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
         steps: stepsToRun,
         runVerify: effectiveVerify,
       });
-      if (activeTarget.current !== target) return;
       if (res.execution?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.execution.snapshot);
       }
+      if (activeTarget.current !== target) return;
       setVerifyDiffB64(res.diffPreviewBase64 ?? null);
       setVerifyPct(res.changedPercent ?? null);
       setVerifyReport(res.verification ?? null);
@@ -560,10 +560,10 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
         description: semQuery.trim(),
         feather: semFeather,
       });
-      if (activeTarget.current !== target) return;
       if (res.envelope?.data?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.envelope.data.snapshot);
       }
+      if (activeTarget.current !== target) return;
       const [x, y, w, h] = res.box;
       setSemResult(
         `Masked "${res.grounded.label ?? semQuery}" at box [${(x * 100).toFixed(0)}%, ${(y * 100).toFixed(0)}%, ${(w * 100).toFixed(0)}%×${(h * 100).toFixed(0)}%] with foreground matting.`
@@ -625,11 +625,11 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
         incarnation,
         renameAll,
       });
-      if (activeTarget.current !== target) return;
-      setRenameLog(res.renames ?? []);
       if (res.execution?.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.execution.snapshot);
       }
+      if (activeTarget.current !== target) return;
+      setRenameLog(res.renames ?? []);
       setStatusMsg(`Renamed ${(res.renames ?? []).length} layer(s) semantically.`);
     } catch (e) {
       setErrorMsg(String(e));

@@ -584,9 +584,12 @@ impl Drop for WorkerProfile {
 }
 
 pub struct WorkerHost {
+    pub(super) uncertain_docs: super::UncertainDocs,
     profile: Option<WorkerProfile>,
     #[cfg(test)]
     pub(crate) max_undo_levels: Option<u32>,
+    #[cfg(test)]
+    pub(crate) pad_request_id: Option<(&'static str, usize)>,
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout: Option<BufReader<ChildStdout>>,
@@ -607,6 +610,9 @@ impl WorkerHost {
         Self {
             #[cfg(test)]
             max_undo_levels: None,
+            #[cfg(test)]
+            pad_request_id: None,
+            uncertain_docs: Default::default(),
             child: None,
             profile: None,
             stdin: None,
@@ -851,6 +857,7 @@ impl WorkerHost {
             .and_then(Value::as_str)
             .or_else(|| ping_resp.get("session").and_then(Value::as_str))
             .map(ToString::to_string);
+        self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).enter(self.session_id.clone());
         self.gimp_version = ping_resp
             .pointer("/data/gimpVersion")
             .and_then(Value::as_str)
@@ -938,6 +945,13 @@ impl WorkerHost {
         self.exchange_seq += 1;
         let request_id = format!("req-{}", self.exchange_seq);
 
+        // Use a valid echoed correlation ID to put one compound step over
+        // the real worker frame limit without synthesizing an error reply.
+        #[cfg(test)]
+        let request_id = match self.pad_request_id {
+            Some((cmd, n)) if cmd == command => request_id + &"x".repeat(n),
+            _ => request_id,
+        };
         let mut env_obj = serde_json::Map::new();
         env_obj.insert("protocol".to_string(), json!(PROTOCOL_VERSION));
         env_obj.insert("requestId".to_string(), json!(request_id));
@@ -1000,6 +1014,10 @@ impl WorkerHost {
             }
         }
 
+        if let (Some(session), Some(doc), Some(inc)) = (self.session_id(), document, incarnation) {
+            self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+                .observe(command, session, doc, inc, &resp_val);
+        }
         Ok((resp_val, resp_bin_bytes, host_ms))
     }
 

@@ -280,6 +280,7 @@ function renderRelightWebGL(
 
 interface RelightStudioDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
@@ -296,6 +297,7 @@ interface RelightStudioDialogProps {
 
 export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -340,7 +342,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -365,7 +367,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   // Live 60fps WebGL2 Relight Preview
   useEffect(() => {

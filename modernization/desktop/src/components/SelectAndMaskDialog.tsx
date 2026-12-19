@@ -4,6 +4,7 @@ import { LayerNode, layerExportPngBytes } from "../protocol";
 
 interface SelectAndMaskDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number;
   docRevision?: number;
@@ -25,6 +26,7 @@ type OverlayViewMode = "ruby" | "black" | "white" | "checker";
 
 export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   docRevision = 0,
@@ -61,7 +63,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
     if (!isTauri) return;
     let alive = true;
     let url: string | null = null;
-    void layerExportPngBytes(documentId, incarnation, layer.id)
+    void layerExportPngBytes(documentId, incarnation, workerSession, layer.id)
       .then(({ png }) => {
         if (!alive) return;
         const copy = new Uint8Array(png.byteLength);
@@ -74,7 +76,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
       alive = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [open, documentId, incarnation, docRevision, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, docRevision, layer?.id]);
 
   // Draw live overlay preview on small canvas
   useEffect(() => {

@@ -40,6 +40,7 @@ const GRAD_MAP_PRESETS = [
 
 interface DevelopStudioDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
@@ -57,6 +58,7 @@ interface DevelopStudioDialogProps {
 
 export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -298,7 +300,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     let alive = true;
     srcImageRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
       .then((buf) => {
         if (!alive) return;
         srcImageRef.current = {
@@ -321,7 +323,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   // Unified single-source-of-truth Develop pipeline: preview and commit execute the exact
   // same float32 math (processDevelopFloat32), using unclipped HDR float32 preview input

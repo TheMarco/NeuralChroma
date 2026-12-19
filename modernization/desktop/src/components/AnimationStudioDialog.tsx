@@ -42,7 +42,8 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
       return;
     }
     if (!dlg.open) dlg.showModal();
-    if (!doc) return;
+    if (!doc?.session) return;
+    const workerSession = doc.session;
     setLoading(true);
     setStatusMsg(null);
     const rasterLayers = flattenLayers(doc.layers)
@@ -54,7 +55,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
     void Promise.all(
       targets.map(async (l: LayerNode) => {
         try {
-          const res = await layerExportPngBytes(doc.document, doc.incarnation, l.id);
+          const res = await layerExportPngBytes(doc.document, doc.incarnation, workerSession, l.id);
           const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
           return await createImageBitmap(blob);
         } catch {
@@ -68,7 +69,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
         setCurFrame(0);
       })
       .finally(() => setLoading(false));
-  }, [open, doc?.document, doc?.incarnation, activeLayer?.id]);
+  }, [open, doc?.session, doc?.document, doc?.incarnation, activeLayer?.id]);
 
   const totalFrames = mode === "frames" ? Math.max(1, frameBmpsRef.current.length) : frameCount;
 

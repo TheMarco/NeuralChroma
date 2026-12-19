@@ -19,6 +19,7 @@ export interface ColorWheelValues {
 interface ColorWheelsAndPresetsDialogProps {
   open: boolean;
   initialTab?: "presets" | "wheels" | "enhance";
+  workerSession: string;
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
@@ -144,6 +145,7 @@ function wheelVecToRgbShift(v: { x: number; y: number }): [number, number, numbe
 export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogProps> = ({
   open,
   initialTab = "presets",
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -188,7 +190,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 320)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320)
       .then((buf) => {
         if (!alive) return;
         setRawImage(buf);
@@ -198,7 +200,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     return () => {
       alive = false;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   if (!open || !layer) return null;
 

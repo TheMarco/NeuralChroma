@@ -193,6 +193,7 @@ interface McpStudioDialogProps {
       sourceBinding?: AiLayerSourceBinding | null;
     }
   ) => Promise<string | null>;
+  onProtocolFailure: (command: string, env: import("../protocol").Envelope<unknown>) => void;
   onApplySnapshot?: (snapshot: DocumentSnapshot, dirtyRegions?: DirtyRect[]) => void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onOpenLocalComfy?: () => void;
@@ -470,6 +471,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   onClose,
   onServersChanged,
   onInsertAssetAsLayer,
+  onProtocolFailure,
   onApplySnapshot,
   onOpenAssetAsDocument,
   onOpenLocalComfy,
@@ -1391,6 +1393,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         toolName: activeTool.name,
         arguments: payloadArgs,
         bindings,
+        workerSession: doc?.session,
         document: doc?.document ?? null,
         incarnation: doc?.incarnation ?? null,
         activeLayerId: activeLayer?.id ?? null,
@@ -1439,6 +1442,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     activeTool,
     bindings,
     doc?.document,
+    doc?.session,
     doc?.incarnation,
     formValues,
     isTauri,
@@ -3398,7 +3402,9 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
       {/* TAB 3: MULTI-PROVIDER WORKFLOW CHAINING (kept mounted while dialog is open so tab switches never orphan paid runs) */}
       <div style={{ display: tab === "chains" ? "contents" : "none" }}>
-        <McpWorkflowChainsTab
+        {doc?.session && <McpWorkflowChainsTab
+          workerSession={doc.session}
+          onProtocolFailure={onProtocolFailure}
           doc={doc}
           activeLayer={activeLayer}
           servers={servers}
@@ -3424,7 +3430,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           }}
           onSpendUpdated={() => setSessionSpend(getSessionSpend())}
           onSwitchToConnect={() => setTab("connect")}
-        />
+        />}
       </div>
 
       {/* TAB 3: BACKGROUND JOBS & NON-DESTRUCTIVE CANDIDATE GALLERY */}

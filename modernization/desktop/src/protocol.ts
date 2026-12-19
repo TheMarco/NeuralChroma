@@ -825,7 +825,7 @@ export async function discardRecovery(docKey: string, expected: RecoveryEntry): 
 
 export async function saveRecoveryCheckpoint(params: {
   expectedPrevious?: RecoveryEntry;
-  expectedSession?: string;
+  expectedSession: string;
   document: string;
   incarnation: number;
   docKey: string;
@@ -974,6 +974,7 @@ const QUIET_RECORD_COMMANDS = new Set([
   "session.inventory",
   "session.commands",
   "document.snapshot",
+  "document.state",
   "document.open",
   "document.create",
   "document.close",
@@ -1490,11 +1491,16 @@ export async function runMcpTool(params: {
   arguments: Record<string, unknown>;
   bindings?: Record<string, McpCanvasBinding>;
   document?: string | null;
+  workerSession?: string;
   incarnation?: number | null;
   activeLayerId?: string | null;
   scope?: "selection" | "layer" | "canvas" | "generate" | null;
 }): Promise<McpRunJob> {
+  if (params.document != null && !params.workerSession?.trim()) {
+    throw new Error("STALE_SESSION: Missing originating worker");
+  }
   return invoke<McpRunJob>("mcp_run_tool", {
+    workerSession: params.workerSession ?? null,
     serverId: params.serverId,
     toolName: params.toolName,
     arguments: params.arguments,
@@ -1749,7 +1755,7 @@ export interface VisionStaleConflict {
 export async function localVisionAction(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   action: "lift-subject" | "select-sky" | "auto-enhance" | "super-res" | "depth-map";
   scale?: number;
@@ -1778,7 +1784,7 @@ export async function localVisionResolveConflict(params: {
   resolution: "place-as-layer" | "open-as-document" | "discard";
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   action: string;
   candidatePath: string;
@@ -1804,7 +1810,7 @@ export async function localVisionResolveConflict(params: {
 export async function localMatchColor(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   referencePath: string;
   strength: number;
@@ -1822,7 +1828,7 @@ export async function localMatchColor(params: {
 export async function localRefineMask(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   smooth: number;
   feather: number;
@@ -1846,11 +1852,13 @@ export async function localRefineMask(params: {
 export async function layerExportPngBytes(
   document: string,
   incarnation: number,
+  expectedSession: string,
   layerId: string
 ): Promise<{ width: number; height: number; offsetX: number; offsetY: number; png: Uint8Array }> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_png_bytes", {
     document,
     incarnation,
+    expectedSession,
     layerId,
   });
   const { meta, pixels } = decodePackedBinary<{
@@ -1865,6 +1873,7 @@ export async function layerExportPngBytes(
 export async function layerExportStudioBuffer(
   document: string,
   incarnation: number,
+  expectedSession: string,
   layerId: string
 ): Promise<{
   width: number;
@@ -1880,6 +1889,7 @@ export async function layerExportStudioBuffer(
   const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_studio_buffer", {
     document,
     incarnation,
+    expectedSession,
     layerId,
   });
   const { meta, pixels } = decodePackedBinary<{
@@ -1910,7 +1920,7 @@ export async function layerExportStudioBuffer(
 export async function layerCommitRgbaBytes(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   baseRevision?: number;
   layerId?: string;
   width: number;
@@ -1951,7 +1961,7 @@ export async function layerCommitRgbaBytes(params: {
 export async function localDepthMapBytes(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
 }): Promise<{ meta: Record<string, unknown>; depthPng: Uint8Array; sourcePng: Uint8Array }> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("local_depth_map_bytes", {
@@ -2119,6 +2129,7 @@ export async function agentExportProvenance(
 }
 
 export async function agentSemanticMask(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   layerId: string;
@@ -2129,6 +2140,7 @@ export async function agentSemanticMask(params: {
 }
 
 export async function agentRenderAnnotatedPreview(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   maxEdge?: number;
@@ -2285,7 +2297,7 @@ export async function getStartupOpenPaths(): Promise<string[]> {
 export async function localContentAwareFill(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   x: number;
   y: number;
@@ -2301,7 +2313,7 @@ export async function localContentAwareFill(params: {
 export async function localOcrDerasterizeText(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   inpaintBackground?: boolean;
 }): Promise<{
@@ -2316,7 +2328,7 @@ export async function localOcrDerasterizeText(params: {
 export async function localExplodeToLayers(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
 }): Promise<{
   engine: string;
@@ -2329,7 +2341,7 @@ export async function localExplodeToLayers(params: {
 export async function localPortraitRetouch(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   skinSmooth: number;
   eyeBrighten: number;
@@ -2374,7 +2386,7 @@ export async function aiBatchFolderRun(params: {
 export async function localGenerativeExpand(params: {
   document: string;
   incarnation: number;
-  expectedSession?: string;
+  expectedSession: string;
   layerId: string;
   x: number;
   y: number;

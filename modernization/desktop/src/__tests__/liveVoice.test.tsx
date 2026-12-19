@@ -2,17 +2,28 @@ import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { AiCopilotDialog } from "../components/AiCopilotDialog";
+import { NodeGraphDialog } from "../components/NodeGraphDialog";
+import { McpWorkflowChainsTab } from "../components/McpWorkflowChainsTab";
+import { runMcpTool, type McpServerConfig } from "../protocol";
 import type { DocumentSnapshot, Envelope, RecoveryEntry } from "../protocol";
-import { BlendPreviewQueue, SessionCheckpoints, checkpointKey, needsSave, textHistoryAction } from "../utils/documentEdits";
+import { BlendPreviewQueue, SessionCheckpoints, checkpointKey, needsSave, restartSource, textHistoryAction } from "../utils/documentEdits";
 
 // Capture the live refs while rendering the App handlers without a WebView.
 // One SpeechRecognition instance stays running during the tab change.
 const harness = vi.hoisted(() => ({
+  semantic: false,
+  mount: undefined as undefined | (() => void),
+  dismiss: undefined as undefined | (() => void),
+  apply: undefined as undefined | ((snap: DocumentSnapshot) => void),
+  seed: undefined as undefined | DocumentSnapshot,
+  commit: undefined as undefined | ((rgba: Uint8Array, w: number, h: number, asNew: boolean) => Promise<void>),
   refs: [] as Array<{ current: unknown }>, invoke: vi.fn(),
   events: new Map<string, (event: { payload: unknown }) => void>(),
   subscribe: undefined as undefined | (() => void),
+  checkpoint: undefined as undefined | ((tab: TestTab) => void),
   save: undefined as undefined | ((id: string) => Promise<{ ok: boolean }>),
-  failure: undefined as undefined | ((command: string, env: Partial<Envelope>) => void),
+  failure: undefined as undefined | ((command: string, env: Partial<Envelope<unknown>>) => void),
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
@@ -26,12 +37,32 @@ vi.mock("@tauri-apps/api/core", async (load) => ({
 vi.mock("react", async (load) => {
   const react = await load<typeof import("react")>();
   return { ...react,
+    default: { ...react, useLayoutEffect(setup: () => void | (() => void), deps: unknown[]) {
+      if (harness.semantic) harness.mount = () => { harness.dismiss = setup() || undefined; };
+      else react.useLayoutEffect(setup, deps);
+    } },
+    useState(initial: unknown) {
+      if (harness.semantic && typeof initial === "string") {
+        if (initial === "copilot") initial = "semantic";
+        else if (!initial) initial = "subject";
+      }
+      return react.useState(initial);
+    },
+    useMemo(factory: () => unknown, deps: unknown[]) {
+      if (harness.seed && factory.toString().includes("tabs.find") && factory.toString().includes("activeDocId")) {
+        return { snapshot: harness.seed, selectedIds: [], target: { layerId: harness.seed.layers[0].id, component: "layer" } };
+      }
+      return react.useMemo(factory, deps);
+    },
     useEffect(effect: () => void, deps?: unknown[]) {
       if (effect.toString().includes("agent-doc-updated")) harness.subscribe = effect;
       react.useEffect(effect, deps);
     },
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
+      if (source.includes("computeDirtyInvalidationPlan")) harness.apply = callback;
+      if (source.includes("Color Wheels grade")) harness.commit = callback;
+      if (source.includes("saveRecoveryCheckpoint")) harness.checkpoint = callback;
       if (source.includes("savedRevision") && source.includes("document.save")) harness.save = callback;
       if (source.includes("env.uncertainOutcome")) harness.failure = callback;
       return react.useCallback(callback, deps);
@@ -45,10 +76,12 @@ vi.mock("react", async (load) => {
 });
 
 afterEach(() => {
+  harness.semantic = false;
+  harness.seed = harness.mount = harness.dismiss = harness.commit = harness.apply = undefined;
   harness.refs.length = 0;
   harness.events.clear();
   harness.subscribe = undefined;
-  harness.save = undefined;
+  harness.checkpoint = harness.save = undefined;
   harness.failure = undefined;
   harness.invoke.mockReset();
   vi.unstubAllGlobals();
@@ -443,7 +476,220 @@ it("preserves a checkpoint when uncertainty arrives while save cleanup is queued
   const cleanup = checkpoints.discard(tab, remove, "saved");
   checkpoints.markUncertain(a, 11);
   finish({ docKey: "A", revision: 10 } as RecoveryEntry);
-  await cleanup;
+  expect(await cleanup).toBe(false);
   expect(remove).not.toHaveBeenCalled();
   expect(checkpoints.written.has(key)).toBe(true);
+});
+
+function clickDialog(render: () => ReactNode, label: string) {
+  let click: (() => void) | undefined;
+  const find = (node: ReactNode) => {
+    if (Array.isArray(node)) return node.forEach(find);
+    if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)) return;
+    const children = node.props.children;
+    if (node.type === "button" && [children].flat().some((s) => typeof s === "string" && s.includes(label))) {
+      click = node.props.onClick;
+    }
+    find(children);
+  };
+  function Capture() { find(render()); return null; }
+  renderToStaticMarkup(<Capture />);
+  expect(click).toBeDefined();
+  harness.mount?.();
+  click!();
+}
+
+it.each(["mcp", "local-vision"])("rejects a delayed %s chain step on a reused document", async (kind) => {
+  const { a } = liveApp();
+  const doc = { ...a, document: "doc-1" };
+  const step = { kind: "mcp", label: "Model", prompt: "", serverId: "s", toolName: "generate" };
+  vi.stubGlobal("localStorage", { getItem: () => JSON.stringify([{
+    id: "chain", name: "Test", inputSource: "full-canvas", outputMode: "new-layer",
+    steps: [{ ...step, id: "1" }, { ...step, id: "2", kind, imageParamKey: "image", localAction: "lift-subject" }],
+  }]) });
+  const servers = [{ id: "s", name: "Studio", enabled: true, cachedTools: [
+    { name: "generate", inputSchema: { type: "object", properties: {} } },
+  ] }] as unknown as McpServerConfig[];
+  const exports = vi.fn();
+  let session = "W1";
+  harness.invoke.mockImplementation(async (name, args) => {
+    const expected = name === "mcp_run_tool" ? args.workerSession : args.expectedSession;
+    if (expected && expected !== session) throw new Error("STALE_SESSION");
+    if (session === "W2") exports();
+    session = "W2";
+    return { state: "completed", assets: [], textOutput: "done" };
+  });
+  clickDialog(() => McpWorkflowChainsTab({
+    doc, workerSession: "W1", activeLayer: doc.layers[0], servers, onApplySnapshot: vi.fn(),
+    onProtocolFailure: vi.fn(), onInsertAssetAsLayer: vi.fn(), onOpenAssetAsDocument: vi.fn(),
+    onSwitchToConnect: vi.fn(),
+  }) as ReactNode, "Run Chain");
+  await vi.waitFor(() => expect(harness.invoke).toHaveBeenCalledTimes(2));
+  const [[, first], [name, second]] = harness.invoke.mock.calls;
+  expect(first.workerSession).toBe("W1");
+  expect(second).toMatchObject({ document: "doc-1", incarnation: 1 });
+  if (kind === "mcp") {
+    expect(name).toBe("mcp_run_tool");
+    expect(second).toMatchObject({ workerSession: "W1", bindings: { image: { source: "full-canvas" } } });
+  } else {
+    expect(name).toBe("local_vision_action");
+    expect(second).toMatchObject({ expectedSession: "W1", action: "lift-subject" });
+  }
+  await expect(harness.invoke.mock.results[1].value).rejects.toThrow("STALE_SESSION");
+  expect(exports).not.toHaveBeenCalled();
+  await expect(runMcpTool({ ...first, workerSession: "" })).rejects.toThrow("STALE_SESSION");
+  expect(harness.invoke).toHaveBeenCalledTimes(2);
+});
+
+it.each(["STALE_SESSION", "FRAME_TOO_LARGE"])("protects the originating node graph tab on %s", async (code) => {
+  const { tabs, a, b, select } = liveApp();
+  const failure = vi.fn(harness.failure!);
+  harness.invoke.mockImplementation(async (name, args) => {
+    if (name === "local_vision_action") {
+      select(b);
+      if (code === "STALE_SESSION") tabs.current[0].snapshot = { ...a, session: "W2" };
+      return { envelope: { ok: true } };
+    }
+    if (args.command === "document.snapshot") return { ok: false };
+    if (code === "STALE_SESSION" && args.expectedSession === "W1") return { ok: false, error: { code } };
+    if (args.command === "filter.previewBegin") return { ok: true, data: { previewId: "p" } };
+    return { ok: false, uncertainOutcome: true, exchangeSeq: 11, error: { code } };
+  });
+  clickDialog(() => NodeGraphDialog({
+    open: true, documentId: a.document, workerSession: "W1", incarnation: 1, layer: a.layers[0],
+    onSnapshotUpdated: vi.fn(), onClose: vi.fn(), onProtocolFailure: failure,
+  }) as ReactNode, "Run Graph Pipeline");
+  await vi.waitFor(() => expect(failure).toHaveBeenCalled());
+  expect(harness.invoke.mock.calls.every(([, args]) => args.expectedSession === "W1")).toBe(true);
+  expect(failure.mock.calls[0][1]).toMatchObject({ requestDocument: { session: "W1", document: "A" }, error: { code } });
+  if (code === "STALE_SESSION") {
+    expect(harness.invoke.mock.calls.some(([, args]) => args.command === "filter.commitLive")).toBe(false);
+  }
+  expect(needsSave(tabs.current[0])).toBe(code === "FRAME_TOO_LARGE");
+  expect(needsSave(tabs.current[1])).toBe(false);
+});
+
+it("publishes a successful semantic mask on A after dismissing Copilot and switching to B", async () => {
+  const { a, b, select, tabs } = liveApp();
+  const publish = vi.fn(harness.apply!);
+  const edited = { ...a, dirty: true, revision: 11, exchangeSeq: 11 };
+  let finish!: () => void;
+  harness.invoke.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { finish = resolve; });
+    return { envelope: { ok: true, data: { snapshot: edited } }, box: [0, 0, 1, 1], grounded: {} };
+  });
+  harness.semantic = true;
+  clickDialog(() => AiCopilotDialog({
+    open: true, busy: false, workerSession: "W1", documentId: "A", incarnation: 1,
+    activeLayerId: a.layers[0].id, onClose: vi.fn(), onRunPlan: vi.fn(), onSnapshotUpdated: publish,
+  }) as ReactNode, "Locate & Mask Object");
+  harness.dismiss!();
+  select(b);
+  finish();
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledWith(edited));
+  expect(tabs.current[0].snapshot.dirty).toBe(true);
+  expect(needsSave(tabs.current[1])).toBe(false);
+});
+
+it("protects Color Wheels and saves an oversized edit using only verified bounded state", async () => {
+  harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
+    layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "A" } as unknown as DocumentSnapshot;
+  const { a, tabs } = liveApp();
+  const state = { session: "W1", document: "A", incarnation: 1, path: "/tmp/a.xcf",
+    name: "a.xcf", width: 1, height: 1, dirty: true, revision: 11 };
+  const error = { code: "FRAME_TOO_LARGE", message: "oversized" };
+  harness.invoke.mockResolvedValueOnce({ ok: false, uncertainOutcome: true, exchangeSeq: 11, requestDocument: a, error })
+    .mockResolvedValueOnce({ ok: false, error })
+    .mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 13, data: state });
+  await expect(harness.commit!(new Uint8Array(4), 1, 1, false)).rejects.toThrow("oversized");
+  await vi.waitFor(() => expect(tabs.current[0].snapshot.exchangeSeq).toBe(13));
+  expect(tabs.current[0].snapshot.layers).toEqual(a.layers);
+  expect(tabs.current[0].uncertainDirty).toBe(true);
+  expect(needsSave(tabs.current[0])).toBe(true);
+  harness.invoke.mockResolvedValueOnce({ ok: false, error: { code: "STALE_REVISION" } })
+    .mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 15, data: { ...state, revision: 12 } })
+    .mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 16, data: {
+      savedRevision: 12, destPath: state.path, state: { ...state, revision: 12, dirty: false },
+    } });
+  expect((await harness.save!("A")).ok).toBe(true);
+  expect(harness.invoke.mock.calls.slice(1).map(([, args]) => args.command)).toEqual([
+    "document.snapshot", "document.state", "document.save", "document.state", "document.save",
+  ]);
+  expect(harness.invoke.mock.calls.at(-1)![1]).toMatchObject({
+    expectedSession: "W1", arguments: { expectedRevision: 12, compact: true },
+  });
+  expect(needsSave(tabs.current[0])).toBe(false);
+  expect(tabs.current[0].snapshot.layers).toEqual(a.layers);
+});
+
+it("retains recovery ownership through publication, guarded save cleanup and restart", async () => {
+  const { tabs, checkpoints, a } = liveApp();
+  harness.subscribe!();
+  const tab = tabs.current[0];
+  const saved = { ...a, path: "/projects/a.xcf", name: "a.xcf", exchangeSeq: 11 };
+  tab.snapshot = { ...saved, dirty: true, exchangeSeq: 10 };
+  const key = checkpointKey(a);
+  let finish!: (entry: RecoveryEntry) => void;
+  const pending = checkpoints.publish(tab, () => new Promise<RecoveryEntry>((resolve) => { finish = resolve; }));
+  harness.invoke.mockResolvedValueOnce({ ok: true, data: { snapshot: saved, savedRevision: 10, destPath: saved.path } });
+  const saving = harness.save!("A");
+  await vi.waitFor(() => expect(checkpoints.pending.get(key)).not.toBe(pending));
+  harness.events.get("agent-doc-uncertain")!({ payload: { ...a, exchangeSeq: 12 } });
+  finish({ docKey: tab.recoveryKey, revision: 10, checkpointPath: "/recovery/a.xcf" } as RecoveryEntry);
+  expect((await saving).ok).toBe(false);
+  const current = tabs.current[0];
+  expect(current.recoveryKey).toBe("A");
+  const entry = checkpoints.written.get(key)!;
+  const byKey = new Map([[entry.docKey, entry]]);
+  expect(restartSource({ ...current.snapshot, uncertainDirty: current.uncertainDirty, reopenPath: saved.path,
+    checkpointRevision: entry.revision }, byKey.get(current.recoveryKey)).path).toBe(entry.checkpointPath);
+});
+
+it("unmasks the latest rename when exchange 23 arrives before hover 21 and restoration 22", async () => {
+  const { script, tabs, latest, queue, a, b, select } = liveApp();
+  harness.subscribe!();
+  queue.hover(a, a.layers[0], "multiply");
+  select(b);
+  let finish!: () => void;
+  harness.invoke.mockImplementation(async (_, args) => {
+    if (args.document === "B") return { ok: true, data: { snapshot: b } };
+    await new Promise<void>((resolve) => { finish = resolve; });
+    return { ok: true, data: { snapshot: { ...a, revision: 11, exchangeSeq: 21,
+      layers: [{ ...a.layers[0], mode: "multiply" }] } } };
+  });
+  const draining = script("undo");
+  await vi.waitFor(() => expect(finish).toBeDefined());
+  const update = harness.events.get("agent-doc-updated")!;
+  const restored = { ...a, revision: 12, exchangeSeq: 22, layers: [{ ...a.layers[0], mode: "screen" }] };
+  const renamed = { ...restored, revision: 13, exchangeSeq: 23, layers: [{ ...restored.layers[0], name: "Renamed" }] };
+  update({ payload: { snapshot: renamed } });
+  finish();
+  await draining;
+  update({ payload: { snapshot: restored, restoredPreview: true } });
+  expect(queue.has(a)).toBe(false);
+  expect(tabs.current[0].snapshot).toEqual(renamed);
+  expect(latest.current.get("A")).toEqual(renamed);
+});
+
+it("resynchronizes a stale uncertain checkpoint without discarding layers or uncertainty", async () => {
+  const { a, tabs, checkpoints } = liveApp();
+  const key = checkpointKey(a);
+  checkpoints.markUncertain(a, 11);
+  const tab = checkpoints.protect(tabs.current[0]);
+  const state = { document: "A", session: "W1", incarnation: 1, revision: 12, dirty: true,
+    width: 99, height: 88, name: "Subject", path: "/projects/a.xcf" };
+  harness.invoke.mockRejectedValueOnce("STALE_REVISION: changed")
+    .mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 13, data: state })
+    .mockResolvedValueOnce({ docKey: "A", revision: 12 })
+    .mockResolvedValueOnce([]);
+  harness.checkpoint!(tab);
+  await checkpoints.pending.get(key);
+  expect(harness.invoke.mock.calls[1][1]).toMatchObject({ command: "document.state", expectedSession: "W1" });
+  expect(harness.invoke.mock.calls[2][1]).toMatchObject({
+    docKey: "A", expectedSession: "W1", revision: 12, width: 99, height: 88,
+  });
+  expect(checkpoints.written.get(key)?.revision).toBe(12);
+  expect(tabs.current[0].snapshot.layers).toEqual(a.layers);
+  expect(tabs.current[0].uncertainDirty).toBe(true);
 });

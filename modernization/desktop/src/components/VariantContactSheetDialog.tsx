@@ -213,6 +213,7 @@ const VARIANT_SETS: Array<{ title: string; variants: VisualVariantSpec[] }> = [
 
 interface VariantContactSheetDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   activeLayerId: string | null;
@@ -222,6 +223,7 @@ interface VariantContactSheetDialogProps {
 
 export const VariantContactSheetDialog: React.FC<VariantContactSheetDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   activeLayerId,
@@ -250,7 +252,7 @@ export const VariantContactSheetDialog: React.FC<VariantContactSheetDialogProps>
     let revoked: string | null = null;
     if (documentId && incarnation !== null && activeLayerId) {
       setLoading(true);
-      void layerExportPngBytes(documentId, incarnation, activeLayerId)
+      void layerExportPngBytes(documentId, incarnation, workerSession, activeLayerId)
         .then((res) => {
           const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
           const url = URL.createObjectURL(blob);
@@ -268,7 +270,7 @@ export const VariantContactSheetDialog: React.FC<VariantContactSheetDialogProps>
     return () => {
       if (revoked) URL.revokeObjectURL(revoked);
     };
-  }, [open, documentId, incarnation, activeLayerId]);
+  }, [open, workerSession, documentId, incarnation, activeLayerId]);
 
   if (!open) return null;
 

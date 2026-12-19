@@ -74,8 +74,50 @@ use worker::{
     WorkerStatus,
 };
 
+type DocumentKey = (String, String, u64);
+type UncertainDocs = Arc<Mutex<NativeDocumentGuard>>;
+
+// Record replies in worker order, before releasing the worker mutex. A delayed
+// event must not re-arm a saved, closed or retired document.
+#[derive(Default)]
+struct NativeDocumentGuard {
+    session: Option<String>,
+    pending: std::collections::HashMap<DocumentKey, u64>,
+    settled: std::collections::HashMap<DocumentKey, u64>,
+}
+
+impl NativeDocumentGuard {
+    fn enter(&mut self, session: Option<String>) {
+        *self = Self { session, ..Self::default() };
+    }
+
+    fn uncertain(&mut self, session: &str, doc: &str, inc: u64, seq: Option<u64>) {
+        if self.session.as_deref() != Some(session) { return; }
+        let key = (session.to_owned(), doc.to_owned(), inc);
+        if let Some(saved) = self.settled.get(&key) {
+            if *saved == u64::MAX || seq.is_some_and(|n| *saved > n) { return; }
+        }
+        let previous = self.pending.entry(key).or_default();
+        *previous = (*previous).max(seq.unwrap_or(0));
+    }
+
+    fn observe(&mut self, command: &str, session: &str, doc: &str, inc: u64, env: &Value) {
+        if worker_outcome_uncertain(env) && command != "document.snapshot" {
+            self.uncertain(session, doc, inc, env["exchangeSeq"].as_u64());
+        } else if env["ok"] == true && matches!(command, "document.save" | "document.close") {
+            let key = (session.to_owned(), doc.to_owned(), inc);
+            let through = if command == "document.close" { u64::MAX } else { env["exchangeSeq"].as_u64().unwrap_or(0) };
+            if self.pending.get(&key).is_some_and(|seq| *seq < through) {
+                self.pending.remove(&key);
+            }
+            self.settled.insert(key, through);
+        }
+    }
+}
+
 struct AppState {
     worker: Arc<Mutex<WorkerHost>>,
+    uncertain_docs: UncertainDocs,
     assist: AssistJobManager,
     mcp: McpManager,
     mcp_oauth: McpOAuthManager,
@@ -121,7 +163,7 @@ mod macos_terminate_guard {
     use super::{should_terminate_reply_for_state, AppState, NS_TERMINATE_CANCEL, NS_TERMINATE_NOW};
     use std::ffi::{c_char, c_void, CString};
     use std::sync::OnceLock;
-    use tauri::{AppHandle, Emitter, Manager};
+    use tauri::{AppHandle, Manager};
 
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
@@ -148,9 +190,7 @@ mod macos_terminate_guard {
     ) -> usize {
         if let Some(app) = APP_HANDLE.get() {
             if let Some(state) = app.try_state::<AppState>() {
-                let dirty = state
-                    .dirty_docs_count
-                    .load(std::sync::atomic::Ordering::SeqCst);
+                let dirty = state.effective_dirty_count();
                 let allowed = state
                     .allow_exit
                     .load(std::sync::atomic::Ordering::SeqCst);
@@ -159,7 +199,7 @@ mod macos_terminate_guard {
                         let _ = win.unminimize();
                         let _ = win.set_focus();
                     }
-                    let _ = app.emit("app-close-requested", dirty);
+                    state.request_close(&app);
                     return NS_TERMINATE_CANCEL;
                 }
             }
@@ -354,6 +394,10 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 
 #[tauri::command]
 fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
+    if !state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty() {
+        state.request_close(&app);
+        return;
+    }
     state
         .allow_exit
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -543,13 +587,28 @@ pub(crate) fn validate_and_normalize_plugin(mut plugin: UserPluginSpec) -> Resul
 
 #[derive(Clone)]
 struct AsyncHandles {
+    uncertain_docs: UncertainDocs,
     worker: Arc<Mutex<WorkerHost>>,
     agent: Arc<agent_server::AgentServerManager>,
 }
 
 impl AppState {
+    fn effective_dirty_count(&self) -> usize {
+        self.dirty_docs_count.load(std::sync::atomic::Ordering::SeqCst)
+            + self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+    }
+
+    fn request_close(&self, app: &AppHandle) {
+        let pending: Vec<_> = self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+            .pending.iter().map(|((session, document, incarnation), seq)| json!({
+                "session":session, "document":document, "incarnation":incarnation, "exchangeSeq":seq
+            })).collect();
+        let _ = app.emit("app-close-requested", pending);
+    }
+
     fn async_handles(&self) -> AsyncHandles {
         AsyncHandles {
+            uncertain_docs: self.uncertain_docs.clone(),
             worker: Arc::clone(&self.worker),
             agent: Arc::clone(&self.agent),
         }
@@ -563,7 +622,7 @@ async fn local_generative_expand(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     x: i32,
     y: i32,
@@ -638,7 +697,7 @@ fn local_generative_expand_sync(
     state: AsyncHandles,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     x: i32,
     y: i32,
@@ -655,7 +714,7 @@ fn local_generative_expand_sync(
     let out_png = temps.path(&work_dir, "exp-out", "png");
     let export = LayerExport::capture(
         &state.worker,
-        expected_session.as_deref(),
+        &expected_session,
         &document,
         incarnation,
         None,
@@ -1590,7 +1649,7 @@ fn ai_batch_folder_run_sync(
                 let mut temps = TempFileGuard::default();
                 let in_p = temps.path(&work_dir, "b-in", "png");
                 let out_p = temps.path(&work_dir, "b-out", "png");
-                let export = LayerExport::capture(&state.worker, Some(&worker_session), &doc_id, inc, None,
+                let export = LayerExport::capture(&state.worker, &worker_session, &doc_id, inc, None,
                     &active_lid, &in_p, false)?;
                 let in_s = in_p.to_string_lossy().to_string();
                 let out_s = out_p.to_string_lossy().to_string();
@@ -2051,6 +2110,7 @@ async fn mcp_run_tool(
     arguments: Value,
     bindings: Option<std::collections::HashMap<String, McpCanvasBinding>>,
     document: Option<String>,
+    worker_session: Option<String>,
     incarnation: Option<u64>,
     active_layer_id: Option<String>,
     scope: Option<String>,
@@ -2063,6 +2123,7 @@ async fn mcp_run_tool(
             arguments,
             bindings,
             document,
+            worker_session,
             incarnation,
             active_layer_id,
             scope,
@@ -2098,12 +2159,12 @@ fn mcp_run_tool_sync(
     mut arguments: Value,
     bindings: Option<std::collections::HashMap<String, McpCanvasBinding>>,
     document: Option<String>,
+    worker_session: Option<String>,
     incarnation: Option<u64>,
     active_layer_id: Option<String>,
     scope: Option<String>,
 ) -> Result<McpRunJob, String> {
     let state = app.state::<AppState>();
-    let session = state.worker.lock().ok().and_then(|h| h.session_id().map(str::to_owned));
     let dir = resolve_config_dir(app);
     let server = load_mcp_servers(&dir)
         .into_iter()
@@ -2112,9 +2173,9 @@ fn mcp_run_tool_sync(
 
     let context = McpBindingContext {
         worker: &state.worker,
-        session: session.as_deref(),
+        session: worker_session.as_deref(),
         document: document.as_deref(),
-        incarnation: incarnation.unwrap_or(1),
+        incarnation: incarnation.unwrap_or(0),
         active_layer_id: active_layer_id.as_deref(),
         scope: scope.as_deref(),
     };
@@ -2154,7 +2215,7 @@ fn mcp_run_tool_sync(
         arguments,
         deferred_uploads,
         document,
-        session,
+        worker_session,
         incarnation,
         captured_region,
     )
@@ -2176,6 +2237,15 @@ fn resolve_mcp_bindings(
     arguments: &mut Value,
 ) -> Result<(Option<McpCapturedRegion>, Vec<McpDeferredUpload>), String> {
     let McpBindingContext { worker, session, document, incarnation: inc, active_layer_id, scope } = context;
+    // Fence even disk-only bindings before creating a staging directory.
+    // Every export below rechecks this same identity under the worker lock.
+    if document.is_some() {
+        let expected = session.filter(|s| !s.trim().is_empty()).ok_or("STALE_SESSION: Missing originating worker")?;
+        if worker.lock().map_err(|_| "Worker lock poisoned")?.session_id() != Some(expected) {
+            return Err("STALE_SESSION: Worker session has changed".into());
+        }
+        if inc == 0 { return Err("STALE_INCARNATION: Missing document incarnation".into()); }
+    }
     let mut captured_region: Option<McpCapturedRegion> = None;
     let mut deferred_uploads: Vec<McpDeferredUpload> = Vec::new();
 
@@ -2856,7 +2926,7 @@ fn checkpoint_metadata(
     if resp.get("session").and_then(Value::as_str) != Some(session) {
         return Err("STALE_SESSION: Recovery response came from a different worker".into());
     }
-    let snapshot = resp.pointer("/data/snapshot");
+    let snapshot = resp.pointer("/data/state").or_else(|| resp.pointer("/data/snapshot"));
     let revision = snapshot.and_then(|s| s["revision"].as_u64()).unwrap_or(revision);
     let dimension = |key: &str, fallback| {
         snapshot.and_then(|s| s[key].as_u64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(fallback)
@@ -2873,7 +2943,7 @@ async fn recovery_checkpoint(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     doc_key: String,
     expected_previous: Option<RecoveryEntry>,
     display_name: String,
@@ -2897,8 +2967,7 @@ async fn recovery_checkpoint(
         let mut host = worker
             .lock()
             .map_err(|_| "Worker host lock poisoned".to_string())?;
-        let session = expected_session.or_else(|| host.session_id().map(str::to_owned))
-            .ok_or("STALE_SESSION: No active worker for recovery")?;
+        let session = expected_session;
         let (resp, _, _) = host
             .request_bound(
                 "document.saveCopy",
@@ -2906,7 +2975,7 @@ async fn recovery_checkpoint(
                 Some(&document),
                 Some(incarnation),
                 None,
-                json!({ "destPath": cp_path.display().to_string(), "expectedRevision": revision }),
+                json!({ "destPath": cp_path.display().to_string(), "expectedRevision": revision, "compact": true }),
             )
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
 
@@ -2952,13 +3021,13 @@ async fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, Strin
 async fn worker_restart(state: State<'_, AppState>) -> Result<WorkerStatus, String> {
     // Kill any wedged worker PID BEFORE locking `state.worker` so Restart Engine always unblocks hung operations cleanly
     worker::force_kill_active_worker();
-    let agent = Arc::clone(&state.agent);
-    let worker = Arc::clone(&state.worker);
+    let AsyncHandles { worker, agent, uncertain_docs } = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let mut host = worker
             .lock()
             .map_err(|_| "Worker host lock poisoned".to_string())?;
         agent.invalidate_worker_session();
+        uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).enter(None);
         host.restart().map_err(host_error)
     })
     .await
@@ -3009,6 +3078,7 @@ fn worker_outcome_uncertain(env: &Value) -> bool {
 
 #[tauri::command]
 async fn doc_command(
+    app: AppHandle,
     state: State<'_, AppState>,
     command: String,
     expected_session: Option<String>,
@@ -3053,9 +3123,11 @@ async fn doc_command(
                     if let Some(worker) = host.session_id() {
                         handles.agent.enter_worker(worker);
                     }
-                    if worker_outcome_uncertain(&resp) {
-                        resp["uncertainOutcome"] = json!(true);
-                        resp["error"]["uncertainOutcome"] = json!(true);
+                    if worker_outcome_uncertain(&resp) && command != "document.snapshot" {
+                        if let (Some(session), Some(doc), Some(inc)) = (host.session_id(), document.as_deref(), incarnation) {
+                            report_vision_uncertainty(&mut resp, session, doc, inc,
+                                |event| emit_agent_event(&app, "desktop", event));
+                        }
                     }
                     resp
                 }
@@ -3854,7 +3926,7 @@ async fn local_vision_action(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     action: String,
     scale: Option<f32>,
@@ -3897,7 +3969,7 @@ impl DepthMap {
 
 fn capture_depth_map(
     dir: &Path, worker: &Mutex<WorkerHost>, document: &str, incarnation: u64,
-    expected_session: Option<&str>, layer_id: &str,
+    expected_session: &str, layer_id: &str,
 ) -> Result<DepthMap, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Create depth map directory: {e}"))?;
     let mut temps = TempFileGuard::default();
@@ -3933,13 +4005,13 @@ async fn local_depth_map_bytes(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
 ) -> Result<Response, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         capture_depth_map(&resolve_config_dir(&app).join("vision-work"), &state.worker, &document,
-            incarnation, expected_session.as_deref(), &layer_id)?.frame().map(Response::new)
+            incarnation, &expected_session, &layer_id)?.frame().map(Response::new)
     })
     .await
     .map_err(|e| format!("Depth map task failed: {e}"))?
@@ -3951,7 +4023,7 @@ fn local_vision_action_sync(
     state: AsyncHandles,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     action: String,
     scale: Option<f32>,
@@ -3961,7 +4033,7 @@ fn local_vision_action_sync(
     let dir = resolve_config_dir(&app).join("vision-work");
     if action == "depth-map" {
         let map = capture_depth_map(&dir, &state.worker, &document, incarnation,
-            expected_session.as_deref(), &layer_id)?;
+            &expected_session, &layer_id)?;
         return Ok(json!({"meta":map.meta,"depthPng":map.depth,"sourcePng":map.source}));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating vision work dir: {e}"))?;
@@ -3972,7 +4044,7 @@ fn local_vision_action_sync(
     let has_apple = vision::find_macos_helper().is_some();
     let export = LayerExport::capture(
         &state.worker,
-        expected_session.as_deref(),
+        &expected_session,
         &document,
         incarnation,
         None,
@@ -4086,16 +4158,23 @@ fn report_vision_uncertainty(
     });
 }
 
-// Commands with a success-only return type still surface the full failure
-// envelope and notify the document before rejecting the invocation.
 fn vision_commit_result(
     mut env: Value, session: &str, document: &str, incarnation: u64,
     emit: impl FnOnce(AgentDocumentEvent<'_>),
-) -> Result<Value, String> {
+) -> Value {
     if worker_outcome_uncertain(&env) {
         report_vision_uncertainty(&mut env, session, document, incarnation, emit);
-        return Err(env.to_string());
     }
+    env
+}
+
+// Success-only IPC commands preserve the complete bound failure on rejection.
+fn require_vision_commit(
+    env: Value, session: &str, document: &str, incarnation: u64,
+    emit: impl FnOnce(AgentDocumentEvent<'_>),
+) -> Result<Value, String> {
+    let env = vision_commit_result(env, session, document, incarnation, emit);
+    if env["uncertainOutcome"] == true { return Err(env.to_string()); }
     if env["ok"] != true {
         return Err(worker_step_error(&env));
     }
@@ -4172,7 +4251,7 @@ async fn local_vision_resolve_conflict(
     resolution: String,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     action: String,
     candidate_path: String,
@@ -4188,7 +4267,7 @@ async fn local_vision_resolve_conflict(
             &resolution,
             &document,
             incarnation,
-            expected_session.as_deref(),
+            &expected_session,
             &layer_id,
             &action,
             Path::new(&candidate_path),
@@ -4207,7 +4286,7 @@ pub(crate) fn resolve_vision_conflict_core(
     resolution: &str,
     document: &str,
     incarnation: u64,
-    expected_session: Option<&str>,
+    expected_session: &str,
     layer_id: &str,
     action: &str,
     candidate_path: &Path,
@@ -4238,7 +4317,7 @@ pub(crate) fn resolve_vision_conflict_core(
             let (mut env, _, _) = host
                 .request_bound(
                     "document.importImage",
-                    expected_session,
+                    Some(expected_session),
                     None,
                     None,
                     None,
@@ -4253,7 +4332,7 @@ pub(crate) fn resolve_vision_conflict_core(
             let new_doc = env["data"]["document"].as_str().ok_or("Missing conflict document")?.to_owned();
             let new_inc = env["data"]["incarnation"].as_u64().ok_or("Missing conflict incarnation")?;
             let finalized = host.request_bound(
-                "document.finalizeImport", expected_session, Some(&new_doc), Some(new_inc),
+                "document.finalizeImport", Some(expected_session), Some(&new_doc), Some(new_inc),
                 None, json!({ "sourcePath": "" }),
             ).map_err(host_error).and_then(|(fin, _, _)| {
                 let snap = &fin["data"]["snapshot"];
@@ -4269,7 +4348,7 @@ pub(crate) fn resolve_vision_conflict_core(
                 Ok(snap) => snap,
                 Err(error) => {
                     // Keep the staged candidate available for retry.
-                    let _ = host.request_bound("document.close", expected_session, Some(&new_doc),
+                    let _ = host.request_bound("document.close", Some(expected_session), Some(&new_doc),
                                                Some(new_inc), None, json!({}));
                     return Err(error);
                 }
@@ -4287,7 +4366,7 @@ pub(crate) fn resolve_vision_conflict_core(
         "auto-enhance" | "super-res" => false,
         _ => return Err(format!("Unsupported local Vision action: {action}")),
     };
-    let (mut batch, _) = ProtectedBatch::begin_bound(worker, expected_session, document, incarnation, None)?;
+    let (mut batch, _) = ProtectedBatch::begin_bound(worker, Some(expected_session), document, incarnation, None)?;
     let env = if is_mask {
         let duplicate = batch.dispatch("layer.duplicate", &json!({ "layerId": layer_id }))?;
         if duplicate["ok"] == true {
@@ -4298,23 +4377,24 @@ pub(crate) fn resolve_vision_conflict_core(
                     "layerId": id, "path": path, "cropToLayer": false, "invert": invert_mask,
                 }),
             )?;
+            let masked = merge_shortcut_damage(masked, &[&duplicate]);
             if masked["ok"] != true {
                 if !worker_outcome_uncertain(&masked) {
                     batch.rollback()?;
                 }
-                return vision_commit_result(masked, &batch.session, document, incarnation, emit);
+                return require_vision_commit(masked, &batch.session, document, incarnation, emit);
             }
             masked
         } else if duplicate["error"]["code"] == "INVALID_TARGET" {
             // The original layer has been deleted. The matte is still usable on its own.
-            batch.dispatch("layer.pastePng", &json!({ "path": path, "name": "AI Matte Result" }))?
+            merge_shortcut_damage(batch.dispatch("layer.pastePng", &json!({ "path": path, "name": "AI Matte Result" }))?, &[&duplicate])
         } else {
-            return vision_commit_result(duplicate, &batch.session, document, incarnation, emit);
+            return require_vision_commit(duplicate, &batch.session, document, incarnation, emit);
         }
     } else {
         batch.dispatch("layer.pastePng", &json!({ "path": path, "name": format!("AI {action} Result") }))?
     };
-    let env = vision_commit_result(env, &batch.session, document, incarnation, emit)?;
+    let env = require_vision_commit(env, &batch.session, document, incarnation, emit)?;
     drop(batch);
     let cleanup_warning = std::fs::remove_file(&path)
         .err()
@@ -4329,7 +4409,7 @@ async fn local_content_aware_fill(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     x: i32,
     y: i32,
@@ -4345,7 +4425,7 @@ async fn local_content_aware_fill(
         let out_raw = temps.path(&dir, "caf-out", "rgba");
         let export = LayerExport::capture(
             &state.worker,
-            expected_session.as_deref(),
+            &expected_session,
             &document,
             incarnation,
             None,
@@ -4467,7 +4547,7 @@ async fn local_ocr_derasterize_text(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     inpaint_background: Option<bool>,
     allow_cloud_fallback: Option<bool>,
@@ -4480,7 +4560,7 @@ async fn local_ocr_derasterize_text(
         let in_png = temps.path(&dir, "ocr-in", "png");
         let out_raw = temps.path(&dir, "ocr-clean", "rgba");
         let export = LayerExport::capture(
-            &state.worker, expected_session.as_deref(), &document, incarnation, None,
+            &state.worker, &expected_session, &document, incarnation, None,
             &layer_id, &in_png, false,
         )?;
         let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
@@ -4608,7 +4688,7 @@ async fn local_explode_to_layers(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     include_ocr: Option<bool>,
 ) -> Result<Value, String> {
@@ -4623,7 +4703,7 @@ async fn local_explode_to_layers(
         let bg_clean_png = temps.path(&dir, "exp-bgclean", "png");
         let export = LayerExport::capture(
             &state.worker,
-            expected_session.as_deref(),
+            &expected_session,
             &document,
             incarnation,
             None,
@@ -4750,7 +4830,7 @@ async fn local_portrait_retouch(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     skin_smooth: f32,
     eye_brighten: f32,
@@ -4765,7 +4845,7 @@ async fn local_portrait_retouch(
     let in_png = temps.path(&dir, "port-in", "png");
     let out_png = temps.path(&dir, "port-out", "png");
     let export = LayerExport::capture(
-        &state.worker, expected_session.as_deref(), &document, incarnation, None,
+        &state.worker, &expected_session, &document, incarnation, None,
         &layer_id, &in_png, false,
     )?;
     let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
@@ -4853,7 +4933,7 @@ async fn local_match_color(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     reference_path: String,
     strength: f32,
@@ -4867,7 +4947,7 @@ async fn local_match_color(
         let out_raw = temps.path(&dir, "mc-out", "rgba");
         let export = LayerExport::capture(
             &state.worker,
-            expected_session.as_deref(),
+            &expected_session,
             &document,
             incarnation,
             None,
@@ -4900,7 +4980,7 @@ async fn local_refine_mask(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
-    expected_session: Option<String>,
+    expected_session: String,
     layer_id: String,
     smooth: f32,
     feather: f32,
@@ -4919,7 +4999,7 @@ async fn local_refine_mask(
         let decon_raw = temps.path(&dir, "ref-decon", "rgba");
         let export = LayerExport::capture(
             &state.worker,
-            expected_session.as_deref(),
+            &expected_session,
             &document,
             incarnation,
             None,
@@ -4991,6 +5071,7 @@ async fn layer_export_png_bytes(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: String,
     layer_id: String,
 ) -> Result<Response, String> {
     let state = state.async_handles();
@@ -4999,7 +5080,7 @@ async fn layer_export_png_bytes(
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let mut temps = TempFileGuard::default();
         let tmp = temps.path(&dir, "lbytes", "png");
-        let layer = LayerExport::capture(&state.worker, None, &document, incarnation, None,
+        let layer = LayerExport::capture(&state.worker, &expected_session, &document, incarnation, None,
             &layer_id, &tmp, false)?;
         let meta = json!({"width":layer.width, "height":layer.height, "offsetX":layer.x, "offsetY":layer.y});
         let bytes = std::fs::read(tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
@@ -5015,35 +5096,34 @@ async fn layer_export_studio_buffer(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: String,
     layer_id: String,
 ) -> Result<Response, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        export_studio_frame(&state.worker, &dir, &document, incarnation, &layer_id).map(Response::new)
+        export_studio_frame(&state.worker, &dir, &expected_session, &document, incarnation, &layer_id).map(Response::new)
     })
     .await
     .map_err(|e| format!("Studio export failed: {e}"))?
 }
 
 fn export_studio_frame(
-    worker: &Mutex<WorkerHost>, dir: &Path, document: &str, incarnation: u64, layer_id: &str,
+    worker: &Mutex<WorkerHost>, dir: &Path, session: &str, document: &str, incarnation: u64, layer_id: &str,
 ) -> Result<Vec<u8>, String> {
     let mut temps = TempFileGuard::default();
     let path = temps.path(dir, "studio", "rgba");
     let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
-    let session = host.session_id().map(str::to_owned);
     let (env, _, _) = host
-        .request_bound("layer.exportPng", session.as_deref(), Some(document), Some(incarnation), None,
+        .request_bound("layer.exportPng", Some(session), Some(document), Some(incarnation), None,
             json!({"layerId":layer_id, "path":path, "raw":true, "preserveDepth":true}))
         .map_err(host_error)?;
     if env["ok"] != true {
         return Err(worker_step_error(&env));
     }
     let data = &env["data"];
-    let session = session.or_else(|| host.session_id().map(str::to_owned)).ok_or("Missing worker session")?;
-    let revision = export_revision_locked(&mut host, data, &session, document, incarnation)?;
+    let revision = export_revision_locked(&mut host, data, session, document, incarnation)?;
     drop(host);
     let meta = json!({"width":data["width"], "height":data["height"],
         "offsetX":data["x"], "offsetY":data["y"], "bitDepth":data["bitDepth"],
@@ -5057,8 +5137,7 @@ fn export_studio_frame(
 struct StudioCommit {
     document: String,
     incarnation: u64,
-    #[serde(default)]
-    expected_session: Option<String>,
+    expected_session: String,
     #[serde(default)]
     base_revision: Option<u64>,
     layer_id: Option<String>,
@@ -5125,7 +5204,8 @@ async fn layer_commit_rgba_bytes(
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        commit_studio_pixels(&state.worker, &dir, meta, rgba)
+        commit_studio_pixels(&state.worker, &dir, meta, rgba,
+            |event| emit_agent_event(&app, "studio", event))
     })
     .await
     .map_err(|e| format!("Layer commit RGBA task failed: {e}"))?
@@ -5133,6 +5213,7 @@ async fn layer_commit_rgba_bytes(
 
 fn commit_studio_pixels(
     worker: &Mutex<WorkerHost>, dir: &Path, meta: StudioCommit, rgba: Vec<u8>,
+    emit: impl FnOnce(AgentDocumentEvent<'_>),
 ) -> Result<Value, String> {
     let depth = validate_studio_pixels(&meta, &rgba)?;
     let StudioCommit {document, incarnation, layer_id, width, height, as_new_layer_name,
@@ -5150,7 +5231,7 @@ fn commit_studio_pixels(
             || layer_id.is_empty() {
             (offset_x.unwrap_or(0), offset_y.unwrap_or(0))
         } else {
-            let snap = fetch_snapshot_locked(&mut host, expected_session.as_deref(), &document, incarnation)?;
+            let snap = fetch_snapshot_locked(&mut host, Some(&expected_session), &document, incarnation)?;
             find_layer_bounds(&snap, &layer_id).map(|(x, y, _, _)| (x as i32, y as i32)).unwrap_or_default()
         };
         ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y, "raw":true,
@@ -5159,8 +5240,9 @@ fn commit_studio_pixels(
         ("layer.replacePixels", json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
             "width":width, "height":height}))
     };
-    host.request_bound(cmd, expected_session.as_deref(), Some(&document), Some(incarnation), base_revision, args)
-        .map(|(env, _, _)| env).map_err(host_error)
+    let (env, _, _) = host.request_bound(cmd, Some(&expected_session), Some(&document), Some(incarnation), base_revision, args)
+        .map_err(host_error)?;
+    Ok(vision_commit_result(env, &expected_session, &document, incarnation, emit))
 }
 
 #[tauri::command]
@@ -5671,7 +5753,7 @@ impl<'a> LayerExport<'a> {
     #[allow(clippy::too_many_arguments)]
     fn capture(
         worker: &'a Mutex<WorkerHost>,
-        expected_session: Option<&str>,
+        expected_session: &str,
         document: &'a str,
         incarnation: u64,
         expected_revision: Option<i64>,
@@ -5683,7 +5765,7 @@ impl<'a> LayerExport<'a> {
         let (env, _, _) = host
             .request_bound(
                 "layer.exportPng",
-                expected_session,
+                Some(expected_session),
                 Some(document),
                 Some(incarnation),
                 expected_revision,
@@ -5737,7 +5819,7 @@ impl<'a> LayerExport<'a> {
     }
 
     fn commit(&self, app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
-        vision_commit_result(self.request(cmd, args)?, &self.session, self.document, self.incarnation,
+        require_vision_commit(self.request(cmd, args)?, &self.session, self.document, self.incarnation,
             |event| emit_agent_event(app, "local-vision", event))
     }
 
@@ -5751,15 +5833,6 @@ impl<'a> LayerExport<'a> {
         )
         .map(|(batch, _)| batch)
     }
-}
-
-fn fetch_document_snapshot(
-    worker: &Arc<Mutex<WorkerHost>>,
-    document: &str,
-    incarnation: u64,
-) -> Result<Value, String> {
-    let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
-    fetch_snapshot_locked(&mut host, None, document, incarnation)
 }
 
 fn fetch_bound_snapshot(
@@ -5782,15 +5855,6 @@ fn fetch_snapshot_locked(
         return Err(worker_step_error(&env));
     }
     env.pointer("/data/snapshot").cloned().ok_or_else(|| "Snapshot missing from worker response".into())
-}
-
-fn capture_document_rgba(
-    worker: &Arc<Mutex<WorkerHost>>,
-    work_dir: &Path,
-    document: &str,
-    incarnation: u64,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    capture_document_rgba_bound(worker, work_dir, document, incarnation, None, None)
 }
 
 fn capture_document_rgba_bound(
@@ -5835,7 +5899,7 @@ fn run_vision_action_impl(
     work_dir: &Path,
     document: &str,
     incarnation: u64,
-    expected_session: Option<&str>,
+    expected_session: &str,
     layer_id: &str,
     action: &str,
     scale: Option<f32>,
@@ -5890,7 +5954,7 @@ fn run_semantic_mask_impl(
     work_dir: &Path,
     document: &str,
     incarnation: u64,
-    expected_session: Option<&str>,
+    expected_session: &str,
     expected_revision: Option<i64>,
     layer_id: &str,
     box_norm: [f32; 4],
@@ -6664,7 +6728,14 @@ pub(crate) enum AgentDocumentEvent<'a> {
     },
 }
 
+fn record_uncertain_event(docs: &UncertainDocs, event: &AgentDocumentEvent<'_>) {
+    if let AgentDocumentEvent::Uncertain { session, document, incarnation, exchange_seq, .. } = event {
+        docs.lock().unwrap_or_else(|e| e.into_inner()).uncertain(session, document, *incarnation, *exchange_seq);
+    }
+}
+
 fn emit_agent_event(app: &AppHandle, actor: &str, event: AgentDocumentEvent<'_>) {
+    record_uncertain_event(&app.state::<AppState>().uncertain_docs, &event);
     match event {
         AgentDocumentEvent::Opened { snapshot } => emit_agent_document(
             app, "agent-doc-opened", snapshot, json!({ "actor": actor }),
@@ -6819,7 +6890,7 @@ where
                     work_dir,
                     document,
                     incarnation,
-                    Some(&session),
+                    &session,
                     lid,
                     action,
                     args["scale"].as_f64().map(|v| v as f32),
@@ -8508,7 +8579,7 @@ fn handle_neuralchroma_mcp_rpc(
                     let action = args.get("action").and_then(Value::as_str).ok_or("Missing action")?;
                     let scale = args.get("scale").and_then(Value::as_f64).map(|v| v as f32);
                     let inv = args.get("invertMask").and_then(Value::as_bool);
-                    let env = run_vision_action_impl(worker, &work_dir, &binding.document, binding.incarnation, Some(&binding.worker_session), &lid, action, scale, None, inv)?;
+                    let env = run_vision_action_impl(worker, &work_dir, &binding.document, binding.incarnation, &binding.worker_session, &lid, action, scale, None, inv)?;
                     check_mcp_response(worker, &binding, &env, emit_event)?;
                     agent.record_undo(mcp_session, &env);
                     agent.record_provenance(agent_server::ProvenanceEntry {
@@ -8541,7 +8612,7 @@ fn handle_neuralchroma_mcp_rpc(
                     ];
                     let feather = args.get("feather").and_then(Value::as_f64).unwrap_or(2.0) as f32;
                     let env = run_semantic_mask_impl(
-                        worker, &work_dir, &binding.document, binding.incarnation, Some(&binding.worker_session),
+                        worker, &work_dir, &binding.document, binding.incarnation, &binding.worker_session,
                         Some(snapshot_revision(&snap)?), &lid, b, feather,
                     )?;
                     check_mcp_response(worker, &binding, &env, emit_event)?;
@@ -8842,6 +8913,7 @@ async fn agent_semantic_mask(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: String,
     layer_id: String,
     box_norm: [f32; 4],
     feather: Option<f32>,
@@ -8849,19 +8921,19 @@ async fn agent_semantic_mask(
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let work_dir = resolve_config_dir(&app).join("agent-work");
-        let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+        let snap = fetch_bound_snapshot(&state.worker, &expected_session, &document, incarnation)?;
         let env = run_semantic_mask_impl(
             &state.worker,
             &work_dir,
             &document,
             incarnation,
-            snap["session"].as_str(),
+            &expected_session,
             Some(snapshot_revision(&snap)?),
             &layer_id,
             box_norm,
             feather.unwrap_or(2.0),
         )?;
-        let env = vision_commit_result(env, snap["session"].as_str().ok_or("Missing worker session")?, &document, incarnation,
+        let env = require_vision_commit(env, snap["session"].as_str().ok_or("Missing worker session")?, &document, incarnation,
             |event| emit_agent_event(&app, "local-vision", event))?;
         state.agent.record_provenance(agent_server::ProvenanceEntry {
             worker_session: snap["session"].as_str().ok_or("Missing worker session")?.to_owned(), incarnation,
@@ -8884,15 +8956,16 @@ async fn agent_render_annotated_preview(
     state: State<'_, AppState>,
     document: String,
     incarnation: u64,
+    expected_session: String,
     max_edge: Option<u32>,
     annotate: Option<bool>,
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let work_dir = resolve_config_dir(&app).join("agent-work");
-        let snap = fetch_document_snapshot(&state.worker, &document, incarnation)?;
+        let snap = fetch_bound_snapshot(&state.worker, &expected_session, &document, incarnation)?;
         let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
-        let (w, h, rgba) = capture_document_rgba(&state.worker, &work_dir, &document, incarnation)?;
+        let (w, h, rgba) = capture_document_rgba_bound(&state.worker, &work_dir, &document, incarnation, Some(&expected_session), Some(snapshot_revision(&snap)?))?;
         let (ow, oh, png, legend) = agent_server::render_annotated_som_png(
             w,
             h,
@@ -9156,14 +9229,20 @@ fn llm_semantic_select_sync(
         &work_dir,
         &document,
         incarnation,
-        Some(session),
+        session,
         Some(base_revision),
         &layer_id,
         box_norm,
         feather.unwrap_or(2.0),
     )?;
-    let env = vision_commit_result(env, session, &document, incarnation,
+    let env = require_vision_commit(env, session, &document, incarnation,
         |event| emit_agent_event(&app, "vision-llm", event))?;
+    if let Some(snapshot) = env.pointer("/data/snapshot") {
+        emit_agent_event(&app, "vision-llm", AgentDocumentEvent::Updated {
+            snapshot, dirty: env.pointer("/data/dirtyRegions").and_then(Value::as_array).map(Vec::as_slice), count: 1,
+            restored_at: restoration_stamp(&env),
+        });
+    }
     state.agent.record_provenance(agent_server::ProvenanceEntry {
         worker_session: session.to_owned(), incarnation,
         timestamp_ms: now_millis(),
@@ -9621,6 +9700,8 @@ pub fn run() {
         .filter(|p| Path::new(p).is_file())
         .collect();
 
+    let worker = WorkerHost::new();
+    let uncertain_docs = worker.uncertain_docs.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -9652,9 +9733,7 @@ pub fn run() {
             let id = event.id().as_ref();
             if id == "app.quit" {
                 if let Some(state) = app.try_state::<AppState>() {
-                    let dirty = state
-                        .dirty_docs_count
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let dirty = state.effective_dirty_count();
                     let allowed = state
                         .allow_exit
                         .load(std::sync::atomic::Ordering::SeqCst);
@@ -9663,7 +9742,7 @@ pub fn run() {
                             let _ = win.unminimize();
                             let _ = win.set_focus();
                         }
-                        let _ = app.emit("app-close-requested", dirty);
+                        state.request_close(&app);
                         return;
                     }
                     state
@@ -9679,21 +9758,20 @@ pub fn run() {
             // D1 fix: intercept window close when unsaved documents exist and ask UI to prompt user!
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    let dirty = state
-                        .dirty_docs_count
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let dirty = state.effective_dirty_count();
                     let allowed = state
                         .allow_exit
                         .load(std::sync::atomic::Ordering::SeqCst);
                     if dirty > 0 && !allowed {
                         api.prevent_close();
-                        let _ = window.app_handle().emit("app-close-requested", dirty);
+                        state.request_close(window.app_handle());
                     }
                 }
             }
         })
         .manage(AppState {
-            worker: Arc::new(Mutex::new(WorkerHost::new())),
+            uncertain_docs,
+            worker: Arc::new(Mutex::new(worker)),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
             mcp_oauth: McpOAuthManager::new(),
@@ -9837,15 +9915,13 @@ pub fn run() {
         if let tauri::RunEvent::ExitRequested { api, .. } = &event {
             // D1 fix: intercept Cmd+Q / app quit when dirty tabs exist!
             if let Some(state) = app_handle.try_state::<AppState>() {
-                let dirty = state
-                    .dirty_docs_count
-                    .load(std::sync::atomic::Ordering::SeqCst);
+                let dirty = state.effective_dirty_count();
                 let allowed = state
                     .allow_exit
                     .load(std::sync::atomic::Ordering::SeqCst);
                 if dirty > 0 && !allowed {
                     api.prevent_exit();
-                    let _ = app_handle.emit("app-close-requested", dirty);
+                    state.request_close(app_handle);
                 }
             }
         }
@@ -9939,7 +10015,7 @@ mod m3_recovery_rehearsal {
                 Some(&doc_id),
                 Some(inc),
                 None,
-                json!({ "destPath": cp_path.display().to_string() }),
+                json!({ "destPath": cp_path.display().to_string(), "compact": true }),
             )
             .expect("save recovery checkpoint");
         assert_eq!(saved["ok"], true);
@@ -10669,8 +10745,10 @@ mod m3_recovery_rehearsal {
         fs::create_dir_all(&out_dir).expect("mkdir");
         let fixtures = default_fixtures();
 
+        let worker = WorkerHost::new();
         let state = AppState {
-            worker: Arc::new(Mutex::new(WorkerHost::new())),
+            uncertain_docs: worker.uncertain_docs.clone(),
+            worker: Arc::new(Mutex::new(worker)),
             assist: AssistJobManager::new(),
             mcp: McpManager::new(),
             mcp_oauth: McpOAuthManager::new(),
@@ -10975,8 +11053,8 @@ mod unit_tests {
             };
             assert_eq!(meta.alias_effect, expected, "{}", meta.name);
         }
-        assert_eq!(names.len(), 125);
-        assert_eq!(worker::allowed_json_commands().len(), 119);
+        assert_eq!(names.len(), 126);
+        assert_eq!(worker::allowed_json_commands().len(), 120);
         for name in creators {
             assert!(names.contains(name), "{name}");
         }
@@ -11004,7 +11082,7 @@ mod unit_tests {
                 resolution,
                 "doc-1",
                 1,
-                None,
+                "test",
                 "layer-1",
                 "auto-enhance",
                 path,
@@ -11274,8 +11352,8 @@ mod unit_tests {
             let body = lines[j..end].join("\n");
             let locks_worker = body.contains(".worker.lock()")
                 || body.contains(".worker\n        .lock()")
-                || body.contains("fetch_document_snapshot(&state.worker")
-                || body.contains("capture_document_rgba(&state.worker")
+                || body.contains("fetch_bound_snapshot(&state.worker")
+                || body.contains("capture_document_rgba_bound(&state.worker")
                 || body.contains("run_semantic_mask_impl(\n        &state.worker");
             if locks_worker {
                 offenders.push(format!("line {}: {}", j + 1, sig));
@@ -11733,6 +11811,15 @@ mod unit_tests {
 mod real_worker_tests {
     use super::*;
 
+    fn fetch_document_snapshot(
+        worker: &Arc<Mutex<WorkerHost>>,
+        document: &str,
+        incarnation: u64,
+    ) -> Result<Value, String> {
+        let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
+        fetch_snapshot_locked(&mut host, None, document, incarnation)
+    }
+
     fn list_worker_documents(worker: &Arc<Mutex<WorkerHost>>) -> Result<Vec<Value>, String> {
         let mut host = worker
             .lock()
@@ -11825,6 +11912,30 @@ mod real_worker_tests {
             .unwrap_err();
         assert_eq!(err.code, "STALE_SESSION");
         let worker = Arc::new(Mutex::new(host));
+        // A delayed second workflow step must stop before input staging.
+        let stage = std::env::temp_dir().join(unique_work_stem("wave16-mcp"));
+        for session in [None, Some(""), Some(session1.as_str())] {
+            let context = McpBindingContext {
+                worker: &worker, session, document: Some("doc-1"), incarnation: 1,
+                active_layer_id: None, scope: Some("canvas"),
+            };
+            let binding = McpCanvasBinding {
+                source: "full-canvas".into(), format: "scenario-asset".into(), disk_path: None,
+            };
+            let error = resolve_mcp_bindings(context, &stage,
+                Some([("image".into(), binding)].into()), &mut json!({})).err().unwrap();
+            assert!(error.starts_with("STALE_SESSION:"), "{error}");
+            assert!(!stage.exists());
+        }
+        let layer = first["layers"][0]["id"].as_str().unwrap();
+        let error = run_vision_action_impl(&worker, &std::env::temp_dir(), "doc-1", 1,
+            &session1, layer, "lift-subject", None, None, None).unwrap_err();
+        assert!(error.starts_with("STALE_SESSION:"), "{error}");
+        for command in ["filter.previewBegin", "filter.commitLive", "filter.previewAbort"] {
+            let error = worker.lock().unwrap().request_bound(command, Some(&session1), Some("doc-1"),
+                Some(1), None, json!({"layerId":layer,"operation":"gegl:exposure"})).unwrap_err();
+            assert_eq!(error.code, "STALE_SESSION");
+        }
         let batch = FolderBatchDocument { session: &session1, document: "doc-1", incarnation: 1 };
         for (cmd, args) in [
             ("document.exportImage", json!({"destPath":output,"format":"png"})),
@@ -12025,7 +12136,7 @@ mod real_worker_tests {
     #[test]
     fn studio_commit_post_message_decodes_packed_bytes() {
         use tauri::ipc::InvokeBody;
-        let header = json!({"document":"doc-1", "incarnation":7, "layerId":"layer-2",
+        let header = json!({"expectedSession":"worker", "document":"doc-1", "incarnation":7, "layerId":"layer-2",
             "width":1, "height":1});
         let pixels = [0, 127, 128, 255];
         let frame = worker::pack_binary_frame(&header, &pixels).unwrap();
@@ -12361,7 +12472,7 @@ mod real_worker_tests {
         let (worker, snap) = wave2_document(json!({"width":4,"height":2,"background":"#000000"}));
         let dir = std::env::temp_dir();
         let id = snap["layers"][0]["id"].as_str().unwrap();
-        let export = || export_studio_frame(&worker, &dir, snap["document"].as_str().unwrap(),
+        let export = || export_studio_frame(&worker, &dir, snap["session"].as_str().unwrap(), snap["document"].as_str().unwrap(),
             snap["incarnation"].as_u64().unwrap(), id).unwrap();
         let before = export();
         let end = 4 + u32::from_le_bytes(before[..4].try_into().unwrap()) as usize;
@@ -12379,13 +12490,13 @@ mod real_worker_tests {
                 "expectedSession":meta["session"], "baseRevision":meta["revision"], "asNewLayerName":name});
             let frame = worker::pack_binary_frame(&header, &before[end..]).unwrap();
             let (args, pixels) = unpack_studio_frame(&frame).unwrap();
-            let env = commit_studio_pixels(&worker, &dir, args, pixels).unwrap();
+            let env = commit_studio_pixels(&worker, &dir, args, pixels, |_| unreachable!()).unwrap();
             assert_eq!(env["ok"], false, "{env}");
             assert_eq!(env["error"]["code"], "STALE_REVISION");
             let (mut stale_session, pixels) = unpack_studio_frame(&frame).unwrap();
-            stale_session.expected_session = Some("previous-worker".into());
+            stale_session.expected_session = "previous-worker".into();
             stale_session.base_revision = edit["snapshot"]["revision"].as_u64();
-            let error = commit_studio_pixels(&worker, &dir, stale_session, pixels).unwrap_err();
+            let error = commit_studio_pixels(&worker, &dir, stale_session, pixels, |_| unreachable!()).unwrap_err();
             assert!(error.starts_with("STALE_SESSION"), "{error}");
             assert_eq!(export(), intervening);
         }
@@ -12408,16 +12519,16 @@ mod real_worker_tests {
                 [1.75_f32, 0.25, 0.0, 1.0].repeat(2000).into_iter().flat_map(f32::to_ne_bytes).collect()
             };
             let commit = |bits: u8, bytes: &[u8], name: Option<&str>| {
-                let meta = json!({"document":snap["document"], "incarnation":snap["incarnation"],
+                let meta = json!({"expectedSession":snap["session"],"document":snap["document"], "incarnation":snap["incarnation"],
                     "layerId":id, "width":2000, "height":1, "bitDepth":bits, "asNewLayerName":name});
                 let body = InvokeBody::Raw(worker::pack_binary_frame(&meta, bytes).unwrap());
                 let (args, rgba) = unpack_studio_commit(&body).unwrap();
-                let env = commit_studio_pixels(&worker, &dir, args, rgba).unwrap();
+                let env = commit_studio_pixels(&worker, &dir, args, rgba, |_| unreachable!()).unwrap();
                 assert_eq!(env["ok"], true, "{env}");
                 env["data"].clone()
             };
             let export = |layer: &Value| {
-                let frame = export_studio_frame(&worker, &dir, snap["document"].as_str().unwrap(),
+                let frame = export_studio_frame(&worker, &dir, snap["session"].as_str().unwrap(), snap["document"].as_str().unwrap(),
                     snap["incarnation"].as_u64().unwrap(), layer.as_str().unwrap()).unwrap();
                 let end = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
                 let meta: Value = serde_json::from_slice(&frame[4..end]).unwrap();
@@ -12468,14 +12579,14 @@ mod real_worker_tests {
     fn wave2_studio_frames_legacy_and_generator_offsets() {
         use tauri::ipc::InvokeBody;
         let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
-        let mut meta = json!({"document":snap["document"], "incarnation":snap["incarnation"],
+        let mut meta = json!({"expectedSession":snap["session"],"document":snap["document"], "incarnation":snap["incarnation"],
             "width":2, "height":1, "asNewLayerName":"Warp ✓"});
         let pixels = [1, 2, 3, 255, 4, 5, 6, 255];
         let raw = |header: &Value| InvokeBody::Raw(worker::pack_binary_frame(header, &pixels).unwrap());
         let commit = |body: InvokeBody| {
             let (args, rgba) = unpack_studio_commit(&body).unwrap();
             assert_eq!(rgba, pixels);
-            let env = commit_studio_pixels(&worker, &std::env::temp_dir(), args, rgba).unwrap();
+            let env = commit_studio_pixels(&worker, &std::env::temp_dir(), args, rgba, |_| unreachable!()).unwrap();
             assert_eq!(env["ok"], true, "{env}");
             env["data"]["snapshot"]["layers"][0].clone()
         };
@@ -12503,7 +12614,7 @@ mod real_worker_tests {
         let id = snap["layers"][0]["id"].as_str().unwrap();
         let edited = protected_test_request(&worker, &snap, "layer.fill", json!({"layerId":id,"colorHex":"#ff0000"}));
         let frame = capture_depth_map(&std::env::temp_dir(), &worker, snap["document"].as_str().unwrap(),
-            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str(), id).unwrap().frame().unwrap();
+            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str().unwrap(), id).unwrap().frame().unwrap();
         let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
         let header: Value = serde_json::from_slice(&frame[4..4+n]).unwrap();
         assert_eq!(header["meta"]["session"], snap["session"]);
@@ -12531,7 +12642,7 @@ mod real_worker_tests {
         let dir = std::env::temp_dir();
         let source = temps.path(&dir, "nc-source", "png");
         let output = temps.path(&dir, "nc-upscale", "png");
-        let export = LayerExport::capture(&worker, None, snap["document"].as_str().unwrap(),
+        let export = LayerExport::capture(&worker, snap["session"].as_str().unwrap(), snap["document"].as_str().unwrap(),
             snap["incarnation"].as_u64().unwrap(), None, id, &source, false).unwrap();
         image::RgbaImage::new(40, 32).save(&output).unwrap();
         let result = commit_local_vision(&export, &dir, &output, json!({}), id, "super-res",
@@ -13360,7 +13471,7 @@ mod real_worker_tests {
         let mut temps = TempFileGuard::default();
         let source = temps.path(&dir, "source", "png");
         let export =
-            LayerExport::capture(&worker, Some(session), doc, inc, None, id, &source, false).unwrap();
+            LayerExport::capture(&worker, session, doc, inc, None, id, &source, false).unwrap();
         assert_eq!(export.revision, snapshot_revision(&snap).unwrap());
         let edited = protected_test_request(
             &worker,
@@ -13403,7 +13514,7 @@ mod real_worker_tests {
                 "place-as-layer",
                 doc,
                 inc,
-                Some(expected),
+                expected,
                 layer,
                 action,
                 path,
@@ -13797,6 +13908,126 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn wave16_normal_save_falls_back_when_the_layer_tree_alone_is_oversized() {
+        let (worker, snap) = wave2_document(json!({"width":8,"height":8}));
+        let mut host = worker.lock().unwrap();
+        let mut call = |cmd: &str, args| host.request_bound(cmd, snap["session"].as_str(),
+            snap["document"].as_str(), snap["incarnation"].as_u64(), None, args).unwrap().0;
+        for _ in 0..2 {
+            let begin = call("filter.previewBegin", json!({"operation":"gegl:exposure",
+                "layerId":snap["layers"][0]["id"], "properties":{"exposure":0.5},
+                "name":"F".repeat(worker::MAX_JSON_BYTES / 2)}));
+            assert_eq!(begin["ok"], true, "{}", begin["error"]);
+            let result = call("filter.commitLive", json!({"previewId":begin["data"]["previewId"]}));
+            assert!(result["ok"] == true || worker_outcome_uncertain(&result), "{}", result["error"]);
+        }
+        assert!(worker_outcome_uncertain(&call("document.snapshot", json!({}))));
+        let state = call("document.state", json!({}));
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "large-tree", "xcf");
+        let save = call("document.save", json!({"destPath":path, "expectedRevision":state["data"]["revision"]}));
+        assert_eq!(save["ok"], true, "{}", save["error"]);
+        assert_eq!(save["data"]["state"]["dirty"], false);
+        assert_eq!(save["data"]["savedRevision"], state["data"]["revision"]);
+        assert!(path.is_file());
+        assert!(host.uncertain_docs.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn wave16_native_quit_is_guarded_before_ui_sync() {
+        let docs = UncertainDocs::default();
+        docs.lock().unwrap().enter(Some("W1".into()));
+        let notify = || record_uncertain_event(&docs, &AgentDocumentEvent::Uncertain {
+            document: "doc-1", incarnation: 1, session: "W1", code: "FRAME_TOO_LARGE",
+            message: "uncertain", exchange_seq: Some(21), restored_at: None,
+        });
+        let reply = || should_terminate_reply_for_state(docs.lock().unwrap().pending.len(), false);
+        let observe = |cmd, inc, seq| docs.lock().unwrap().observe(cmd, "W1", "doc-1", inc,
+            &json!({"ok":true,"exchangeSeq":seq}));
+        notify();
+        assert_eq!(reply(), NS_TERMINATE_CANCEL);
+        observe("document.save", 1, 21);
+        observe("document.save", 2, 22);
+        observe("document.saveCopy", 1, 23);
+        assert_eq!(reply(), NS_TERMINATE_CANCEL);
+        observe("document.save", 1, 24);
+        notify(); // delayed delivery
+        assert_eq!(reply(), NS_TERMINATE_NOW);
+        docs.lock().unwrap().uncertain("W1", "doc-1", 1, Some(25));
+        assert_eq!(reply(), NS_TERMINATE_CANCEL);
+        observe("document.close", 1, 26);
+        assert_eq!(reply(), NS_TERMINATE_NOW);
+        docs.lock().unwrap().enter(Some("W2".into()));
+        notify();
+        assert_eq!(reply(), NS_TERMINATE_NOW);
+    }
+
+    #[test]
+    fn wave16_studio_and_graph_uncertainty_are_bound_before_return() {
+        for studio in [true, false] {
+            let (worker, snap) = near_limit_document(400);
+            let doc = snap["document"].as_str().unwrap();
+            let inc = snap["incarnation"].as_u64().unwrap();
+            let session = snap["session"].as_str().unwrap();
+            let id = &snap["layers"][0]["id"];
+            let docs = worker.lock().unwrap().uncertain_docs.clone();
+            let mut notified = false;
+            let emit = |event: AgentDocumentEvent<'_>| {
+                assert_eq!(docs.lock().unwrap().pending.len(), 1);
+                let AgentDocumentEvent::Uncertain { document, incarnation, session: origin, .. } = event
+                    else { panic!("missing uncertainty") };
+                assert_eq!((document, incarnation, origin), (doc, inc, session));
+                notified = true;
+            };
+            let env = if studio {
+                let meta = serde_json::from_value(json!({
+                    "document":doc, "incarnation":inc, "expectedSession":session, "layerId":id,
+                    "width":8, "height":8, "asNewLayerName":"Color Wheels".repeat(15),
+                })).unwrap();
+                commit_studio_pixels(&worker, &std::env::temp_dir(), meta, vec![255; 256], emit).unwrap()
+            } else {
+                let begin = protected_test_request(&worker, &snap, "filter.previewBegin",
+                    json!({"operation":"gegl:exposure","layerId":id,"name":"F".repeat(1024),
+                           "properties":{"exposure":0.5}}));
+                let mut env = worker.lock().unwrap().request_bound("filter.commitLive", Some(session),
+                    Some(doc), Some(inc), None, json!({"previewId":begin["previewId"]})).unwrap().0;
+                assert!(worker_outcome_uncertain(&env));
+                report_vision_uncertainty(&mut env, session, doc, inc, emit);
+                env
+            };
+            assert!(notified);
+            assert_eq!(env["uncertainOutcome"], true);
+            assert_eq!(env["requestDocument"]["session"], session);
+        }
+    }
+
+    #[test]
+    fn wave16_conflict_mask_keeps_duplicate_restoration() {
+        // The duplicate includes restoration details, so its ordinary frame
+        // is larger than the mask's. Pad only the latter's echoed request ID.
+        let (worker, snap) = near_limit_document(3000);
+        worker.lock().unwrap().pad_request_id = Some(("mask.fromPng", 4096));
+        protected_test_request(&worker, &snap, "layer.setMode",
+            json!({"layerId":snap["layers"][0]["id"],"mode":"multiply","preview":true}));
+        let dir = std::env::temp_dir().join(unique_work_stem("conflict"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("matte.png");
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        let stamp = std::cell::Cell::new(None);
+        let result = resolve_vision_conflict_core(|event| {
+            if let AgentDocumentEvent::Uncertain { restored_at, exchange_seq, .. } = event {
+                stamp.set(Some((restored_at, exchange_seq)));
+            }
+        }, &worker, &dir, "place-as-layer", snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str().unwrap(),
+            snap["layers"][0]["id"].as_str().unwrap(), "lift-subject", &path, false);
+        assert!(result.is_err_and(|err| err.contains("FRAME_TOO_LARGE")));
+        let (restored, failed) = stamp.get().unwrap();
+        assert_eq!(restored.unwrap().1 + 1, failed.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave15_vision_mask_preserves_uncertain_commit() {
         let (worker, snap) = near_limit_document(24);
         assert_eq!(snap["dirty"], false);
@@ -13804,7 +14035,7 @@ mod real_worker_tests {
         let dir = std::env::temp_dir();
         let path = temps.path(&dir, "wave15-matte", "png");
         let id = snap["layers"][0]["id"].as_str().unwrap();
-        let export = LayerExport::capture(&worker, snap["session"].as_str(), snap["document"].as_str().unwrap(),
+        let export = LayerExport::capture(&worker, snap["session"].as_str().unwrap(), snap["document"].as_str().unwrap(),
             snap["incarnation"].as_u64().unwrap(), None, id, &path, false).unwrap();
         let mut notified = false;
         let result = commit_local_vision(&export, &dir, &path, json!({}), id, "lift-subject",
@@ -13893,6 +14124,28 @@ mod real_worker_tests {
         assert_eq!(report["code"], "FRAME_TOO_LARGE");
         assert_eq!(notifications, 1);
         assert!(fetch_document_snapshot(&worker, "doc-1", 1).unwrap_err().contains("FRAME_TOO_LARGE"));
+        let state = protected_test_request(&worker, &snap, "document.state", json!({}));
+        assert!(state.to_string().len() < 2048 && state.get("layers").is_none());
+        assert_eq!(state["history"]["undoDepth"], 1);
+        assert_eq!(state["session"], snap["session"]);
+        let revision = state["revision"].as_u64().unwrap();
+        assert!(revision > snap["revision"].as_u64().unwrap() && state["dirty"] == true);
+        let mut temps = TempFileGuard::default();
+        for (command, compact) in [("document.saveCopy", true), ("document.saveCopy", false), ("document.save", atomic)] {
+            let dest = temps.path(&std::env::temp_dir(), "oversized", "xcf");
+            let (env, _, _) = worker.lock().unwrap().request_bound(command, snap["session"].as_str(),
+                Some("doc-1"), Some(1), None,
+                json!({"destPath":dest, "expectedRevision":revision, "compact":compact})).unwrap();
+            assert_eq!(env["ok"], true, "{}", env["error"]);
+            assert!(dest.metadata().unwrap().len() > 0);
+            assert_eq!(env["data"]["savedRevision"], revision);
+            if compact || command == "document.saveCopy" {
+                assert!(env["data"].get("snapshot").is_none());
+                assert_eq!(checkpoint_metadata(&env, snap["session"].as_str().unwrap(), 0, 0, 0).unwrap(),
+                    (revision, 8, 8));
+            }
+        }
+        assert_eq!(protected_test_request(&worker, &snap, "document.state", json!({}))["dirty"], false);
         let history = protected_test_request(&worker, &snap, "history.list", json!({}));
         assert_eq!(history["undo"].as_array().unwrap().len(), 1);
     }
@@ -15882,6 +16135,7 @@ mod real_worker_tests {
         let cand = conflicts_dir.join("cand-wave7.png");
         mask_img.save(&cand).unwrap();
         let _ = host.request("document.close", Some(&doc), Some(inc), None, json!({}));
+        let origin = host.session_id().unwrap().to_owned();
         let worker_mutex = Mutex::new(host);
         let opened = resolve_vision_conflict_core(
             |_| unreachable!(),
@@ -15890,7 +16144,7 @@ mod real_worker_tests {
             "open-as-document",
             &doc,
             inc,
-            None,
+            &origin,
             &l2,
             "auto-enhance",
             &cand,

@@ -210,10 +210,11 @@ export function float32ToRgba8(src: Float32Array): Uint8ClampedArray {
 export async function loadStudioSourceBuffer(
   documentId: string,
   incarnation: number,
+  workerSession: string,
   layerId: string,
   maxPreviewDim = 520
 ): Promise<StudioSourceBuffer> {
-  const res = await layerExportStudioBuffer(documentId, incarnation, layerId);
+  const res = await layerExportStudioBuffer(documentId, incarnation, workerSession, layerId);
   const { width: w, height: h, offsetX, offsetY } = res;
   let rgba8: Uint8ClampedArray;
   let rgbaF32: Float32Array | null = null;

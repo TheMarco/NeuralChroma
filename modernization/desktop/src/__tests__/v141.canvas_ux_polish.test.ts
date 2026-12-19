@@ -195,7 +195,7 @@ describe("App & canvas wiring invariants for UX polish pass", () => {
     expect(controllerSrc).toContain("supportsAltQuickEyedropper");
     expect(controllerSrc).toContain("this.selectionContours");
     expect(appSrc).toContain("isInternalRecoveryPath");
-    expect(appSrc).toContain("currentPath: s.path");
+    expect(appSrc).toMatch(/currentPath:\s*(?:s|state)\.path/);
   });
 
   it("computes Photoshop Shift/Option marquee boxes and exact even-odd contour hit tests (L-shapes, holes, islands)", () => {

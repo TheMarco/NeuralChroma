@@ -135,6 +135,8 @@ function topologicalOrder(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
 
 interface NodeGraphDialogProps {
   open: boolean;
+  workerSession: string;
+  onProtocolFailure: (command: string, env: import("../protocol").Envelope<unknown>) => void;
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
@@ -144,6 +146,8 @@ interface NodeGraphDialogProps {
 
 export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
   open,
+  onProtocolFailure,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -266,6 +270,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
 
         if (node.kind === "auto-enhance" || node.kind === "lift-subject") {
           const res = await localVisionAction({
+            expectedSession: workerSession,
             document: documentId,
             incarnation,
             layerId: layer.id,
@@ -275,6 +280,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
             throw new Error(res.staleConflict.message);
           }
           if (!res.envelope?.ok) {
+            if (res.envelope) onProtocolFailure(node.kind, res.envelope);
             throw new Error(res.envelope?.error?.message ?? `${node.title} failed`);
           }
           if (res.envelope.data?.snapshot) {
@@ -283,6 +289,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
           executed++;
         } else if (node.kind === "portrait") {
           const res = await localPortraitRetouch({
+            expectedSession: workerSession,
             document: documentId,
             incarnation,
             layerId: layer.id,
@@ -291,6 +298,7 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
             lipVibrance: 0.25,
           });
           if (!res.envelope?.ok) {
+            if (res.envelope) onProtocolFailure(node.kind, res.envelope);
             throw new Error(res.envelope?.error?.message ?? "Portrait retouch failed");
           }
           if (res.envelope.data?.snapshot) {
@@ -311,23 +319,34 @@ export const NodeGraphDialog: React.FC<NodeGraphDialogProps> = ({
             const beg = await docCommand<{ previewId?: string }>(
               "filter.previewBegin",
               {
+                expectedSession: workerSession,
                 document: documentId,
                 incarnation,
                 arguments: { layerId: layer.id, operation: spec.op, name: node.title, properties: spec.props },
               }
             );
             if (!beg.ok || !beg.data?.previewId) {
+              onProtocolFailure("filter.previewBegin", beg);
               throw new Error(beg.error?.message ?? `Failed starting ${node.title}`);
             }
             const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "filter.commitLive",
               {
+                expectedSession: workerSession,
                 document: documentId,
                 incarnation,
                 arguments: { previewId: beg.data.previewId },
               }
             );
             if (!env.ok) {
+              onProtocolFailure("filter.commitLive", env);
+              if (!env.uncertainOutcome && !env.error?.uncertainOutcome) {
+                const aborted = await docCommand("filter.previewAbort", {
+                  document: documentId, incarnation, expectedSession: workerSession,
+                  arguments: { previewId: beg.data.previewId },
+                });
+                if (!aborted.ok) onProtocolFailure("filter.previewAbort", aborted);
+              }
               throw new Error(env.error?.message ?? `Failed committing ${node.title}`);
             }
             if (env.data?.snapshot) {

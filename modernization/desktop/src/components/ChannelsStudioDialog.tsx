@@ -13,6 +13,7 @@ type ChannelView = "composite" | "r" | "g" | "b" | "a" | "c" | "m" | "y" | "k" |
 interface ChannelsStudioDialogProps {
   open: boolean;
   initialTab?: "channels" | "blendif";
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
@@ -30,6 +31,7 @@ interface ChannelsStudioDialogProps {
 export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   open,
   initialTab = "channels",
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -80,7 +82,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -102,7 +104,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, initialTab, documentId, incarnation, layer?.id]);
+  }, [open, initialTab, workerSession, documentId, incarnation, layer?.id]);
 
   const computeBlendIfRgba = (src: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(src.length);

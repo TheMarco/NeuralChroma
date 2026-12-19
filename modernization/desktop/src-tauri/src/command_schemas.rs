@@ -105,6 +105,13 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({ "path": "/path/to/photo.png" }),
         ),
         cmd_entry(
+            "document.state", "document", false, false, true,
+            "Bounded document and history summary without the layer tree.",
+            json!({}),
+            "{ document, incarnation, session, revision, dirty, path, name, width, height, history: { undoDepth, redoDepth } }",
+            json!({}),
+        ),
+        cmd_entry(
             "document.snapshot", "document", false, false, true,
             "Fetch full live document state including layer tree, masks, filters, paths, selection, precision, color profile, and history (undoDepth, undoCount, undoTopId, redoDepth). undoTopId is process-local and zero for an empty stack.",
             json!({}),
@@ -114,15 +121,15 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "document.save", "document", true, false, false,
             "Save the current XCF, supplying destPath for new, imported or protected documents. expectedRevision must match the current revision if supplied.",
-            json!({ "destPath": "string? (absolute path)", "expectedRevision": "int?" }),
-            "{ destPath, savedRevision, snapshot }",
+            json!({ "destPath": "string? (absolute path)", "expectedRevision": "int?", "compact": "bool?" }),
+            "{ destPath, savedRevision, snapshot | state }",
             json!({ "destPath": "/path/to/artwork.xcf" }),
         ),
         cmd_entry(
             "document.saveCopy", "document", false, false, false,
             "Save a copy of the document to destPath without changing active path (interactive desktop only).",
-            json!({ "destPath": "string (absolute path)", "expectedRevision": "int?" }),
-            "{ destPath, snapshot }",
+            json!({ "destPath": "string (absolute path)", "expectedRevision": "int?", "compact": "bool?" }),
+            "{ destPath, savedRevision, snapshot | state }",
             json!({ "destPath": "/path/to/copy.xcf" }),
         ),
         cmd_entry(

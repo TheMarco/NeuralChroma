@@ -276,6 +276,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
     setBanner(null);
     try {
       const res = await agentRenderAnnotatedPreview({
+        expectedSession: workerSession,
         document: documentId,
         incarnation,
         maxEdge: 768,

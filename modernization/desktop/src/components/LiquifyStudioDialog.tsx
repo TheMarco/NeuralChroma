@@ -28,6 +28,7 @@ type LiquifyTool = "push" | "bloat" | "pucker" | "twirl-cw" | "twirl-ccw" | "rec
 
 interface LiquifyStudioDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
@@ -84,6 +85,7 @@ const GRID_H = 192;
 
 export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -189,7 +191,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     if (!isTauri) return;
     let alive = true;
     srcBufRef.current = null;
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 740).then((buf) => {
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 740).then((buf) => {
       if (!alive) return;
       srcBufRef.current = buf;
       setDims({ w: buf.w, h: buf.h });
@@ -264,7 +266,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       }
       glRef.current = null;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
     const f = fieldRef.current;

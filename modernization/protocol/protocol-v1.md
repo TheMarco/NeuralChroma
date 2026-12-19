@@ -27,6 +27,7 @@ Offset  Size      Field
 }
 ```
 
+- The worker generates a UUID when negotiating a session without a caller-supplied ID. Custom IDs must fit a 128-byte JSON string budget after escaping so a compact response can preserve the full identity.
 - `session`, `document`, `incarnation`, and `baseRevision` may be omitted for `session.ping` and `document.open`.
 - Invalid `document` or `incarnation` returns `STALE_INCARNATION`.
 - If `baseRevision >= 0` is supplied on a mutating command and differs from the document's current `revision`, returns `STALE_REVISION`.
@@ -151,13 +152,17 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 - Retained linked layers (`kind: "link"`) include `"link": { "path": string, "broken": bool, "scaleX": number, "scaleY": number, "originalWidth": int, "originalHeight": int }`.
 - Vector paths appear in top-level `"paths": [{ "id": "path-<id>", "name": string, "visible": bool, "strokeCount": int, "anchorCount": int }]`.
 
-## Supported Commands (M1.3–M7: 69 Commands)
+## Supported Commands
+
+Use `document.state` when a full snapshot exceeds the frame limit. It omits layer and selection data. Apply it only to the originating session, document and incarnation. A blank summary name or path can indicate an oversized string. Retain the cached value and use the save response’s `destPath` for a new destination.
+
+Both XCF save commands accept `compact: true`. They return `state` with the same fields as `document.state` except history. A completed save also uses this acknowledgement automatically if its full response would exceed 4 MiB.
 
 | Command | Arguments | Response `data` (+ binary) |
 |---|---|---|
 | `session.ping` | `{}` | `{ pong: true, protocol: 1, gimpVersion }` |
 | `session.inventory` | `{}` | `{ gimpVersion, geglVersion, bablVersion, gtkLinked: false, totalGeglOperations, codecs[], liveFilters[] }` |
-| `session.commands` | `{}` | `{ protocol: 1, count: 69, commands: [{ id, version, category, mutatesDocument, createsUndo, previewSupported, requiredGrants }] }` |
+| `session.commands` | `{}` | `{ protocol: 1, count, commands: [{ id, version, category, mutatesDocument, createsUndo, previewSupported, requiredGrants }] }` |
 | `batch.resizeExport` | `{ inputPath, destPath, maxLongEdge?, format?, quality?, matteHex?, bitDepth?, dryRun? }` | `{ inputPath, destPath, dryRun, format, origWidth, origHeight, outWidth, outHeight, resized, upscaled: false, hadAlpha, matteApplied, bytes?, sourceProfile, sourcePrecision, warnings }` (isolated temporary `GimpImage`, never upscales, never disturbs open documents) |
 | `document.create` | `{ name?, width, height, precision?, background?, resolutionX?, resolutionY? }` | `{ document, incarnation, revision, snapshot }` |
 | `document.open` | `{ path }` | `{ document, incarnation, revision, snapshot }` |
@@ -165,8 +170,9 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `document.exportImage` | `{ destPath, format: "png"\|"jpeg"\|"webp"\|"tiff", quality?, matteHex?, bitDepth? }` | `{ destPath, format, width, height, resolutionX, resolutionY, hasAlpha, bytes }` (atomic sibling temp + `fsync`, PNG/TIFF DPI metadata, view overlays excluded, dirty/undo unchanged) |
 | `export.recipeRun` | `{ source: { kind: "document"\|"group"\|"layer", layerId? }, bounds?: { mode, x?, y?, width?, height? }, sampling?: "nearest"\|"linear"\|"cubic", trim?, outputs: [{ scale, destPath, format?, quality?, matteHex?, bitDepth? }] }` | `{ revision, outputs: [{ destPath, format, scale, width, height, bytes }] }` (strict ID binding returning `MISSING_TARGET`, case-insensitive collision check, isolated group render, zero document mutation) |
 | `document.snapshot` | `{}` | `{ snapshot }` |
-| `document.save` | `{ destPath?, expectedRevision? }` | `{ destPath, savedRevision, snapshot }` (atomic sibling temp + `fsync`; blocks `PROTECTED_DOCUMENT` and `IMPORTED_DOCUMENT` without explicit new `destPath`; clears `dirty` for saved state) |
-| `document.saveCopy` | `{ destPath, expectedRevision? }` | `{ destPath, snapshot }` |
+| `document.state` | `{}` | `{ document, incarnation, session, revision, dirty, path, name, width, height, history: { undoDepth, redoDepth } }` |
+| `document.save` | `{ destPath?, expectedRevision?, compact? }` | `{ destPath, savedRevision, snapshot }` or `{ destPath, savedRevision, state }` (atomic sibling temp + `fsync`; blocks `PROTECTED_DOCUMENT` and `IMPORTED_DOCUMENT` without explicit new `destPath`; clears `dirty` for saved state) |
+| `document.saveCopy` | `{ destPath, expectedRevision?, compact? }` | `{ destPath, savedRevision, snapshot }` or `{ destPath, savedRevision, state }` |
 | `document.close` | `{}` | `{ closed: true }` |
 | `image.setResolution` | `{ resolutionX, resolutionY }` (`1..=2400`) | `{ snapshot }` (pixels untouched) |
 | `image.resizeCanvas` | `{ width, height, offsetX?, offsetY? }` (centers existing content if offsets omitted) | `{ snapshot, dirtyRegions }` |

@@ -118,6 +118,7 @@ commands! {
     "document.importImage" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "document.exportImage" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "document.finalizeImport" => Denied, Denied, None, json_allowed, external_file_blocked;
+    "document.state" => ReadOnly, Allowed, None, json_allowed;
     "document.snapshot" => ReadOnly, Allowed, None, json_allowed;
     "document.save" => Denied, Denied, None, json_allowed, external_file_blocked;
     "document.saveCopy" => Denied, Allowed, None, json_allowed, external_file_blocked;

@@ -12,6 +12,29 @@ export function latestDocument<T extends Identity>(snapshot: T, latest: Readonly
     current.revision >= snapshot.revision ? current : snapshot;
 }
 
+export type CompactState = Pick<DocumentSnapshot, "session" | "document" | "incarnation" | "revision" |
+  "dirty" | "path" | "name" | "width" | "height"> & {
+  history?: Pick<DocumentSnapshot["history"], "undoDepth" | "redoDepth">;
+};
+
+export function mergeCompactState(base: DocumentSnapshot, state: CompactState, exchangeSeq?: number, savedPath?: string) {
+  if (checkpointKey(base) !== checkpointKey(state) || exchangeSeq == null ||
+      state.revision < base.revision || exchangeSeq < (base.exchangeSeq ?? 0)) return;
+  return {
+    ...base, exchangeSeq, dirty: state.dirty, revision: state.revision,
+    width: state.width, height: state.height,
+    path: savedPath || state.path || base.path, name: state.name || base.name,
+    imported: savedPath ? false : base.imported,
+    history: state.history ? { ...base.history, ...state.history,
+      canUndo: state.history.undoDepth > 0, canRedo: state.history.redoDepth > 0 } : base.history,
+  };
+}
+
+export function requireWorkerSession(doc: Pick<DocumentSnapshot, "session">) {
+  if (!doc.session?.trim()) throw new Error("STALE_SESSION: Missing originating worker");
+  return doc.session;
+}
+
 export function suggestedXcfPath(path: string): string {
   if (!path || /\.xcf$/i.test(path)) return path;
   return path.replace(/(?:\.xcf\.?(?:gz|bz2|xz)|\.[a-z0-9]{1,8})?$/i, ".xcf");
@@ -30,7 +53,6 @@ export function checkpointKey(s: DocumentTarget): string {
 type PreviewStamp = Pick<DocumentSnapshot, "revision" | "exchangeSeq">;
 type BlendPreviewRequest = DocumentTarget & {
   restoredAt?: PreviewStamp;
-  restoredSnapshot?: DocumentSnapshot;
   preview: { layerId: string; mode: string; preview: true } | { restorePreview: true };
 };
 
@@ -39,6 +61,8 @@ type BlendPreviewRequest = DocumentTarget & {
 export class BlendPreviewQueue {
   private readonly desired = new Map<string, BlendPreviewRequest>();
   private readonly originals = new Map<string, { layerId: string; mode: string; applied?: PreviewStamp }>();
+  private readonly latestUnmasked = new Map<string, DocumentSnapshot>();
+  private readonly publish = new Map<string, (snapshot: DocumentSnapshot) => void>();
   private active?: BlendPreviewRequest;
   private draining?: Promise<void>;
 
@@ -46,14 +70,10 @@ export class BlendPreviewQueue {
 
   // The worker snapshot includes committed edits that can overtake their
   // notifications. Only the previewed mode is transient, even inside groups.
-  committedSnapshot(snapshot: DocumentSnapshot): DocumentSnapshot {
+  committedSnapshot(snapshot: DocumentSnapshot, hoverReply = false): DocumentSnapshot {
     const original = this.originals.get(checkpointKey(snapshot));
     if (!original) return snapshot;
-    // Keep the unmasked metadata until the active response establishes
-    // whether the hover preceded or followed the restoration.
-    if (this.active && checkpointKey(this.active) === checkpointKey(snapshot)) {
-      this.rememberSnapshot(this.active, snapshot);
-    }
+    if (!hoverReply) this.rememberSnapshot(checkpointKey(snapshot), snapshot);
     const restore = (layers: LayerNode[]): LayerNode[] => {
       let changed = false;
       const next = layers.map((layer) => {
@@ -103,7 +123,7 @@ export class BlendPreviewQueue {
   restore(doc: DocumentTarget) {
     const key = checkpointKey(doc);
     if (!this.has(doc)) return;
-    this.originals.delete(key);
+    this.forget(key);
     if (!this.desired.has(key) && this.active && "restorePreview" in this.active.preview &&
         checkpointKey(this.active) === key) return;
     this.enqueue(doc, { restorePreview: true });
@@ -112,27 +132,33 @@ export class BlendPreviewQueue {
   takeForCommit(doc: DocumentTarget) {
     const key = checkpointKey(doc);
     const original = this.originals.get(key);
-    this.originals.delete(key);
+    this.forget(key);
     // An already queued leave still needs to restore before the commit.
     if (original) this.desired.delete(key);
     return original;
   }
 
-  // Agent events may overtake a preview response. Let the worker's exchange
-  // order decide which projection won, without sending another restore IPC.
-  private rememberSnapshot(request: BlendPreviewRequest, snapshot: DocumentSnapshot) {
-    const previous = request.restoredSnapshot;
+  private forget(key: string) {
+    this.originals.delete(key);
+    this.latestUnmasked.delete(key);
+    this.publish.delete(key);
+  }
+
+  private rememberSnapshot(key: string, snapshot: DocumentSnapshot) {
+    const previous = this.latestUnmasked.get(key);
     if (!previous || (snapshot.revision >= previous.revision &&
         (snapshot.exchangeSeq ?? 0) >= (previous.exchangeSeq ?? 0))) {
-      request.restoredSnapshot = snapshot;
+      this.latestUnmasked.set(key, snapshot);
     }
   }
 
+  // Events can overtake a preview response. Use the worker exchange order
+  // to decide which projection won, without sending another restore IPC.
   reconcileRestoration(snapshot: DocumentTarget & PreviewStamp, authoritative?: DocumentSnapshot) {
     const key = checkpointKey(snapshot);
     if (!this.originals.has(key) || this.desired.has(key)) return;
+    if (authoritative) this.rememberSnapshot(key, authoritative);
     if (this.active && checkpointKey(this.active) === key) {
-      if (authoritative) this.rememberSnapshot(this.active, authoritative);
       const previous = this.active.restoredAt;
       if (!previous || snapshot.revision > previous.revision ||
           (snapshot.revision === previous.revision && (snapshot.exchangeSeq ?? 0) >= (previous.exchangeSeq ?? 0))) {
@@ -147,7 +173,11 @@ export class BlendPreviewQueue {
     const applied = this.originals.get(key)?.applied;
     if (applied && (applied.revision > restored.revision ||
         (applied.exchangeSeq ?? 0) > (restored.exchangeSeq ?? Infinity))) return;
-    this.originals.delete(key);
+    const snap = this.latestUnmasked.get(key);
+    const publish = this.publish.get(key);
+    this.forget(key);
+    if (snap && snap.revision >= restored.revision &&
+        (snap.exchangeSeq ?? 0) >= (restored.exchangeSeq ?? 0)) publish?.(snap);
   }
 
   drain(
@@ -160,6 +190,7 @@ export class BlendPreviewQueue {
         for (const [key, request] of this.desired) {
           this.desired.delete(key);
           this.active = request;
+          if (onRestorationWon && "preview" in request.preview) this.publish.set(key, onRestorationWon);
           const applied = await send(request);
           this.active = undefined;
           const original = this.originals.get(key);
@@ -167,11 +198,6 @@ export class BlendPreviewQueue {
             if (applied) original.applied = { revision: applied.revision, exchangeSeq: applied.exchangeSeq };
             if (request.restoredAt) {
               this.clearRestored(key, request.restoredAt);
-              const snap = request.restoredSnapshot;
-              if (!this.originals.has(key) && snap && snap.revision >= request.restoredAt.revision &&
-                  (snap.exchangeSeq ?? 0) >= (request.restoredAt.exchangeSeq ?? 0)) {
-                onRestorationWon?.(snap);
-              }
             }
           }
         }
@@ -406,6 +432,8 @@ export class SessionCheckpoints {
     return stamp && stamp !== tab.uncertainAt ? { ...tab, uncertainDirty: true, uncertainAt: stamp } : tab;
   }
 
+  isUncertain(key: string) { return this.uncertain.has(key); }
+
   beginSave() { return this.token; }
 
   acceptSave(saved: DocumentSnapshot, started: number, latest?: DocumentSnapshot) {
@@ -425,7 +453,7 @@ export class SessionCheckpoints {
    * behind any in-flight publication so an older edit cannot reappear. */
   reconcileClean<T extends CheckpointTab>(
     tab: T, snapshot: DocumentSnapshot, checkpointTab: (tab: T) => void,
-    discardTabCheckpoint: (tab: T) => Promise<void>
+    discardTabCheckpoint: (tab: T) => Promise<boolean | void>
   ) {
     const key = checkpointKey(snapshot);
     this.latest.set(key, { revision: snapshot.revision, dirty: snapshot.dirty || !!tab.uncertainDirty });
@@ -467,26 +495,30 @@ export class SessionCheckpoints {
     return tracked;
   }
 
-  discard(
+  async discard(
     tab: CheckpointTab,
     remove: (entry: RecoveryEntry) => Promise<void>,
     explicit: boolean | "saved" = false
-  ): Promise<void> {
-    if (!explicit && needsSave(tab)) return Promise.resolve();
+  ): Promise<boolean> {
+    if (!explicit && needsSave(tab)) return false;
     const key = checkpointKey(tab.snapshot);
     const cleanRevision = tab.snapshot.revision;
-    return this.track(key, Promise.resolve(this.pending.get(key)).then(async () => {
+    let cleared = false;
+    await this.track(key, Promise.resolve(this.pending.get(key)).then(async () => {
       const entry = this.written.get(key) ?? (explicit ? tab.openedCheckpoint : undefined);
-      if (!entry || entry.docKey !== tab.recoveryKey) return;
       const latest = this.latest.get(key);
       // Only a deliberate discard can override changes received while queued.
       // A reopened checkpoint's previous worker used a different revision counter.
       if (explicit !== true && (this.uncertain.has(key) || latest?.dirty ||
           (latest && latest.revision > cleanRevision) ||
-          (entry !== tab.openedCheckpoint && entry.revision > cleanRevision))) return;
+          (entry && entry !== tab.openedCheckpoint && entry.revision > cleanRevision))) return;
+      if (!entry) { cleared = true; return; }
+      if (entry.docKey !== tab.recoveryKey) return;
       await remove(entry);
+      cleared = true;
       if (this.written.get(key) === entry) this.written.delete(key);
     }));
+    return cleared;
   }
 }
 

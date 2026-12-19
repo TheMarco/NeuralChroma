@@ -239,6 +239,7 @@ function renderHalftoneOnCanvas(
 interface ProceduralStudioDialogProps {
   open: boolean;
   initialTab?: ProceduralTab;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   docWidth: number;
@@ -252,6 +253,7 @@ interface ProceduralStudioDialogProps {
 export const ProceduralStudioDialog: React.FC<ProceduralStudioDialogProps> = ({
   open,
   initialTab = "mesh",
+  workerSession,
   documentId,
   incarnation,
   docWidth,
@@ -298,7 +300,7 @@ export const ProceduralStudioDialog: React.FC<ProceduralStudioDialogProps> = ({
     if (!dlg.open) dlg.showModal();
     if (documentId && incarnation !== null && layer) {
       setLoadingLayer(true);
-      void layerExportPngBytes(documentId, incarnation, layer.id)
+      void layerExportPngBytes(documentId, incarnation, workerSession, layer.id)
         .then(async (res) => {
           const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
           const bmp = await createImageBitmap(blob);
@@ -319,7 +321,7 @@ export const ProceduralStudioDialog: React.FC<ProceduralStudioDialogProps> = ({
         })
         .finally(() => setLoadingLayer(false));
     }
-  }, [open, initialTab, documentId, incarnation, layer?.id]);
+  }, [open, initialTab, workerSession, documentId, incarnation, layer?.id]);
 
   // Render Mesh preview
   useEffect(() => {

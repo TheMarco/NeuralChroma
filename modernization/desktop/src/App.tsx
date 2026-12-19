@@ -181,7 +181,7 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import {
-  BlendPreviewQueue, SessionCheckpoints, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
+  BlendPreviewQueue, SessionCheckpoints, type CompactState, mergeCompactState, requireWorkerSession, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
   finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
@@ -1094,6 +1094,22 @@ export const App: React.FC = () => {
   }, []);
 
   const failedCheckpointBackoffRef = useRef<Record<string, { rev: number; retryAfterMs: number }>>({});
+  // State has no layer tree. Only advance an existing, matching tab, retaining
+  // its last renderable layers and the independent uncertainty protection.
+  const syncDocumentState = useCallback(async (target: Pick<DocumentSnapshot, "session" | "document" | "incarnation">) => {
+    const env = await docCommand<CompactState>("document.state", {
+      expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation,
+    });
+    const tab = tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(target));
+    if (!tab || !env.ok || !env.data || env.session !== target.session) return;
+    const merged = mergeCompactState(latestDocument(tab.snapshot, latestSnapshotByDocRef.current), env.data, env.exchangeSeq);
+    if (!merged) return;
+    latestSnapshotByDocRef.current.set(target.document, merged);
+    setTabs((prev) => prev.map((t) => checkpointKey(t.snapshot) === checkpointKey(target)
+      ? { ...t, snapshot: merged } : t));
+    return merged;
+  }, [setTabs]);
+
   const checkpointTab = useCallback((tab: OpenTab) => {
     const s = latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
     const cpKey = checkpointKey(s);
@@ -1108,26 +1124,31 @@ export const App: React.FC = () => {
         docKey = makeRecoveryKey();
         setTabs((prev) =>
           prev.map((t) =>
-            t.snapshot.document === s.document && !t.recoveryKey
+            checkpointKey(t.snapshot) === cpKey && !t.recoveryKey
               ? { ...t, recoveryKey: docKey }
               : t
           )
         );
       }
-      return saveRecoveryCheckpoint({
+      const write = async (state: DocumentSnapshot) => saveRecoveryCheckpoint({
         expectedPrevious: previous?.docKey === docKey ? previous : undefined,
-        expectedSession: s.session,
-        document: s.document,
-        incarnation: s.incarnation,
+        expectedSession: requireWorkerSession(state),
+        document: state.document,
+        incarnation: state.incarnation,
         docKey,
-        displayName: tab.displayNameOverride || s.name,
+        displayName: tab.displayNameOverride || state.name,
         sourcePath: tab.recoveredFromCheckpoint
           ? (tab.openedCheckpoint?.sourcePath ?? tab.suggestedSavePath ?? "")
-          : s.path || (s.importedPath && !isInternalStagingPath(s.importedPath) ? s.importedPath : ""),
-        currentPath: s.path,
-        revision: s.revision,
-        width: s.width,
-        height: s.height,
+          : state.path || (state.importedPath && !isInternalStagingPath(state.importedPath) ? state.importedPath : ""),
+        currentPath: state.path,
+        revision: state.revision,
+        width: state.width,
+        height: state.height,
+      });
+      return write(s).catch(async (err) => {
+        if (!String(err).includes("STALE_REVISION") || !checkpoints.isUncertain(cpKey)) throw err;
+        const current = await syncDocumentState(s);
+        if (current && checkpoints.isUncertain(cpKey)) return write(current);
       })
         .then((entry) => {
           delete failedCheckpointBackoffRef.current[cpKey];
@@ -1151,12 +1172,12 @@ export const App: React.FC = () => {
           return undefined;
         });
     });
-  }, []);
+  }, [syncDocumentState]);
 
   const discardTabCheckpoint = useCallback(async (tab: OpenTab, explicit: boolean | "saved" = false) => {
     const key = checkpointKey(tab.snapshot);
     try {
-      await checkpointsRef.current.discard(tab, async (entry) => {
+      return await checkpointsRef.current.discard(tab, async (entry) => {
         await discardRecovery(entry.docKey, entry);
         setRecoverable((entries) => entries.filter((e) =>
           e.docKey !== entry.docKey || e.generation !== entry.generation || e.checkpointPath !== entry.checkpointPath
@@ -1164,15 +1185,18 @@ export const App: React.FC = () => {
       }, explicit);
     } catch (error) {
       setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` });
+    } finally {
+      delete failedCheckpointBackoffRef.current[key];
     }
-    delete failedCheckpointBackoffRef.current[key];
+    return false;
   }, []);
 
   const applySnapshot = useCallback(
     (
       snap: DocumentSnapshot,
       dirtyRegions?: DirtyRect[],
-      explicitTarget?: ActiveTarget | null
+      explicitTarget?: ActiveTarget | null,
+      saving = false
     ) => {
       const existingTab =
         tabsRef.current.find((t) => t.snapshot.document === snap.document) ??
@@ -1213,7 +1237,7 @@ export const App: React.FC = () => {
         return;
       }
       latestSnapshotByDocRef.current.set(snap.document, snap);
-      if (existingTab) {
+      if (existingTab && !saving) {
         checkpointsRef.current.reconcileClean(existingTab, snap, checkpointTab, discardTabCheckpoint);
       }
 
@@ -1296,11 +1320,15 @@ export const App: React.FC = () => {
           applySnapshot(env.data.snapshot, env.data.dirtyRegions);
         } else {
           const previewSnap = env.data.snapshot;
-          applySnapshot(queue.committedSnapshot(previewSnap), env.data.dirtyRegions);
+          applySnapshot(queue.committedSnapshot(previewSnap, true), env.data.dirtyRegions);
           return previewSnap;
         }
       }
-    }, (snapshot) => applySnapshot(snapshot));
+    }, (snapshot) => {
+      // Replacing an equal exchange is intentional here. Only the transient
+      // blend projection changed. applySnapshot rejects any older revision.
+      if (queue === blendPreviewsRef.current) applySnapshot(snapshot);
+    });
   }, [applySnapshot]);
 
   const restartingWorkerRef = useRef(false);
@@ -1311,6 +1339,18 @@ export const App: React.FC = () => {
     checkpointsRef.current.markUncertain(target, exchangeSeq);
     setTabs(tabsRef.current);
   }, [setTabs]);
+
+  const refreshBoundDocument = useCallback(async (target: Pick<DocumentSnapshot, "session" | "document" | "incarnation">) => {
+    if (!target.session) return;
+    const fresh = await docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
+      expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+    });
+    if (fresh.ok && fresh.data?.snapshot && checkpointKey(fresh.data.snapshot) === checkpointKey(target)) {
+      applySnapshot(blendPreviewsRef.current.committedSnapshot(fresh.data.snapshot));
+    } else if (fresh.error?.code === "FRAME_TOO_LARGE") {
+      await syncDocumentState(target);
+    }
+  }, [applySnapshot, syncDocumentState]);
 
   const handleProtocolFailure = useCallback(
     (command: string, env: Envelope<unknown>) => {
@@ -1340,7 +1380,7 @@ export const App: React.FC = () => {
         });
       }
       if (target && tabsRef.current.some((t) => checkpointKey(t.snapshot) === checkpointKey(target)) &&
-          (details?.restoredPreview || details?.restoredPreviewAt || details?.dirtyRegions || blendPreviewsRef.current.has(target))) {
+          (uncertain || details?.restoredPreview || details?.restoredPreviewAt || details?.dirtyRegions || blendPreviewsRef.current.has(target))) {
         if (details?.dirtyRegions?.length) {
           controllerRef.current?.invalidateDirtyRegions(details.dirtyRegions, target);
         } else {
@@ -1350,15 +1390,11 @@ export const App: React.FC = () => {
         // synchronizes the revision and covers a hover still in flight.
         if (blendPreviewsRef.current.has(target) && !details?.restoredPreview && !details?.restoredPreviewAt) {
           blendPreviewsRef.current.restore(target);
-          void drainBlendModeHoverQueue();
-        } else {
-          void docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
-            expectedSession: target.session, document: target.document, incarnation: target.incarnation,
-          }).then((fresh) => {
-            if (fresh.ok && fresh.data?.snapshot) {
-              applySnapshot(blendPreviewsRef.current.committedSnapshot(fresh.data.snapshot));
-            }
+          void drainBlendModeHoverQueue().then(() => {
+            if (uncertain) return refreshBoundDocument(target);
           }).catch(() => {});
+        } else {
+          void refreshBoundDocument(target).catch(() => {});
         }
       }
 
@@ -1372,18 +1408,8 @@ export const App: React.FC = () => {
       }
 
       if (code === "STALE_REVISION") {
-        const cur = stateRef.current.doc;
-        if (cur) {
-          void docCommand<{ snapshot?: DocumentSnapshot }>("document.snapshot", {
-            expectedSession: cur.session,
-            document: cur.document,
-            incarnation: cur.incarnation,
-          }).then((snapEnv) => {
-            if (snapEnv.ok && snapEnv.data?.snapshot) {
-              applySnapshot(snapEnv.data.snapshot);
-            }
-          });
-        }
+        const cur = env.requestDocument ?? stateRef.current.doc;
+        if (cur) void refreshBoundDocument(cur).catch(() => {});
         setBanner({
           severity: "warning",
           code,
@@ -1457,7 +1483,7 @@ export const App: React.FC = () => {
         message: `[${code}] ${message}`,
       });
     },
-    [announce, applySnapshot, drainBlendModeHoverQueue, markDocumentUncertain, refreshWorkerStatus]
+    [announce, applySnapshot, drainBlendModeHoverQueue, markDocumentUncertain, refreshBoundDocument, refreshWorkerStatus]
   );
 
   // Move / translate active or multi-selected layers (Move tool drag & Arrow key nudges)
@@ -3645,12 +3671,14 @@ export const App: React.FC = () => {
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let unlisten: (() => void) | null = null;
-    void listen<number>("app-close-requested", () => {
+    type PendingDocument = Pick<DocumentSnapshot, "session" | "document" | "incarnation" | "exchangeSeq">;
+    void listen<PendingDocument[]>("app-close-requested", ({ payload }) => {
+      for (const target of payload) markDocumentUncertain(target, target.exchangeSeq);
       const firstDirty = tabsRef.current.find(
         (t) => t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty
       );
       if (!firstDirty) {
-        void confirmAppExit();
+        if (!payload.length) void confirmAppExit();
         return;
       }
       pendingAppExitRef.current = true;
@@ -3664,7 +3692,7 @@ export const App: React.FC = () => {
     return () => {
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [markDocumentUncertain]);
 
   // D6 / M7 fix: continuous 15-second max-interval checkpointing across ALL dirty tabs,
   // keyed by (session, document, incarnation) with bounded retry backoff on transient errors.
@@ -4917,6 +4945,7 @@ export const App: React.FC = () => {
         destPath: string;
         snapshot?: DocumentSnapshot;
       }>("document.saveCopy", {
+        expectedSession: doc.session,
         document: doc.document,
         incarnation: doc.incarnation,
         arguments: { destPath: dest },
@@ -5000,63 +5029,63 @@ export const App: React.FC = () => {
       }
       setBusyCmd(true);
       try {
-        const args: Record<string, unknown> = { expectedRevision: targetDoc.revision };
-        if (destPath) args.destPath = destPath;
-        const saveStarted = checkpointsRef.current.beginSave();
-        const env = await docCommand<{
+        const checkpoints = checkpointsRef.current;
+        const saveStarted = checkpoints.beginSave();
+        const save = (state: DocumentSnapshot) => docCommand<{
           destPath: string;
           savedRevision: number;
-          snapshot: DocumentSnapshot;
+          snapshot?: DocumentSnapshot;
+          state?: CompactState;
         }>("document.save", {
-          expectedSession: targetDoc.session,
+          expectedSession: requireWorkerSession(targetDoc),
           document: targetDoc.document,
           incarnation: targetDoc.incarnation,
-          arguments: args,
+          arguments: { expectedRevision: state.revision, ...(destPath ? { destPath } : {}),
+            ...(checkpoints.isUncertain(checkpointKey(targetDoc)) ? { compact: true } : {}) },
         });
+        let base = targetDoc;
+        let env = await save(base);
+        if (env.error?.code === "STALE_REVISION" && checkpoints.isUncertain(checkpointKey(targetDoc))) {
+          const current = await syncDocumentState(targetDoc);
+          if (current && checkpoints.isUncertain(checkpointKey(targetDoc))) {
+            base = current;
+            env = await save(base);
+          }
+        }
         recordCommandTiming("document.save", env);
-        if (!env.ok || !env.data?.snapshot) {
+        const saved = env.data?.snapshot ?? (env.data?.state && env.session === targetDoc.session
+          ? mergeCompactState(base, env.data.state, env.exchangeSeq, env.data.destPath) : undefined);
+        if (!env.ok || !env.data || !saved || saved.revision !== env.data.savedRevision) {
           handleProtocolFailure("document.save", env);
           return { ok: false };
         }
-        const saved = env.data.snapshot;
         const key = checkpointKey(saved);
         if (key !== checkpointKey(targetDoc) ||
             !tabsRef.current.some((tab) => checkpointKey(tab.snapshot) === key)) return { ok: false };
-        applySnapshot(saved);
+        applySnapshot(saved, undefined, undefined, true);
         if (!checkpointsRef.current.acceptSave(saved, saveStarted, latestSnapshotByDocRef.current.get(saved.document))) {
           setBanner({ severity: "warning", message: "Saved an earlier state. Review newer changes before closing." });
           return { ok: false };
         }
+        const cleared = targetTab && await discardTabCheckpoint({ ...targetTab, snapshot: saved }, "saved");
+        const current = tabsRef.current.find((tab) => checkpointKey(tab.snapshot) === key);
+        // The accepted save covers the old recovery/uncertainty flags, but a
+        // new edit or a replacement checkpoint still owns the original key.
+        if (!cleared || !current || checkpoints !== checkpointsRef.current || checkpoints.isUncertain(key) ||
+            current.recoveryKey !== targetTab.recoveryKey || current.snapshot.revision !== saved.revision ||
+            needsSave({ snapshot: current.snapshot })) return { ok: false };
         const recoveryKey = makeRecoveryKey();
-        setTabs((prev) =>
-          prev.map((t) =>
-            checkpointKey(t.snapshot) === key
-              ? {
-                  ...t,
-                  recoveredFromCheckpoint: false,
-                  openedCheckpoint: undefined,
-                  uncertainDirty: false,
-                  uncertainAt: undefined,
-                  suggestedSavePath: undefined,
-                  displayNameOverride: undefined,
-                  recoveryKey,
-                }
-              : t
-          )
-        );
+        setTabs((prev) => prev.map((t) => t === current ? {
+          ...t, recoveredFromCheckpoint: false, openedCheckpoint: undefined,
+          uncertainDirty: false, uncertainAt: undefined, suggestedSavePath: undefined,
+          displayNameOverride: undefined, recoveryKey,
+        } : t));
         setBanner({
           severity: "info",
           message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
         });
-        if (targetTab) await discardTabCheckpoint({ ...targetTab, snapshot: saved }, "saved");
-        const current = tabsRef.current.find((tab) => checkpointKey(tab.snapshot) === key);
-        if (!current || needsSave(current)) return { ok: false };
-        announce(`Saved ${env.data.snapshot.name}`);
-        return {
-          ok: true,
-          session: env.data.snapshot.session ?? targetDoc.session,
-          revision: env.data.savedRevision ?? env.data.snapshot.revision,
-        };
+        announce(`Saved ${saved.name}`);
+        return { ok: true, session: saved.session, revision: saved.revision };
       } finally {
         setBusyCmd(false);
       }
@@ -5067,6 +5096,7 @@ export const App: React.FC = () => {
       applySnapshot,
       cancelBlendModePreview,
       discardTabCheckpoint,
+      syncDocumentState,
       doc,
       fixtures,
       handleProtocolFailure,
@@ -5933,6 +5963,7 @@ export const App: React.FC = () => {
       const costEst = estimateToolCost(srv, tool, args);
       announce(`Regenerating AI layer via ${srv.name} (${costEst.label})…`);
       const started = await runMcpTool({
+        workerSession: doc.session,
         serverId: srv.id,
         toolName: tool.name,
         arguments: args,
@@ -7538,7 +7569,7 @@ export const App: React.FC = () => {
         const res = await localVisionAction({
           document: target.document,
           incarnation: target.incarnation,
-          expectedSession: target.session,
+          expectedSession: requireWorkerSession(target),
           layerId: target.layerId,
           action,
           scale: opts?.scale,
@@ -7776,7 +7807,7 @@ export const App: React.FC = () => {
         const env = await localRefineMask({
           document: doc.document,
           incarnation: doc.incarnation,
-          expectedSession: doc.session,
+          expectedSession: requireWorkerSession(doc),
           layerId: activeLayer.id,
           ...params,
         });
@@ -7801,7 +7832,7 @@ export const App: React.FC = () => {
         const env = await localMatchColor({
           document: doc.document,
           incarnation: doc.incarnation,
-          expectedSession: doc.session,
+          expectedSession: requireWorkerSession(doc),
           layerId: activeLayer.id,
           referencePath,
           strength,
@@ -7833,7 +7864,7 @@ export const App: React.FC = () => {
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
-          expectedSession: meta?.expectedSession ?? doc.session,
+          expectedSession: meta?.expectedSession ?? requireWorkerSession(doc),
           baseRevision: meta?.baseRevision,
           layerId: activeLayer.id,
           width,
@@ -7846,7 +7877,7 @@ export const App: React.FC = () => {
           applySnapshot(env.data.snapshot, env.data.dirtyRegions);
           announce("Applied 3-Way Color Wheels grade");
         } else {
-          handleProtocolFailure("layer.replacePixels", env);
+          handleProtocolFailure(asNewLayer ? "layer.pastePng" : "layer.replacePixels", env);
           throw new Error(env.error?.message ?? "Failed to apply Color Wheels grade");
         }
       } catch (err) {
@@ -7866,7 +7897,7 @@ export const App: React.FC = () => {
       const res = await localGenerativeExpand({
         document: doc.document,
         incarnation: doc.incarnation,
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         layerId: activeLayer.id,
         x: cropRect.x,
         y: cropRect.y,
@@ -8055,7 +8086,7 @@ export const App: React.FC = () => {
       const res = await localContentAwareFill({
         document: doc.document,
         incarnation: doc.incarnation,
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         layerId: activeLayer.id,
         x: sel.x,
         y: sel.y,
@@ -8080,7 +8111,7 @@ export const App: React.FC = () => {
       const res = await localOcrDerasterizeText({
         document: doc.document,
         incarnation: doc.incarnation,
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         layerId: activeLayer.id,
         inpaintBackground: true,
       });
@@ -8114,7 +8145,7 @@ export const App: React.FC = () => {
       const res = await localExplodeToLayers({
         document: doc.document,
         incarnation: doc.incarnation,
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         layerId: activeLayer.id,
       });
       if (res.snapshot) {
@@ -8138,7 +8169,7 @@ export const App: React.FC = () => {
         const res = await localPortraitRetouch({
           document: doc.document,
           incarnation: doc.incarnation,
-          expectedSession: doc.session,
+          expectedSession: requireWorkerSession(doc),
           layerId: activeLayer.id,
           skinSmooth: opts.skinSmooth,
           eyeBrighten: opts.eyeBrighten,
@@ -8183,7 +8214,7 @@ export const App: React.FC = () => {
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
-          expectedSession: opts?.expectedSession ?? doc.session,
+          expectedSession: opts?.expectedSession ?? requireWorkerSession(doc),
           baseRevision: opts?.baseRevision,
           layerId: activeLayer?.id,
           width,
@@ -8196,6 +8227,7 @@ export const App: React.FC = () => {
           placeAtOrigin: opts?.placeAtOrigin,
         });
         if (!env.ok || !env.data?.snapshot) {
+          handleProtocolFailure(asNewLayerName ? "layer.pastePng" : "layer.replacePixels", env);
           const msg = env.error?.message ?? `Failed to commit ${label}`;
           setBanner({ severity: "error", message: msg });
           throw new Error(msg);
@@ -8380,7 +8412,7 @@ export const App: React.FC = () => {
       try {
         await cancelBlendModePreview(target);
         const identity = {
-          expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+          expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation,
         };
         let curSnap = target;
         let curLayerId = layerId ?? pickDefaultLayer(target.layers)?.id ?? null;
@@ -8825,6 +8857,7 @@ export const App: React.FC = () => {
       const p = event.payload;
       if (!p?.document) return;
       markDocumentUncertain(p, p.exchangeSeq);
+      void refreshBoundDocument(p).catch(() => {});
       if (p.restoredPreview || p.restoredPreviewAt) {
         const tab = tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(p));
         const stamp = p.restoredPreviewAt ?? (tab && { revision: tab.snapshot.revision, exchangeSeq: p.exchangeSeq });
@@ -8849,7 +8882,7 @@ export const App: React.FC = () => {
       if (unlistenClosed) unlistenClosed();
       if (unlistenUncertain) unlistenUncertain();
     };
-  }, [announce, applySnapshot, markDocumentUncertain, switchActiveTab]);
+  }, [announce, applySnapshot, markDocumentUncertain, refreshBoundDocument, switchActiveTab]);
 
   const runHistory = useCallback(
     (target: DocumentSnapshot, action: HistoryAction, prepare?: () => Promise<boolean>) =>
@@ -8887,7 +8920,7 @@ export const App: React.FC = () => {
       try {
         let curSnap: DocumentSnapshot = target;
         let curLayerId = layer?.id ?? pickDefaultLayer(target.layers)?.id ?? null;
-        const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
+        const identity = { expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation };
         const edit = async (command: string, args: Record<string, unknown>) => {
           await cancelBlendModePreview(curSnap);
           const env = await docCommand<{
@@ -17364,8 +17397,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <SelectAndMaskDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={selectMaskOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17379,8 +17414,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <ColorWheelsAndPresetsDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={colorStudioOpen !== false}
           initialTab={colorStudioOpen || "presets"}
           documentId={doc.document}
@@ -17396,8 +17433,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <LiquifyStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={liquifyOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17408,8 +17447,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <MeshWarpDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={meshWarpOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17520,8 +17561,10 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {doc && (
+      {doc?.session && (
         <DepthStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={depthStudioOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17535,8 +17578,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <DevelopStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={developStudioOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17649,8 +17694,10 @@ export const App: React.FC = () => {
         }}
       />
 
-      {doc && (
+      {doc?.session && (
         <ChannelsStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={channelsStudioOpen !== false}
           initialTab={channelsStudioOpen === "blendif" ? "blendif" : "channels"}
           documentId={doc.document}
@@ -17672,8 +17719,10 @@ export const App: React.FC = () => {
         onApply={handlePortraitRetouch}
       />
 
-      {doc && (
+      {doc?.session && (
         <ProceduralStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={proceduralStudioOpen !== false}
           initialTab={proceduralStudioOpen === "halftone" ? "halftone" : "mesh"}
           documentId={doc.document}
@@ -17708,8 +17757,10 @@ export const App: React.FC = () => {
         onClose={() => setAiBatchOpen(false)}
       />
 
-      {doc && (
+      {doc?.session && (
         <RelightStudioDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={relightOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17736,8 +17787,11 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <NodeGraphDialog
+          onProtocolFailure={handleProtocolFailure}
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={nodeGraphOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17762,8 +17816,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {doc && (
+      {doc?.session && (
         <SmartMockupDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={smartMockupOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -17833,8 +17889,10 @@ export const App: React.FC = () => {
         }}
       />
 
-      {doc && (
+      {doc?.session && (
         <CreativeFxPluginDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={creativeFxOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -18132,8 +18190,10 @@ export const App: React.FC = () => {
         }}
       />
 
-      {doc && (
+      {doc?.session && (
         <VariantContactSheetDialog
+          key={checkpointKey(doc)}
+          workerSession={doc.session}
           open={variantSheetOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
@@ -18270,6 +18330,7 @@ export const App: React.FC = () => {
       />
 
       <McpStudioDialog
+        onProtocolFailure={handleProtocolFailure}
         open={mcpOpen}
         doc={doc}
         activeLayer={activeLayer}

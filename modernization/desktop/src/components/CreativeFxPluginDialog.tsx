@@ -491,6 +491,7 @@ function resolveTemplateValue(val: unknown, paramValues: Record<string, number |
 
 interface CreativeFxPluginDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
@@ -514,6 +515,7 @@ interface CreativeFxPluginDialogProps {
 
 export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   layer,
@@ -608,7 +610,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 500)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 500)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -632,7 +634,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   // Flatten typed params into numeric dictionary for safeKernel AST
   const numericKernelParams = useMemo(() => {

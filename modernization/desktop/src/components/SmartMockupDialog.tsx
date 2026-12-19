@@ -141,6 +141,7 @@ function buildDefaultArtworkCanvas(label: string): HTMLCanvasElement {
 
 interface SmartMockupDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   docWidth: number;
@@ -153,6 +154,7 @@ interface SmartMockupDialogProps {
 
 export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   docWidth,
@@ -192,7 +194,7 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
     if (!dlg.open) dlg.showModal();
     if (!artRef.current) artRef.current = buildDefaultArtworkCanvas(artworkLabel);
     if (documentId && incarnation !== null && layer) {
-      void layerExportPngBytes(documentId, incarnation, layer.id)
+      void layerExportPngBytes(documentId, incarnation, workerSession, layer.id)
         .then(async (res) => {
           const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
           bgBmpRef.current?.close();
@@ -201,7 +203,7 @@ export const SmartMockupDialog: React.FC<SmartMockupDialogProps> = ({
         })
         .catch(() => {});
     }
-  }, [open, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id]);
 
   useEffect(() => {
     if (!open || !previewRef.current) return;

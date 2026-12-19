@@ -1595,10 +1595,10 @@ pub fn connect_and_list_tools(
     }
 
     let first_attempt = if updated.transport == "stdio" {
-        run_stdio_exchange(&updated, "tools/list", json!({}))
+        run_stdio_exchange(&updated, "tools/list", json!({}), None)
             .map_err(|msg| HttpExchangeError::Other(msg))
     } else {
-        run_http_exchange_detailed(&updated, "tools/list", json!({}))
+        run_http_exchange_detailed(&updated, "tools/list", json!({}), None)
     };
 
     // If 401 and we hold a refresh token, attempt one forced refresh and retry seamlessly
@@ -1607,7 +1607,7 @@ pub fn connect_and_list_tools(
             if updated.transport != "stdio"
                 && crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut updated, true) =>
         {
-            run_http_exchange_detailed(&updated, "tools/list", json!({}))
+            run_http_exchange_detailed(&updated, "tools/list", json!({}), None)
         }
         other => other,
     };
@@ -1726,15 +1726,15 @@ pub fn query_mcp_tool(
         "arguments": arguments
     });
     let res = if server.transport == "stdio" {
-        run_stdio_exchange(&server, "tools/call", params)
+        run_stdio_exchange(&server, "tools/call", params, None)
             .map_err(HttpExchangeError::Other)
     } else {
-        let first = run_http_exchange_detailed(&server, "tools/call", params.clone());
+        let first = run_http_exchange_detailed(&server, "tools/call", params.clone(), None);
         match first {
             Err(HttpExchangeError::Unauthorized { .. })
                 if crate::mcp_auth::maybe_refresh_oauth_token(config_dir, &mut server, true) =>
             {
-                run_http_exchange_detailed(&server, "tools/call", params)
+                run_http_exchange_detailed(&server, "tools/call", params, None)
             }
             other => other,
         }
@@ -2251,15 +2251,61 @@ fn pending_status(status: &str) -> bool {
         "in_progress" | "in-progress" | "submitted" | "created")
 }
 
+// Providers mix prose, individual JSON blocks and split JSON responses.
+fn extract_json_payloads(reply: &Value) -> Vec<Value> {
+    let mut payloads = structured_output(reply).cloned().into_iter().collect::<Vec<_>>();
+    let start = payloads.len();
+    if let Some(blocks) = reply["content"].as_array() {
+        for text in blocks.iter().filter_map(|block| block["text"].as_str()) {
+            if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+                payloads.push(value);
+            }
+        }
+        if payloads.len() == start && blocks.len() > 1 {
+            if let Ok(value) = serde_json::from_str::<Value>(&extract_plain_text(reply)) {
+                payloads.push(value);
+            }
+        }
+    }
+    payloads
+}
+
+fn explicit_job_id(value: &Value) -> Option<&str> {
+    ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
+        .into_iter().find_map(|key| value[key].as_str().filter(|id| !id.trim().is_empty()))
+}
+
+fn own_job_id(value: &Value) -> Option<&str> {
+    explicit_job_id(value).or_else(|| value["id"].as_str().filter(|id| !id.trim().is_empty()))
+}
+
+// Only the requested job owns a poll's outputs. Do not filter ordinary
+// image arrays or interpret an asset's bare ID as a job identifier.
+fn scope_polled_jobs(value: &mut Value, jid: &str) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items { scope_polled_jobs(item, jid); }
+        return;
+    }
+    let Some(map) = value.as_object_mut() else { return };
+    if let Some(jobs) = map.get_mut("jobs").and_then(Value::as_array_mut) {
+        jobs.retain(|job| own_job_id(job).is_none_or(|id| id == jid));
+    }
+    if map.get("job").and_then(own_job_id).is_some_and(|id| id != jid) {
+        map.remove("job");
+    }
+    for key in ["job", "jobs", "data", "result", "structuredContent"] {
+        if let Some(child) = map.get_mut(key) { scope_polled_jobs(child, jid); }
+    }
+}
+
 // Inspect only job-bearing wrappers. Status fields on arbitrary image
 // metadata and echoed request objects are not job lifecycle signals.
 #[derive(Default)]
 struct RemoteJob<'a> {
-    id: Option<&'a str>,
-    pending_id: Option<&'a str>,
-    pending: Option<&'a str>,
-    failure: Option<&'a str>,
-    completed: bool,
+    ids: Vec<&'a str>,
+    pending_jobs: Vec<(Option<&'a str>, &'a str)>,
+    completed_ids: Vec<Option<&'a str>>,
+    failed_jobs: Vec<(Option<&'a str>, &'a str)>,
 }
 
 impl<'a> RemoteJob<'a> {
@@ -2269,40 +2315,46 @@ impl<'a> RemoteJob<'a> {
             return;
         }
         let Some(map) = value.as_object() else { return };
-        // Prefer the ID of the actual job over the wrapper's request ID.
         for key in ["job", "jobs", "data", "result", "structuredContent"] {
             if let Some(nested) = map.get(key) {
                 self.inspect(nested, matches!(key, "job" | "jobs"));
             }
         }
-        let id = ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
-            .into_iter().find_map(|key| value[key].as_str().filter(|id| !id.is_empty()));
-        let bare = value["id"].as_str().filter(|id| !id.is_empty());
-        self.id = self.id.or(id).or(if job_object { bare } else { None });
+        let id = own_job_id(value);
+        let job_id = if job_object { id } else { explicit_job_id(value) };
+        if let Some(id) = job_id { self.ids.push(id); }
         for status in ["status", "state"].into_iter().filter_map(|key| value[key].as_str()) {
             if pending_status(status) {
-                self.pending = Some(status);
-                self.pending_id = self.pending_id.or(id).or(self.id).or(bare);
+                self.pending_jobs.push((id, status));
             } else {
                 match status.trim().to_ascii_lowercase().as_str() {
-                    "failed" | "failure" | "error" | "canceled" | "cancelled" => self.failure = Some(status),
-                    "success" | "succeeded" | "completed" | "done" => self.completed = true,
+                    "failed" | "failure" | "error" | "canceled" | "cancelled" => self.failed_jobs.push((id, status)),
+                    "success" | "succeeded" | "completed" | "done" => self.completed_ids.push(id),
                     _ => {}
                 }
             }
         }
+    }
+
+    fn pending(&self, polling: Option<&str>) -> Option<(Option<&'a str>, &'a str)> {
+        self.pending_jobs.iter().copied().find(|(id, _)| id.is_some() && (polling.is_none() || *id == polling))
+            .or_else(|| self.pending_jobs.iter().copied().find(|(id, _)| id.is_none()))
     }
 }
 
 fn contains_pending_status(value: &Value) -> bool {
     let mut job = RemoteJob::default();
     job.inspect(value, false);
-    job.pending.is_some()
+    !job.pending_jobs.is_empty()
 }
 
+// A submitted representation owns all of its derivatives. An envelope
+// with an independent output container can also carry the submitted ID.
 fn submitted_object(value: &Value, ids: &HashSet<String>) -> bool {
     ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"].into_iter()
         .any(|key| value[key].as_str().is_some_and(|id| ids.contains(id)))
+        && !["images", "outputs", "assets", "results", "items", "generated", "output", "image"]
+            .into_iter().any(|key| value.get(key).is_some_and(|v| !v.is_null()))
 }
 
 // Deferred uploads have already been substituted into the final arguments.
@@ -2343,7 +2395,9 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                 }
             }
             Value::Object(map) => {
-                if submitted_ids.is_some() && contains_pending_status(val) { return; }
+                if submitted_ids.is_some_and(|ids| submitted_object(val, ids) || contains_pending_status(val)) {
+                    return;
+                }
                 let output_object = output_object
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -2471,9 +2525,9 @@ where
         "arguments": arguments
     });
     let (_, result) = if server.transport == "stdio" {
-        run_stdio_exchange(server, "tools/call", params)?
+        run_stdio_exchange(server, "tools/call", params, None)?
     } else {
-        run_http_exchange_detailed(server, "tools/call", params)
+        run_http_exchange_detailed(server, "tools/call", params, None)
             .map_err(|e| e.into_message())?
     };
 
@@ -2496,44 +2550,56 @@ where
     let has_tool = |name: &str| server.cached_tools.iter().any(|tool| tool.name == name);
     let can_get = has_tool("job_get");
     let mut use_wait = has_tool("jobs_wait");
-    let call = |params| {
+    let call = |params, deadline: Instant| {
+        let timeout = Some(deadline.saturating_duration_since(Instant::now()));
         if server.transport == "stdio" {
-            run_stdio_exchange(server, "tools/call", params)
+            run_stdio_exchange(server, "tools/call", params, timeout)
         } else {
-            run_http_exchange_detailed(server, "tools/call", params).map_err(|e| e.into_message())
+            run_http_exchange_detailed(server, "tools/call", params, timeout).map_err(|e| e.into_message())
         }
     };
 
     // Inspect all representations before extracting anything. A successful
     // transport wrapper may still contain a running job and its input image.
-    let mut inspect = |reply: &Value, text: &str, polling: bool| -> Result<_, String> {
-        let parsed = serde_json::from_str::<Value>(text.trim()).ok();
-        let responses = structured_output(reply).into_iter().chain(parsed.as_ref());
+    let mut inspect = |reply: &Value, text: &str, polling: Option<&str>| -> Result<_, String> {
+        let mut payloads = extract_json_payloads(reply);
         let mut job = RemoteJob::default();
-        job.inspect(reply, false);
-        if let Some(value) = parsed.as_ref() { job.inspect(value, false); }
-        let id = job.pending_id.or(job.id)
-            .or_else(|| job.pending.and_then(|_| responses.clone().find_map(|v| v["id"].as_str())))
-            .filter(|id| !id.is_empty()).map(str::to_owned);
-        if let Some(status) = job.pending {
-            return Ok((id, Some(status.to_owned()), false));
+        // Include top-level job fields even when the response has MCP blocks.
+        if reply.get("content").is_some() || reply.get("structuredContent").is_some() {
+            job.inspect(reply, false);
         }
-        if let Some(status) = job.failure {
+        for value in &payloads { job.inspect(value, false); }
+        if let Some((id, status)) = job.pending(polling) {
+            return Ok((id.map(str::to_owned), Some(status.to_owned()), false));
+        }
+        if let Some((_, status)) = job.failed_jobs.iter().find(|(id, _)| polling.is_none() || id.is_none() || *id == polling) {
             return Err(format!("Remote AI job ended with status '{status}'"));
         }
         if reply["isError"] == true {
             return Err(format!("Remote AI job query failed: {text}"));
         }
-        extract_result_assets(reply, job_dir, server, &submitted_ids, &mut output);
-        for value in responses {
+        let id = polling.or_else(|| job.ids.first().copied());
+        let terminal = job.completed_ids.contains(&id);
+        // Never accept a different job's terminal reply as this job's output.
+        if let Some(jid) = polling {
+            if !terminal && !job.ids.is_empty() && !job.ids.contains(&jid) {
+                return Ok((None, None, false));
+            }
+        }
+        let id = id.map(str::to_owned);
+        if let Some(jid) = polling {
+            for value in &mut payloads { scope_polled_jobs(value, jid); }
+        }
+        extract_payload_assets(reply, &payloads, job_dir, server, &submitted_ids, &mut output);
+        for value in &payloads {
             collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
         }
-        let finished = job.completed || !asset_ids.is_empty() || !output.assets.is_empty()
-            || (!polling && id.is_none());
+        let finished = terminal || !asset_ids.is_empty() || !output.assets.is_empty()
+            || (polling.is_none() && id.is_none());
         Ok((id, None, finished))
     };
 
-    let (job_id, pending, completed) = inspect(&result, &text_output, false)?;
+    let (job_id, pending, completed) = inspect(&result, &text_output, None)?;
     if !completed {
         let jid = job_id.ok_or("MCP remote job is pending without a job ID")?;
         if !use_wait && !can_get {
@@ -2550,7 +2616,7 @@ where
             if cancel_flag.load(Ordering::SeqCst) {
                 if has_tool("job_cancel") {
                     args["job_id"] = json!(jid);
-                    let _ = call(json!({"name":"job_cancel", "arguments":args}));
+                    let _ = call(json!({"name":"job_cancel", "arguments":args}), deadline);
                 }
                 return Err("Canceled by user".into());
             }
@@ -2568,9 +2634,13 @@ where
                 args["job_id"] = json!(jid);
                 "job_get"
             };
-            if let Ok((_, reply)) = call(json!({"name":tool, "arguments":args})) {
+            let exchange = call(json!({"name":tool, "arguments":args}), deadline);
+            if Instant::now() >= deadline {
+                return Err(format!("MCP remote job timed out before completion (last status: {last_status})"));
+            }
+            if let Ok((_, reply)) = exchange {
                 let text = extract_plain_text(&reply);
-                let (_, pending, done) = inspect(&reply, &text, true)?;
+                let (_, pending, done) = inspect(&reply, &text, Some(&jid))?;
                 if !text.is_empty() { text_output = text; }
                 if done { break; }
                 if let Some(status) = pending { last_status = status; }
@@ -2618,9 +2688,9 @@ where
                 "arguments": Value::Object(dl_args)
             });
             let dl_res = if server.transport == "stdio" {
-                run_stdio_exchange(server, "tools/call", dl_params)
+                run_stdio_exchange(server, "tools/call", dl_params, None)
             } else {
-                run_http_exchange_detailed(server, "tools/call", dl_params).map_err(|e| e.into_message())
+                run_http_exchange_detailed(server, "tools/call", dl_params, None).map_err(|e| e.into_message())
             };
             match dl_res {
                 Ok((_, dl_val)) if dl_val["isError"] != true => {
@@ -2729,7 +2799,10 @@ fn run_stdio_exchange(
     server: &McpServerConfig,
     method: &str,
     params: Value,
+    timeout: Option<Duration>,
 ) -> Result<(String, Value), String> {
+    let configured = Duration::from_secs(server.timeout_seconds.clamp(10, 600));
+    let deadline = Instant::now() + timeout.map_or(configured, |budget| budget.min(configured));
     if server.command.trim().is_empty() {
         return Err("stdio MCP server requires a non-empty command".to_string());
     }
@@ -2800,7 +2873,6 @@ fn run_stdio_exchange(
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(10, 600));
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -2944,11 +3016,19 @@ pub(crate) fn effective_headers(server: &McpServerConfig) -> HashMap<String, Str
     map
 }
 
+fn remaining_http(deadline: Instant) -> Result<Duration, String> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        .ok_or_else(|| "MCP HTTP deadline expired".to_owned())
+}
+
 fn run_http_exchange_detailed(
     server: &McpServerConfig,
     method: &str,
     params: Value,
+    timeout: Option<Duration>,
 ) -> Result<(String, Value), HttpExchangeError> {
+    let configured = Duration::from_secs(server.timeout_seconds.clamp(10, 600));
+    let deadline = Instant::now() + timeout.map_or(configured, |budget| budget.min(configured));
     let url = server.url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(HttpExchangeError::Other(
@@ -2961,7 +3041,7 @@ fn run_http_exchange_detailed(
 
     // Explicit legacy HTTP+SSE endpoints (e.g. https://mcp.replicate.com/sse)
     if url.trim_end_matches('/').ends_with("/sse") {
-        return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds, allow_priv);
+        return run_legacy_sse_exchange(url, &headers, method, params, deadline, allow_priv);
     }
 
     let init_req = json!({
@@ -2975,14 +3055,14 @@ fn run_http_exchange_detailed(
         }
     });
 
-    let init_res = http_post_jsonrpc_detailed(url, &headers, None, &init_req, 1, server.timeout_seconds, allow_priv);
+    let init_res = http_post_jsonrpc_detailed(url, &headers, None, &init_req, 1, deadline, allow_priv);
     let (init_val, session_id) = match init_res {
         Ok(v) => v,
         Err(HttpExchangeError::Other(msg))
             if msg.starts_with("HTTP 405 ") || msg.starts_with("HTTP 404 ") =>
         {
             // Fallback to legacy HTTP+SSE GET stream if server rejects Streamable HTTP POST
-            return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds, allow_priv);
+            return run_legacy_sse_exchange(url, &headers, method, params, deadline, allow_priv);
         }
         Err(e) => return Err(e),
     };
@@ -2994,7 +3074,7 @@ fn run_http_exchange_detailed(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_for_server_ex(url, Some(url), &headers, session_id.as_deref(), &notif.to_string(), 15, allow_priv);
+    let _ = http_post_until(url, Some(url), &headers, session_id.as_deref(), &notif.to_string(), deadline.min(Instant::now() + Duration::from_secs(15)), allow_priv);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -3008,7 +3088,7 @@ fn run_http_exchange_detailed(
         session_id.as_deref(),
         &call_req,
         2,
-        server.timeout_seconds,
+        deadline,
         allow_priv,
     )?;
     Ok((server_info, call_val))
@@ -3020,15 +3100,17 @@ fn run_legacy_sse_exchange(
     headers: &HashMap<String, String>,
     method: &str,
     params: Value,
-    timeout_secs: u64,
+    deadline: Instant,
     allow_private_network: bool,
 ) -> Result<(String, Value), HttpExchangeError> {
     let mut chain = OutboundChain::new_ex(sse_url, Some(sse_url), allow_private_network)
         .map_err(HttpExchangeError::Other)?;
     let stream = loop {
+        let remaining = remaining_http(deadline).map_err(HttpExchangeError::Other)?;
         let agent = chain.agent().map_err(HttpExchangeError::Other)?
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
+            .timeout(remaining)
+            .timeout_connect(Duration::from_secs(15).min(remaining))
+            .timeout_read(remaining)
             .build();
         let req = agent.get(chain.target.as_str()).set("Accept", "text/event-stream");
         match set_request_headers(req, headers).call() {
@@ -3111,8 +3193,7 @@ fn run_legacy_sse_exchange(
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(15, 600));
-    let endpoint_deadline = Instant::now() + Duration::from_secs(15);
+    let endpoint_deadline = deadline.min(Instant::now() + Duration::from_secs(15));
 
     let post_url = loop {
         let now = Instant::now();
@@ -3174,7 +3255,7 @@ fn run_legacy_sse_exchange(
 
     let send_and_read = |body: &Value, id: u64| -> Result<Value, HttpExchangeError> {
         let (status, resp_hdrs, resp_body) =
-            http_post_for_server_ex(&post_url, Some(sse_url), headers, None, &body.to_string(), timeout_secs, allow_private_network)
+            http_post_until(&post_url, Some(sse_url), headers, None, &body.to_string(), deadline, allow_private_network)
                 .map_err(HttpExchangeError::Other)?;
         if status == 401 || status == 403 {
             return Err(HttpExchangeError::Unauthorized {
@@ -3221,7 +3302,7 @@ fn run_legacy_sse_exchange(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_for_server_ex(&post_url, Some(sse_url), headers, None, &notif.to_string(), 15, allow_private_network);
+    let _ = http_post_until(&post_url, Some(sse_url), headers, None, &notif.to_string(), deadline.min(Instant::now() + Duration::from_secs(15)), allow_private_network);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -3261,11 +3342,11 @@ fn http_post_jsonrpc_detailed(
     session_id: Option<&str>,
     body: &Value,
     expected_id: u64,
-    timeout_secs: u64,
+    deadline: Instant,
     allow_private_network: bool,
 ) -> Result<(Value, Option<String>), HttpExchangeError> {
     let (status, resp_headers, resp_body) =
-        http_post_for_server_ex(url, Some(url), headers, session_id, &body.to_string(), timeout_secs, allow_private_network)
+        http_post_until(url, Some(url), headers, session_id, &body.to_string(), deadline, allow_private_network)
             .map_err(HttpExchangeError::Other)?;
     if status == 401 || status == 403 {
         return Err(HttpExchangeError::Unauthorized {
@@ -3317,14 +3398,28 @@ pub(crate) fn http_post_for_server_ex(
     timeout_secs: u64,
     allow_private_network: bool,
 ) -> Result<(u16, String, String), String> {
-    http_request_raw_ex(
+    http_post_until(url, server, headers, session_id, body_json,
+        Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 600)), allow_private_network)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_post_until(
+    url: &str,
+    server: Option<&str>,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body_json: &str,
+    deadline: Instant,
+    allow_private_network: bool,
+) -> Result<(u16, String, String), String> {
+    http_request_until(
         "POST",
         url,
         server,
         headers,
         session_id,
         Some(("application/json", body_json.as_bytes())),
-        timeout_secs,
+        deadline,
         allow_private_network,
     )
 }
@@ -3385,6 +3480,21 @@ fn http_request_raw_ex(
     timeout_secs: u64,
     allow_private_network: bool,
 ) -> Result<(u16, String, String), String> {
+    http_request_until(method, url, server, headers, session_id, body,
+        Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 600)), allow_private_network)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_until(
+    method: &str,
+    url: &str,
+    server: Option<&str>,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: Option<(&str, &[u8])>,
+    deadline: Instant,
+    allow_private_network: bool,
+) -> Result<(u16, String, String), String> {
     if let Some(sid) = session_id {
         if sid.chars().any(|c| c.is_control()) {
             return Err("Invalid control characters in Mcp-Session-Id".to_string());
@@ -3403,7 +3513,7 @@ fn http_request_raw_ex(
 
     loop {
         let agent = chain.agent()?
-            .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
+            .timeout(remaining_http(deadline)?)
             .build();
         let mut req = agent
             .request(method, chain.target.as_str())
@@ -3574,9 +3684,26 @@ fn extract_result_assets(
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
+    let payloads = extract_json_payloads(result);
+    extract_payload_assets(result, &payloads, job_dir, server, submitted_ids, output);
+}
+
+fn extract_payload_assets(
+    result: &Value,
+    payloads: &[Value],
+    job_dir: &Path,
+    server: &McpServerConfig,
+    submitted_ids: &HashSet<String>,
+    output: &mut McpToolOutput,
+) {
     let mut seen_urls = Vec::<String>::new();
 
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        // Never rescan fragments of split JSON as prose: that bypasses
+        // input ownership checks on the reconstructed object.
+        let split_json = arr.len() > 1 && payloads.len() > usize::from(structured_output(result).is_some())
+            && !arr.iter().filter_map(|block| block["text"].as_str())
+                .any(|s| serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok());
         for item in arr {
             if submitted_object(item, submitted_ids) { continue; }
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3614,16 +3741,18 @@ fn extract_result_assets(
                         collect_uri_asset(uri, image, job_dir, server, &mut seen_urls, output);
                     }
                 }
-            } else if kind == "text" {
+            } else if kind == "text" && !split_json {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    extract_assets_from_text(text, job_dir, server, &mut seen_urls, submitted_ids, output);
+                    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+                        extract_assets_from_text(text, job_dir, server, &mut seen_urls, submitted_ids, output);
+                    }
                 }
             }
         }
     }
 
-    if let Some(structured) = structured_output(result) {
-        extract_assets_from_json(structured, job_dir, server, &mut seen_urls, submitted_ids, output);
+    for payload in payloads {
+        extract_assets_from_json(payload, job_dir, server, &mut seen_urls, submitted_ids, output);
     }
 }
 
@@ -3796,6 +3925,7 @@ fn collect_urls_from_json(
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
+                if v.as_str().is_some_and(|id| submitted_ids.contains(id)) { continue; }
                 let image = match output_field(&normalized_output_key(k), v) {
                     OutputField::Metadata => continue,
                     OutputField::Links if !image_context => continue,
@@ -4914,6 +5044,123 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave16_jobs_blocks_and_submitted_ownership() {
+        let reply = json!({
+            "structuredContent":{"status":"success","jobs":[]},
+            "content":[
+                {"type":"text","text":"Model started"},
+                {"type":"text","text":json!({"jobs":[{"id":"job_A","status":"completed"},
+                    {"id":"job_B","status":"running"},{"id":"job_C","status":"failed"}]}).to_string()},
+                {"type":"text","text":json!({"images":[{"id":"asset_render_456"}]}).to_string()}
+            ]
+        });
+        let payloads = extract_json_payloads(&reply);
+        assert_eq!(payloads.len(), 3);
+        let mut job = RemoteJob::default();
+        for payload in &payloads { job.inspect(payload, false); }
+        assert_eq!(job.pending(None), Some((Some("job_B"), "running")));
+        assert_eq!(job.completed_ids, [None, Some("job_A")]);
+        assert_eq!(job.failed_jobs, [(Some("job_C"), "failed")]);
+        assert!(!job.completed_ids.contains(&Some("job_B")));
+        let mut mixed = json!({"jobs":[
+            {"id":"job_A","status":"queued","asset_id":"asset_echo_123"},
+            {"id":"job_B","status":"completed","asset_id":"asset_render_456"}
+        ]});
+        scope_polled_jobs(&mut mixed, "job_B");
+        assert!(!contains_pending_status(&mixed));
+        let mut ids = Vec::new();
+        collect_asset_ids_from_json(&mixed, &HashSet::new(), &mut ids);
+        assert_eq!(ids, ["asset_render_456"]);
+        let split = json!({"content":[
+            {"type":"text","text":"{\"jobs\":"},
+            {"type":"text","text":"[{}]}"}
+        ]});
+        assert_eq!(extract_json_payloads(&split), [json!({"jobs":[{}]})]);
+        let pending = json!({"jobs":[{"id":"job_A","status":"completed"},{"status":"queued"}]});
+        let mut missing = RemoteJob::default();
+        missing.inspect(&pending, false);
+        assert_eq!(missing.pending(None), Some((None, "queued")));
+        let submitted = HashSet::from(["asset_uploaded_123".to_owned()]);
+        for key in ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"] {
+            let wrapper = json!({(key):"asset_uploaded_123", "images":[
+                {(key):"asset_uploaded_123","src":"https://cdn.example/source.png",
+                 "derivative":{"asset_id":"asset_derivative_789","url":"https://cdn.example/thumb.png"}},
+                {"id":"asset_render_456","url":"https://cdn.example/render.png"}]});
+            let mut ids = Vec::new();
+            let mut urls = Vec::new();
+            collect_asset_ids_from_json(&wrapper, &submitted, &mut ids);
+            collect_urls_from_json(&wrapper, false, &submitted, &mut |uri, _| urls.push(uri.to_owned()));
+            assert_eq!(ids, ["asset_render_456"]);
+            assert_eq!(urls, ["https://cdn.example/render.png"]);
+        }
+    }
+
+    #[test]
+    fn wave16_stdio_mixed_jobs_acknowledgments_and_deadline() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave16-poll"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("render.png");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        let mock = r#"import json, sys, time
+def text(obj):
+    return {"type":"text","text":json.dumps(obj)}
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        args = req['params']['arguments']
+        with open(sys.argv[2], 'a') as log: print(name, file=log)
+        if name == 'generate':
+            result = {"content":[{"type":"text","text":"running model"}, text({"jobs":[
+                {"id":"job_A","status":"completed"},{"id":"job_B","status":"queued"}]})]}
+        elif name == 'jobs_wait':
+            assert args['job_ids'] == ['job_B']
+            if sys.argv[3] == 'late':
+                time.sleep(2)
+                result = {"structuredContent":{"id":"job_B","status":"completed","image_url":sys.argv[1]}}
+            else:
+                result = {"structuredContent":{"status":"success"}}
+                if sys.argv[3] == 'empty':
+                    result['structuredContent']['jobs'] = []
+        elif name == 'job_get':
+            assert args['job_id'] == 'job_B'
+            result = {"content":[text({"status":"success"}),text({"image_asset_id":"asset_uploaded_123",
+                "images":[{"id":"asset_uploaded_123","derivative":{"asset_id":"asset_bad_123"}},
+                          {"id":"asset_render_456"}]})]}
+            if sys.argv[3] == 'mixed':
+                result = {"structuredContent":{"jobs":[{"id":"job_A","status":"running"},
+                    {"id":"job_B","status":"completed","asset_id":"asset_render_456"}]}}
+        elif name == 'asset_download':
+            assert args['asset_id'] == 'asset_render_456'
+            result = {"structuredContent":{"image_asset_id":"asset_uploaded_123","images":[{"url":sys.argv[1]}]}}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        for mode in ["empty", "ack", "mixed", "late"] {
+            let log = dir.join(mode);
+            let server = serde_json::from_value(json!({
+                "id":"studio","name":"Studio","transport":"stdio","command":"python3",
+                "args":["-c",mock,format!("file://{}", src.display()),log,mode],
+                "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]
+            })).unwrap();
+            let start = Instant::now();
+            let result = invoke_with_poll_timeout(&server, "generate", json!({"image":"asset_uploaded_123"}),
+                &dir, &AtomicBool::new(false), |_| {}, Duration::from_millis(if mode == "late" { 500 } else { 4000 }));
+            let calls = fs::read_to_string(log).unwrap();
+            if mode == "late" {
+                assert!(result.is_err_and(|e| e.starts_with("MCP remote job timed out")));
+                assert!(start.elapsed() < Duration::from_secs(2));
+                assert_eq!(calls, "generate\njobs_wait\n");
+            } else {
+                assert_eq!(calls, "generate\njobs_wait\njob_get\nasset_download\n");
+                assert_eq!(result.unwrap().assets.len(), 1);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave14_pending_jobs_and_submitted_ids_are_not_outputs() {
         let mut submitted = HashSet::new();
         collect_submitted_ids(&json!({"params":{"images":["asset_uploaded_123"]}}), &mut submitted);
@@ -4925,7 +5172,7 @@ for line in sys.stdin:
                 "src":"https://example.invalid/input.png","image_asset_id":"asset_other_123"});
             let mut progress = RemoteJob::default();
             progress.inspect(&job, false);
-            assert_eq!(progress.pending_id, Some("job_42"));
+            assert_eq!(progress.pending(None).unwrap().0, Some("job_42"));
             collect_urls_from_json(&job, false, &HashSet::new(), &mut |_, _| panic!("queued src"));
             collect_asset_ids_from_json(&job, &submitted, &mut ids);
             assert!(ids.is_empty());
@@ -4950,7 +5197,7 @@ for line in sys.stdin:
             reply.as_object_mut().unwrap().extend(nested.as_object().unwrap().clone());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_id, Some("job_42"));
+            assert_eq!(job.pending(None).unwrap().0, Some("job_42"));
             collect_urls_from_json(&reply, false, &HashSet::new(), &mut |_, _| panic!("pending image"));
         }
         let submitted = HashSet::from(["asset_uploaded_123".to_owned()]);
@@ -5670,7 +5917,7 @@ for line in sys.stdin:
             last_error: None,
             allow_private_network: false,
         };
-        let (_info, val) = run_stdio_exchange(&srv, "tools/call", json!({"name":"check","arguments":{}}))
+        let (_info, val) = run_stdio_exchange(&srv, "tools/call", json!({"name":"check","arguments":{}}), None)
             .expect("stdio env check");
         std::env::remove_var(secret_key);
         let text = extract_plain_text(&val);

@@ -44,6 +44,7 @@ export function renderDepthU8(
 
 interface DepthStudioDialogProps {
   open: boolean;
+  workerSession: string;
   documentId: string | null;
   incarnation: number;
   precision?: string;
@@ -162,6 +163,7 @@ function hexToRgb01(hex: string): [number, number, number] {
 
 export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   open,
+  workerSession,
   documentId,
   incarnation,
   precision,
@@ -363,10 +365,11 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     void Promise.all([
       localDepthMapBytes({
         document: documentId,
+        expectedSession: workerSession,
         incarnation,
         layerId: layer.id,
       }),
-      loadStudioSourceBuffer(documentId, incarnation, layer.id, 680)
+      loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 680)
         .then((buf) => ({ buf, err: null as string | null }))
         .catch((err) => ({ buf: null as StudioSourceBuffer | null, err: String(err) })),
     ])
@@ -485,7 +488,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       disposeDepthGl(previewGlRef.current, true);
       previewGlRef.current = null;
     };
-  }, [open, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey]);
 
   useEffect(() => {
     const cv = canvasRef.current;
