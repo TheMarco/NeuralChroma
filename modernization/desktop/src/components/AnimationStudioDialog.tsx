@@ -13,6 +13,42 @@ interface AnimationStudioDialogProps {
   onClose: () => void;
 }
 
+// Keep partially decoded frames owned by the effect until the entire set is ready.
+export function loadAnimationFrames(
+  loadGenRef: { current: number }, frames: { current: ImageBitmap[] },
+  loads: Array<() => Promise<ImageBitmap>>, ready: () => void
+) {
+  const generation = ++loadGenRef.current;
+  const decoding = new Set<ImageBitmap>();
+  void Promise.all(loads.map(async (load) => {
+    try {
+      const bitmap = await load();
+      if (generation !== loadGenRef.current) {
+        bitmap.close();
+        return null;
+      }
+      decoding.add(bitmap);
+      return bitmap;
+    } catch {
+      return null;
+    }
+  })).then((results) => {
+    if (generation !== loadGenRef.current) return;
+    frames.current.forEach((bitmap) => bitmap.close());
+    frames.current = results.filter((bitmap): bitmap is ImageBitmap => bitmap !== null);
+    decoding.clear();
+    ready();
+  });
+  return () => {
+    decoding.forEach((bitmap) => bitmap.close());
+    decoding.clear();
+    if (generation !== loadGenRef.current) return;
+    ++loadGenRef.current;
+    frames.current.forEach((bitmap) => bitmap.close());
+    frames.current = [];
+  };
+}
+
 export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
   open,
   doc,
@@ -21,6 +57,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loadGenRef = useRef(0);
   const frameBmpsRef = useRef<ImageBitmap[]>([]);
 
   const [mode, setMode] = useState<AnimMode>("motion");
@@ -45,6 +82,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
     if (!doc?.session) return;
     const workerSession = doc.session;
     setLoading(true);
+    setExporting(false);
     setStatusMsg(null);
     const rasterLayers = flattenLayers(doc.layers)
       .map((x) => x.layer)
@@ -52,23 +90,13 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
       .slice(0, 16);
     const targets = rasterLayers.length > 0 ? rasterLayers : activeLayer ? [activeLayer] : [];
 
-    void Promise.all(
-      targets.map(async (l: LayerNode) => {
-        try {
-          const res = await layerExportPngBytes(doc.document, doc.incarnation, workerSession, l.id);
-          const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
-          return await createImageBitmap(blob);
-        } catch {
-          return null;
-        }
-      })
-    )
-      .then((bmps) => {
-        frameBmpsRef.current.forEach((b) => b.close());
-        frameBmpsRef.current = bmps.filter((b): b is ImageBitmap => b !== null);
-        setCurFrame(0);
-      })
-      .finally(() => setLoading(false));
+    return loadAnimationFrames(loadGenRef, frameBmpsRef, targets.map((layer) => async () => {
+      const res = await layerExportPngBytes(doc.document, doc.incarnation, workerSession, layer.id);
+      return createImageBitmap(new Blob([res.png.slice().buffer], { type: "image/png" }));
+    }), () => {
+      setCurFrame(0);
+      setLoading(false);
+    });
   }, [open, doc?.session, doc?.document, doc?.incarnation, activeLayer?.id]);
 
   const totalFrames = mode === "frames" ? Math.max(1, frameBmpsRef.current.length) : frameCount;
@@ -142,12 +170,13 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
   if (!open) return null;
 
   const handleExportGif = async () => {
+    const generation = loadGenRef.current;
     const dest = await saveDialog({
       title: "Export Looping Animated GIF89a",
       defaultPath: `${(doc?.name ?? "neuralchroma-animation").replace(/\.[^.]+$/, "")}.gif`,
       filters: [{ name: "Animated GIF", extensions: ["gif"] }],
     });
-    if (!dest) return;
+    if (!dest || generation !== loadGenRef.current) return;
 
     setExporting(true);
     setStatusMsg("Encoding pure-Rust GIF89a frames…");
@@ -171,11 +200,13 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
         delayCs,
         framesRgba,
       });
+      if (generation !== loadGenRef.current) return;
       setStatusMsg(`Exported looping Animated GIF (${res.frameCount} frames, ${(res.bytes / 1024).toFixed(1)} KB)`);
     } catch (err) {
+      if (generation !== loadGenRef.current) return;
       setStatusMsg(`GIF export failed: ${String(err)}`);
     } finally {
-      setExporting(false);
+      if (generation === loadGenRef.current) setExporting(false);
     }
   };
 

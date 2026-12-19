@@ -467,6 +467,7 @@ export interface ColorProfileSummary {
 }
 
 export interface DocumentSnapshot {
+  oversizedSnapshot?: boolean;
   session?: string;
   exchangeSeq?: number;
   document: string;
@@ -819,8 +820,14 @@ export async function listRecoverable(): Promise<RecoveryEntry[]> {
   return invoke<RecoveryEntry[]>("recovery_list");
 }
 
-export async function discardRecovery(docKey: string, expected: RecoveryEntry): Promise<void> {
-  return invoke<void>("recovery_discard", { docKey, expected });
+export type DiscardStatus = "deleted" | "absent" | "replaced";
+
+export async function settleDiscardedDocument(workerSession: string, document: string, incarnation: number) {
+  return invoke<void>("settle_discarded_document", { workerSession, document, incarnation });
+}
+
+export async function discardRecovery(docKey: string, expected: RecoveryEntry): Promise<DiscardStatus> {
+  return invoke<DiscardStatus>("recovery_discard", { docKey, expected });
 }
 
 export async function saveRecoveryCheckpoint(params: {
@@ -1005,10 +1012,10 @@ export function resetSkillRecorderPreviewState(): void {
 
 export async function docCommand<T = Record<string, unknown>>(
   command: string,
-  opts: {
-    document?: string;
-    incarnation?: number;
-    expectedSession?: string;
+  opts: (
+    | { document: string; incarnation: number; expectedSession: string }
+    | { document?: undefined; incarnation?: undefined; expectedSession?: string }
+  ) & {
     baseRevision?: number;
     arguments?: Record<string, unknown>;
   } = {}

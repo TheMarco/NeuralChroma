@@ -44,8 +44,8 @@ import {
 } from "../utils/mcpIntelligence";
 
 interface McpWorkflowChainsTabProps {
-  workerSession: string;
-  doc: DocumentSnapshot;
+  workerSession?: string;
+  doc: DocumentSnapshot | null;
   activeLayer: LayerNode | null;
   servers: McpServerConfig[];
   onInsertAssetAsLayer: (
@@ -421,7 +421,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
         );
 
         if (step.kind === "local-vision") {
-          if (!doc) {
+          if (!doc || !workerSession?.trim() || workerSession !== doc.session) {
             throw new Error(`Step ${i + 1} (${step.label}) requires an active document.`);
           }
           let targetLayerId = activeLayer?.id ?? null;
@@ -487,7 +487,10 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
               format: step.imageFormat || "data-uri",
               diskPath: carryAsset.path,
             };
-          } else if (doc) {
+          } else {
+            if (!doc || !workerSession?.trim() || workerSession !== doc.session) {
+              throw new Error(`Step ${i + 1} (${step.label}) requires an active document.`);
+            }
             canvasBindings[step.imageParamKey] = {
               source: activeChain.inputSource,
               format: step.imageFormat || "data-uri",
@@ -501,9 +504,9 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
           arguments: args,
           bindings: canvasBindings,
           workerSession,
-          document: doc.document,
-          incarnation: doc.incarnation,
-          activeLayerId: activeLayer?.id ?? null,
+          document: workerSession ? doc?.document : undefined,
+          incarnation: workerSession ? doc?.incarnation : undefined,
+          activeLayerId: workerSession ? activeLayer?.id : undefined,
         });
         activeJobIdRef.current = started.jobId;
         recordSessionSpend(estimateToolCost(srv, tool, args));

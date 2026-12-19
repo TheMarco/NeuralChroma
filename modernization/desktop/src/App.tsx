@@ -130,7 +130,7 @@ import {
   clipboardTempPngPath,
   clipboardWritePng,
   deleteExportRecipe,
-  discardRecovery,
+  discardRecovery, settleDiscardedDocument,
   docCommand,
   exportArtboardsBatch,
   exportExternalFormat,
@@ -181,7 +181,7 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import {
-  BlendPreviewQueue, SessionCheckpoints, type CompactState, mergeCompactState, requireWorkerSession, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
+  BlendPreviewQueue, SessionCheckpoints, type CompactState, type OpenResponse, openedSnapshot, mergeCompactState, boundDocument, requireWorkerSession, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
   finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
@@ -1097,14 +1097,13 @@ export const App: React.FC = () => {
   // State has no layer tree. Only advance an existing, matching tab, retaining
   // its last renderable layers and the independent uncertainty protection.
   const syncDocumentState = useCallback(async (target: Pick<DocumentSnapshot, "session" | "document" | "incarnation">) => {
-    const env = await docCommand<CompactState>("document.state", {
-      expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation,
-    });
+    const env = await docCommand<CompactState>("document.state", boundDocument(target));
     const tab = tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(target));
     if (!tab || !env.ok || !env.data || env.session !== target.session) return;
     const merged = mergeCompactState(latestDocument(tab.snapshot, latestSnapshotByDocRef.current), env.data, env.exchangeSeq);
     if (!merged) return;
     latestSnapshotByDocRef.current.set(target.document, merged);
+    controllerRef.current?.invalidateAll(target);
     setTabs((prev) => prev.map((t) => checkpointKey(t.snapshot) === checkpointKey(target)
       ? { ...t, snapshot: merged } : t));
     return merged;
@@ -1178,17 +1177,23 @@ export const App: React.FC = () => {
     const key = checkpointKey(tab.snapshot);
     try {
       return await checkpointsRef.current.discard(tab, async (entry) => {
-        await discardRecovery(entry.docKey, entry);
+        const status = await discardRecovery(entry.docKey, entry);
+        if (status === "replaced") {
+          setBanner({ severity: "warning", message: "A newer recovery checkpoint was preserved. Review it before closing." });
+          void listRecoverable().then(setRecoverable).catch(() => {});
+          return status;
+        }
         setRecoverable((entries) => entries.filter((e) =>
           e.docKey !== entry.docKey || e.generation !== entry.generation || e.checkpointPath !== entry.checkpointPath
         ));
+        return status;
       }, explicit);
     } catch (error) {
       setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` });
     } finally {
       delete failedCheckpointBackoffRef.current[key];
     }
-    return false;
+    return { retired: false, cleared: false };
   }, []);
 
   const applySnapshot = useCallback(
@@ -1307,7 +1312,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setMode", {
-        expectedSession: req.session,
+        expectedSession: requireWorkerSession(req),
         document: req.document,
         incarnation: req.incarnation,
         arguments: req.preview,
@@ -1342,9 +1347,7 @@ export const App: React.FC = () => {
 
   const refreshBoundDocument = useCallback(async (target: Pick<DocumentSnapshot, "session" | "document" | "incarnation">) => {
     if (!target.session) return;
-    const fresh = await docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
-      expectedSession: target.session, document: target.document, incarnation: target.incarnation,
-    });
+    const fresh = await docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", boundDocument(target));
     if (fresh.ok && fresh.data?.snapshot && checkpointKey(fresh.data.snapshot) === checkpointKey(target)) {
       applySnapshot(blendPreviewsRef.current.committedSnapshot(fresh.data.snapshot));
     } else if (fresh.error?.code === "FRAME_TOO_LARGE") {
@@ -1545,7 +1548,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.translate", {
-        expectedSession: pinnedTarget?.session ?? curDoc.session,
+        expectedSession: requireWorkerSession(pinnedTarget ?? curDoc),
         document: curDoc.document,
         incarnation: curDoc.incarnation,
         baseRevision: curDoc.revision,
@@ -1591,8 +1594,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.duplicate", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments:
           targetIds.length > 1
@@ -1639,8 +1641,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.rotate", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: { layerId, angleDeg, autoResize: true },
       });
@@ -1663,8 +1664,7 @@ export const App: React.FC = () => {
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (!isTauri) return null;
       const env = await docCommand<{ layerId: string | null }>("layer.pickAt", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: { x, y },
       });
       recordCommandTiming("layer.pickAt", env);
@@ -1681,8 +1681,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.lasso", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: { points, mode: mode ?? "replace", feather: 0, antialias: true },
       });
       recordCommandTiming("select.lasso", env);
@@ -1710,8 +1709,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.ellipse", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: { x, y, width, height, mode: mode ?? "replace", feather: 0 },
       });
       recordCommandTiming("select.ellipse", env);
@@ -1821,8 +1819,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("paint.bucketFill", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: {
           layerId: guarded.layer.id,
@@ -1861,8 +1858,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("paint.gradient", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: {
           layerId: guarded.layer.id,
@@ -1904,8 +1900,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.refine", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: { mode, radius },
       });
       recordCommandTiming("select.refine", env);
@@ -1954,8 +1949,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("shape.update", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: {
           layerId,
@@ -2002,8 +1996,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.rect", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: { x, y, width, height, mode: mode ?? "replace", feather: 0 },
       });
       recordCommandTiming("select.rect", env);
@@ -2036,8 +2029,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.contiguous", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: wandArgs,
       });
       recordCommandTiming("select.contiguous", env);
@@ -2060,8 +2052,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("text.create", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: {
           content: "New Title",
           fontSize: 48,
@@ -2107,8 +2098,7 @@ export const App: React.FC = () => {
         args.layerId = st.activeTarget.layerId;
       }
       const env = await docCommand<ColorSampleResult>("color.sample", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         arguments: args,
       });
       recordCommandTiming("color.sample", env);
@@ -2141,8 +2131,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.resizeToImage", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: { layerId: targetId },
       });
@@ -2170,8 +2159,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.align", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: { layerIds: ids, alignment },
       });
@@ -2206,7 +2194,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.moveContent", {
-        expectedSession: liveDoc.session,
+        expectedSession: requireWorkerSession(liveDoc),
         document: liveDoc.document,
         incarnation: liveDoc.incarnation,
         baseRevision: liveDoc.revision,
@@ -2242,8 +2230,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("select.stroke", {
-      document: st.doc.document,
-      incarnation: st.doc.incarnation,
+      ...boundDocument(st.doc),
       baseRevision: st.doc.revision,
       arguments: {
         layerId: st.activeLayer.id,
@@ -2281,8 +2268,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("shape.create", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: {
           kind: spec.kind,
@@ -2342,8 +2328,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setTransform", {
-        document: st.doc.document,
-        incarnation: st.doc.incarnation,
+        ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
         arguments: transformArgs,
       });
@@ -2899,7 +2884,7 @@ export const App: React.FC = () => {
                 snapshot: DocumentSnapshot;
                 dirtyRegions?: DirtyRect[];
               }>("layer.resizeToImage", {
-                expectedSession: strokeOrigin.session,
+                expectedSession: requireWorkerSession(strokeOrigin),
                 document: strokeOrigin.document,
                 incarnation: strokeOrigin.incarnation,
                 baseRevision: activeDocRev,
@@ -2987,7 +2972,7 @@ export const App: React.FC = () => {
             strokeId: string;
             dirtyRegions?: DirtyRect[];
           }>("paint.begin", {
-            expectedSession: strokeOrigin.session,
+            expectedSession: requireWorkerSession(strokeOrigin),
             document: strokeOrigin.document,
             incarnation: strokeOrigin.incarnation,
             baseRevision: activeDocRev,
@@ -3010,7 +2995,7 @@ export const App: React.FC = () => {
           void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
             "paint.cancel",
             {
-              expectedSession: strokeOrigin.session,
+              expectedSession: requireWorkerSession(strokeOrigin),
               document: strokeOrigin.document,
               incarnation: strokeOrigin.incarnation,
               arguments: { strokeId: env.data.strokeId },
@@ -3053,7 +3038,7 @@ export const App: React.FC = () => {
           strokeId: string;
           dirtyRegions?: DirtyRect[];
         }>("paint.append", {
-          expectedSession: origin.session,
+          expectedSession: requireWorkerSession(origin),
           document: origin.document,
           incarnation: origin.incarnation,
           arguments: {
@@ -3189,7 +3174,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("paint.commit", {
-          expectedSession: origin.session,
+          expectedSession: requireWorkerSession(origin),
           document: origin.document,
           incarnation: origin.incarnation,
           arguments: commitArgs,
@@ -3205,7 +3190,7 @@ export const App: React.FC = () => {
             void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "paint.cancel",
               {
-                expectedSession: origin.session,
+                expectedSession: requireWorkerSession(origin),
                 document: origin.document,
                 incarnation: origin.incarnation,
                 arguments: { strokeId },
@@ -3289,7 +3274,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("paint.cancel", {
-          expectedSession: origin.session,
+          expectedSession: requireWorkerSession(origin),
           document: origin.document,
           incarnation: origin.incarnation,
           arguments: { strokeId },
@@ -3558,8 +3543,7 @@ export const App: React.FC = () => {
     }
     let cancelled = false;
     void docCommand<HistoryTimelineData>("history.list", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
     })
       .then((res) => {
         if (!cancelled && res.ok && res.data) {
@@ -3793,7 +3777,7 @@ export const App: React.FC = () => {
           void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
             "paint.cancel",
             {
-              expectedSession: cancelTarget.session,
+              expectedSession: requireWorkerSession(cancelTarget),
               document: cancelTarget.document,
               incarnation: cancelTarget.incarnation,
               arguments: { strokeId: oldStrokeId },
@@ -3821,7 +3805,7 @@ export const App: React.FC = () => {
         void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "filter.previewAbort",
           {
-            expectedSession: prevBp.origin.session,
+            expectedSession: requireWorkerSession(prevBp.origin),
             document: prevBp.origin.document,
             incarnation: prevBp.origin.incarnation,
             arguments: { previewId: prevBp.previewId },
@@ -3846,7 +3830,7 @@ export const App: React.FC = () => {
         void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "opacity.cancel",
           {
-            expectedSession: prevOp.origin.session,
+            expectedSession: requireWorkerSession(prevOp.origin),
             document: prevOp.origin.document,
             incarnation: prevOp.origin.incarnation,
             arguments: { gestureId: prevOp.gestureId },
@@ -4030,7 +4014,7 @@ export const App: React.FC = () => {
             const { document, incarnation, snapshot } = created.data;
             const { snapshot: latestSnap, banner } = await openPsdLayers(
               (command, args) => docCommand<PlacementResult>(command, {
-                expectedSession: snapshot.session, document, incarnation, arguments: args,
+                expectedSession: requireWorkerSession(snapshot), document, incarnation, arguments: args,
               }),
               snapshot, path, extRes
             );
@@ -4064,27 +4048,28 @@ export const App: React.FC = () => {
         }
 
         const cmd = isRaster ? "document.importImage" : "document.open";
-        const env = await docCommand<{ snapshot: DocumentSnapshot }>(cmd, {
+        const env = await docCommand<OpenResponse>(cmd, {
           arguments: { path: importPath },
         });
         recordCommandTiming(cmd, env);
         await refreshWorkerStatus();
-        if (!env.ok || !env.data?.snapshot) {
+        const opened = openedSnapshot(env, importPath);
+        if (!opened) {
           handleProtocolFailure(cmd, env);
           return false;
         }
-        let snap = env.data.snapshot;
+        let snap = opened;
         if (extResForRaster) {
           const imported = await finishRasterImport(
             (command, args) => docCommand<PlacementResult>(command, {
-              expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation, arguments: args,
+              expectedSession: requireWorkerSession(snap), document: snap.document, incarnation: snap.incarnation, arguments: args,
             }),
             snap, path, extResForRaster, externalWarnings
           );
           snap = imported.snapshot;
           importWarning = imported.importWarning;
         } else if (opts?.fromClipboard) {
-          const target = { expectedSession: snap.session, document: snap.document, incarnation: snap.incarnation };
+          const target = boundDocument(snap);
           const detached = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
             ...target, arguments: { sourcePath: "" },
           });
@@ -4096,6 +4081,10 @@ export const App: React.FC = () => {
           snap = detached.data.snapshot;
         }
         if (isRaster && !extResForRaster) importWarning = rasterImportWarning(snap);
+        if (snap.oversizedSnapshot) {
+          importWarning = { severity: "warning", message: snap.warnings[0] ??
+            "Layer metadata exceeds 4 MiB. Canvas, save, export and recovery remain available." };
+        }
         const defaultLayer = pickDefaultLayer(snap.layers);
         const initialTarget: ActiveTarget | null = defaultLayer
           ? { layerId: defaultLayer.id, component: "layer" }
@@ -4127,7 +4116,7 @@ export const App: React.FC = () => {
         if (!openedFromRecovery && !opts?.fromClipboard) {
           addRecentFile(path, snap.name);
         }
-        if (!isRaster && snap.warnings.length > 0) {
+        if (!isRaster && !snap.oversizedSnapshot && snap.warnings.length > 0) {
           setCompatOpen(true);
         }
         if (importWarning) {
@@ -4396,8 +4385,7 @@ export const App: React.FC = () => {
         if (req.colorSpace && req.colorSpace !== "srgb") {
           if (req.colorSpace === "cmyk-proof" || req.colorSpace === "grayscale") {
             const mEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.convertMode", {
-              document: snap.document,
-              incarnation: snap.incarnation,
+              ...boundDocument(snap),
               arguments: { mode: req.colorSpace },
             });
             if (mEnv.ok && mEnv.data?.snapshot) {
@@ -4408,8 +4396,7 @@ export const App: React.FC = () => {
             }
           } else {
             const pEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
-              document: snap.document,
-              incarnation: snap.incarnation,
+              ...boundDocument(snap),
               arguments: { action: "assign", preset: req.colorSpace },
             });
             if (pEnv.ok && pEnv.data?.snapshot) {
@@ -4574,8 +4561,7 @@ export const App: React.FC = () => {
           height: number;
           bytes: number;
         }>("document.exportImage", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: exportArgs,
         });
         recordCommandTiming("document.exportImage", env);
@@ -4646,8 +4632,7 @@ export const App: React.FC = () => {
         args.bitDepth = 32;
       }
       const env = await docCommand<{ bytes: number }>("export.estimateSize", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: args,
       });
       return env.ok && env.data ? env.data.bytes : null;
@@ -4694,8 +4679,7 @@ export const App: React.FC = () => {
           height: number;
           bytes: number;
         }>("document.exportImage", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: exportArgs,
         });
         recordCommandTiming("document.exportImage", env);
@@ -4772,7 +4756,7 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("text.update", {
-            expectedSession: liveDoc.session,
+            expectedSession: requireWorkerSession(liveDoc),
             document: liveDoc.document,
             incarnation: liveDoc.incarnation,
             baseRevision: liveDoc.revision,
@@ -4804,8 +4788,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>(cmd, {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
       });
       recordCommandTiming(cmd, env);
       if (env.ok && env.data?.snapshot) {
@@ -4831,8 +4814,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("select.maskBackground", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: { layerId: activeLayer.id },
     });
@@ -4855,8 +4837,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("layer.alignCenter", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: { layerId: activeLayer.id },
     });
@@ -4881,8 +4862,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.resizeCanvas", {
-          document: currentDoc.document,
-          incarnation: currentDoc.incarnation,
+          ...boundDocument(currentDoc),
           baseRevision: currentDoc.revision,
           arguments: {
             width: opts.canvas.width,
@@ -4907,8 +4887,7 @@ export const App: React.FC = () => {
         const env = await docCommand<{ snapshot: DocumentSnapshot }>(
           "image.setResolution",
           {
-            document: currentDoc.document,
-            incarnation: currentDoc.incarnation,
+            ...boundDocument(currentDoc),
             arguments: { resolutionX: opts.ppi, resolutionY: opts.ppi },
           }
         );
@@ -4945,10 +4924,10 @@ export const App: React.FC = () => {
         destPath: string;
         snapshot?: DocumentSnapshot;
       }>("document.saveCopy", {
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: doc.incarnation,
-        arguments: { destPath: dest },
+        arguments: { destPath: dest, ...(doc.oversizedSnapshot ? { compact: true } : {}) },
       });
       recordCommandTiming("document.saveCopy", env);
       if (!env.ok || !env.data) {
@@ -5041,7 +5020,7 @@ export const App: React.FC = () => {
           document: targetDoc.document,
           incarnation: targetDoc.incarnation,
           arguments: { expectedRevision: state.revision, ...(destPath ? { destPath } : {}),
-            ...(checkpoints.isUncertain(checkpointKey(targetDoc)) ? { compact: true } : {}) },
+            ...(state.oversizedSnapshot || checkpoints.isUncertain(checkpointKey(targetDoc)) ? { compact: true } : {}) },
         });
         let base = targetDoc;
         let env = await save(base);
@@ -5067,19 +5046,23 @@ export const App: React.FC = () => {
           setBanner({ severity: "warning", message: "Saved an earlier state. Review newer changes before closing." });
           return { ok: false };
         }
-        const cleared = targetTab && await discardTabCheckpoint({ ...targetTab, snapshot: saved }, "saved");
+        if (!targetTab) return { ok: false };
+        const cleanup = await discardTabCheckpoint({ ...targetTab, snapshot: saved }, "saved");
         const current = tabsRef.current.find((tab) => checkpointKey(tab.snapshot) === key);
-        // The accepted save covers the old recovery/uncertainty flags, but a
-        // new edit or a replacement checkpoint still owns the original key.
-        if (!cleared || !current || checkpoints !== checkpointsRef.current || checkpoints.isUncertain(key) ||
-            current.recoveryKey !== targetTab.recoveryKey || current.snapshot.revision !== saved.revision ||
-            needsSave({ snapshot: current.snapshot })) return { ok: false };
-        const recoveryKey = makeRecoveryKey();
-        setTabs((prev) => prev.map((t) => t === current ? {
-          ...t, recoveredFromCheckpoint: false, openedCheckpoint: undefined,
-          uncertainDirty: false, uncertainAt: undefined, suggestedSavePath: undefined,
-          displayNameOverride: undefined, recoveryKey,
-        } : t));
+        if (!cleanup.retired || !current || checkpoints !== checkpointsRef.current ||
+            current.recoveryKey !== targetTab.recoveryKey) return { ok: false };
+
+        const uncertainDirty = checkpoints.isUncertain(key);
+        const retired = {
+          ...current, recoveredFromCheckpoint: false, recoveredRevision: undefined, openedCheckpoint: undefined,
+          uncertainDirty, uncertainAt: uncertainDirty ? current.uncertainAt : undefined,
+          suggestedSavePath: undefined, displayNameOverride: undefined, recoveryKey: makeRecoveryKey(),
+        };
+        setTabs((prev) => prev.map((t) => t === current ? retired : t));
+        if (needsSave(retired)) checkpointTab(retired);
+        if (!cleanup.cleared || needsSave(retired) || current.snapshot.revision !== saved.revision) {
+          return { ok: false };
+        }
         setBanner({
           severity: "info",
           message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
@@ -5096,6 +5079,7 @@ export const App: React.FC = () => {
       applySnapshot,
       cancelBlendModePreview,
       discardTabCheckpoint,
+      checkpointTab,
       syncDocumentState,
       doc,
       fixtures,
@@ -5111,8 +5095,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.addAlpha", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId },
       });
@@ -5144,8 +5127,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.resizeCanvas", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: {
             width: cropRect.width,
             height: cropRect.height,
@@ -5164,8 +5146,7 @@ export const App: React.FC = () => {
         // Select original core with slight overlap, then invert so ONLY the newly expanded outpaint zone is selected
         const inset = Math.min(12, Math.floor(Math.min(doc.width, doc.height) * 0.04));
         await docCommand("select.rect", {
-          document: snap.document,
-          incarnation: snap.incarnation,
+          ...boundDocument(snap),
           arguments: {
             x: -cropRect.x + inset,
             y: -cropRect.y + inset,
@@ -5176,7 +5157,7 @@ export const App: React.FC = () => {
         });
         const invEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "select.invert",
-          { document: snap.document, incarnation: snap.incarnation, arguments: {} }
+          { expectedSession: requireWorkerSession(snap), document: snap.document, incarnation: snap.incarnation, arguments: {} }
         );
         if (invEnv.ok && invEnv.data?.snapshot) {
           applySnapshot(invEnv.data.snapshot, invEnv.data.dirtyRegions);
@@ -5198,8 +5179,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("image.crop", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: {
         x: cropRect.x,
@@ -5241,8 +5221,7 @@ export const App: React.FC = () => {
   const handleRefreshHistogram = useCallback(async () => {
     if (!doc) return;
     const env = await docCommand<HistogramResult>("image.histogram", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       arguments: { scope: "merged", bins: 256 },
     });
     recordCommandTiming("image.histogram", env);
@@ -5268,8 +5247,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.placeLinked", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { path: picked, x: 0, y: 0 },
       });
@@ -5300,8 +5278,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setTransform", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, scaleX, scaleY, allowResample },
       });
@@ -5331,8 +5308,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.repairLink", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, path: picked },
       });
@@ -5370,8 +5346,7 @@ export const App: React.FC = () => {
             bytes: number;
           }>;
         }>("export.recipeRun", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: {
             source: {
               kind: recipe.sourceKind,
@@ -5429,8 +5404,7 @@ export const App: React.FC = () => {
         pathId: string;
         snapshot: DocumentSnapshot;
       }>("path.create", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: {
           name: `Path ${(doc.paths?.length ?? 0) + 1}`,
@@ -5459,8 +5433,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("path.toSelection", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { pathId, mode: "replace" },
       });
@@ -5482,8 +5455,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("path.stroke", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: {
           pathId,
@@ -5507,8 +5479,7 @@ export const App: React.FC = () => {
     async (pathId: string) => {
       if (!doc) return;
       const env = await docCommand<{ snapshot: DocumentSnapshot }>("path.delete", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { pathId },
       });
@@ -5536,8 +5507,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("assist.insertCandidate", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: {
           candidatePath,
           maskPath: job.maskPath,
@@ -5660,8 +5630,7 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("layer.setAiRecipe", {
-            document: targetDoc.document,
-            incarnation: targetDoc.incarnation,
+            ...boundDocument(targetDoc),
             arguments: { layerId, recipe: recipeObj },
           });
           if (pEnv.ok && pEnv.data?.snapshot) {
@@ -5689,7 +5658,7 @@ export const App: React.FC = () => {
             snapshot: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
           }>("assist.insertCandidate", {
-            expectedSession: targetDoc.session,
+            expectedSession: requireWorkerSession(targetDoc),
             document: targetDoc.document,
             incarnation: targetDoc.incarnation,
             arguments: {
@@ -5768,7 +5737,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.placeLinked", {
-          expectedSession: targetDoc.session,
+          expectedSession: requireWorkerSession(targetDoc),
           document: targetDoc.document,
           incarnation: targetDoc.incarnation,
           arguments: { path: fittedInfo.path, x: placed.x, y: placed.y },
@@ -5826,7 +5795,7 @@ export const App: React.FC = () => {
         });
         return false;
       }
-      const expectedSession = originTarget?.session ?? targetDoc.session;
+      const expectedSession = requireWorkerSession(originTarget ?? targetDoc);
       const targetLayer = findLayerById(targetDoc.layers, recipe.layerId);
       setBusyCmd(true);
       try {
@@ -6085,7 +6054,7 @@ export const App: React.FC = () => {
     ): Promise<boolean> => {
       const targetTab = tabsRef.current.find((t) => t.snapshot.document === targetDocId);
       if (!targetTab) return true;
-      const expectedSession = guard?.expectedSession ?? targetTab.snapshot.session;
+      const expectedSession = guard?.expectedSession ?? requireWorkerSession(targetTab.snapshot);
       // B2: Always enforce baseRevision unless user explicitly chose "Close Without Saving".
       const baseRevision = guard?.forceDiscard
         ? undefined
@@ -6139,13 +6108,20 @@ export const App: React.FC = () => {
         if (
           code !== "UNKNOWN_DOCUMENT" &&
           !(code === "STALE_SESSION" && guard?.forceDiscard) &&
-          !(workerDead && (guard?.forceDiscard || !targetTab.snapshot.dirty))
+          !(workerDead && (guard?.forceDiscard || !needsSave(targetTab)))
         ) {
           handleProtocolFailure("document.close", env as Envelope<unknown>);
           return false;
         }
       }
       if (guard?.forceDiscard) {
+        try {
+          await settleDiscardedDocument(requireWorkerSession(targetTab.snapshot),
+            targetTab.snapshot.document, targetTab.snapshot.incarnation);
+        } catch (error) {
+          setBanner({ severity: "error", message: `Could not confirm discard. Retry closing the tab. ${error}` });
+          return false;
+        }
         // An explicit discard also acknowledges the recovery file the user opened.
         await discardTabCheckpoint(targetTab, true);
       } else if (!needsSave(targetTab)) {
@@ -6474,8 +6450,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.create", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: {
           kind,
@@ -6514,8 +6489,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.duplicate", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments:
           targetIds.length > 1
@@ -6578,8 +6552,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.delete", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments:
           targetIds.length > 1
@@ -6613,7 +6586,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.rename", {
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: doc.incarnation,
         baseRevision: doc.revision,
@@ -6642,8 +6615,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.reorder", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: {
           layerId,
@@ -6672,8 +6644,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.reorder", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: {
           layerId,
@@ -6704,8 +6675,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.groupSelected", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerIds: prunedIds, name: "Group" },
       });
@@ -6746,8 +6716,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.mergeDown", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetId },
       });
@@ -6777,8 +6746,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("layer.mergeSelected", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: { layerIds: selectedIds },
     });
@@ -6811,8 +6779,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("layer.mergeVisible", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: { discardInvisible: false },
     });
@@ -6837,8 +6804,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("layer.stampVisible", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: latestDocument(doc, latestSnapshotByDocRef.current).revision,
       arguments: { name: "Stamped Visible" },
     });
@@ -6862,8 +6828,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("image.flatten", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: {},
     });
@@ -6890,8 +6855,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.ungroup", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetId },
       });
@@ -6920,8 +6884,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.rasterize", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetId },
       });
@@ -6949,8 +6912,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.delete", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetId, apply: true },
       });
@@ -6977,8 +6939,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.invert", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetId },
       });
@@ -7004,8 +6965,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("select.fromLayerAlpha", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: fromMask ? { layerId, mode, fromMask: true } : { layerId, mode },
       });
       recordCommandTiming("select.fromLayerAlpha", env);
@@ -7101,8 +7061,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.flip", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, direction },
       });
@@ -7124,8 +7083,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.rotate90", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, direction },
       });
@@ -7147,8 +7105,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("image.flip", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { direction },
       });
@@ -7170,8 +7127,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("image.rotate90", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { direction },
       });
@@ -7196,8 +7152,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.scale", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           baseRevision: doc.revision,
           arguments: { width, height, interpolation },
         });
@@ -7226,8 +7181,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.convertMode", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           baseRevision: doc.revision,
           arguments: { mode },
         });
@@ -7267,8 +7221,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.convertPrecision", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           baseRevision: doc.revision,
           arguments: { precision },
         });
@@ -7313,8 +7266,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.colorProfile", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: params,
         });
         recordCommandTiming("image.colorProfile", env);
@@ -7351,8 +7303,7 @@ export const App: React.FC = () => {
         const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "layer.setClipping",
           {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            ...boundDocument(doc),
             arguments: { layerId, clipped },
           }
         );
@@ -7382,8 +7333,7 @@ export const App: React.FC = () => {
           snapshot?: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.addAdjustment", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: {
             kind,
             clipToBelow,
@@ -7428,8 +7378,7 @@ export const App: React.FC = () => {
           snapshot?: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.applyStyle", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: { layerId, styles },
         });
         recordCommandTiming("layer.applyStyle", env);
@@ -7456,8 +7405,7 @@ export const App: React.FC = () => {
           snapshot?: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.applyLut", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: {
             layerId: activeLayer.id,
             ...(opts.preset ? { preset: opts.preset } : {}),
@@ -7495,8 +7443,7 @@ export const App: React.FC = () => {
         const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "select.byRange",
           {
-            document: doc.document,
-            incarnation: doc.incarnation,
+            ...boundDocument(doc),
             arguments: {
               ...opts,
               ...(activeLayer ? { layerId: activeLayer.id } : {}),
@@ -7531,8 +7478,7 @@ export const App: React.FC = () => {
           snapshot?: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("image.frequencySeparation", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: {
             radius,
             ...(layerId ? { layerId } : activeLayer ? { layerId: activeLayer.id } : {}),
@@ -7957,7 +7903,7 @@ export const App: React.FC = () => {
               const rootGrp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
                 "layer.create",
                 {
-                  expectedSession: currentDoc.session,
+                  expectedSession: requireWorkerSession(currentDoc),
                   document: docId,
                   incarnation: inc,
                   baseRevision: latestDocument(currentDoc, latestSnapshotByDocRef.current).revision,
@@ -7975,7 +7921,7 @@ export const App: React.FC = () => {
               const idMap = new Map<string, string>();
               const attributes = placementAttributes(
                 (command, args) => docCommand<PlacementResult>(command, {
-                  expectedSession: currentDoc.session, document: docId, incarnation: inc, arguments: args,
+                  expectedSession: requireWorkerSession(currentDoc), document: docId, incarnation: inc, arguments: args,
                 }),
                 (snap) => { latestSnap = snap; },
                 warnings
@@ -7984,7 +7930,7 @@ export const App: React.FC = () => {
                 const parentId = pl.parentId ? idMap.get(pl.parentId) ?? rootGroupId : rootGroupId;
                 const command = pl.kind === "group" ? "layer.create" : "layer.pastePng";
                 const result = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(command, {
-                  expectedSession: currentDoc.session,
+                  expectedSession: requireWorkerSession(currentDoc),
                   document: docId,
                   incarnation: inc,
                   arguments: pl.kind === "group"
@@ -8019,7 +7965,7 @@ export const App: React.FC = () => {
             }>("layer.pastePng", {
               document: currentDoc.document,
               incarnation: currentDoc.incarnation,
-              expectedSession: currentDoc.session,
+              expectedSession: requireWorkerSession(currentDoc),
               baseRevision: latestDocument(currentDoc, latestSnapshotByDocRef.current).revision,
               arguments: { path: embedPath, x: 0, y: 0, name: imp.name || "Dropped Layer", position: 0,
                 ...(imp.iccPath ? { iccPath: imp.iccPath } : {}) },
@@ -8048,7 +7994,7 @@ export const App: React.FC = () => {
         }>("layer.placeLinked", {
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
-          expectedSession: currentDoc.session,
+          expectedSession: requireWorkerSession(currentDoc),
           baseRevision: currentDoc.revision,
           arguments: { path: filePath, x: 0, y: 0 },
         });
@@ -8238,7 +8184,7 @@ export const App: React.FC = () => {
           const mEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
             "layer.setMode",
             {
-              expectedSession: finalSnap.session,
+              expectedSession: requireWorkerSession(finalSnap),
               document: finalSnap.document,
               incarnation: finalSnap.incarnation,
               arguments: { layerId: env.data.layerId, mode: opts.blendMode },
@@ -8287,8 +8233,7 @@ export const App: React.FC = () => {
           const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
             "image.resizeCanvas",
             {
-              document: doc.document,
-              incarnation: doc.incarnation,
+              ...boundDocument(doc),
               arguments: {
                 width: resizeCanvasTo.width,
                 height: resizeCanvasTo.height,
@@ -8368,8 +8313,7 @@ export const App: React.FC = () => {
       let snap = createEnv.data.snapshot;
       for (const win of [...cap.layers].reverse()) {
         const pEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("layer.pastePng", {
-          document: snap.document,
-          incarnation: snap.incarnation,
+          ...boundDocument(snap),
           arguments: {
             path: win.path,
             name: win.name.slice(0, 64),
@@ -9314,8 +9258,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.viaCopy", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: activeLayer.id, cut },
       });
@@ -9348,8 +9291,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("select.clearPixels", {
-      document: doc.document,
-      incarnation: doc.incarnation,
+      ...boundDocument(doc),
       baseRevision: doc.revision,
       arguments: { layerId: activeLayer.id },
     });
@@ -9370,8 +9312,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.fill", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: activeLayer.id, component: comp, colorHex, opacity: 1.0 },
       });
@@ -9412,8 +9353,7 @@ export const App: React.FC = () => {
           snapshot?: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("edit.copyToPng", {
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           arguments: args,
         });
         recordCommandTiming("edit.copyToPng", env);
@@ -9475,8 +9415,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.pastePng", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: args,
       });
@@ -9542,7 +9481,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setMode", {
-        expectedSession: currentDoc.session,
+        expectedSession: requireWorkerSession(currentDoc),
         document: currentDoc.document,
         incarnation: currentDoc.incarnation,
         arguments: cmdArgs,
@@ -9559,7 +9498,7 @@ export const App: React.FC = () => {
         handleProtocolFailure("layer.setMode", env);
         // A rejected commit may have rolled back a non-undoable hover preview.
         const fresh = await docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
-          expectedSession: currentDoc.session,
+          expectedSession: requireWorkerSession(currentDoc),
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
         }).catch(() => null);
@@ -9594,7 +9533,7 @@ export const App: React.FC = () => {
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.setVisibility", {
-          expectedSession: explicitOrigin?.session ?? liveSnap.session,
+          expectedSession: requireWorkerSession(explicitOrigin ?? liveSnap),
           document: liveSnap.document,
           incarnation: liveSnap.incarnation,
           baseRevision: liveSnap.revision,
@@ -9626,8 +9565,7 @@ export const App: React.FC = () => {
         const env = await docCommand<{ snapshot: DocumentSnapshot }>(
           "layer.setLockContent",
           {
-            document: curDoc.document,
-            incarnation: curDoc.incarnation,
+            ...boundDocument(curDoc),
             arguments: { layerId: lid, component, locked },
           }
         );
@@ -9668,8 +9606,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.add", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId: targetLayer.id, init },
       });
@@ -9696,8 +9633,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.setShow", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: { layerId, show },
       });
       recordCommandTiming("mask.setShow", env);
@@ -9718,8 +9654,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.setDisabled", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: { layerId, disabled },
       });
       recordCommandTiming("mask.setDisabled", env);
@@ -9740,8 +9675,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("mask.delete", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, apply },
       });
@@ -9782,7 +9716,7 @@ export const App: React.FC = () => {
           const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
             "opacity.update",
             {
-              expectedSession: g.origin.session,
+              expectedSession: requireWorkerSession(g.origin),
               document: g.origin.document,
               incarnation: g.origin.incarnation,
               arguments: { gestureId: g.gestureId, opacity: nextVal },
@@ -9828,7 +9762,7 @@ export const App: React.FC = () => {
           env = await docCommand<{ gestureId: string; baseline: number }>(
             "opacity.begin",
             {
-              expectedSession: origin.session,
+              expectedSession: requireWorkerSession(origin),
               document: origin.document,
               incarnation: origin.incarnation,
               arguments:
@@ -9854,7 +9788,7 @@ export const App: React.FC = () => {
           void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
             "opacity.cancel",
             {
-              expectedSession: origin.session,
+              expectedSession: requireWorkerSession(origin),
               document: origin.document,
               incarnation: origin.incarnation,
               arguments: { gestureId: env.data.gestureId },
@@ -9937,7 +9871,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("opacity.commit", {
-      expectedSession: g.origin.session,
+      expectedSession: requireWorkerSession(g.origin),
       document: g.origin.document,
       incarnation: g.origin.incarnation,
       arguments: { gestureId: g.gestureId },
@@ -9979,7 +9913,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("opacity.cancel", {
-      expectedSession: g.origin.session,
+      expectedSession: requireWorkerSession(g.origin),
       document: g.origin.document,
       incarnation: g.origin.incarnation,
       arguments: { gestureId: g.gestureId },
@@ -10012,7 +9946,7 @@ export const App: React.FC = () => {
           const env = await docCommand<{ dirtyRegions?: DirtyRect[] }>(
             "filter.previewUpdate",
             {
-              expectedSession: bp.origin.session,
+              expectedSession: requireWorkerSession(bp.origin),
               document: bp.origin.document,
               incarnation: bp.origin.incarnation,
               arguments: { previewId: bp.previewId, properties: nextProps },
@@ -10075,7 +10009,7 @@ export const App: React.FC = () => {
           ? "mask"
           : "layer";
       const beg = await docCommand<{ previewId: string }>("filter.previewBegin", {
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: doc.incarnation,
         arguments: { layerId, component: targetComponent, operation, name, properties },
@@ -10088,7 +10022,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("filter.commitLive", {
-        expectedSession: doc.session,
+        expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: doc.incarnation,
         arguments: { previewId: beg.data.previewId },
@@ -10134,7 +10068,7 @@ export const App: React.FC = () => {
           previewId: string;
           dirtyRegions?: DirtyRect[];
         }>("filter.previewBegin", {
-          expectedSession: origin.session,
+          expectedSession: requireWorkerSession(origin),
           document: origin.document,
           incarnation: origin.incarnation,
           arguments: {
@@ -10160,7 +10094,7 @@ export const App: React.FC = () => {
         void docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
           "filter.previewAbort",
           {
-            expectedSession: origin.session,
+            expectedSession: requireWorkerSession(origin),
             document: origin.document,
             incarnation: origin.incarnation,
             arguments: { previewId: env.data.previewId },
@@ -10268,7 +10202,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("filter.commitLive", {
-      expectedSession: bp.origin.session,
+      expectedSession: requireWorkerSession(bp.origin),
       document: bp.origin.document,
       incarnation: bp.origin.incarnation,
       arguments: { previewId: bp.previewId },
@@ -10311,7 +10245,7 @@ export const App: React.FC = () => {
       snapshot: DocumentSnapshot;
       dirtyRegions?: DirtyRect[];
     }>("filter.previewAbort", {
-      expectedSession: bp.origin.session,
+      expectedSession: requireWorkerSession(bp.origin),
       document: bp.origin.document,
       incarnation: bp.origin.incarnation,
       arguments: { previewId: bp.previewId },
@@ -10336,8 +10270,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("filter.revise", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, filterId, properties },
       });
@@ -10359,8 +10292,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("filter.setVisible", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         arguments: { layerId, filterId, visible },
       });
       recordCommandTiming("filter.setVisible", env);
@@ -10380,8 +10312,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("filter.remove", {
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         baseRevision: doc.revision,
         arguments: { layerId, filterId },
       });
@@ -17849,6 +17780,7 @@ export const App: React.FC = () => {
 
       {doc && (
         <AnimationStudioDialog
+          key={checkpointKey(doc)}
           open={animationOpen}
           doc={doc}
           activeLayer={activeLayer}

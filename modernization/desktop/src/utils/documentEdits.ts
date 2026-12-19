@@ -1,7 +1,7 @@
 import type { TextUpdatePayload } from "../components/TextInspector";
 import {
   docCommand, type DirtyRect, type DocumentSnapshot, type Envelope, type ExternalImportResult,
-  type ImportedPsdLayer, type LayerNode, type RecoveryEntry,
+  type ImportedPsdLayer, type LayerNode, type RecoveryEntry, type DiscardStatus,
 } from "../protocol";
 
 type Identity = Pick<DocumentSnapshot, "document" | "incarnation" | "session" | "revision">;
@@ -16,6 +16,22 @@ export type CompactState = Pick<DocumentSnapshot, "session" | "document" | "inca
   "dirty" | "path" | "name" | "width" | "height"> & {
   history?: Pick<DocumentSnapshot["history"], "undoDepth" | "redoDepth">;
 };
+
+export type OpenResponse = { snapshot?: DocumentSnapshot; compact?: boolean; state?: CompactState; warnings?: string[] };
+
+export function openedSnapshot(env: Envelope<OpenResponse>, path: string): DocumentSnapshot | undefined {
+  if (!env.ok || !env.data) return;
+  const { snapshot, compact, state, warnings } = env.data;
+  if (snapshot) return snapshot;
+  if (!compact || !state?.session || state.session !== env.session || !state.history) return;
+  const { undoDepth, redoDepth } = state.history;
+  return {
+    ...state, exchangeSeq: env.exchangeSeq, oversizedSnapshot: true, layers: [],
+    name: state.name || path.split(/[\\/]/).pop() || "Untitled",
+    precision: "unknown", warnings: warnings ?? [], dirtyCount: Number(state.dirty),
+    history: { undoDepth, redoDepth, canUndo: undoDepth > 0, canRedo: redoDepth > 0, undoLabel: null, redoLabel: null },
+  };
+}
 
 export function mergeCompactState(base: DocumentSnapshot, state: CompactState, exchangeSeq?: number, savedPath?: string) {
   if (checkpointKey(base) !== checkpointKey(state) || exchangeSeq == null ||
@@ -33,6 +49,10 @@ export function mergeCompactState(base: DocumentSnapshot, state: CompactState, e
 export function requireWorkerSession(doc: Pick<DocumentSnapshot, "session">) {
   if (!doc.session?.trim()) throw new Error("STALE_SESSION: Missing originating worker");
   return doc.session;
+}
+
+export function boundDocument(target: DocumentTarget) {
+  return { expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation };
 }
 
 export function suggestedXcfPath(path: string): string {
@@ -300,7 +320,7 @@ export async function runHistoryCommand(
   if (hooks.prepare && !await hooks.prepare()) return;
   const command = "history." + action.kind;
   const env = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(command, {
-    expectedSession: target.session, document: target.document, incarnation: target.incarnation,
+    ...boundDocument(target),
     arguments: action.kind === "jump" ? { direction: action.direction, steps: action.steps } : {},
   });
   hooks.recordCommandTiming(command, env);
@@ -337,7 +357,7 @@ async function runPreviewCommand(
   target: DocumentSnapshot, args: Record<string, unknown>, hooks: EditHooks,
   action: { kind: "filter" } | { kind: "opacity"; opacity: number }
 ) {
-  const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
+  const identity = boundDocument(target);
   const regions: DirtyRect[] = [];
   let restored: PreviewStamp | undefined;
   let damageKnown = true;
@@ -403,6 +423,8 @@ async function runPreviewCommand(
   }
 }
 
+type CheckpointCleanup = { retired: boolean; cleared: boolean };
+
 /** Ownership starts when the host publishes a verified checkpoint, never on open.
  * Keep cleanup in the same per-tab queue so a pending save cannot resurrect it. */
 export class SessionCheckpoints {
@@ -453,7 +475,7 @@ export class SessionCheckpoints {
    * behind any in-flight publication so an older edit cannot reappear. */
   reconcileClean<T extends CheckpointTab>(
     tab: T, snapshot: DocumentSnapshot, checkpointTab: (tab: T) => void,
-    discardTabCheckpoint: (tab: T) => Promise<boolean | void>
+    discardTabCheckpoint: (tab: T) => Promise<CheckpointCleanup | void>
   ) {
     const key = checkpointKey(snapshot);
     this.latest.set(key, { revision: snapshot.revision, dirty: snapshot.dirty || !!tab.uncertainDirty });
@@ -497,13 +519,13 @@ export class SessionCheckpoints {
 
   async discard(
     tab: CheckpointTab,
-    remove: (entry: RecoveryEntry) => Promise<void>,
+    remove: (entry: RecoveryEntry) => Promise<DiscardStatus>,
     explicit: boolean | "saved" = false
-  ): Promise<boolean> {
-    if (!explicit && needsSave(tab)) return false;
+  ): Promise<CheckpointCleanup> {
+    const result = { retired: false, cleared: false };
+    if (!explicit && needsSave(tab)) return result;
     const key = checkpointKey(tab.snapshot);
     const cleanRevision = tab.snapshot.revision;
-    let cleared = false;
     await this.track(key, Promise.resolve(this.pending.get(key)).then(async () => {
       const entry = this.written.get(key) ?? (explicit ? tab.openedCheckpoint : undefined);
       const latest = this.latest.get(key);
@@ -512,13 +534,18 @@ export class SessionCheckpoints {
       if (explicit !== true && (this.uncertain.has(key) || latest?.dirty ||
           (latest && latest.revision > cleanRevision) ||
           (entry && entry !== tab.openedCheckpoint && entry.revision > cleanRevision))) return;
-      if (!entry) { cleared = true; return; }
+      if (!entry) { result.retired = result.cleared = true; return; }
       if (entry.docKey !== tab.recoveryKey) return;
-      await remove(entry);
-      cleared = true;
+      const status = await remove(entry);
+      if (status !== "deleted" && status !== "absent") return;
       if (this.written.get(key) === entry) this.written.delete(key);
+      result.retired = true;
+      // The disk generation is gone even if another edit won the IPC race.
+      const current = this.latest.get(key);
+      result.cleared = explicit === true || (!this.uncertain.has(key) && !current?.dirty &&
+        (!current || current.revision <= cleanRevision));
     }));
-    return cleared;
+    return result;
   }
 }
 

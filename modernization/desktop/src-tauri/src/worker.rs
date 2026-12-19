@@ -881,6 +881,8 @@ impl WorkerHost {
         Ok(())
     }
 
+    pub(super) fn exchange_seq(&self) -> u64 { self.exchange_seq }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -1510,6 +1512,8 @@ mod tests {
 
         let profile = host.profile.as_ref().unwrap().0.clone();
         assert!(profile.is_dir());
+        let docs = host.uncertain_docs.clone();
+        docs.lock().unwrap().uncertain(&sess1, &doc1, inc1, Some(host.exchange_seq()));
         // Simulate abrupt worker crash (SIGKILL)
         if let Some(child) = host.child.as_mut() {
             child.kill().expect("kill worker child");
@@ -1522,6 +1526,15 @@ mod tests {
             .expect_err("expected ENGINE_EXITED after worker kill");
         assert_eq!(err.code, "ENGINE_EXITED");
 
+        let close = host.request_bound("document.close", Some(&sess1), Some(&doc1), Some(inc1), None, json!({}));
+        assert_eq!(close.unwrap_err().code, "ENGINE_EXITED");
+        {
+            let mut guard = docs.lock().unwrap();
+            assert!(guard.exit_veto(0));
+            guard.discard((sess1.clone(), doc1.clone(), inc1));
+            assert!(guard.authorize_exit());
+            assert!(!guard.exit_veto(0));
+        }
         let crashed_status = host.status();
         assert!(!crashed_status.running);
         assert!(crashed_status.crashed);

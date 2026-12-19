@@ -93,15 +93,15 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "document.open", "document", false, false, false,
             "Open an XCF file from disk (interactive desktop only).",
-            json!({ "path": "string (absolute file path)" }),
-            "{ document, incarnation, revision, snapshot }",
+            json!({ "path": "string (absolute file path)", "compact": "boolean?" }),
+            "{ document, incarnation, revision, snapshot } or { compact, state, warnings }",
             json!({ "path": "/path/to/artwork.xcf" }),
         ),
         cmd_entry(
             "document.importImage", "document", false, false, false,
             "Import a raster image file as a new document (interactive desktop only; external agents use neuralchroma_add_image_layer).",
-            json!({ "path": "string (absolute file path)" }),
-            "{ document, incarnation, revision, snapshot }",
+            json!({ "path": "string (absolute file path)", "compact": "boolean?" }),
+            "{ document, incarnation, revision, snapshot } or { compact, state, warnings }",
             json!({ "path": "/path/to/photo.png" }),
         ),
         cmd_entry(

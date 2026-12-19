@@ -151,7 +151,7 @@ describe("tab-owned recovery", () => {
       const checkpoints = new SessionCheckpoints();
       const tab = { recoveryKey: "rec-race", snapshot: { ...snapshot, dirty: true, revision: 8 } };
       const key = checkpointKey(snapshot);
-      const remove = vi.fn().mockResolvedValue(undefined);
+      const remove = vi.fn().mockResolvedValue("deleted");
       let finish!: (entry: RecoveryEntry) => void;
       const accept = (dirty: boolean, revision: number) => checkpoints.reconcileClean(
         tab, { ...snapshot, dirty, revision }, vi.fn(), (clean) => checkpoints.discard(clean, remove)
@@ -182,7 +182,7 @@ describe("tab-owned recovery", () => {
       const key = checkpointKey(snapshot);
       checkpoints.written.set(key, prior);
       const dirtyRegions = [{ x: 0, y: 0, width: 4, height: 4 }];
-      const remove = vi.fn().mockResolvedValue(undefined);
+      const remove = vi.fn().mockResolvedValue("deleted");
       const publish = vi.fn(async () => ({ ...prior, revision: snapshot.revision, generation: prior.generation + 1 }));
       const apply = vi.fn((accepted: DocumentSnapshot) => checkpoints.reconcileClean(
         tab, accepted, (clean) => checkpoints.publish(clean, publish), (clean) => checkpoints.discard(clean, remove)
@@ -223,7 +223,7 @@ describe("tab-owned recovery", () => {
       const session = new SessionCheckpoints();
       const tab = { snapshot, recoveryKey: "rec-agent", recoveredFromCheckpoint };
       const key = checkpointKey(snapshot);
-      const remove = vi.fn().mockResolvedValue(undefined);
+      const remove = vi.fn().mockResolvedValue("deleted");
       const publish = vi.fn((next: typeof tab) => session.publish(next, async (prev) => ({
         ...entry(tab.recoveryKey), revision: next.snapshot.revision, generation: (prev?.generation ?? 0) + 1,
       })));
@@ -298,7 +298,7 @@ describe("tab-owned recovery", () => {
   it("leaves a prior crash checkpoint alone on undo and clean close, even at a matching path", async () => {
     const session = new SessionCheckpoints();
     const tab = { snapshot, recoveryKey: snapshot.path };
-    const remove = vi.fn().mockResolvedValue(undefined);
+    const remove = vi.fn().mockResolvedValue("deleted");
     const other = { ...snapshot, incarnation: 2 };
     session.written.set(checkpointKey(other), entry(snapshot.path));
     await session.discard(tab, remove);
@@ -315,7 +315,7 @@ describe("tab-owned recovery", () => {
     const session = new SessionCheckpoints();
     const openedCheckpoint = entry(snapshot.path);
     const tab = { snapshot, recoveryKey: snapshot.path, recoveredFromCheckpoint: true, openedCheckpoint };
-    const remove = vi.fn().mockResolvedValue(undefined);
+    const remove = vi.fn().mockResolvedValue("deleted");
     await session.discard(tab, remove);
     expect(remove).not.toHaveBeenCalled();
     await session.discard(tab, remove, true);
@@ -326,7 +326,7 @@ describe("tab-owned recovery", () => {
     const session = new SessionCheckpoints();
     const tab = { snapshot, recoveryKey: snapshot.path };
     session.written.set(checkpointKey(snapshot), entry(snapshot.path));
-    const remove = vi.fn().mockResolvedValue(undefined);
+    const remove = vi.fn().mockResolvedValue("deleted");
     await session.discard({ ...tab, uncertainDirty: true }, remove);
     await session.discard({ ...tab, snapshot: { ...snapshot, dirty: true } }, remove);
     expect(remove).not.toHaveBeenCalled();
@@ -356,7 +356,7 @@ describe("tab-owned recovery", () => {
     const copy = { ...snapshot, document: "doc-2", path: recovered.checkpointPath };
     session.written.set(checkpointKey(copy), recovered);
     session.written.set(checkpointKey(snapshot), entry(source.recoveryKey));
-    const remove = vi.fn().mockResolvedValue(undefined);
+    const remove = vi.fn().mockResolvedValue("deleted");
     await session.discard(source, remove);
     expect(remove).toHaveBeenCalledExactlyOnceWith(entry(source.recoveryKey));
     expect(session.written.get(checkpointKey(copy))).toBe(recovered);
@@ -366,7 +366,7 @@ describe("tab-owned recovery", () => {
     const session = new SessionCheckpoints();
     const tab = { snapshot: { ...snapshot, path: "", importedPath: "/art.png" }, recoveryKey: "rec-art" };
     const key = checkpointKey(tab.snapshot);
-    const remove = vi.fn().mockResolvedValue(undefined);
+    const remove = vi.fn().mockResolvedValue("deleted");
     let release!: () => void;
     const write = new Promise<void>((resolve) => { release = resolve; });
     session.track(key, write.then(() => { session.written.set(key, entry("rec-art")); }));

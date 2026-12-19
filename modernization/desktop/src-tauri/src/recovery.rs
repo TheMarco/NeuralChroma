@@ -561,22 +561,38 @@ pub fn record_checkpoint(
 
 #[cfg(test)]
 pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
-    discard_if_current(config_dir, doc_key, None)
+    discard_if_current(config_dir, doc_key, None).map(|_| ())
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscardStatus {
+    Deleted,
+    Absent,
+    Replaced,
 }
 
 /// Compare while holding both manifest locks. A queued cleanup must never
 /// remove another tab's replacement, even if its revision happens to match.
-pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&RecoveryEntry>) -> Result<(), String> {
+pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&RecoveryEntry>) -> Result<DiscardStatus, String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
-    if !root.exists() {
-        return Ok(());
+    if !root.try_exists().map_err(|e| format!("Cannot inspect recovery directory: {e}"))? {
+        return Ok(DiscardStatus::Absent);
     }
     let _lock = ManifestLock::acquire(&root)?;
-    let mut manifest = load_manifest_raw(&root);
+    // An unreadable or malformed manifest cannot confirm retirement.
+    let mut manifest: RecoveryManifest = match fs::read(manifest_path(&root)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Invalid recovery manifest: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiscardStatus::Absent),
+        Err(e) => return Err(format!("Cannot read recovery manifest: {e}")),
+    };
+    if !manifest.entries.iter().any(|e| e.doc_key == doc_key) {
+        return Ok(DiscardStatus::Absent);
+    }
     if let Some(written) = expected {
         if written.doc_key != doc_key || !manifest.entries.iter().any(|e| e.same_checkpoint(written)) {
-            return Ok(());
+            return Ok(DiscardStatus::Replaced);
         }
     }
     ensure_writable(&manifest, doc_key)?;
@@ -621,7 +637,7 @@ pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&Re
             }
         }
     }
-    Ok(())
+    Ok(DiscardStatus::Deleted)
 }
 
 /// Hardware-accelerated FIPS 180-4 SHA-256 returning 32 raw digest bytes (via `sha2` crate).
@@ -734,10 +750,11 @@ mod tests {
         };
         let old = write(b"gimp xcf old", None);
         let new = write(b"gimp xcf replacement", Some(&old));
-        discard_if_current(&dir, "project", Some(&old)).unwrap();
+        assert_eq!(discard_if_current(&dir, "project", Some(&old)).unwrap(), DiscardStatus::Replaced);
         assert_eq!(list_recoverable(&dir)[0].checkpoint_path, new.checkpoint_path);
         assert_eq!(fs::read(&new.checkpoint_path).unwrap(), b"gimp xcf replacement");
-        discard_if_current(&dir, "project", Some(&new)).unwrap();
+        assert_eq!(discard_if_current(&dir, "project", Some(&new)).unwrap(), DiscardStatus::Deleted);
+        assert_eq!(discard_if_current(&dir, "project", Some(&new)).unwrap(), DiscardStatus::Absent);
         assert!(list_recoverable(&dir).is_empty());
         assert!(!Path::new(&new.checkpoint_path).exists());
         fs::remove_dir_all(dir).unwrap();

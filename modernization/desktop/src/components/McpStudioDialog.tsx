@@ -3402,8 +3402,8 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
 
       {/* TAB 3: MULTI-PROVIDER WORKFLOW CHAINING (kept mounted while dialog is open so tab switches never orphan paid runs) */}
       <div style={{ display: tab === "chains" ? "contents" : "none" }}>
-        {doc?.session && <McpWorkflowChainsTab
-          workerSession={doc.session}
+        <McpWorkflowChainsTab
+          workerSession={doc?.session}
           onProtocolFailure={onProtocolFailure}
           doc={doc}
           activeLayer={activeLayer}
@@ -3430,7 +3430,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           }}
           onSpendUpdated={() => setSessionSpend(getSessionSpend())}
           onSwitchToConnect={() => setTab("connect")}
-        />}
+        />
       </div>
 
       {/* TAB 3: BACKGROUND JOBS & NON-DESTRUCTIVE CANDIDATE GALLERY */}

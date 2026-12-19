@@ -156,6 +156,7 @@ typedef struct
 {
   Worker      *worker;
   Document    *doc;
+  gboolean     registered;
   const gchar *command;
   JsonObject  *args;
   JsonObject  *data;
@@ -2017,11 +2018,14 @@ free_document (gpointer data)
 
 static void sync_clipping_masks (GimpImage *image);
 
+static void compact_open (Request *r, gboolean oversized);
+
 static gboolean
 register_document (Request     *r,
                    GimpImage   *image,
                    const gchar *name,
-                   gboolean     has_file_path)
+                   gboolean     has_file_path,
+                   gboolean     compact)
 {
   Worker          *worker = r->worker;
   GimpNextSession *session = worker->session;
@@ -2051,10 +2055,14 @@ register_document (Request     *r,
   flush_projection (image);
   g_hash_table_insert (worker->documents, doc->id, doc);
   r->doc = doc;
+  r->registered = TRUE;
   json_object_set_string_member (r->data, "document", doc->id);
   json_object_set_int_member (r->data, "incarnation", doc->incarnation);
   json_object_set_int_member (r->data, "revision", doc->revision);
-  snapshot (r);
+  if (compact)
+    compact_open (r, FALSE);
+  else
+    snapshot (r);
   return TRUE;
 }
 
@@ -2065,6 +2073,11 @@ open_document (Request *r)
   const gchar     *path = get_string (r->args, "path");
   GError          *error = NULL;
   GimpImage       *image;
+  gboolean         compact = FALSE;
+
+  if (json_object_has_member (r->args, "compact") &&
+      ! get_bool (r->args, "compact", &compact))
+    return invalid (r, "compact");
 
   if (! path || ! *path)
     return invalid (r, "path");
@@ -2076,7 +2089,7 @@ open_document (Request *r)
     image = gimp_next_open_xcf (session, path, &error);
   if (! image)
     return native_error (r, error, "path");
-  return register_document (r, image, path, str_eq (r->command, "document.open"));
+  return register_document (r, image, path, str_eq (r->command, "document.open"), compact);
 }
 
 static gboolean
@@ -2118,7 +2131,7 @@ create_document (Request *r)
     return fail (r, "FAILED", "Cannot create image", "document");
 
   /* Save Copy checks the native image's file. A display name is never a path. */
-  return register_document (r, image, name, FALSE);
+  return register_document (r, image, name, FALSE, FALSE);
 }
 
 /* Never send a truncated path that could be mistaken for a destination.
@@ -2147,7 +2160,8 @@ compact_state (Request    *r,
                JsonObject *state)
 {
   Document  *doc = r->doc;
-  GimpImage *image = doc->image;
+  GimpImage  *image = doc->image;
+  JsonObject *history = json_object_new ();
 
   json_object_set_string_member (state, "document", doc->id);
   json_object_set_int_member (state, "incarnation", doc->incarnation);
@@ -2158,18 +2172,33 @@ compact_state (Request    *r,
   json_object_set_string_member (state, "name", bounded_label (doc->name, 320));
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
   json_object_set_int_member (state, "height", gimp_image_get_height (image));
+  json_object_set_int_member (history, "undoDepth", gimp_undo_stack_get_depth (gimp_image_get_undo_stack (image)));
+  json_object_set_int_member (history, "redoDepth", gimp_undo_stack_get_depth (gimp_image_get_redo_stack (image)));
+  json_object_set_object_member (state, "history", history);
+}
+
+static void
+compact_open (Request  *r,
+              gboolean  oversized)
+{
+  JsonObject *state = json_object_new ();
+  JsonArray  *warnings = json_array_new ();
+
+  /* Never echo unbounded import warnings, layer names or damage here. */
+  json_object_unref (r->data);
+  r->data = json_object_new ();
+  compact_state (r, state);
+  if (oversized)
+    json_array_add_string_element (warnings, "Layer metadata exceeds 4 MiB. Canvas, save, export and recovery remain available.");
+  json_object_set_boolean_member (r->data, "compact", TRUE);
+  json_object_set_object_member (r->data, "state", state);
+  json_object_set_array_member (r->data, "warnings", warnings);
 }
 
 static gboolean
 state_query (Request *r)
 {
-  GimpImage  *image = r->doc->image;
-  JsonObject *history = json_object_new ();
-
   compact_state (r, r->data);
-  json_object_set_int_member (history, "undoDepth", gimp_undo_stack_get_depth (gimp_image_get_undo_stack (image)));
-  json_object_set_int_member (history, "redoDepth", gimp_undo_stack_get_depth (gimp_image_get_redo_stack (image)));
-  json_object_set_object_member (r->data, "history", history);
   return TRUE;
 }
 
@@ -11563,10 +11592,11 @@ handle_frame (Worker      *worker,
   Request      r = { 0 };
   const gchar *request_id = NULL;
   gchar       *response;
-  gsize        length;
+  gsize        length = 0;
   gdouble      elapsed;
   guint32      header[2];
   gboolean     written;
+  gboolean     opening;
 
   r.worker = worker;
   r.data = json_object_new ();
@@ -11584,6 +11614,9 @@ handle_frame (Worker      *worker,
       r.command = get_string (envelope, "command");
       if (bin_len)
         fail (&r, "INVALID_ARGUMENT", "This command takes no binary input", "bin_len");
+      else if ((str_eq (r.command, "document.open") || str_eq (r.command, "document.importImage")) &&
+               request_id && *request_id && ! *bounded_label (request_id, 256))
+        invalid (&r, "requestId");
       else
         dispatch (&r, envelope);
     }
@@ -11591,7 +11624,15 @@ handle_frame (Worker      *worker,
     fail (&r, "INVALID_JSON", "Expected a UTF-8 JSON object", "json");
 
   elapsed = (g_get_monotonic_time () - start) / 1000.0;
+  opening = r.registered && (str_eq (r.command, "document.open") ||
+                             str_eq (r.command, "document.importImage"));
   response = encode_response (&r, request_id, elapsed, &length);
+  if (opening && ! r.error && (! response || length > MAX_JSON))
+    {
+      g_free (response);
+      compact_open (&r, TRUE);
+      response = encode_response (&r, request_id, elapsed, &length);
+    }
   if (length > MAX_JSON && ! r.error && r.doc &&
       (str_eq (r.command, "document.save") || str_eq (r.command, "document.saveCopy")))
     {
@@ -11626,10 +11667,12 @@ handle_frame (Worker      *worker,
 
   header[0] = GUINT32_TO_LE ((guint32) length);
   header[1] = GUINT32_TO_LE (r.error ? 0 : r.length);
-  written = length <= MAX_JSON &&
+  written = response && length <= MAX_JSON &&
             write_exact (output, header, sizeof (header)) &&
             write_exact (output, response, length) &&
             (r.error || write_exact (output, r.pixels, r.length));
+  if (r.registered && (r.error || ! written))
+    g_hash_table_remove (worker->documents, r.doc->id);
   fflush (stdout);
   g_free (response);
   g_free (r.pixels);

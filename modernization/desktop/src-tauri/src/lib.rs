@@ -81,6 +81,8 @@ type UncertainDocs = Arc<Mutex<NativeDocumentGuard>>;
 // event must not re-arm a saved, closed or retired document.
 #[derive(Default)]
 struct NativeDocumentGuard {
+    allow_exit: std::sync::atomic::AtomicBool,
+    exit_revoked: bool,
     session: Option<String>,
     pending: std::collections::HashMap<DocumentKey, u64>,
     settled: std::collections::HashMap<DocumentKey, u64>,
@@ -97,8 +99,30 @@ impl NativeDocumentGuard {
         if let Some(saved) = self.settled.get(&key) {
             if *saved == u64::MAX || seq.is_some_and(|n| *saved > n) { return; }
         }
+        // An in-flight quit must be confirmed again even if a save settles
+        // this uncertainty before the final OS exit callback runs.
+        self.exit_revoked |= self.allow_exit.load(std::sync::atomic::Ordering::SeqCst);
+        self.allow_exit.store(false, std::sync::atomic::Ordering::SeqCst);
         let previous = self.pending.entry(key).or_default();
         *previous = (*previous).max(seq.unwrap_or(0));
+    }
+
+    fn exit_veto(&self, dirty: usize) -> bool {
+        !self.pending.is_empty() || self.exit_revoked || should_terminate_reply_for_state(
+            dirty, self.allow_exit.load(std::sync::atomic::Ordering::SeqCst),
+        ) == NS_TERMINATE_CANCEL
+    }
+
+    fn authorize_exit(&mut self) -> bool {
+        if !self.pending.is_empty() { return false; }
+        self.exit_revoked = false;
+        self.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    fn discard(&mut self, key: DocumentKey) {
+        self.pending.remove(&key);
+        self.settled.insert(key, u64::MAX);
     }
 
     fn observe(&mut self, command: &str, session: &str, doc: &str, inc: u64, env: &Value) {
@@ -126,7 +150,6 @@ struct AppState {
     agent: Arc<agent_server::AgentServerManager>,
     startup_open_paths: Mutex<Vec<String>>,
     dirty_docs_count: Arc<std::sync::atomic::AtomicUsize>,
-    allow_exit: Arc<std::sync::atomic::AtomicBool>,
     _instance_lock: Mutex<Option<recovery::AppInstanceLock>>,
 }
 
@@ -160,7 +183,7 @@ pub(crate) fn should_terminate_reply_for_state(dirty_docs: usize, allow_exit: bo
 
 #[cfg(target_os = "macos")]
 mod macos_terminate_guard {
-    use super::{should_terminate_reply_for_state, AppState, NS_TERMINATE_CANCEL, NS_TERMINATE_NOW};
+    use super::{AppState, NS_TERMINATE_CANCEL, NS_TERMINATE_NOW};
     use std::ffi::{c_char, c_void, CString};
     use std::sync::OnceLock;
     use tauri::{AppHandle, Manager};
@@ -190,11 +213,7 @@ mod macos_terminate_guard {
     ) -> usize {
         if let Some(app) = APP_HANDLE.get() {
             if let Some(state) = app.try_state::<AppState>() {
-                let dirty = state.effective_dirty_count();
-                let allowed = state
-                    .allow_exit
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if should_terminate_reply_for_state(dirty, allowed) == NS_TERMINATE_CANCEL {
+                if state.exit_veto() {
                     if let Some(win) = app.get_webview_window("main") {
                         let _ = win.unminimize();
                         let _ = win.set_focus();
@@ -393,14 +412,17 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 }
 
 #[tauri::command]
+fn settle_discarded_document(state: State<'_, AppState>, worker_session: String, document: String, incarnation: u64) {
+    state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+        .discard((worker_session, document, incarnation));
+}
+
+#[tauri::command]
 fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
-    if !state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty() {
+    if !state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).authorize_exit() {
         state.request_close(&app);
         return;
     }
-    state
-        .allow_exit
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     state
         .dirty_docs_count
         .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -593,9 +615,9 @@ struct AsyncHandles {
 }
 
 impl AppState {
-    fn effective_dirty_count(&self) -> usize {
-        self.dirty_docs_count.load(std::sync::atomic::Ordering::SeqCst)
-            + self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
+    fn exit_veto(&self) -> bool {
+        self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+            .exit_veto(self.dirty_docs_count.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn request_close(&self, app: &AppHandle) {
@@ -834,7 +856,7 @@ fn photo_merge_files_sync(
         let (w, h, rgba) = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
             decode_oriented_photo(&pb)?
         } else if matches!(ext.as_str(), "psd" | "psb") {
-            let tmp_comp = work_dir.join(format!("pm-psd-{}-{}.png", now_millis(), decoded_frames.len()));
+            let tmp_comp = work_dir.join(unique_work_stem("pm-psd")).with_extension("png");
             formats::decode_psd_composite_to_png(&pb, &tmp_comp)?;
             let res = formats::decode_png_to_rgba(&tmp_comp);
             let _ = std::fs::remove_file(&tmp_comp);
@@ -909,8 +931,8 @@ fn photo_merge_files_sync(
         }
     };
 
-    let ts = now_millis();
-    let stem = output_name.unwrap_or_else(|| format!("neuralchroma-merge-{mode}-{ts}"));
+    let name = output_name.unwrap_or_else(|| format!("neuralchroma-merge-{mode}"));
+    let stem = unique_work_stem(&name);
     let out_png = work_dir.join(format!("{stem}.png"));
     let png = formats::encode_rgba_png(out_w as u32, out_h as u32, &out_rgba);
     std::fs::write(&out_png, png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
@@ -934,8 +956,9 @@ fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<
     if opened["ok"] != true {
         return Err(worker_step_error(&opened));
     }
-    let id = opened["data"]["snapshot"]["document"].as_str().ok_or("Missing merge document")?;
-    let inc = opened["data"]["snapshot"]["incarnation"].as_u64().ok_or("Missing merge incarnation")?;
+    let opened_doc = opened.pointer("/data/snapshot").unwrap_or(&opened["data"]["state"]);
+    let id = opened_doc["document"].as_str().ok_or("Missing merge document")?;
+    let inc = opened_doc["incarnation"].as_u64().ok_or("Missing merge incarnation")?;
     let mut run = |cmd, args| {
         let (env, _, _) = host.request(cmd, Some(id), Some(inc), None, args).map_err(|e| e.message)?;
         if env["ok"] != true { return Err(worker_step_error(&env)); }
@@ -1485,7 +1508,7 @@ fn ai_batch_folder_run_sync(
         // document.open for XCF, and document.importImage for all raster formats)
         let mut temp_converted: Option<PathBuf> = None;
         let open_target = if matches!(ext_in.as_str(), "psd" | "psb") {
-            let tmp_comp = work_dir.join(format!("batch-psd-{}.png", now_millis()));
+            let tmp_comp = work_dir.join(unique_work_stem("batch-psd")).with_extension("png");
             match formats::decode_psd_composite_to_png(&file_path, &tmp_comp) {
                 Ok(_) => {
                     temp_converted = Some(tmp_comp.clone());
@@ -1560,7 +1583,7 @@ fn ai_batch_folder_run_sync(
 
         let (doc_id, inc, active_lid, worker_session) = match open_res {
             Ok((env, _, _)) if env.get("ok").and_then(Value::as_bool) == Some(true) => {
-                let snap = &env["data"]["snapshot"];
+                let snap = env.pointer("/data/snapshot").unwrap_or(&env["data"]["state"]);
                 let did = snap["document"].as_str().filter(|s| !s.is_empty())
                     .ok_or("Missing batch document ID")?.to_owned();
                 let inc_n = snap["incarnation"].as_u64().ok_or("Missing batch document incarnation")?;
@@ -1611,7 +1634,11 @@ fn ai_batch_folder_run_sync(
         let mut step_err: Option<String> = None;
         let mut detail_note = String::new();
 
-        if let Some(ref steps) = skill_steps {
+        if active_lid.is_empty() && skill_steps.is_none() &&
+            matches!(preset.as_str(), "auto-enhance" | "remove-bg" | "super-res-2x" | "enhance-and-upscale")
+        {
+            step_err = Some("Cannot resolve a target layer without layer metadata".into());
+        } else if let Some(ref steps) = skill_steps {
             match execute_agent_steps_impl(
                 &app,
                 &state.worker,
@@ -1728,7 +1755,7 @@ fn ai_batch_folder_run_sync(
         }
 
         let exp_res: Result<(), String> = if is_cmyk_tiff {
-            let tmp_flat = work_dir.join(format!("b-cmyk-{}.png", now_millis()));
+            let tmp_flat = work_dir.join(unique_work_stem("b-cmyk")).with_extension("png");
             let flat_ok = batch_doc.request(&state.worker, "document.exportImage", json!({
                 "destPath": tmp_flat.to_string_lossy(),
                 "format": "png",
@@ -2179,7 +2206,7 @@ fn mcp_run_tool_sync(
         active_layer_id: active_layer_id.as_deref(),
         scope: scope.as_deref(),
     };
-    let (captured_region, deferred_uploads) = resolve_mcp_bindings(context, &dir, bindings, &mut arguments)?;
+    let (captured_region, deferred_uploads, staging) = resolve_mcp_bindings(context, &dir, bindings, &mut arguments)?;
 
     // If inline edit requested aspect-matched dimensions (e.g. GPT Image 2 width/height in multiples of 16),
     // automatically match the captured selection's exact aspect ratio so there is zero stretching!
@@ -2214,6 +2241,7 @@ fn mcp_run_tool_sync(
         tool_name,
         arguments,
         deferred_uploads,
+        staging,
         document,
         worker_session,
         incarnation,
@@ -2235,7 +2263,7 @@ fn resolve_mcp_bindings(
     dir: &Path,
     bindings: Option<std::collections::HashMap<String, McpCanvasBinding>>,
     arguments: &mut Value,
-) -> Result<(Option<McpCapturedRegion>, Vec<McpDeferredUpload>), String> {
+) -> Result<(Option<McpCapturedRegion>, Vec<McpDeferredUpload>, Option<Arc<mcp::InputStage>>), String> {
     let McpBindingContext { worker, session, document, incarnation: inc, active_layer_id, scope } = context;
     // Fence even disk-only bindings before creating a staging directory.
     // Every export below rechecks this same identity under the worker lock.
@@ -2249,17 +2277,12 @@ fn resolve_mcp_bindings(
     let mut captured_region: Option<McpCapturedRegion> = None;
     let mut deferred_uploads: Vec<McpDeferredUpload> = Vec::new();
 
+    let mut staging = None;
     if let Some(bind_map) = bindings {
         if !bind_map.is_empty() {
-            let stage_dir = McpManager::jobs_root(dir).join(format!(
-                "inputs-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            std::fs::create_dir_all(&stage_dir)
-                .map_err(|e| format!("Cannot create MCP input staging dir: {e}"))?;
+            let stage = Arc::new(mcp::InputStage::create(dir)?);
+            staging = Some(stage.clone());
+            let stage_dir = &stage.0;
 
             let mut cached_full: Option<PathBuf> = None;
             let mut cached_layer: Option<PathBuf> = None;
@@ -2296,8 +2319,9 @@ fn resolve_mcp_bindings(
                             let mut host = worker.lock()
                                 .map_err(|_| "Worker host lock poisoned".to_string())?;
                             if !has_selection && !has_layer {
-                                let snap = fetch_snapshot_locked(&mut host, session, doc_id, inc)?;
-                                captured_region = Some(mcp_region_from_snapshot(&snap, active_layer_id, false)?);
+                                let state = dispatch_native_step(&mut host, doc_id, inc, session, None, "document.state", &json!({}))?;
+                                if state["ok"] != true { return Err(worker_step_error(&state)); }
+                                captured_region = Some(mcp_region_from_snapshot(&state["data"], active_layer_id, false)?);
                             }
                             let (resp, _, _) = host
                                 .request_bound(
@@ -2478,7 +2502,7 @@ fn resolve_mcp_bindings(
             captured_region = Some(mcp_region_from_snapshot(&snap, Some(lid), true)?);
         }
     }
-    Ok((captured_region, deferred_uploads))
+    Ok((captured_region, deferred_uploads, staging))
 }
 
 #[tauri::command]
@@ -2889,7 +2913,7 @@ async fn recovery_list(app: AppHandle) -> Vec<RecoveryEntry> {
 }
 
 #[tauri::command]
-async fn recovery_discard(app: AppHandle, doc_key: String, expected: RecoveryEntry) -> Result<(), String> {
+async fn recovery_discard(app: AppHandle, doc_key: String, expected: RecoveryEntry) -> Result<recovery::DiscardStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app);
         recovery::discard_if_current(&dir, &doc_key, Some(&expected))
@@ -3076,6 +3100,13 @@ fn worker_outcome_uncertain(env: &Value) -> bool {
     env.pointer("/error/code").and_then(Value::as_str) == Some("FRAME_TOO_LARGE")
 }
 
+fn validate_doc_session(document: Option<&str>, expected_session: Option<&str>) -> Result<(), HostError> {
+    if document.is_some() && expected_session.is_none_or(|s| s.trim().is_empty()) {
+        return Err(HostError::new("INVALID_ARGUMENT", "Document commands require expectedSession"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn doc_command(
     app: AppHandle,
@@ -3087,6 +3118,9 @@ async fn doc_command(
     base_revision: Option<i64>,
     arguments: Option<Value>,
 ) -> Result<Value, String> {
+    if let Err(err) = validate_doc_session(document.as_deref(), expected_session.as_deref()) {
+        return Ok(err.to_envelope_json("host"));
+    }
     if !is_allowed_json_command(&command) {
         return Ok(HostError::new(
             "UNSUPPORTED_OPERATION",
@@ -3141,7 +3175,9 @@ async fn doc_command(
                 if let (Some(doc), Some(inc)) = (document.as_deref(), incarnation) {
                     handles.agent.forget_document(worker_session, doc, inc);
                 }
-            } else if let Some(snap) = result.pointer("/data/snapshot") {
+            } else if let Some(snap) = result.pointer("/data/snapshot").or_else(|| {
+                result.pointer("/data/state").filter(|_| result["data"]["compact"] == true)
+            }) {
                 if let (Some(d), Some(inc)) = (
                     snap.get("document").and_then(Value::as_str),
                     snap.get("incarnation").and_then(Value::as_u64),
@@ -3378,10 +3414,10 @@ fn export_layer_mask_for_psd(
     layer_id: &str,
     bit_depth: u16,
     work_dir: &Path,
-    ts: u128,
+    stem: &str,
     seq: usize,
 ) -> Option<PsdExportMask> {
-    let mask_path = work_dir.join(format!("psd-m-{ts}-{seq}.gray"));
+    let mask_path = work_dir.join(format!("psd-m-{stem}-{seq}.gray"));
     let res = host.request(
         "layer.exportPng",
         Some(document),
@@ -3447,7 +3483,7 @@ fn export_psd_nodes_bottom_up(
     nodes: &[Value],
     bit_depth: u16,
     work_dir: &Path,
-    ts: u128,
+    stem: &str,
     seq: &mut usize,
     out: &mut Vec<PsdExportLayer>,
 ) -> Result<(), String> {
@@ -3483,11 +3519,11 @@ fn export_psd_nodes_bottom_up(
                 mask: None,
             });
             if let Some(children) = node.get("children").and_then(Value::as_array) {
-                export_psd_nodes_bottom_up(host, document, incarnation, children, bit_depth, work_dir, ts, seq, out)?;
+                export_psd_nodes_bottom_up(host, document, incarnation, children, bit_depth, work_dir, stem, seq, out)?;
             }
             let mask = if has_mask {
                 *seq += 1;
-                Some(export_layer_mask_for_psd(host, document, incarnation, lid, bit_depth, work_dir, ts, *seq)
+                Some(export_layer_mask_for_psd(host, document, incarnation, lid, bit_depth, work_dir, stem, *seq)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
             } else {
                 None
@@ -3512,7 +3548,7 @@ fn export_psd_nodes_bottom_up(
 
         *seq += 1;
         let idx = *seq;
-        let raw_path = work_dir.join(format!("psd-l-{ts}-{idx}.rgba"));
+        let raw_path = work_dir.join(format!("psd-l-{stem}-{idx}.rgba"));
         let (exp_env, _, _) = host
             .request(
                 "layer.exportPng",
@@ -3540,7 +3576,7 @@ fn export_psd_nodes_bottom_up(
         let raw = std::fs::read(&raw_path).unwrap_or_default();
         let _ = std::fs::remove_file(&raw_path);
         let mask = if has_mask {
-            Some(export_layer_mask_for_psd(host, document, incarnation, lid, bit_depth, work_dir, ts, idx)
+            Some(export_layer_mask_for_psd(host, document, incarnation, lid, bit_depth, work_dir, stem, idx)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
         } else {
             None
@@ -3582,7 +3618,7 @@ fn export_document_psd_internal(
     is_psb: bool,
     requested_bit_depth: Option<u32>,
     work_dir: &Path,
-    ts: u128,
+    stem: &str,
 ) -> Result<Value, String> {
     let (snap_env, metadata, _) = host
         .request("document.snapshot", Some(document), Some(incarnation), None, json!({"psdMetadata":true}))
@@ -3631,7 +3667,7 @@ fn export_document_psd_internal(
     let mut seq = 0usize;
     let nodes = snap["layers"].as_array().ok_or("Missing PSD layer list")?;
     export_psd_nodes_bottom_up(
-        host, document, incarnation, nodes, bit_depth, work_dir, ts, &mut seq, &mut psd_layers,
+        host, document, incarnation, nodes, bit_depth, work_dir, stem, &mut seq, &mut psd_layers,
     )?;
 
     // Read composite projection RGBA in tiled chunks at 8-bit or 16-bit
@@ -3777,10 +3813,7 @@ fn export_external_format_sync(
     let work_dir = resolve_config_dir(&app).join("external-exports");
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("Failed creating export scratch dir: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let stem = unique_work_stem("work");
 
     if fmt == "psd" || fmt == "psb" {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
@@ -3793,13 +3826,13 @@ fn export_external_format_sync(
             fmt == "psb",
             bit_depth,
             &work_dir,
-            ts,
+            &stem,
         );
     }
 
     if matches!(fmt.as_str(), "cmyk-tiff" | "cmyk" | "cmyk-jpeg") {
         // Export opaque matte-flattened RGB first (lossless BMP/high-Q JPEG), then match to CMYK ICC via Apple ColorSync
-        let tmp_rgb = work_dir.join(format!("export-cmyk-src-{ts}.jpg"));
+        let tmp_rgb = work_dir.join(format!("export-cmyk-src-{stem}.jpg"));
         {
             let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
             let (env, _, _) = host
@@ -3834,7 +3867,7 @@ fn export_external_format_sync(
     }
 
     if fmt == "heic" || fmt == "pdf" {
-        let tmp_png = work_dir.join(format!("export-{ts}.png"));
+        let tmp_png = work_dir.join(format!("export-{stem}.png"));
         {
             let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
             let (env, _, _) = host
@@ -3879,11 +3912,8 @@ async fn prepare_print_png(
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app).join("print");
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating print dir: {e}"))?;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let tmp_png = dir.join(format!("print-{ts}.png"));
+        let stem = unique_work_stem("work");
+        let tmp_png = dir.join(format!("print-{stem}.png"));
         {
             let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
             let (env, _, _) = host
@@ -4329,8 +4359,9 @@ pub(crate) fn resolve_vision_conflict_core(
             }
             // Detach the internal vision-work/conflicts staging path so Overwrite Source / Restart
             // never points at the deleted staging file.
-            let new_doc = env["data"]["document"].as_str().ok_or("Missing conflict document")?.to_owned();
-            let new_inc = env["data"]["incarnation"].as_u64().ok_or("Missing conflict incarnation")?;
+            let opened = env.pointer("/data/state").unwrap_or(&env["data"]);
+            let new_doc = opened["document"].as_str().ok_or("Missing conflict document")?.to_owned();
+            let new_inc = opened["incarnation"].as_u64().ok_or("Missing conflict incarnation")?;
             let finalized = host.request_bound(
                 "document.finalizeImport", Some(expected_session), Some(&new_doc), Some(new_inc),
                 None, json!({ "sourcePath": "" }),
@@ -4377,14 +4408,7 @@ pub(crate) fn resolve_vision_conflict_core(
                     "layerId": id, "path": path, "cropToLayer": false, "invert": invert_mask,
                 }),
             )?;
-            let masked = merge_shortcut_damage(masked, &[&duplicate]);
-            if masked["ok"] != true {
-                if !worker_outcome_uncertain(&masked) {
-                    batch.rollback()?;
-                }
-                return require_vision_commit(masked, &batch.session, document, incarnation, emit);
-            }
-            masked
+            merge_shortcut_damage(masked, &[&duplicate])
         } else if duplicate["error"]["code"] == "INVALID_TARGET" {
             // The original layer has been deleted. The matte is still usable on its own.
             merge_shortcut_damage(batch.dispatch("layer.pastePng", &json!({ "path": path, "name": "AI Matte Result" }))?, &[&duplicate])
@@ -4394,6 +4418,27 @@ pub(crate) fn resolve_vision_conflict_core(
     } else {
         batch.dispatch("layer.pastePng", &json!({ "path": path, "name": format!("AI {action} Result") }))?
     };
+    if env["ok"] != true && !worker_outcome_uncertain(&env) {
+        let error = worker_step_error(&env);
+        let restored_at = restoration_stamp(&env);
+        let rollback = batch.rollback();
+        let seq = batch.host.exchange_seq();
+        drop(batch);
+        match rollback {
+            Ok((_, snapshot)) => {
+                emit(AgentDocumentEvent::Updated { snapshot: &snapshot, dirty: None, count: 0, restored_at });
+                return Err(error);
+            }
+            Err(reason) => {
+                let message = incomplete_rollback(&error, &reason);
+                emit(AgentDocumentEvent::Uncertain {
+                    document, incarnation, session: expected_session, message: &message,
+                    code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(seq), restored_at,
+                });
+                return Err(message);
+            }
+        }
+    }
     let env = require_vision_commit(env, &batch.session, document, incarnation, emit)?;
     drop(batch);
     let cleanup_warning = std::fs::remove_file(&path)
@@ -5376,11 +5421,8 @@ fn capture_macos_layered_windows_sync(app: AppHandle) -> Result<vision::Captured
     if vision::find_macos_helper().is_none() {
         return Err("Layered Desktop Window Capture requires macOS ScreenCapture integration. On Linux/Windows, paste screenshots from clipboard (⌘V / Ctrl+V) or drag images directly onto the canvas.".into());
     }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let out_dir = resolve_config_dir(&app).join(format!("capture-{ts}"));
+    let stem = unique_work_stem("work");
+    let out_dir = resolve_config_dir(&app).join(format!("capture-{stem}"));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir capture dir: {e}"))?;
     let val = vision::run_macos_helper(&["capture-windows", &out_dir.to_string_lossy()])?;
     serde_json::from_value::<vision::CapturedDesktopResult>(val)
@@ -5412,11 +5454,8 @@ async fn export_artboards_batch(
     let work_dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let full_png = work_dir.join(format!("ab-full-{ts}.png"));
+    let stem = unique_work_stem("work");
+    let full_png = work_dir.join(format!("ab-full-{stem}.png"));
     {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
         let (env, _, _) = host
@@ -5514,11 +5553,8 @@ async fn export_artboards_batch(
 fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(format!("clip-{ts}.png"));
+    let stem = unique_work_stem("work");
+    let path = dir.join(format!("clip-{stem}.png"));
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -5688,9 +5724,13 @@ fn now_millis() -> u64 {
 }
 
 fn unique_work_stem(prefix: &str) -> String {
+    unique_work_stem_at(prefix, now_millis())
+}
+
+fn unique_work_stem_at(prefix: &str, millis: u64) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!("{prefix}-{}-{}-{}", std::process::id(), now_millis(), NEXT.fetch_add(1, Ordering::Relaxed))
+    format!("{prefix}-{}-{millis}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 #[derive(Default)]
@@ -6268,6 +6308,7 @@ impl<'a> ProtectedBatch<'a> {
                     return Err(env.to_string());
                 }
                 let rollback_res = self.rollback();
+                let rollback_seq = self.host.exchange_seq();
                 let fallback_snap = if rollback_res.is_err() { self.snapshot().ok() } else { None };
                 drop(self);
                 match rollback_res {
@@ -6305,7 +6346,7 @@ impl<'a> ProtectedBatch<'a> {
                                 document: &doc,
                                 incarnation: inc,
                                 session: &sess,
-                                code: "INCOMPLETE_ROLLBACK", exchange_seq: None, restored_at: None,
+                                code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(rollback_seq), restored_at: None,
                                 message: &msg,
                             },
                         );
@@ -6317,6 +6358,16 @@ impl<'a> ProtectedBatch<'a> {
     }
 
     fn rollback(&mut self) -> Result<(u64, Value), String> {
+        let result = self.rollback_entries();
+        if result.is_err() {
+            // Save and close cannot overtake registration while the host is locked.
+            self.host.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+                .uncertain(&self.session, self.document, self.incarnation, Some(self.host.exchange_seq()));
+        }
+        result
+    }
+
+    fn rollback_entries(&mut self) -> Result<(u64, Value), String> {
         let mut snapshot = self.snapshot()?;
         let mut current_top_id = snapshot_undo_top_id(&snapshot)?;
         let count = self.pushed_undo_ids.len() as u64;
@@ -6839,8 +6890,25 @@ where
     F: FnMut(AgentDocumentEvent<'_>),
 {
     let atomic = initial.is_some();
+    let inspection = !atomic && !steps.is_empty() && steps.iter().all(|step| {
+        let cmd = step["command"].as_str().unwrap_or_default();
+        matches!(cmd, "document.state" | "history.list" | "text.listFonts" |
+            "color.sample" | "image.histogram" | "layer.pickAt" | "export.estimateSize" |
+            "session.ping" | "session.commands" | "session.documents" | "session.inventory")
+            && !command_schemas::mutates_document(cmd)
+            && step["arguments"].as_object().is_none_or(|args| args.iter().all(|(key, value)| {
+                match key.as_str() {
+                    "layerId" | "layer" => value.as_str().and_then(|id| id.strip_prefix("layer-"))
+                        .is_some_and(|id| id.parse::<u64>().is_ok()),
+                    "parentId" | "parentGroup" | "afterLayerId" | "afterLayer" | "relativeTo" |
+                    "sourceLayerId" | "layerIds" | "pathId" => false,
+                    _ => true,
+                }
+            }))
+    });
     let (mut protected, mut latest_snapshot) = match initial {
         Some((batch, snapshot)) => (Some(batch), Some(snapshot)),
+        None if inspection => (None, None),
         None => {
             let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
             let snapshot = fetch_snapshot_locked(&mut host, expected_session, document, incarnation)?;
@@ -6848,11 +6916,13 @@ where
         }
     };
     let active_layer_hint = latest_snapshot.as_ref().and_then(|snap| agent.active_layer(snap));
-    let session = latest_snapshot
-        .as_ref()
-        .and_then(|s| s["session"].as_str())
-        .ok_or("Missing worker session")?
-        .to_owned();
+    let session = if inspection {
+        let host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+        expected_session.or_else(|| host.session_id()).ok_or("Missing worker session")?.to_owned()
+    } else {
+        latest_snapshot.as_ref().and_then(|s| s["session"].as_str())
+            .ok_or("Missing worker session")?.to_owned()
+    };
     let mut results = Vec::new();
     let mut restored_at = None;
     let mut all_steps_reported_dirty = true;
@@ -6869,7 +6939,7 @@ where
         let step_result = (|| -> Result<(Value, Value), String> {
             if !atomic {
                 validate_agent_step(step, actor, plugin_permissions, false)?;
-                if latest_snapshot.is_none() {
+                if !inspection && latest_snapshot.is_none() {
                     return Err("Document already closed".into());
                 }
             }
@@ -6899,6 +6969,12 @@ where
                 )?
             } else {
                 let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+                // Session queries do not validate a document in the worker.
+                if inspection && (cmd.starts_with("session.") || cmd == "text.listFonts") {
+                    let state = dispatch_native_step(&mut host, document, incarnation, Some(&session),
+                        None, "document.state", &json!({}))?;
+                    if state["ok"] != true { return Err(worker_step_error(&state)); }
+                }
                 let mut effective_args = args.clone();
                 // Keep preflight and the history operation under the same worker
                 // lock. A UI edit cannot slip between checking and popping the stack.
@@ -6930,7 +7006,7 @@ where
             };
             // Keep snapshot failures on the same fail-fast path as worker
             // rejections, including the notification for earlier successes.
-            if !atomic
+            if !atomic && !inspection
                 && env["ok"] == true
                 && cmd != "document.close"
                 && env.pointer("/data/snapshot").is_none()
@@ -7003,7 +7079,9 @@ where
                     .to_string());
                 }
                 let Some(mut batch) = protected.take() else { return Err(error) };
-                let (latest, error, rollback_uncertain) = match batch.rollback() {
+                let rollback = batch.rollback();
+                let rollback_seq = batch.host.exchange_seq();
+                let (latest, error, rollback_uncertain) = match rollback {
                     Ok((count, snapshot)) => (
                         Some(snapshot),
                         format!("{error} (atomic rollback undid {count} undo entry/entries)"),
@@ -7028,7 +7106,7 @@ where
                         document,
                         incarnation,
                         session: &session,
-                        code: "INCOMPLETE_ROLLBACK", exchange_seq: None, restored_at,
+                        code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(rollback_seq), restored_at,
                         message: &error,
                     });
                 }
@@ -9733,11 +9811,7 @@ pub fn run() {
             let id = event.id().as_ref();
             if id == "app.quit" {
                 if let Some(state) = app.try_state::<AppState>() {
-                    let dirty = state.effective_dirty_count();
-                    let allowed = state
-                        .allow_exit
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if dirty > 0 && !allowed {
+                    if state.exit_veto() {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.set_focus();
@@ -9745,9 +9819,6 @@ pub fn run() {
                         state.request_close(&app);
                         return;
                     }
-                    state
-                        .allow_exit
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 app.exit(0);
                 return;
@@ -9758,11 +9829,7 @@ pub fn run() {
             // D1 fix: intercept window close when unsaved documents exist and ask UI to prompt user!
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    let dirty = state.effective_dirty_count();
-                    let allowed = state
-                        .allow_exit
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if dirty > 0 && !allowed {
+                    if state.exit_veto() {
                         api.prevent_close();
                         state.request_close(window.app_handle());
                     }
@@ -9780,7 +9847,6 @@ pub fn run() {
             agent: Arc::new(agent_server::AgentServerManager::new()),
             startup_open_paths: Mutex::new(cli_paths),
             dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _instance_lock: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
@@ -9788,6 +9854,7 @@ pub fn run() {
             cancel_worker_request,
             set_dirty_docs_count,
             confirm_app_exit,
+            settle_discarded_document,
             check_for_updates,
             get_safe_mode_status,
             mark_startup_healthy,
@@ -9915,11 +9982,7 @@ pub fn run() {
         if let tauri::RunEvent::ExitRequested { api, .. } = &event {
             // D1 fix: intercept Cmd+Q / app quit when dirty tabs exist!
             if let Some(state) = app_handle.try_state::<AppState>() {
-                let dirty = state.effective_dirty_count();
-                let allowed = state
-                    .allow_exit
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if dirty > 0 && !allowed {
+                if state.exit_veto() {
                     api.prevent_exit();
                     state.request_close(app_handle);
                 }
@@ -10757,7 +10820,6 @@ mod m3_recovery_rehearsal {
             agent: Arc::new(agent_server::AgentServerManager::new()),
             startup_open_paths: Mutex::new(Vec::new()),
             dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _instance_lock: Mutex::new(None),
         };
         {
@@ -10920,7 +10982,7 @@ mod m3_recovery_rehearsal {
             false,
             Some(16),
             &work_dir,
-            999,
+            &unique_work_stem("test"),
         )
         .expect("export layered 16-bit PSD");
         assert_eq!(info["bitDepth"], json!(16));
@@ -10937,7 +10999,7 @@ mod m3_recovery_rehearsal {
             true,
             Some(16),
             &work_dir,
-            1000,
+            &unique_work_stem("test"),
         )
         .expect("export layered 16-bit PSB");
         assert_eq!(psb_info["format"], json!("psb"));
@@ -11572,7 +11634,7 @@ mod unit_tests {
 
     #[test]
     fn installed_plugin_ignores_forged_caller_steps_and_grants() {
-        let dir = std::env::temp_dir().join(format!("nc-plugin-{}-{}", std::process::id(), now_millis()));
+        let dir = std::env::temp_dir().join(unique_work_stem("nc-plugin"));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("filter-only.ncplugin.json");
         let mut manifest = json!({
@@ -12196,15 +12258,15 @@ mod real_worker_tests {
             })
         }).collect::<std::collections::HashMap<_, _>>();
         let resolve = |map| {
-            let (region, uploads) = resolve_mcp_bindings(context(), &dir, map, &mut json!({})).unwrap();
+            let (region, uploads, _stage) = resolve_mcp_bindings(context(), &dir, map, &mut json!({})).unwrap();
             let region = region.unwrap();
             assert_eq!(region.source_revision, selected["snapshot"]["revision"].as_u64());
             assert_eq!(region.source_layer_id.as_deref(), group["layerId"].as_str());
             assert!(uploads.windows(2).all(|p| p[0].param_name < p[1].param_name));
-            ((region.x, region.y, region.width, region.height), region.mask_path, uploads)
+            ((region.x, region.y, region.width, region.height), region.mask_path, uploads, _stage)
         };
         for map in [None, Some(bindings(&[]))] {
-            let (bounds, mask, uploads) = resolve(map);
+            let (bounds, mask, uploads, _stage) = resolve(map);
             assert_eq!(bounds, (-7, 12, 160, 128));
             assert!(mask.is_none() && uploads.is_empty());
         }
@@ -12212,7 +12274,7 @@ mod real_worker_tests {
             [("a", "canvas"), ("z", "active-layer")],
             [("z", "full-canvas"), ("a", "active-layer")],
         ] {
-            let (bounds, mask, uploads) = resolve(Some(bindings(&pairs)));
+            let (bounds, mask, uploads, _stage) = resolve(Some(bindings(&pairs)));
             assert_eq!(bounds, (-7, 12, 160, 128));
             assert!(mask.is_none());
             assert_eq!(uploads.len(), 2);
@@ -12223,7 +12285,7 @@ mod real_worker_tests {
         }
         for (key, source) in [("a","selection-crop"), ("z","selection-mask")] {
             let map = bindings(&[("c","canvas"), (key,source), ("b","active-layer")]);
-            let (bounds, mask, uploads) = resolve(Some(map));
+            let (bounds, mask, uploads, _stage) = resolve(Some(map));
             assert_eq!(bounds, (18, 8, 76, 80));
             assert_eq!(image::image_dimensions(mask.unwrap()).unwrap(), (76, 80));
             assert_eq!(uploads.len(), 3);
@@ -13310,7 +13372,7 @@ mod real_worker_tests {
         let bad = json!({"id":"layer-999999","name":"Lost layer"});
         let err = export_psd_nodes_bottom_up(&mut worker.lock().unwrap(),
             snap["document"].as_str().unwrap(), snap["incarnation"].as_u64().unwrap(),
-            &[bad], 8, &std::env::temp_dir(), now_millis().into(), &mut 0, &mut Vec::new()).unwrap_err();
+            &[bad], 8, &std::env::temp_dir(), &unique_work_stem("test"), &mut 0, &mut Vec::new()).unwrap_err();
         assert!(err.contains("Lost layer"), "{err}");
     }
 
@@ -13811,7 +13873,24 @@ mod real_worker_tests {
                 .map(|name| json!({"command":"layer.rename","arguments":rename(name)}))
                 .collect();
             steps.push(json!({"command":"layer.rename","arguments":{"layerId":"missing","name":"Fail"}}));
-            let error = rejected_atomic_batch(&worker, snap, &steps);
+            let docs = worker.lock().unwrap().uncertain_docs.clone();
+            let mut observed = false;
+            let error = execute_agent_steps_core(&worker, &Arc::new(agent_server::AgentServerManager::new()),
+                &std::env::temp_dir(), snap["document"].as_str().unwrap(), snap["incarnation"].as_u64().unwrap(),
+                &steps, "external-agent", true, None, snap["session"].as_str(), None, |event| {
+                    if let AgentDocumentEvent::Uncertain { code: "INCOMPLETE_ROLLBACK", exchange_seq: Some(seq), .. } = event {
+                        assert_eq!(docs.lock().unwrap().pending.values().next(), Some(&seq));
+                        let mut temps = TempFileGuard::default();
+                        let path = temps.path(&std::env::temp_dir(), "rollback", "xcf");
+                        let current = protected_test_request(&worker, snap, "document.state", json!({}));
+                        protected_test_request(&worker, snap, "document.save",
+                            json!({"destPath":path,"expectedRevision":current["revision"]}));
+                        record_uncertain_event(&docs, &event);
+                        assert!(docs.lock().unwrap().pending.is_empty());
+                        observed = true;
+                    }
+                }).unwrap_err();
+            assert!(observed);
             let report: Value = serde_json::from_str(&error).unwrap();
             assert_eq!(report["uncertainOutcome"], true);
             assert_eq!(report["rollbackStatus"], "incomplete");
@@ -13931,6 +14010,133 @@ mod real_worker_tests {
         assert_eq!(save["data"]["savedRevision"], state["data"]["revision"]);
         assert!(path.is_file());
         assert!(host.uncertain_docs.lock().unwrap().pending.is_empty());
+
+        host.restart().unwrap();
+        let opened = host.request("document.open", None, None, None, json!({"path":path})).unwrap().0;
+        assert_eq!(opened["ok"], true, "{}", opened["error"]);
+        assert_eq!(opened["data"]["compact"], true, "open response bytes: {}", opened.to_string().len());
+        assert!(opened.to_string().len() < 4096);
+        let state = &opened["data"]["state"];
+        assert!(state["history"]["undoDepth"].is_number());
+        assert_eq!(state["session"], opened["session"]);
+        assert_eq!(worker_documents_in_session(&mut host).unwrap().1.len(), 1);
+        let mut bound = |cmd, args| host.request_bound(cmd, state["session"].as_str(),
+            state["document"].as_str(), state["incarnation"].as_u64(), None, args).unwrap();
+        assert!(worker_outcome_uncertain(&bound("document.snapshot", json!({})).0));
+        assert_eq!(bound("document.state", json!({})).0["data"], *state);
+        let (tile, pixels, _) = bound("projection.readRect", json!({"x":0,"y":0,"width":8,"height":8,"scale":1}));
+        assert_eq!(tile["ok"], true, "{tile}");
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        let export = temps.path(&std::env::temp_dir(), "large-export", "png");
+        let exported = bound("document.exportImage", json!({"destPath":export, "format":"png"})).0;
+        assert_eq!(exported["ok"], true, "{}", exported["error"]);
+        assert_eq!(image::image_dimensions(&export).unwrap(), (8, 8));
+        let copy = temps.path(&std::env::temp_dir(), "large-copy", "xcf");
+        for (cmd, dest, compact) in [("document.save", &path, false), ("document.saveCopy", &copy, true)] {
+            let saved = bound(cmd, json!({"destPath":dest, "expectedRevision":state["revision"], "compact":compact})).0;
+            assert_eq!(saved["ok"], true, "{}", saved["error"]);
+            assert!(saved["data"]["state"]["history"].is_object() && dest.is_file());
+        }
+        for (cmd, source) in [("document.open", copy), ("document.importImage", export)] {
+            let compact = host.request(cmd, None, None, None, json!({"path":source, "compact":true})).unwrap().0;
+            assert_eq!(compact["data"]["compact"], true, "{}", compact["error"]);
+            assert!(compact.to_string().len() < 4096);
+            let id = &compact["data"]["state"];
+            assert_eq!(host.request_bound("document.close", id["session"].as_str(),
+                id["document"].as_str(), id["incarnation"].as_u64(), None, json!({})).unwrap().0["ok"], true);
+        }
+        assert_eq!(worker_documents_in_session(&mut host).unwrap().1.len(), 1);
+        drop(host);
+        let worker = Arc::new(worker);
+        let agent = Arc::new(agent_server::AgentServerManager::new());
+        let result = mcp_test_call(&worker, &agent, "inspect", "neuralchroma_batch_execute",
+            json!({"document":state["document"],"steps":[{"command":"document.state","arguments":{}}]}));
+        assert_eq!(result["isError"], false, "{result}");
+        let response: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(response["results"][0]["data"]["document"], state["document"]);
+        assert!(response["snapshot"].is_null());
+    }
+
+    #[test]
+    fn wave17_deferred_uploads_keep_their_original_canvas() {
+        let (worker, first) = wave2_document(json!({"width":8,"height":8}));
+        let second = protected_test_request(&worker, &Value::Null, "document.create",
+            json!({"width":16,"height":16}))["snapshot"].clone();
+        let root = std::env::temp_dir().join(unique_work_stem("wave17-canvases"));
+        let stage = |doc: &Value| {
+            let context = McpBindingContext {
+                worker: &worker, session: doc["session"].as_str(), document: doc["document"].as_str(),
+                incarnation: doc["incarnation"].as_u64().unwrap(), active_layer_id: None, scope: Some("canvas"),
+            };
+            let binding = McpCanvasBinding {
+                source: "full-canvas".into(), format: "scenario-asset".into(), disk_path: None,
+            };
+            resolve_mcp_bindings(context, &root, Some([("input".into(), binding)].into()), &mut json!({})).unwrap()
+        };
+        let (_, a, owner_a) = stage(&first);
+        let (_, b, owner_b) = stage(&second);
+        assert_ne!(a[0].file_path, b[0].file_path);
+        assert_eq!(image::image_dimensions(&b[0].file_path).unwrap(), (16, 16));
+        drop(owner_b);
+        assert!(!b[0].file_path.exists());
+        assert_eq!(image::image_dimensions(&a[0].file_path).unwrap(), (8, 8));
+        drop(owner_a);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wave17_doc_command_requires_a_bound_session_before_dispatch() {
+        for session in [None, Some(""), Some("  ")] {
+            assert_eq!(validate_doc_session(Some("doc-1"), session).unwrap_err().code, "INVALID_ARGUMENT");
+        }
+        assert!(validate_doc_session(None, None).is_ok());
+        assert!(validate_doc_session(Some("doc-1"), Some("W1")).is_ok());
+    }
+
+    #[test]
+    fn wave17_uncertainty_revokes_exit_until_explicit_discard() {
+        let session = "W1";
+        let mut guard = NativeDocumentGuard::default();
+        guard.enter(Some(session.into()));
+        assert!(guard.authorize_exit());
+        guard.uncertain(session, "doc-1", 1, Some(21));
+        assert!(!guard.allow_exit.load(std::sync::atomic::Ordering::SeqCst));
+        guard.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(guard.exit_veto(0));
+        assert!(!guard.authorize_exit());
+        guard.discard((session.into(), "doc-1".into(), 2));
+        assert!(guard.exit_veto(0));
+        guard.discard((session.into(), "doc-1".into(), 1));
+        guard.uncertain(session, "doc-1", 1, Some(21));
+        assert!(guard.exit_veto(0));
+        assert!(guard.authorize_exit());
+        assert!(!guard.exit_veto(0));
+    }
+
+    #[test]
+    fn wave17_corrupt_matte_rollback_publishes_duplicate_restoration() {
+        let (worker, snap) = wave2_document(json!({"width":8,"height":8}));
+        protected_test_request(&worker, &snap, "layer.setMode",
+            json!({"layerId":snap["layers"][0]["id"],"mode":"multiply","preview":true}));
+        let dir = std::env::temp_dir().join(unique_work_stem("conflict"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("matte.png");
+        std::fs::write(&path, b"bad PNG").unwrap();
+        let seq = worker.lock().unwrap().exchange_seq();
+        let notified = std::cell::Cell::new(false);
+        let result = resolve_vision_conflict_core(|event| {
+            assert!(worker.try_lock().is_ok());
+            let AgentDocumentEvent::Updated { snapshot, dirty: None, count: 0, restored_at: Some(stamp) } = event
+                else { panic!("missing rollback update") };
+            assert_eq!(stamp.1, seq + 2);
+            assert_eq!(snapshot["layers"].as_array().unwrap().len(), 1);
+            assert_eq!(snapshot["layers"][0]["mode"], snap["layers"][0]["mode"]);
+            notified.set(true);
+        }, &worker, &dir, "place-as-layer", snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str().unwrap(),
+            snap["layers"][0]["id"].as_str().unwrap(), "lift-subject", &path, false);
+        assert!(result.is_err() && notified.get(), "{result:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -15358,7 +15564,7 @@ mod real_worker_tests {
         for (ext, depth) in [("psd", 8), ("psb", 16)] {
             let path = dir.join(format!("original.{ext}"));
             export_document_psd_internal(&mut host, doc, inc, &path, ext == "psb",
-                Some(depth), &dir, now_millis() as u128).unwrap();
+                Some(depth), &dir, &unique_work_stem("test")).unwrap();
             let imported = prepare_external_import(&path, &dir.join(ext)).unwrap();
             assert_eq!(imported.kind, "psd-layers");
             assert_eq!(imported.layers.len(), 2);
@@ -15391,7 +15597,7 @@ mod real_worker_tests {
             std::fs::remove_dir_all(dir.join(ext)).unwrap();
             let output = dir.join(format!("rebuilt.{ext}"));
             export_document_psd_internal(&mut host, id, epoch, &output, ext == "psb",
-                Some(depth), &dir, now_millis() as u128).unwrap();
+                Some(depth), &dir, &unique_work_stem("test")).unwrap();
             let result = prepare_external_import(&output, &dir.join("verify")).unwrap();
             assert_eq!(result.layers.len(), 2);
             assert!((result.dpi_x.unwrap() - 144.0).abs() < 0.01);
@@ -15552,7 +15758,7 @@ mod real_worker_tests {
                 source: source.to_string(), format: "scenario-asset".into(), disk_path: None,
             }
         )).collect();
-        let (_, uploads) = resolve_mcp_bindings(McpBindingContext {
+        let (_, uploads, _stage) = resolve_mcp_bindings(McpBindingContext {
             worker: &worker, session: snap["session"].as_str(), document: Some(&doc_id),
             incarnation: inc, active_layer_id: snap["layers"][0]["id"].as_str(), scope: None,
         }, &dir, Some(bindings), &mut json!({})).unwrap();
@@ -15583,7 +15789,7 @@ mod real_worker_tests {
         for (ext, depth) in [("psd", 8), ("psb", 16)] {
             let dest = dir.join(format!("tagged.{ext}"));
             export_document_psd_internal(&mut host, &doc_id, inc, &dest, ext == "psb",
-                Some(depth), &dir, now_millis() as u128).unwrap();
+                Some(depth), &dir, &unique_work_stem("test")).unwrap();
             let imported = prepare_external_import(&dest, &dir.join(ext)).unwrap();
             assert!((imported.dpi_x.unwrap() - 144.0).abs() < 0.5);
             assert!((imported.dpi_y.unwrap() - 72.0).abs() < 0.5);

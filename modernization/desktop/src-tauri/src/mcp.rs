@@ -152,7 +152,7 @@ impl McpServerConfig {
             })
             .collect();
         if self.id.is_empty() {
-            self.id = format!("mcp-{}", now_ms());
+            self.id = crate::unique_work_stem("mcp");
         }
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
@@ -220,6 +220,9 @@ pub struct McpCapturedRegion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpRunJob {
+    // Placement can still need a selection mask after generation completes.
+    #[serde(skip)]
+    _mask_stage: Option<Arc<InputStage>>,
     pub job_id: String,
     pub state: String, // "running" | "completed" | "failed" | "canceled"
     #[serde(default)]
@@ -284,6 +287,39 @@ pub struct McpDeferredUpload {
     pub stage_dir: PathBuf,
 }
 
+fn allocate_job_dir(config_dir: &Path, prefix: &str) -> Result<(String, PathBuf), String> {
+    reserve_job_dir(config_dir, prefix, crate::unique_work_stem)
+}
+
+fn reserve_job_dir(config_dir: &Path, prefix: &str, next: impl Fn(&str) -> String) -> Result<(String, PathBuf), String> {
+    let root = McpManager::jobs_root(config_dir);
+    fs::create_dir_all(&root).map_err(|e| format!("Cannot create MCP jobs root: {e}"))?;
+    loop {
+        let id = next(prefix);
+        let path = root.join(&id);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok((id, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create MCP {prefix} directory: {e}")),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct InputStage(pub(super) PathBuf);
+
+impl InputStage {
+    pub(super) fn create(config_dir: &Path) -> Result<Self, String> {
+        allocate_job_dir(config_dir, "inputs").map(|(_, path)| Self(path))
+    }
+}
+
+impl Drop for InputStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct McpManager {
     jobs: Arc<Mutex<Vec<McpRunJob>>>,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -341,7 +377,7 @@ impl McpManager {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        if !clean.is_empty() && clean == job_id {
+        if clean.starts_with("mcp-") && clean == job_id {
             let root = Self::jobs_root(config_dir);
             let dir = root.join(&clean);
             if dir.exists() {
@@ -363,16 +399,15 @@ impl McpManager {
         tool_name: String,
         arguments: Value,
         deferred_uploads: Vec<McpDeferredUpload>,
+        staging: Option<Arc<InputStage>>,
         document_id: Option<String>,
         session: Option<String>,
         incarnation: Option<u64>,
         captured_region: Option<McpCapturedRegion>,
     ) -> Result<McpRunJob, String> {
         let now = now_ms();
-        let job_id = format!("mcp-{now}-{}", std::process::id());
-        let job_dir = Self::jobs_root(config_dir).join(&job_id);
-        fs::create_dir_all(&job_dir)
-            .map_err(|e| format!("Cannot create MCP job directory: {e}"))?;
+        let (job_id, job_dir) = allocate_job_dir(config_dir, "mcp")?;
+        let mask_stage = staging.clone().filter(|_| captured_region.as_ref().is_some_and(|r| r.mask_path.is_some()));
 
         let has_uploads = !deferred_uploads.is_empty();
         let stage_total: u8 = if has_uploads { 3 } else { 2 };
@@ -383,6 +418,7 @@ impl McpManager {
         };
 
         let initial = McpRunJob {
+            _mask_stage: mask_stage,
             job_id: job_id.clone(),
             state: "running".to_string(),
             stage: initial_stage,
@@ -421,6 +457,7 @@ impl McpManager {
         let jid = job_id.clone();
         let cfg_dir_owned = config_dir.to_path_buf();
         thread::spawn(move || {
+            let _staging = staging;
             let started = Instant::now();
             let set_stage = |step: u8, text: String| {
                 if let Ok(mut guard) = jobs_arc.lock() {
@@ -1230,7 +1267,7 @@ pub fn load_mcp_servers_checked(config_dir: &Path) -> Result<Vec<McpServerConfig
     let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read mcp_servers.json: {e}"))?;
     let file = serde_json::from_str::<McpStoreFile>(&text).map_err(|e| {
         // S6 fix: never silently replace a corrupted config file with an empty list!
-        let backup = config_dir.join(format!("mcp_servers.corrupt.{}.json", now_ms()));
+        let backup = config_dir.join(format!("{}.json", crate::unique_work_stem("mcp_servers.corrupt")));
         let _ = fs::copy(&path, &backup);
         format!("Corrupted mcp_servers.json (backed up to {}): {e}", backup.display())
     })?;
@@ -1273,7 +1310,7 @@ pub fn save_mcp_servers(
     let text = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Cannot serialize MCP config: {e}"))?;
     let dest = store_path(config_dir);
-    let tmp = config_dir.join(format!("mcp_servers.{}.tmp", now_ms()));
+    let tmp = config_dir.join(format!("{}.tmp", crate::unique_work_stem("mcp_servers")));
     write_restricted_file(&tmp, text.as_bytes())
         .map_err(|e| format!("Cannot write MCP config: {e}"))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("Cannot commit MCP config: {e}"))?;
@@ -1748,16 +1785,24 @@ pub fn query_mcp_tool(
             msg
         });
     }
-    if let Some(sc) = result.get("structuredContent") {
-        if !sc.is_null() {
-            return Ok(sc.clone());
+    let payloads = extract_json_payloads(&result);
+    if matches!(tool_name, "upload_asset" | "upload_asset_complete") {
+        // Multipart metadata may be split over several JSON text blocks.
+        let mut fields = serde_json::Map::new();
+        for payload in &payloads {
+            if let Some(id) = find_asset_id_in_json(payload, AssetContext::Upload) {
+                return Ok(json!({"asset_id": id}));
+            }
+            if let Some(object) = payload.as_object() {
+                fields.extend(object.clone());
+            }
         }
+        if !fields.is_empty() { return Ok(Value::Object(fields)); }
     }
-    let txt = extract_plain_text(&result);
-    if let Ok(parsed) = serde_json::from_str::<Value>(txt.trim()) {
-        return Ok(parsed);
+    if let Some(payload) = payloads.into_iter().find(|v| !v.is_null()) {
+        return Ok(payload);
     }
-    Ok(json!({ "text": txt, "raw": result }))
+    Ok(json!({ "text": extract_plain_text(&result), "raw": result }))
 }
 
 /// Uploads a local PNG image to Scenario via `upload_asset` (presigned multipart or inline base64)
@@ -2282,19 +2327,86 @@ fn own_job_id(value: &Value) -> Option<&str> {
 // Only the requested job owns a poll's outputs. Do not filter ordinary
 // image arrays or interpret an asset's bare ID as a job identifier.
 fn scope_polled_jobs(value: &mut Value, jid: &str) {
-    if let Some(items) = value.as_array_mut() {
-        for item in items { scope_polled_jobs(item, jid); }
-        return;
+    fn keep(value: &mut Value, jid: &str, job_object: bool) -> bool {
+        if let Some(items) = value.as_array_mut() {
+            items.retain_mut(|item| keep(item, jid, job_object));
+            return true;
+        }
+        let owner = explicit_job_id(value).or_else(|| {
+            let status_record = value["status"].is_string() || value["state"].is_string();
+            value["id"].as_str().filter(|id| !id.is_empty() && !id.starts_with("asset_") &&
+                (job_object || (status_record && !JOB_CONTAINERS.iter().any(|key| value.get(*key).is_some()))))
+        });
+        if owner.is_some_and(|id| id != jid) { return false; }
+        // A single nested job also owns the wrapper's adjacent image fields.
+        if owner.is_none() && value.get("jobs").is_none() &&
+            value.get("job").and_then(own_job_id).is_some_and(|id| id != jid)
+        {
+            return false;
+        }
+        if let Some(map) = value.as_object_mut() {
+            map.retain(|key, child| keep(child, jid, matches!(key.as_str(), "job" | "jobs")));
+        }
+        true
     }
-    let Some(map) = value.as_object_mut() else { return };
-    if let Some(jobs) = map.get_mut("jobs").and_then(Value::as_array_mut) {
-        jobs.retain(|job| own_job_id(job).is_none_or(|id| id == jid));
+    if !keep(value, jid, false) { *value = Value::Null; }
+}
+
+// Filter JSON inside text blocks before publishing either text or images.
+// Split JSON has to be scoped as a single document, never as prose fragments.
+fn scope_poll_reply(reply: &mut Value, jid: &str) {
+    scope_polled_jobs(reply, jid);
+    let Some(blocks) = reply.get("content").and_then(Value::as_array) else { return };
+    let split = blocks.len() > 1 && !blocks.iter().filter_map(|item| item["text"].as_str())
+        .any(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok());
+    let mut combined = split.then(|| serde_json::from_str::<Value>(&extract_plain_text(reply)).ok()).flatten();
+    let was_split = combined.is_some();
+    if let Some(blocks) = reply["content"].as_array_mut() {
+        blocks.retain_mut(|item| {
+            let Some(text) = item["text"].as_str() else { return true };
+            let mut payload = if was_split {
+                let Some(value) = combined.take() else { return false };
+                value
+            } else {
+                let Ok(value) = serde_json::from_str(text) else { return true };
+                value
+            };
+            scope_polled_jobs(&mut payload, jid);
+            if payload.is_null() { return false; }
+            item["text"] = Value::String(payload.to_string());
+            true
+        });
     }
-    if map.get("job").and_then(own_job_id).is_some_and(|id| id != jid) {
-        map.remove("job");
-    }
-    for key in ["job", "jobs", "data", "result", "structuredContent"] {
-        if let Some(child) = map.get_mut(key) { scope_polled_jobs(child, jid); }
+}
+
+const JOB_CONTAINERS: [&str; 6] = ["job", "jobs", "data", "result", "results", "structuredContent"];
+
+fn empty_job_list(value: &Value) -> bool {
+    ["jobs", "data"].iter().any(|key| value[*key].as_array().is_some_and(Vec::is_empty))
+}
+
+fn completed_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "success" | "succeeded" | "completed" | "done")
+}
+
+// When a batch is still running, only terminal records own usable outputs.
+// In particular, do not scan a success wrapper's input echo or prose.
+fn completed_records(value: &Value, job_object: bool, out: &mut Vec<Value>) {
+    if let Some(items) = value.as_array() {
+        for item in items { completed_records(item, job_object, out); }
+    } else if let Some(map) = value.as_object() {
+        if (job_object || explicit_job_id(value).is_some())
+            && !empty_job_list(value) && !contains_pending_status(value)
+            && ["status", "state"].iter().any(|key| value[*key].as_str().is_some_and(completed_status))
+        {
+            out.push(value.clone());
+            return;
+        }
+        for key in JOB_CONTAINERS {
+            if let Some(child) = map.get(key) {
+                completed_records(child, matches!(key, "job" | "jobs"), out);
+            }
+        }
     }
 }
 
@@ -2315,21 +2427,29 @@ impl<'a> RemoteJob<'a> {
             return;
         }
         let Some(map) = value.as_object() else { return };
-        for key in ["job", "jobs", "data", "result", "structuredContent"] {
+        let start = self.ids.len();
+        let pending_start = self.pending_jobs.len();
+        for key in JOB_CONTAINERS {
             if let Some(nested) = map.get(key) {
                 self.inspect(nested, matches!(key, "job" | "jobs"));
             }
         }
-        let id = own_job_id(value);
-        let job_id = if job_object { id } else { explicit_job_id(value) };
+        let nested = &self.ids[start..];
+        let nested_id = nested.first().copied().filter(|id| nested.iter().all(|other| other == id));
+        let own = own_job_id(value).filter(|id| !id.starts_with("asset_"));
+        let job_id = if job_object { own } else { explicit_job_id(value) };
+        let id = job_id.or(nested_id).or(own);
+        let aggregate_pending = job_id.is_none() && self.pending_jobs.len() > pending_start;
         if let Some(id) = job_id { self.ids.push(id); }
         for status in ["status", "state"].into_iter().filter_map(|key| value[key].as_str()) {
             if pending_status(status) {
-                self.pending_jobs.push((id, status));
+                if !aggregate_pending { self.pending_jobs.push((id, status)); }
             } else {
                 match status.trim().to_ascii_lowercase().as_str() {
                     "failed" | "failure" | "error" | "canceled" | "cancelled" => self.failed_jobs.push((id, status)),
-                    "success" | "succeeded" | "completed" | "done" => self.completed_ids.push(id),
+                    _ if completed_status(status) && !empty_job_list(value) && !value["jobs"].is_array() => {
+                        self.completed_ids.push(job_id.or(own));
+                    }
                     _ => {}
                 }
             }
@@ -2353,8 +2473,16 @@ fn contains_pending_status(value: &Value) -> bool {
 fn submitted_object(value: &Value, ids: &HashSet<String>) -> bool {
     ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"].into_iter()
         .any(|key| value[key].as_str().is_some_and(|id| ids.contains(id)))
-        && !["images", "outputs", "assets", "results", "items", "generated", "output", "image"]
-            .into_iter().any(|key| value.get(key).is_some_and(|v| !v.is_null()))
+}
+
+fn independent_outputs(value: &Value) -> impl Iterator<Item = &Value> {
+    ["outputs", "images", "assets", "results", "generated"].into_iter()
+        .filter_map(|key| value.get(key))
+        .filter(|child| match child {
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => false,
+        })
 }
 
 // Deferred uploads have already been substituted into the final arguments.
@@ -2395,8 +2523,14 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                 }
             }
             Value::Object(map) => {
-                if submitted_ids.is_some_and(|ids| submitted_object(val, ids) || contains_pending_status(val)) {
-                    return;
+                if let Some(ids) = submitted_ids {
+                    if contains_pending_status(val) { return; }
+                    if submitted_object(val, ids) {
+                        for child in independent_outputs(val) {
+                            visit(child, true, true, submitted_ids, out);
+                        }
+                        return;
+                    }
                 }
                 let output_object = output_object
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
@@ -2549,7 +2683,6 @@ where
     let project_id = arguments.get("project_id").and_then(Value::as_str);
     let has_tool = |name: &str| server.cached_tools.iter().any(|tool| tool.name == name);
     let can_get = has_tool("job_get");
-    let mut use_wait = has_tool("jobs_wait");
     let call = |params, deadline: Instant| {
         let timeout = Some(deadline.saturating_duration_since(Instant::now()));
         if server.transport == "stdio" {
@@ -2562,51 +2695,60 @@ where
     // Inspect all representations before extracting anything. A successful
     // transport wrapper may still contain a running job and its input image.
     let mut inspect = |reply: &Value, text: &str, polling: Option<&str>| -> Result<_, String> {
-        let mut payloads = extract_json_payloads(reply);
+        let payloads = extract_json_payloads(reply);
         let mut job = RemoteJob::default();
-        // Include top-level job fields even when the response has MCP blocks.
         if reply.get("content").is_some() || reply.get("structuredContent").is_some() {
             job.inspect(reply, false);
         }
         for value in &payloads { job.inspect(value, false); }
-        if let Some((id, status)) = job.pending(polling) {
-            return Ok((id.map(str::to_owned), Some(status.to_owned()), false));
-        }
         if let Some((_, status)) = job.failed_jobs.iter().find(|(id, _)| polling.is_none() || id.is_none() || *id == polling) {
             return Err(format!("Remote AI job ended with status '{status}'"));
         }
         if reply["isError"] == true {
             return Err(format!("Remote AI job query failed: {text}"));
         }
-        let id = polling.or_else(|| job.ids.first().copied());
-        let terminal = job.completed_ids.contains(&id);
-        // Never accept a different job's terminal reply as this job's output.
-        if let Some(jid) = polling {
-            if !terminal && !job.ids.is_empty() && !job.ids.contains(&jid) {
-                return Ok((None, None, false));
+        let mut pending_ids = Vec::new();
+        if let Some((_, status)) = job.pending(polling) {
+            if polling.is_none() {
+                for (id, _) in &job.pending_jobs {
+                    let id = id.ok_or("MCP remote job is pending without a job ID")?;
+                    if !pending_ids.iter().any(|known| known == id) { pending_ids.push(id.to_owned()); }
+                }
+                let mut completed = Vec::new();
+                for payload in &payloads { completed_records(payload, false, &mut completed); }
+                extract_payload_assets(&Value::Null, &completed, job_dir, server, &submitted_ids, &mut output);
+                for value in &completed {
+                    collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
+                }
             }
+            return Ok((pending_ids, Some(status.to_owned()), false));
         }
-        let id = id.map(str::to_owned);
-        if let Some(jid) = polling {
-            for value in &mut payloads { scope_polled_jobs(value, jid); }
-        }
+        let terminal = job.completed_ids.contains(&polling);
+        let before = (output.assets.len(), asset_ids.len());
         extract_payload_assets(reply, &payloads, job_dir, server, &submitted_ids, &mut output);
         for value in &payloads {
             collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
         }
-        let finished = terminal || !asset_ids.is_empty() || !output.assets.is_empty()
-            || (polling.is_none() && id.is_none());
-        Ok((id, None, finished))
+        // A sibling's previously collected image cannot settle this poll.
+        let has_output = before != (output.assets.len(), asset_ids.len());
+        if polling.is_none() && !has_output {
+            for id in &job.ids {
+                if !job.completed_ids.contains(&Some(id)) && !pending_ids.iter().any(|known| known == id) {
+                    pending_ids.push((*id).to_owned());
+                }
+            }
+        }
+        Ok((pending_ids, None, terminal || has_output))
     };
 
-    let (job_id, pending, completed) = inspect(&result, &text_output, None)?;
-    if !completed {
-        let jid = job_id.ok_or("MCP remote job is pending without a job ID")?;
+    let (pending_ids, pending, _) = inspect(&result, &text_output, None)?;
+    let deadline = Instant::now() + poll_timeout;
+    for (index, jid) in pending_ids.iter().enumerate() {
+        let mut use_wait = has_tool("jobs_wait");
         if !use_wait && !can_get {
             return Err(format!("MCP remote job {jid} is pending without a polling tool"));
         }
-        let deadline = Instant::now() + poll_timeout;
-        let mut last_status = pending.unwrap_or_else(|| "unknown".into());
+        let mut last_status = pending.clone().unwrap_or_else(|| "unknown".into());
         on_stage("Waiting for AI model to finish…".to_string());
         loop {
             let mut args = json!({});
@@ -2615,8 +2757,11 @@ where
             }
             if cancel_flag.load(Ordering::SeqCst) {
                 if has_tool("job_cancel") {
-                    args["job_id"] = json!(jid);
-                    let _ = call(json!({"name":"job_cancel", "arguments":args}), deadline);
+                    for pending_id in &pending_ids[index..] {
+                        if Instant::now() >= deadline { break; }
+                        args["job_id"] = json!(pending_id);
+                        let _ = call(json!({"name":"job_cancel", "arguments":args}), deadline);
+                    }
                 }
                 return Err("Canceled by user".into());
             }
@@ -2638,9 +2783,10 @@ where
             if Instant::now() >= deadline {
                 return Err(format!("MCP remote job timed out before completion (last status: {last_status})"));
             }
-            if let Ok((_, reply)) = exchange {
+            if let Ok((_, mut reply)) = exchange {
+                scope_poll_reply(&mut reply, jid);
                 let text = extract_plain_text(&reply);
-                let (_, pending, done) = inspect(&reply, &text, Some(&jid))?;
+                let (_, pending, done) = inspect(&reply, &text, Some(jid))?;
                 if !text.is_empty() { text_output = text; }
                 if done { break; }
                 if let Some(status) = pending { last_status = status; }
@@ -2662,8 +2808,7 @@ where
 
     // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
     // automatically resolve & download them via `asset_download` so they appear right in the gallery!
-    if output.assets.is_empty()
-        && !asset_ids.is_empty()
+    if !asset_ids.is_empty()
         && server
             .cached_tools
             .iter()
@@ -2672,7 +2817,7 @@ where
         output.image_expected = true;
         on_stage("Downloading generated image…".to_string());
 
-        for aid in asset_ids.into_iter().take(4) {
+        for aid in asset_ids.into_iter().take(4usize.saturating_sub(output.assets.len())) {
             let mut dl_args = serde_json::Map::new();
             dl_args.insert("asset_id".to_string(), json!(aid));
             dl_args.insert("format".to_string(), json!("png"));
@@ -2832,6 +2977,7 @@ fn run_stdio_exchange(
         cmd.env(k, v);
     }
 
+    if Instant::now() >= deadline { return Err("Timed out before MCP launch".into()); }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start '{}': {e}", server.command))?;
@@ -2874,49 +3020,38 @@ fn run_stdio_exchange(
     });
 
 
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
-        }
+    // The supervisor retains the child handle while the exchange thread
+    // writes. A peer that never drains its pipe cannot stall cancellation.
+    let method = method.to_owned();
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut send = |request: Value| -> Result<(), String> {
+            if Instant::now() >= deadline { return Err("Timed out writing MCP request".into()); }
+            writeln!(stdin, "{request}").and_then(|_| stdin.flush())
+                .map_err(|err| format!("Failed writing MCP request: {err}"))
+        };
+        let exchange = (|| -> Result<_, String> {
+            send(json!({
+                "jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":"2025-03-26", "capabilities":{},
+                    "clientInfo":{"name":"NeuralChroma","version":env!("CARGO_PKG_VERSION")}}
+            }))?;
+            let init = read_jsonrpc_response(&rx, 1, deadline)?;
+            send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
+            send(json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))?;
+            let response = read_jsonrpc_response(&rx, 2, deadline)?;
+            Ok((format_server_info(&init), response))
+        })();
+        let _ = done.send(exchange);
     });
-    writeln!(stdin, "{init_req}").map_err(|e| format!("Failed writing initialize: {e}"))?;
-    let _ = stdin.flush();
-
-    let init_resp = read_jsonrpc_response(&rx, 1, deadline).inspect_err(|_| {
-        let _ = child.kill();
-        let _ = child.wait();
-    })?;
-    let server_info = format_server_info(&init_resp);
-
-    let notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-        "params": {}
-    });
-    let _ = writeln!(stdin, "{notif}");
-    let _ = stdin.flush();
-
-    let call_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": method,
-        "params": params
-    });
-    writeln!(stdin, "{call_req}").map_err(|e| format!("Failed writing {method}: {e}"))?;
-    let _ = stdin.flush();
-
-    let call_res = read_jsonrpc_response(&rx, 2, deadline);
-    drop(stdin);
+    let call_res = result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| Err("Timed out waiting for MCP server response".into()));
     let _ = child.kill();
     let _ = child.wait();
 
     match call_res {
-        Ok(result) => Ok((server_info, result)),
+        Ok(_) if Instant::now() >= deadline => Err("Timed out waiting for MCP server response".into()),
+        Ok(result) => Ok(result),
         Err(e) => {
             let err_tail = stderr_buf
                 .lock()
@@ -3029,6 +3164,32 @@ fn run_http_exchange_detailed(
 ) -> Result<(String, Value), HttpExchangeError> {
     let configured = Duration::from_secs(server.timeout_seconds.clamp(10, 600));
     let deadline = Instant::now() + timeout.map_or(configured, |budget| budget.min(configured));
+    let server = server.clone();
+    let method = method.to_owned();
+    http_with_deadline(deadline, move || http_exchange_until(&server, &method, params, deadline))
+}
+
+// OS DNS resolution is synchronous and can outlive socket timeouts. Never
+// join a blocked resolver on the polling thread or grant a fresh budget.
+fn http_with_deadline<T: Send + 'static>(
+    deadline: Instant,
+    exchange: impl FnOnce() -> Result<T, HttpExchangeError> + Send + 'static,
+) -> Result<T, HttpExchangeError> {
+    remaining_http(deadline).map_err(HttpExchangeError::Other)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || { let _ = tx.send(exchange()); });
+    let result = rx.recv_timeout(remaining_http(deadline).map_err(HttpExchangeError::Other)?)
+        .map_err(|_| HttpExchangeError::Other("MCP HTTP deadline expired".into()))?;
+    remaining_http(deadline).map_err(HttpExchangeError::Other)?;
+    result
+}
+
+fn http_exchange_until(
+    server: &McpServerConfig,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+) -> Result<(String, Value), HttpExchangeError> {
     let url = server.url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(HttpExchangeError::Other(
@@ -3109,8 +3270,9 @@ fn run_legacy_sse_exchange(
         let remaining = remaining_http(deadline).map_err(HttpExchangeError::Other)?;
         let agent = chain.agent().map_err(HttpExchangeError::Other)?
             .timeout(remaining)
-            .timeout_connect(Duration::from_secs(15).min(remaining))
+            .timeout_connect(remaining)
             .timeout_read(remaining)
+            .timeout_write(remaining)
             .build();
         let req = agent.get(chain.target.as_str()).set("Accept", "text/event-stream");
         match set_request_headers(req, headers).call() {
@@ -3512,8 +3674,12 @@ fn http_request_until(
     };
 
     loop {
+        let remaining = remaining_http(deadline)?;
         let agent = chain.agent()?
-            .timeout(remaining_http(deadline)?)
+            .timeout(remaining)
+            .timeout_connect(remaining)
+            .timeout_read(remaining)
+            .timeout_write(remaining)
             .build();
         let mut req = agent
             .request(method, chain.target.as_str())
@@ -3920,7 +4086,13 @@ fn collect_urls_from_json(
             }
         }
         Value::Object(map) => {
-            if submitted_object(val, submitted_ids) || contains_pending_status(val) { return; }
+            if contains_pending_status(val) { return; }
+            if submitted_object(val, submitted_ids) {
+                for child in independent_outputs(val) {
+                    collect_urls_from_json(child, true, submitted_ids, visit);
+                }
+                return;
+            }
             let image_object = image_context
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -4192,7 +4364,7 @@ mod tests {
 
     #[test]
     fn end_to_end_stdio_mcp_discovers_tools_and_extracts_png_image() {
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-stdio-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-mcp-stdio-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4390,7 +4562,7 @@ for line in sys.stdin:
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-mcp-http-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-mcp-http-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4442,7 +4614,7 @@ for line in sys.stdin:
 
     #[test]
     fn converts_white_on_black_mask_png_to_alpha_transparency_png() {
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-alpha-mask-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-alpha-mask-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4547,7 +4719,7 @@ for line in sys.stdin:
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-scenario-up-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-scenario-up-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let big_png = tmp.join("canvas.png");
@@ -4615,7 +4787,7 @@ for line in sys.stdin:
 
     #[test]
     fn fits_generated_image_to_exact_selection_png_dimensions() {
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-fit-png-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-fit-png-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let src = tmp.join("raw_1x1.png");
@@ -4633,7 +4805,7 @@ for line in sys.stdin:
 
     #[test]
     fn keychain_scrubs_secrets_from_json_and_roundtrips_cleanly() {
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-keychain-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-keychain-test"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4703,7 +4875,7 @@ for line in sys.stdin:
         assert!(validate_http_url("http://127.0.0.1:47321/mcp", false).is_ok());
         assert!(validate_http_url("https://mcp.fal.ai/v1", false).is_ok());
 
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-sec-s3s6-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-sec-s3s6"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -4772,7 +4944,7 @@ for line in sys.stdin:
 
     #[test]
     fn auto_caps_oversized_4k_canvas_upload_payload() {
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-cap-upload-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-cap-upload"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -5044,6 +5216,171 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave17_exclusive_canvas_stages_and_job_ids() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave17-staging"));
+        let same_millis = now_ms();
+        let allocate = |prefix| reserve_job_dir(&dir, prefix, |name| crate::unique_work_stem_at(name, same_millis)).unwrap();
+        let a = Arc::new(InputStage(allocate("inputs").1));
+        let b = Arc::new(InputStage(allocate("inputs").1));
+        let (id_a, job_a) = allocate("mcp");
+        let (id_b, job_b) = allocate("mcp");
+        assert_ne!(a.0, b.0);
+        assert_ne!(id_a, id_b);
+        for path in [&a.0, &b.0, &job_a, &job_b] {
+            assert_eq!(fs::create_dir(path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+        fs::write(a.0.join("canvas.png"), b"document A").unwrap();
+        let upload = Arc::clone(&a);
+        drop(a);
+        fs::write(b.0.join("canvas.png"), b"document B").unwrap();
+        McpManager::new().discard_job(&dir, upload.0.file_name().unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(fs::read(upload.0.join("canvas.png")).unwrap(), b"document A");
+        let path = upload.0.clone();
+        drop(upload);
+        assert!(!path.exists());
+        assert_eq!(fs::read(b.0.join("canvas.png")).unwrap(), b"document B");
+        drop(b);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave17_job_ownership_wrapper_ack_and_submitted_children() {
+        let wrapper = json!({"status":"running","job":{"id":"job_B"}});
+        let mut job = RemoteJob::default();
+        job.inspect(&wrapper, false);
+        assert_eq!(job.pending(None), Some((Some("job_B"), "running")));
+        for container in ["data", "jobs"] {
+            let ack = json!({"id":"B","status":"success",(container):[]});
+            let mut job = RemoteJob::default();
+            job.inspect(&ack, false);
+            assert!(job.completed_ids.is_empty());
+        }
+        let mut wrapper = json!({"job":{"id":"A","status":"completed"},"image_url":"https://example.invalid/a.png"});
+        scope_polled_jobs(&mut wrapper, "B");
+        assert!(wrapper.is_null());
+        for key in ["job_id", "jobId", "prediction_id", "task_id"] {
+            let mut foreign = json!({(key):"A","asset_id":"asset_other_123"});
+            let mut mixed = json!({"data":[foreign,{"results":[foreign,{"job_id":"B","images":[
+                {"id":"asset_input_123","url":"https://cdn.example/input.png","outputs":[]},
+                {"id":"asset_input_123","src":"https://cdn.example/echo.png","asset_id":"asset_bad_123",
+                 "thumbnail":{"asset_id":"asset_thumb_123"},"generated":[
+                    {"id":"asset_render_456","url":"https://cdn.example/render.png"}]}
+            ]}]}]});
+            scope_polled_jobs(&mut foreign, "B");
+            assert!(foreign.is_null());
+            scope_polled_jobs(&mut mixed, "B");
+            let submitted = HashSet::from(["asset_input_123".to_string()]);
+            let mut urls = vec![];
+            let mut ids = vec![];
+            collect_urls_from_json(&mixed, false, &submitted, &mut |url, _| urls.push(url.to_owned()));
+            collect_asset_ids_from_json(&mixed, &submitted, &mut ids);
+            assert_eq!(urls, ["https://cdn.example/render.png"]);
+            assert_eq!(ids, ["asset_render_456"]);
+        }
+    }
+
+    #[test]
+    fn wave17_stdio_settles_every_job_and_parses_independent_upload_blocks() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave17-jobs"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("canvas.png");
+        let log = dir.join("calls");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        let mock = r#"import json, sys
+def text(value): return {"type":"text", "text":json.dumps(value)}
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        args = req['params']['arguments']
+        blocks = [{"type":"text","text":"Upload complete"}]
+        if name == 'upload_asset':
+            if args.get('team_id'):
+                blocks += [text({'upload_id':'u17'}),text({'parts':[], 'part_size':123})]
+            else: blocks += [text({'asset_id':'asset_uploaded_123'})]
+        elif name == 'upload_asset_complete':
+            assert args['upload_id'] == 'u17'
+            blocks += [text({'asset_id':'asset_multipart_123'})]
+        elif name == 'generate':
+            blocks = [text({'status':'running','jobs':[
+                {'id':'A','status':'completed','asset_id':'asset_output_A'},
+                {'id':'B','status':'queued','asset_id':'asset_echo_B'},
+                {'id':'C','status':'running','asset_id':'asset_echo_C'}]})]
+        elif name == 'jobs_wait':
+            jid = args['job_ids'][0]
+            blocks = [text({'id':jid,'status':'success','jobs':[]})]
+        elif name == 'job_get':
+            jid = args['job_id']
+            blocks = [text({'job_id':'X','status':'completed','asset_id':'asset_foreign_X'}),
+                      text({'job_id':jid,'status':'completed','asset_id':'asset_output_'+jid})]
+            with open(sys.argv[2], 'a') as log: print('polled', jid, file=log)
+        elif name == 'asset_download':
+            with open(sys.argv[2], 'a') as log: print(args['asset_id'], file=log)
+            blocks = [text({'image_url':sys.argv[1]})]
+        result = {'content':blocks}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"studio","name":"Studio","transport":"stdio","command":"python3",
+            "args":["-c",mock,format!("file://{}",src.display()),log],
+            "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]
+        })).unwrap();
+        let cancel = AtomicBool::new(false);
+        for (team, expected) in [(None, "asset_uploaded_123"), (Some("team"), "asset_multipart_123")] {
+            assert_eq!(upload_scenario_asset(&dir, &server, &src, team, None, &cancel).unwrap(), expected);
+        }
+        let output = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
+            &cancel, |_| {}, Duration::from_secs(5)).unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(),
+            "polled B\npolled C\nasset_output_A\nasset_output_B\nasset_output_C\n");
+        assert_eq!(output.assets.len(), 3);
+        assert!(!output.text_output.contains("asset_foreign_X"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave17_http_watchdog_returns_while_resolver_is_blocked() {
+        let (release, block) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let result = http_with_deadline(start + Duration::from_millis(60), move || {
+            let _ = block.recv_timeout(Duration::from_secs(3));
+            Ok(())
+        });
+        drop(release);
+        assert!(matches!(result, Err(HttpExchangeError::Other(_))));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wave17_stdio_deadline_kills_and_reaps_stalled_read_and_write() {
+        let log = std::env::temp_dir().join(crate::unique_work_stem("deadline"));
+        let mock = r#"import json, sys, os, time
+with open(sys.argv[1], 'w') as log: print(os.getpid(), file=log)
+if sys.argv[2] == 'write':
+    json.loads(sys.stdin.readline())
+    print(json.dumps({'id':1,'result':{}}), flush=True)
+time.sleep(5)
+"#;
+        for mode in ["write", "read"] {
+            let server = serde_json::from_value(json!({"id":"stalled","name":"Stalled","transport":"stdio",
+                "command":"python3","args":["-c",mock,log,mode]})).unwrap();
+            let params = json!({"data":"x".repeat(2 * 1024 * 1024)});
+            let start = Instant::now();
+            let err = run_stdio_exchange(&server, "tools/call", params, Some(Duration::from_millis(500))).unwrap_err();
+            assert!(err.contains("Timed out"), "{err}");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            #[cfg(unix)]
+            {
+                let pid = fs::read_to_string(&log).unwrap().trim().parse().unwrap();
+                assert!(!crate::worker::process_is_alive(pid), "child still alive after {mode} timeout");
+            }
+            fs::remove_file(&log).unwrap();
+        }
+    }
+
+    #[test]
     fn wave16_jobs_blocks_and_submitted_ownership() {
         let reply = json!({
             "structuredContent":{"status":"success","jobs":[]},
@@ -5059,7 +5396,7 @@ for line in sys.stdin:
         let mut job = RemoteJob::default();
         for payload in &payloads { job.inspect(payload, false); }
         assert_eq!(job.pending(None), Some((Some("job_B"), "running")));
-        assert_eq!(job.completed_ids, [None, Some("job_A")]);
+        assert_eq!(job.completed_ids, [Some("job_A")]);
         assert_eq!(job.failed_jobs, [(Some("job_C"), "failed")]);
         assert!(!job.completed_ids.contains(&Some("job_B")));
         let mut mixed = json!({"jobs":[
@@ -5815,7 +6152,7 @@ for line in sys.stdin:
         assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", Some("http://127.0.0.1:47321")).is_ok());
 
         // 3. Remote HTTP MCP server must NEVER be able to read local image files via file:// or /path
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-sec10-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-sec10"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let secret_png = tmp.join("private.png");
@@ -5856,7 +6193,7 @@ for line in sys.stdin:
         // 4. Chunked keychain roundtrip for >2,560-byte OAuth JWT bundles (Windows Credential Manager cap)
         let big_oauth_blob = format!("{{\"accessToken\":\"{}\",\"refreshToken\":\"{}\"}}", "x".repeat(2400), "y".repeat(2400));
         assert!(big_oauth_blob.len() > 4800);
-        let acct = format!("nc-test-chunk-{}", now_ms());
+        let acct = crate::unique_work_stem("nc-test-chunk");
         assert!(os_keychain_write(&acct, &big_oauth_blob));
         assert_eq!(os_keychain_read(&acct), KeychainRead::Found(big_oauth_blob.clone()));
         os_keychain_delete(&acct);
@@ -5870,7 +6207,7 @@ for line in sys.stdin:
     fn stdio_mcp_env_does_not_leak_parent_shell_secrets() {
         let secret_key = "NEURALCHROMA_TEST_PARENT_LEAK_GUARD";
         std::env::set_var(secret_key, "super-secret-shell-token");
-        let tmp = std::env::temp_dir().join(format!("neuralchroma-stdio-env-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(crate::unique_work_stem("neuralchroma-stdio-env"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let script = tmp.join("env_mcp.py");
