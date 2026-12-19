@@ -2411,6 +2411,62 @@ export_estimate_size (Request *r)
   return TRUE;
 }
 
+static void
+merge_metadata_tags (GExiv2Metadata *src,
+                     GExiv2Metadata *dst,
+                     gboolean        is_exif)
+{
+  g_auto (GStrv) tags = is_exif ? gexiv2_metadata_get_exif_tags (src)
+                                : gexiv2_metadata_get_xmp_tags (src);
+
+  if (! tags)
+    return;
+  for (gint i = 0; tags[i] != NULL; i++)
+    {
+      g_autoptr (GError) err = NULL;
+      g_auto (GStrv) values = NULL;
+
+      if (i > 0 && g_strcmp0 (tags[i], tags[i - 1]) == 0)
+        continue;
+#if GEXIV2_CHECK_VERSION (0, 16, 0)
+      values = gexiv2_metadata_get_tag_multiple (src, tags[i], &err);
+#else
+      values = gexiv2_metadata_try_get_tag_multiple (src, tags[i], &err);
+#endif
+      if (err)
+        {
+          g_clear_error (&err);
+          continue;
+        }
+      if (values)
+        {
+#if GEXIV2_CHECK_VERSION (0, 16, 0)
+          gexiv2_metadata_set_tag_multiple (dst, tags[i], (const gchar **) values, &err);
+#else
+          gexiv2_metadata_try_set_tag_multiple (dst, tags[i], (const gchar **) values, &err);
+#endif
+          g_clear_error (&err);
+        }
+      else
+        {
+#if GEXIV2_CHECK_VERSION (0, 16, 0)
+          g_autofree gchar *val = gexiv2_metadata_get_tag_string (src, tags[i], &err);
+#else
+          g_autofree gchar *val = gexiv2_metadata_try_get_tag_string (src, tags[i], &err);
+#endif
+          if (val)
+            {
+#if GEXIV2_CHECK_VERSION (0, 16, 0)
+              gexiv2_metadata_set_tag_string (dst, tags[i], val, &err);
+#else
+              gexiv2_metadata_try_set_tag_string (dst, tags[i], val, &err);
+#endif
+              g_clear_error (&err);
+            }
+        }
+    }
+}
+
 static gboolean
 finalize_import_document (Request *r)
 {
@@ -2426,16 +2482,25 @@ finalize_import_document (Request *r)
       json_object_has_member (r->args, "xmpPath"))
     {
       const gchar            *keys[] = { "exifPath", "xmpPath" };
-      g_autoptr (GimpMetadata) metadata = gimp_metadata_new ();
+      g_autoptr (GimpMetadata) metadata = NULL;
+
+      if (! gexiv2_initialize ())
+        return fail (r, "FAILED", "Metadata subsystem unavailable", "exifPath");
+      metadata = gimp_metadata_new ();
+      if (! metadata)
+        return fail (r, "FAILED", "Could not allocate metadata container", "exifPath");
 
       for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
         {
-          const gchar       *path;
-          g_autofree gchar  *bytes = NULL;
-          g_autoptr (GError) error = NULL;
-          GStatBuf           st;
-          gsize              len;
-          gboolean           loaded;
+          const gchar             *path;
+          g_autofree gchar        *bytes = NULL;
+          g_autoptr (GError)       error = NULL;
+          g_autoptr (GimpMetadata) part = NULL;
+          const guchar            *payload;
+          gsize                    payload_len;
+          GStatBuf                 st;
+          gsize                    len;
+          gboolean                 loaded;
 
           if (! json_object_has_member (r->args, keys[i]))
             continue;
@@ -2449,14 +2514,24 @@ finalize_import_document (Request *r)
           if (! len || len > MAX_BINARY)
             return invalid (r, keys[i]);
 
-          /* Resource 1058 is raw TIFF, without JPEG's APP1 size limit. Open
-           * it first, then merge the XMP packet without replacing the EXIF. */
-          loaded = i == 0 ?
-            gexiv2_metadata_open_buf (GEXIV2_METADATA (metadata), (guchar *) bytes, len, &error) &&
-            gexiv2_metadata_has_exif (GEXIV2_METADATA (metadata)) :
-            gimp_metadata_set_from_xmp (metadata, (guchar *) bytes, len, &error);
+          payload = (const guchar *) bytes;
+          payload_len = len;
+          if (i == 0 && payload_len > 6 && memcmp (payload, "Exif\0\0", 6) == 0)
+            {
+              payload += 6;
+              payload_len -= 6;
+            }
+          /* Construct an unopened GimpMetadata (avoiding gimp_metadata_new's
+           * preloaded preview_manager, which double-frees inside libgexiv2
+           * 0.16 when open_buf fails on malformed EXIF/XMP packets). */
+          part = g_object_new (GIMP_TYPE_METADATA, NULL);
+          loaded = gexiv2_metadata_open_buf (GEXIV2_METADATA (part),
+                                             payload, payload_len, &error) &&
+                   (i == 0 ? gexiv2_metadata_has_exif (GEXIV2_METADATA (part))
+                           : gexiv2_metadata_has_xmp (GEXIV2_METADATA (part)));
           if (! loaded)
             return fail (r, "FAILED", error ? error->message : "Invalid Photoshop metadata", keys[i]);
+          merge_metadata_tags (GEXIV2_METADATA (part), GEXIV2_METADATA (metadata), i == 0);
         }
       gimp_image_set_metadata (image, metadata, FALSE);
     }
@@ -2967,13 +3042,12 @@ add_layer (Request   *r,
             }
           has_shift = has_shift || (dy != 0);
         }
-      grouped = (targets->len > 1) || has_shift;
+      grouped = TRUE;
       created_ids = json_array_new ();
-      if (grouped)
-        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD,
-                                     has_shift
-                                       ? (targets->len > 1 ? "Duplicate & move layers" : "Duplicate & move layer")
-                                       : "Duplicate layers");
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD,
+                                   has_shift
+                                     ? (targets->len > 1 ? "Duplicate & move layers" : "Duplicate & move layer")
+                                     : (targets->len > 1 ? "Duplicate layers" : "Duplicate layer"));
       for (i = 0; i < targets->len; i++)
         {
           GimpLayer *src = g_ptr_array_index (targets, i);
@@ -7569,6 +7643,7 @@ export_layer_png_cmd (Request   *r,
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
   gboolean     want_mask = FALSE;
+  gboolean     as_rgba = FALSE;
   gboolean     psd = FALSE;
   gboolean     preserve = FALSE;
   gint64       bit_depth = 8;
@@ -7589,6 +7664,8 @@ export_layer_png_cmd (Request   *r,
     bit_depth = raw ? 32 : 16;
   if (json_object_has_member (r->args, "mask") && ! get_bool (r->args, "mask", &want_mask))
     return invalid (r, "mask");
+  if (json_object_has_member (r->args, "asRgba") && ! get_bool (r->args, "asRgba", &as_rgba))
+    return invalid (r, "asRgba");
   if (json_object_has_member (r->args, "bitDepth") &&
       (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16 && ! (raw && bit_depth == 32))))
     return invalid (r, "bitDepth");
@@ -7616,10 +7693,11 @@ export_layer_png_cmd (Request   *r,
         return fail (r, "FAILED", "Layer or mask has zero size", "layerId");
       if (raw)
         {
-          const Babl *format = mask ? babl_format (bit_depth == 32 ? "Y float" :
-                                                   bit_depth == 16 ? "Y u16" : "Y u8")
-                                    : psd ? psd_rgba_format (r->doc->image, bit_depth)
-                                          : raw_rgba_format (bit_depth);
+          const Babl *format = (mask && ! as_rgba)
+                                 ? babl_format (bit_depth == 32 ? "Y float" :
+                                                bit_depth == 16 ? "Y u16" : "Y u8")
+                                 : psd ? psd_rgba_format (r->doc->image, bit_depth)
+                                       : raw_rgba_format (bit_depth);
           gsize       nbytes = (gsize) w * h * babl_format_get_bytes_per_pixel (format);
           g_autofree gchar *pixels = g_malloc (nbytes);
 
@@ -8124,25 +8202,40 @@ static gboolean
 replace_layer_pixels_cmd (Request   *r,
                           GimpLayer *layer)
 {
-  const gchar *path = get_string (r->args, "path");
-  gboolean     raw = FALSE;
-  gboolean     resize_canvas = FALSE;
-  const Babl  *format = babl_format ("R'G'B'A u8");
+  const gchar  *path = get_string (r->args, "path");
+  const gchar  *comp = optional_string (r->args, "component", "layer");
+  gboolean      target_mask = FALSE;
+  gboolean      raw = FALSE;
+  gboolean      resize_canvas = FALSE;
+  const Babl   *format = babl_format ("R'G'B'A u8");
   g_autoptr (GeglBuffer) decoded = NULL;
-  guchar      *rgba = NULL;
-  gint         w = 0, h = 0;
-  gint         cur_w, cur_h;
-  GError      *error = NULL;
-  GimpImage   *image = r->doc->image;
+  guchar       *rgba = NULL;
+  gint          w = 0, h = 0;
+  gint          cur_w, cur_h;
+  GError       *error = NULL;
+  GimpImage    *image = r->doc->image;
+  GimpLayerMask *mask = NULL;
   GimpDrawable *drawable = GIMP_DRAWABLE (layer);
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
-  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
-    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (g_strcmp0 (comp, "mask") == 0)
+    {
+      mask = gimp_layer_get_mask (layer);
+      if (! mask)
+        return fail (r, "INVALID_TARGET", "Layer does not have a mask", "component");
+      target_mask = TRUE;
+      drawable = GIMP_DRAWABLE (mask);
+    }
+  else if (g_strcmp0 (comp, "layer") != 0)
+    return invalid (r, "component");
+  if (gimp_item_is_content_locked (GIMP_ITEM (drawable), NULL))
+    return fail (r, "TARGET_LOCKED",
+                 target_mask ? "Layer mask content is locked" : "Layer content is locked",
+                 target_mask ? "component" : "layerId");
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
-  if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+  if (! target_mask && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     return fail (r, "UNSUPPORTED_TARGET", "Cannot replace pixels on a group layer", "layerId");
 
   if (json_object_has_member (r->args, "resizeCanvas") &&
@@ -8183,28 +8276,47 @@ replace_layer_pixels_cmd (Request   *r,
       g_object_unref (pb_rgba);
     }
 
-  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer pixels");
-  if (resize_canvas && (w != gimp_image_get_width (image) || h != gimp_image_get_height (image)))
-    gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, 0, 0, NULL);
-  if (GIMP_IS_TEXT_LAYER (layer))
-    rasterize_layer_content (layer);
-  if (! gimp_drawable_has_alpha (drawable))
-    gimp_layer_add_alpha (layer);
-  cur_w = gimp_item_get_width (GIMP_ITEM (layer));
-  cur_h = gimp_item_get_height (GIMP_ITEM (layer));
-  if (cur_w != w || cur_h != h)
-    gimp_item_resize (GIMP_ITEM (layer), gimp_get_user_context (image->gimp),
-                      GIMP_FILL_TRANSPARENT, w, h, 0, 0);
-  gimp_drawable_push_undo (drawable, "Update layer pixels", NULL, 0, 0, w, h);
-  {
-    GeglRectangle rect = { 0, 0, w, h };
-    GeglBuffer   *buf = gimp_drawable_get_buffer (drawable);
-    if (decoded)
-      gegl_buffer_copy (decoded, &rect, GEGL_ABYSS_NONE, buf, &rect);
-    else
-      gegl_buffer_set (buf, &rect, 0, format, rgba, GEGL_AUTO_ROWSTRIDE);
-  }
-  gimp_drawable_update (drawable, 0, 0, w, h);
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
+                               target_mask ? "Update layer mask" : "Update layer pixels");
+  if (target_mask)
+    {
+      GeglBuffer *buf = gimp_drawable_get_buffer (drawable);
+      gint        mw = MIN (w, gegl_buffer_get_width (buf));
+      gint        mh = MIN (h, gegl_buffer_get_height (buf));
+      GeglRectangle rect = { 0, 0, mw, mh };
+      gint        src_stride = w * babl_format_get_bytes_per_pixel (format);
+
+      gimp_drawable_push_undo (drawable, "Update layer mask", NULL, 0, 0, mw, mh);
+      if (decoded)
+        gegl_buffer_copy (decoded, &rect, GEGL_ABYSS_NONE, buf, &rect);
+      else
+        gegl_buffer_set (buf, &rect, 0, format, rgba, src_stride);
+      gimp_drawable_update (drawable, 0, 0, mw, mh);
+    }
+  else
+    {
+      if (resize_canvas && (w != gimp_image_get_width (image) || h != gimp_image_get_height (image)))
+        gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, 0, 0, NULL);
+      if (GIMP_IS_TEXT_LAYER (layer))
+        rasterize_layer_content (layer);
+      if (! gimp_drawable_has_alpha (drawable))
+        gimp_layer_add_alpha (layer);
+      cur_w = gimp_item_get_width (GIMP_ITEM (layer));
+      cur_h = gimp_item_get_height (GIMP_ITEM (layer));
+      if (cur_w != w || cur_h != h)
+        gimp_item_resize (GIMP_ITEM (layer), gimp_get_user_context (image->gimp),
+                          GIMP_FILL_TRANSPARENT, w, h, 0, 0);
+      gimp_drawable_push_undo (drawable, "Update layer pixels", NULL, 0, 0, w, h);
+      {
+        GeglRectangle rect = { 0, 0, w, h };
+        GeglBuffer   *buf = gimp_drawable_get_buffer (drawable);
+        if (decoded)
+          gegl_buffer_copy (decoded, &rect, GEGL_ABYSS_NONE, buf, &rect);
+        else
+          gegl_buffer_set (buf, &rect, 0, format, rgba, GEGL_AUTO_ROWSTRIDE);
+      }
+      gimp_drawable_update (drawable, 0, 0, w, h);
+    }
   gimp_image_undo_group_end (image);
   g_free (rgba);
   r->doc->revision++;
@@ -9126,32 +9238,47 @@ static gboolean
 apply_lut_cmd (Request   *r,
                GimpLayer *layer)
 {
-  GimpImage   *image = r->doc->image;
-  const gchar *preset = optional_string (r->args, "preset", NULL);
-  const gchar *cube_path = optional_string (r->args, "cubePath", NULL);
-  gdouble      strength = 1.0;
-  gboolean     as_new = TRUE;
-  CubeLut3D    lut = { 0, NULL };
-  gboolean     has_cube = FALSE;
-  gint         w, h, ox = 0, oy = 0;
-  gfloat      *rgba;
-  gsize        npix, i;
-  const gchar *label = "3D LUT Grade";
+  GimpImage     *image = r->doc->image;
+  const gchar   *preset = optional_string (r->args, "preset", NULL);
+  const gchar   *cube_path = optional_string (r->args, "cubePath", NULL);
+  const gchar   *comp = optional_string (r->args, "component", "layer");
+  gboolean       target_mask = FALSE;
+  GimpLayerMask *target_layer_mask = NULL;
+  gdouble        strength = 1.0;
+  gboolean       as_new = TRUE;
+  CubeLut3D      lut = { 0, NULL };
+  gboolean       has_cube = FALSE;
+  gint           w, h, ox = 0, oy = 0;
+  gfloat        *rgba;
+  gsize          npix, i;
+  const gchar   *label = "3D LUT Grade";
 
   if (! preset && ! cube_path)
     return invalid (r, "preset");
+  if (g_strcmp0 (comp, "mask") == 0)
+    {
+      target_layer_mask = gimp_layer_get_mask (layer);
+      if (! target_layer_mask)
+        return fail (r, "INVALID_TARGET", "Layer does not have a mask", "component");
+      target_mask = TRUE;
+    }
+  else if (g_strcmp0 (comp, "layer") != 0)
+    return invalid (r, "component");
   if (json_object_has_member (r->args, "strength") &&
       (! get_number (r->args, "strength", &strength) || strength < 0.0 || strength > 1.0))
     return invalid (r, "strength");
   if (json_object_has_member (r->args, "asNewLayer") &&
       ! get_bool (r->args, "asNewLayer", &as_new))
     return invalid (r, "asNewLayer");
-  if (! as_new && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+  if (! as_new && ! target_mask && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     return fail (r, "UNSUPPORTED_TARGET",
                  "Cannot apply a 3D LUT in-place to a layer group; enable 'as new layer' instead",
                  "layerId");
-  if (! as_new && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
-    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (! as_new && gimp_item_is_content_locked (
+        target_mask ? GIMP_ITEM (target_layer_mask) : GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED",
+                 target_mask ? "Layer mask content is locked" : "Layer content is locked",
+                 target_mask ? "component" : "layerId");
 
   if (cube_path)
     {
@@ -9165,7 +9292,19 @@ apply_lut_cmd (Request   *r,
       label = preset;
     }
 
-  if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+  if (target_mask)
+    {
+      GeglBuffer *mbuf = gimp_drawable_get_buffer (GIMP_DRAWABLE (target_layer_mask));
+      GeglRectangle rect;
+      w = gegl_buffer_get_width (mbuf);
+      h = gegl_buffer_get_height (mbuf);
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+      rect.x = 0; rect.y = 0; rect.width = w; rect.height = h;
+      rgba = g_new (gfloat, (gsize) w * (gsize) h * 4u);
+      gegl_buffer_get (mbuf, &rect, 1.0, babl_format ("R'G'B'A float"),
+                       rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+    }
+  else if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     {
       GeglRectangle rect;
       w = gimp_image_get_width (image);
@@ -9243,18 +9382,19 @@ apply_lut_cmd (Request   *r,
     }
   else
     {
-      GimpDrawable *drawable = GIMP_DRAWABLE (layer);
+      GimpDrawable *drawable = target_mask ? GIMP_DRAWABLE (target_layer_mask) : GIMP_DRAWABLE (layer);
       GeglBuffer   *buffer;
       gint          stride = w * 4 * sizeof (gfloat);
 
-      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Apply 3D LUT");
-      if (GIMP_IS_TEXT_LAYER (layer))
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
+                                   target_mask ? "Apply 3D LUT to mask" : "Apply 3D LUT");
+      if (! target_mask && GIMP_IS_TEXT_LAYER (layer))
         rasterize_layer_content (layer);
       buffer = gimp_drawable_get_buffer (drawable);
 
       w = MIN (w, MIN (gimp_item_get_width (GIMP_ITEM (drawable)), gegl_buffer_get_width (buffer)));
       h = MIN (h, MIN (gimp_item_get_height (GIMP_ITEM (drawable)), gegl_buffer_get_height (buffer)));
-      gimp_drawable_push_undo (drawable, "Apply 3D LUT", NULL, 0, 0, w, h);
+      gimp_drawable_push_undo (drawable, target_mask ? "Apply 3D LUT to mask" : "Apply 3D LUT", NULL, 0, 0, w, h);
       {
         GeglRectangle rect = { 0, 0, w, h };
         gegl_buffer_set (buffer,
@@ -9312,16 +9452,19 @@ remap_item_uids (GimpItem   *item,
       gchar *uid = g_uuid_string_random ();
 
       g_hash_table_replace (uids, g_strdup (old), uid);
-      attach_uid (item, key, uid, FALSE);
+      /* Must pass undo=TRUE on an attached item inside add_layer's undo group
+       * because upstream gimp_item_parasite_attach() unconditionally ends an
+       * undo group for undoable parasites even when push_undo is FALSE. */
+      attach_uid (item, key, uid, TRUE);
     }
   else if (old)
     {
       const gchar *uid = g_hash_table_lookup (uids, old);
 
       if (uid)
-        attach_uid (item, key, uid, FALSE);
+        attach_uid (item, key, uid, TRUE);
       else
-        gimp_item_parasite_detach (item, key, FALSE);
+        gimp_item_parasite_detach (item, key, TRUE);
     }
 
   for (i = 0; children && i < gimp_container_get_n_children (children); i++)

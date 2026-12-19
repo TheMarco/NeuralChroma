@@ -284,6 +284,7 @@ interface RelightStudioDialogProps {
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onCommit: (
@@ -301,6 +302,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onCommit,
@@ -312,6 +314,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     h: number;
     revision?: number;
     session?: string;
+    component?: "layer" | "mask";
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -342,7 +345,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -350,6 +353,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
           h: buf.h,
           revision: buf.revision,
           session: buf.session,
+          component: buf.component ?? targetComponent,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -367,7 +371,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   // Live 60fps WebGL2 Relight Preview
   useEffect(() => {
@@ -397,7 +401,11 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const handleCommit = async (asNewLayer: boolean) => {
     const src = srcRef.current;
     if (!src) return;
-    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+      component: src.component ?? targetComponent,
+    };
     if (src.rgbaF32) {
       const relitF32 = processRelightFloat32(src.rgbaF32, src.w, src.h, {
         ambient,

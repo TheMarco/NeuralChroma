@@ -196,6 +196,19 @@ pub fn active_worker_pid() -> Option<u32> {
     }
 }
 
+/// Kills the active worker process ONLY when a request is genuinely in flight.
+/// Returns `false` and leaves an idle worker running if no request is active.
+pub fn cancel_active_request() -> bool {
+    let guard = match active_request_slot().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if guard.is_none() {
+        return false;
+    }
+    force_kill_active_worker()
+}
+
 pub fn force_kill_active_worker() -> bool {
     let Some(pid) = active_worker_pid() else { return false };
     #[cfg(unix)]

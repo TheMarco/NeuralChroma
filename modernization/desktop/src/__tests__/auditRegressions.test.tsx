@@ -4,7 +4,14 @@ import { computeDirtyInvalidationPlan, shouldAcceptSnapshot } from "../utils/sna
 import { ExportDialog } from "../components/ExportDialog";
 import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
-import { agentRunSkill, type DocumentSnapshot, type ImportedPsdLayer, type RecoveryEntry } from "../protocol";
+import {
+  agentRunSkill,
+  layerCommitRgbaBytes,
+  layerExportStudioBuffer,
+  type DocumentSnapshot,
+  type ImportedPsdLayer,
+  type RecoveryEntry,
+} from "../protocol";
 import {
   BlendPreviewQueue, SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
   placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
@@ -616,4 +623,58 @@ it("matches full-resolution CPU relighting across sharp depth edges in a smaller
     const index = ((y * scale + 4) * w + x * scale + 4) * 4;
     expect(preview[(y * (w / scale) + x) * 4]).toBeCloseTo(full[index], 6);
   }
+});
+
+it("forwards mask component through studio export and commit IPC frames", async () => {
+  const headerJson = JSON.stringify({
+    width: 1,
+    height: 1,
+    offsetX: 0,
+    offsetY: 0,
+    bitDepth: 8,
+    component: "mask",
+    linear: false,
+    session: "W1",
+    revision: 9,
+  });
+  const enc = new TextEncoder().encode(headerJson);
+  const pad = (4 - ((4 + enc.byteLength) % 4)) % 4;
+  const frame = new Uint8Array(4 + enc.byteLength + pad + 4);
+  new DataView(frame.buffer).setUint32(0, enc.byteLength + pad, true);
+  frame.set(enc, 4);
+  frame.fill(0x20, 4 + enc.byteLength, 4 + enc.byteLength + pad);
+  frame.set([128, 128, 128, 255], 4 + enc.byteLength + pad);
+
+  invoke.mockReset().mockResolvedValueOnce(frame.buffer);
+  const exported = await layerExportStudioBuffer("doc-1", 1, "W1", "layer-1", "mask");
+  expect(invoke).toHaveBeenCalledWith("layer_export_studio_buffer", {
+    expectedSession: "W1",
+    document: "doc-1",
+    incarnation: 1,
+    layerId: "layer-1",
+    component: "mask",
+  });
+  expect(exported.component).toBe("mask");
+  expect(exported.data).toEqual(new Uint8Array([128, 128, 128, 255]));
+
+  invoke.mockReset().mockResolvedValueOnce({ ok: true, data: { snapshot } });
+  await layerCommitRgbaBytes({
+    document: "doc-1",
+    incarnation: 1,
+    expectedSession: "W1",
+    baseRevision: 9,
+    layerId: "layer-1",
+    component: "mask",
+    width: 1,
+    height: 1,
+    rgba: new Uint8Array([64, 64, 64, 255]),
+  });
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const [cmd, rawPayload] = invoke.mock.calls[0];
+  expect(cmd).toBe("layer_commit_rgba_bytes");
+  const bytes = new Uint8Array(rawPayload as ArrayBuffer);
+  const hdrLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hdrLen)));
+  expect(meta.component).toBe("mask");
+  expect(meta.layerId).toBe("layer-1");
 });

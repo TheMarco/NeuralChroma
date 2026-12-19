@@ -23,6 +23,7 @@ interface ColorWheelsAndPresetsDialogProps {
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onApplyPresetLut: (preset: LutPresetId) => Promise<void>;
@@ -149,6 +150,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onApplyPresetLut,
@@ -190,7 +192,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, targetComponent)
       .then((buf) => {
         if (!alive) return;
         setRawImage(buf);
@@ -200,7 +202,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   if (!open || !layer) return null;
 
@@ -209,6 +211,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const commitMeta: StudioCommitMeta = {
       expectedSession: rawImage.session,
       baseRevision: rawImage.revision,
+      component: rawImage.component ?? targetComponent,
     };
     const w = rawImage.w;
     const h = rawImage.h;

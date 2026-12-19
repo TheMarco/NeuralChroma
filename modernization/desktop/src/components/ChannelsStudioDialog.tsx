@@ -17,6 +17,7 @@ interface ChannelsStudioDialogProps {
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onApplyRgbaToLayer: (
@@ -35,6 +36,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onApplyRgbaToLayer,
@@ -46,6 +48,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     h: number;
     revision?: number;
     session?: string;
+    component?: "layer" | "mask";
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -82,7 +85,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -90,6 +93,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
           h: buf.h,
           revision: buf.revision,
           session: buf.session,
+          component: buf.component ?? targetComponent,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -104,7 +108,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, initialTab, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, initialTab, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   const computeBlendIfRgba = (src: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(src.length);
@@ -250,7 +254,11 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const handleApplyBlendIf = async () => {
     const src = srcRef.current;
     if (!src) return;
-    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+      component: src.component ?? targetComponent,
+    };
     if (src.rgbaF32) {
       const fullF32 = processBlendIfFloat32(src.rgbaF32, blackLo, blackHi, whiteLo, whiteHi);
       await onApplyRgbaToLayer(fullF32, src.w, src.h, undefined, commitMeta);
@@ -265,7 +273,11 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const handleExtractChannelLayer = async () => {
     const src = srcRef.current;
     if (!src) return;
-    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+      component: src.component ?? targetComponent,
+    };
     if (src.rgbaF32) {
       const outF32 = extractChannelPlateFloat32(src.rgbaF32, channel);
       await onApplyRgbaToLayer(outF32, src.w, src.h, `Plate · ${channel.toUpperCase()}`, commitMeta);

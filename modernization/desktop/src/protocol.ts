@@ -1891,7 +1891,8 @@ export async function layerExportStudioBuffer(
   document: string,
   incarnation: number,
   expectedSession: string,
-  layerId: string
+  layerId: string,
+  component: "layer" | "mask" = "layer"
 ): Promise<{
   width: number;
   height: number;
@@ -1901,6 +1902,7 @@ export async function layerExportStudioBuffer(
   revision?: number;
   session?: string;
   linear?: boolean;
+  component?: "layer" | "mask";
   data: Uint8Array;
 }> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_studio_buffer", {
@@ -1908,6 +1910,7 @@ export async function layerExportStudioBuffer(
     incarnation,
     expectedSession,
     layerId,
+    component,
   });
   const { meta, pixels } = decodePackedBinary<{
     width: number;
@@ -1918,6 +1921,7 @@ export async function layerExportStudioBuffer(
     revision?: number;
     session?: string | null;
     linear?: boolean;
+    component?: "layer" | "mask";
   }>(raw);
   const bitDepth: 8 | 16 | 32 =
     meta.bitDepth === 32 ? 32 : meta.bitDepth === 16 ? 16 : 8;
@@ -1930,6 +1934,7 @@ export async function layerExportStudioBuffer(
     revision: typeof meta.revision === "number" ? meta.revision : undefined,
     session: typeof meta.session === "string" && meta.session ? meta.session : undefined,
     linear: typeof meta.linear === "boolean" ? meta.linear : undefined,
+    component: meta.component === "mask" ? "mask" : component,
     data: pixels,
   };
 }
@@ -1940,6 +1945,7 @@ export async function layerCommitRgbaBytes(params: {
   expectedSession: string;
   baseRevision?: number;
   layerId?: string;
+  component?: "layer" | "mask";
   width: number;
   height: number;
   rgba: Uint8Array | Float32Array;
@@ -1962,6 +1968,7 @@ export async function layerCommitRgbaBytes(params: {
       expectedSession: params.expectedSession,
       baseRevision: params.baseRevision,
       layerId: params.layerId,
+      component: params.component,
       width: params.width,
       height: params.height,
       bitDepth,

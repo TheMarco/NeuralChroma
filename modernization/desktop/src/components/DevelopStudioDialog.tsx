@@ -44,6 +44,7 @@ interface DevelopStudioDialogProps {
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   initialXmpPreset?: ImportedXmpPreset | null;
   busy: boolean;
   onClose: () => void;
@@ -62,6 +63,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   initialXmpPreset,
   busy,
   onClose,
@@ -74,6 +76,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     h: number;
     revision?: number;
     session?: string;
+    component?: "layer" | "mask";
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     previewW: number;
@@ -300,7 +303,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     let alive = true;
     srcImageRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
       .then((buf) => {
         if (!alive) return;
         srcImageRef.current = {
@@ -308,6 +311,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
           h: buf.h,
           revision: buf.revision,
           session: buf.session,
+          component: buf.component ?? targetComponent,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           previewW: buf.pw,
@@ -323,7 +327,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   // Unified single-source-of-truth Develop pipeline: preview and commit execute the exact
   // same float32 math (processDevelopFloat32), using unclipped HDR float32 preview input
@@ -413,6 +417,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
+      component: src.component ?? targetComponent,
     };
     if (src.rgbaF32) {
       const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -249,7 +250,7 @@ pub struct McpRunJob {
     pub error: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct McpToolOutput {
     assets: Vec<McpOutputAsset>,
     text_output: String,
@@ -2412,7 +2413,12 @@ fn structured_output(result: &Value) -> Option<&Value> {
 fn pending_status(status: &str) -> bool {
     matches!(status.trim().to_ascii_lowercase().as_str(),
         "queued" | "pending" | "starting" | "processing" | "running" |
-        "in_progress" | "in-progress" | "submitted" | "created")
+        "in_progress" | "in-progress" | "in_queue" | "in-queue" |
+        "waiting" | "enqueued" | "submitted" | "created")
+}
+
+fn is_soft_submit_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "created" | "submitted")
 }
 
 #[derive(Default)]
@@ -2635,9 +2641,30 @@ fn extract_json_payloads(reply: &Value) -> Vec<Value> {
     payloads
 }
 
-fn explicit_job_id(value: &Value) -> Option<&str> {
-    ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
-        .into_iter().find_map(|key| value[key].as_str().filter(|id| !id.trim().is_empty()))
+fn json_id_value(value: &Value) -> Option<Cow<'_, str>> {
+    if let Some(s) = value.as_str() {
+        (!s.trim().is_empty()).then_some(Cow::Borrowed(s))
+    } else if let Some(n) = value.as_u64() {
+        Some(Cow::Owned(n.to_string()))
+    } else if let Some(n) = value.as_i64() {
+        Some(Cow::Owned(n.to_string()))
+    } else {
+        None
+    }
+}
+
+fn explicit_job_id(value: &Value) -> Option<Cow<'_, str>> {
+    [
+        "job_id", "jobId",
+        "prediction_id", "predictionId",
+        "task_id", "taskId",
+        "generation_id", "generationId",
+        "inference_id", "inferenceId",
+        "render_id", "renderId",
+        "run_id", "runId",
+    ]
+    .into_iter()
+    .find_map(|key| json_id_value(&value[key]))
 }
 
 fn is_explicit_job_type(value: &Value) -> bool {
@@ -2670,16 +2697,31 @@ fn is_non_job_readiness_status(status: &str) -> bool {
     )
 }
 
-fn job_owner(value: &Value, job_object: bool) -> Option<&str> {
+fn job_owner(value: &Value, job_object: bool) -> Option<Cow<'_, str>> {
     explicit_job_id(value).or_else(|| {
-        let id = value["id"].as_str().filter(|id| !id.trim().is_empty())?;
-        if is_explicit_job_type(value) { return Some(id); }
-        if id.starts_with("asset_") { return None; }
-        if job_object { return Some(id); }
-        if is_non_job_type(value) { return None; }
-        ["status", "state"].iter().any(|k| {
-            value[*k].as_str().is_some_and(|s| !s.trim().is_empty() && !is_non_job_readiness_status(s))
-        }).then_some(id)
+        if let Some(id) = json_id_value(&value["id"]) {
+            if is_explicit_job_type(value) { return Some(id); }
+            if id.starts_with("asset_") { return None; }
+            if job_object { return Some(id); }
+            if is_non_job_type(value) { return None; }
+            let has_job_status = ["status", "state"].iter().any(|k| {
+                value[*k].as_str().is_some_and(|s| !s.trim().is_empty() && !is_non_job_readiness_status(s))
+            });
+            if has_job_status { return Some(id); }
+        }
+        // Queue providers (e.g. fal.ai) identify jobs with `request_id` alongside
+        // an explicit lifecycle status (`{"status": "IN_QUEUE", "request_id": "..."}`).
+        // Restrict to leaf lifecycle objects so trace `request_id` wrappers are unaffected.
+        if !is_non_job_type(value)
+            && lifecycle_status(value).is_some()
+            && value.get("job").is_none()
+            && value.get("jobs").is_none()
+        {
+            if let Some(id) = ["request_id", "requestId"].into_iter().find_map(|k| json_id_value(&value[k])) {
+                return Some(id);
+            }
+        }
+        None
     })
 }
 
@@ -2740,7 +2782,7 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
             if value.get("jobs").is_some() { return None; }
             value.get("job").and_then(|job| job_owner(job, true))
         });
-        if let Some(id) = owner {
+        if let Some(id) = owner.as_deref() {
             if id != jid {
                 owners.foreign = true;
                 owners.foreign_uncontained = true;
@@ -2749,6 +2791,7 @@ fn scope_polled_jobs_with_submitted(value: &mut Value, jid: &str, submitted_ids:
             owners.requested = true;
         }
         let unowned = owner.is_none();
+        drop(owner);
         let mut child_owners = PollOwners::default();
         if let Some(map) = value.as_object_mut() {
             map.retain(|key, child| {
@@ -2846,8 +2889,8 @@ fn scope_poll_reply_with_submitted(reply: &mut Value, jid: &str, submitted_ids: 
             _ => idx,
         };
         if let Some(id) = job_owner(&blocks[idx], false) {
-            explicit[start] |= id == jid;
-            rejected[start] |= id != jid;
+            explicit[start] |= id.as_ref() == jid;
+            rejected[start] |= id.as_ref() != jid;
         }
         if start != idx && !submitted_object(&blocks[start], submitted_ids) {
             if let Some((key, marker)) = submitted_marker(&blocks[idx], submitted_ids) {
@@ -2942,7 +2985,7 @@ fn prune_unowned_for_job_ex(
             if value.get("jobs").is_some() { return None; }
             value.get("job").and_then(|job| job_owner(job, true))
         });
-        if owner == Some(jid) { return true; }
+        if owner.as_deref() == Some(jid) { return true; }
         value.as_object().is_some_and(|map| {
             map.iter().any(|(k, v)| {
                 !is_non_job_metadata_key(&normalized_output_key(k), v)
@@ -2956,7 +2999,7 @@ fn prune_unowned_for_job_ex(
             if value.get("jobs").is_some() { return None; }
             value.get("job").and_then(|job| job_owner(job, true))
         });
-        if owner == Some(jid) { return false; }
+        if owner.as_deref() == Some(jid) { return false; }
         value.as_object().is_some_and(|map| {
             map.iter().any(|(k, v)| {
                 (k == "jobs" && !v.as_array().is_some_and(Vec::is_empty))
@@ -2991,7 +3034,9 @@ fn prune_unowned_for_job_ex(
                 value.get("job").and_then(|job| job_owner(job, true))
             })
         };
-        if owner == Some(jid) { return; }
+        let is_requested_owner = owner.as_deref() == Some(jid);
+        drop(owner);
+        if is_requested_owner { return; }
         let has_req = external_owner || has_requested(value, jid, job_object);
         let single_wrapper = allow_status && has_req && !contains_list(value, jid, job_object);
         if let Some(map) = value.as_object_mut() {
@@ -3042,7 +3087,34 @@ fn empty_job_list(value: &Value, job_object: bool, has_owner: bool) -> bool {
 }
 
 fn failed_status(status: &str) -> bool {
-    matches!(status.trim().to_ascii_lowercase().as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled")
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "failure" | "error" | "canceled" | "cancelled"
+            | "rejected" | "refused" | "blocked" | "denied"
+            | "aborted" | "expired" | "timed_out" | "timed-out" | "timeout"
+    )
+}
+
+fn explicit_bool_failure(value: &Value) -> bool {
+    value.get("success").and_then(Value::as_bool) == Some(false)
+        || value.get("ok").and_then(Value::as_bool) == Some(false)
+}
+
+fn extract_error_detail(value: &Value) -> Option<String> {
+    for key in ["error", "message", "detail", "reason"] {
+        let Some(v) = value.get(key) else { continue };
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+        if let Some(obj) = v.as_object() {
+            for sub in ["message", "detail", "reason", "error"] {
+                if let Some(s) = obj.get(sub).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn completed_status(status: &str) -> bool {
@@ -3074,11 +3146,19 @@ fn status_label(value: &Value) -> Option<&str> {
 
 // Unknown provider labels (e.g. "ok") cannot override a known lifecycle.
 fn lifecycle_status(value: &Value) -> Option<&str> {
-    status_label(value).filter(|s| lifecycle_status_priority(s) < 3)
+    let explicit = status_label(value).filter(|s| lifecycle_status_priority(s) < 3);
+    if explicit.is_some_and(failed_status) {
+        return explicit;
+    }
+    if explicit_bool_failure(value) {
+        return Some("error");
+    }
+    explicit
 }
 
 fn completed_job_text(value: &Value) -> Option<&str> {
-    completed_job_text_for(value, job_owner(value, true))
+    let owner = job_owner(value, true);
+    completed_job_text_for(value, owner.as_deref())
 }
 
 fn completed_job_text_for<'a>(value: &'a Value, owner: Option<&str>) -> Option<&'a str> {
@@ -3093,14 +3173,15 @@ fn completed_job_text_for<'a>(value: &'a Value, owner: Option<&str>) -> Option<&
         for item in items {
             if !item.is_object() { continue; }
             let id = job_owner(item, matches!(key, "job" | "jobs"));
-            if id.is_some() && owner.is_some() && id != owner { continue; }
-            if child.is_array() && (owner.is_none() || id != owner) { continue; }
+            let id_ref = id.as_deref();
+            if id_ref.is_some() && owner.is_some() && id_ref != owner { continue; }
+            if child.is_array() && (owner.is_none() || id_ref != owner) { continue; }
             let status = lifecycle_status(item);
             if status.is_some_and(|s| pending_status(s) || failed_status(s)) { continue; }
-            if id.is_none() && key != "job" && (status.is_none() || is_non_job_type(item)) { continue; }
-            let explicit = status.is_some() && (id.is_some() || key == "job");
+            if id_ref.is_none() && key != "job" && (status.is_none() || is_non_job_type(item)) { continue; }
+            let explicit = status.is_some() && (id_ref.is_some() || key == "job");
             if !explicit && fallback.is_some() { continue; }
-            if let Some(text) = completed_job_text_for(item, id.or(owner)) {
+            if let Some(text) = completed_job_text_for(item, id_ref.or(owner)) {
                 if explicit { return Some(text); }
                 fallback = Some(text);
             }
@@ -3116,7 +3197,7 @@ fn completed_job_text_for<'a>(value: &'a Value, owner: Option<&str>) -> Option<&
 // A jobs list can inherit a pending state, but aggregate success does
 // not establish that any particular member has finished.
 struct JobRecord<'a> {
-    id: Option<&'a str>,
+    id: Option<Cow<'a, str>>,
     status: Option<&'a str>,
     payload: &'a Value,
     from_jobs: bool,
@@ -3168,11 +3249,13 @@ fn normalize_jobs<'a>(
         }
         return;
     }
-    if nested.len() == 1 && (owner.is_none() || nested[0].id.is_none() || nested[0].id == owner) {
+    if nested.len() == 1 && (owner.is_none() || nested[0].id.is_none() || nested[0].id.as_deref() == owner.as_deref()) {
         let child = &mut nested[0];
         let anonymous = child.id.is_none();
         let from_list = child.from_jobs;
-        child.id = child.id.or(owner);
+        if child.id.is_none() {
+            child.id = owner.clone();
+        }
         let owned = child.id.is_some();
         // Only a named owner adopting its own inner record clears `from_jobs`;
         // an anonymous `job` wrapping `jobs: [...]` stays list-derived so outer
@@ -3234,16 +3317,16 @@ fn normalize_jobs<'a>(
     // > explicit named-child completion.
     if (owner.is_some() || job_object || status.is_some_and(|s| pending_status(s) || failed_status(s)))
         && nested.len() > 1
-        && nested.iter().all(|rec| rec.id.is_none() || (owner.is_some() && rec.id == owner))
+        && nested.iter().all(|rec| rec.id.is_none() || (owner.is_some() && rec.id.as_deref() == owner.as_deref()))
     {
         let explicit_child_fail = nested.iter()
             .find(|r| r.status.is_some_and(failed_status)
                 && !r.status_from_preview
-                && (!r.from_jobs || (owner.is_some() && r.id == owner)))
+                && (!r.from_jobs || (owner.is_some() && r.id.as_deref() == owner.as_deref())))
             .and_then(|r| r.status);
-        let named_child_completed = owner.and_then(|oid| {
+        let named_child_completed = owner.as_deref().and_then(|oid| {
             nested.iter()
-                .find(|r| r.id == Some(oid) && !r.status_from_preview && r.status.is_some_and(completed_status))
+                .find(|r| r.id.as_deref() == Some(oid) && !r.status_from_preview && r.status.is_some_and(completed_status))
                 .and_then(|r| r.status)
         });
         let effective = status.filter(|s| failed_status(s))
@@ -3279,20 +3362,22 @@ fn normalize_jobs<'a>(
 
 #[derive(Default)]
 struct RemoteJob<'a> {
-    ids: Vec<&'a str>,
-    unsettled_jobs: Vec<(&'a str, &'a Value)>,
+    ids: Vec<Cow<'a, str>>,
+    unsettled_jobs: Vec<(Cow<'a, str>, &'a Value)>,
     unsettled_orders: Vec<usize>,
-    pending_jobs: Vec<(Option<&'a str>, &'a str)>,
-    completed_ids: Vec<Option<&'a str>>,
+    pending_jobs: Vec<(Option<Cow<'a, str>>, &'a str)>,
+    completed_ids: Vec<Option<Cow<'a, str>>>,
     completed_payloads: Vec<&'a Value>,
-    completed_payload_ids: Vec<&'a str>,
+    completed_payload_ids: Vec<Cow<'a, str>>,
     completed_payload_submitted: Vec<bool>,
     completed_orders: Vec<usize>,
-    failed_jobs: Vec<(Option<&'a str>, &'a str)>,
+    failed_jobs: Vec<(Option<Cow<'a, str>>, &'a str)>,
+    failed_details: Vec<Option<String>>,
     next_order: usize,
 }
 
 impl<'a> RemoteJob<'a> {
+    #[cfg(test)]
     fn inspect(&mut self, value: &'a Value, job_object: bool) {
         let empty = HashSet::new();
         self.inspect_with_submitted(value, job_object, &empty, false);
@@ -3310,7 +3395,7 @@ impl<'a> RemoteJob<'a> {
         for JobRecord { id, status, payload, .. } in records {
             let order = self.next_order;
             self.next_order += 1;
-            if let Some(id) = id { self.ids.push(id); }
+            if let Some(ref id) = id { self.ids.push(id.clone()); }
             let Some(status) = status else {
                 if let Some(id) = id {
                     if !block_submitted {
@@ -3324,8 +3409,9 @@ impl<'a> RemoteJob<'a> {
                 self.pending_jobs.push((id, status));
             } else if failed_status(status) {
                 self.failed_jobs.push((id, status));
+                self.failed_details.push(extract_error_detail(payload));
             } else if completed_status(status) && !empty_job_list(payload, true, id.is_some()) {
-                self.completed_ids.push(id);
+                self.completed_ids.push(id.clone());
                 if let Some(cid) = id {
                     self.completed_payloads.push(payload);
                     self.completed_payload_ids.push(cid);
@@ -3336,43 +3422,54 @@ impl<'a> RemoteJob<'a> {
         }
     }
 
+    #[cfg(test)]
     fn submission_pending_ids(&mut self, submitted: &HashSet<String>, failures: &mut Vec<String>) -> Vec<String> {
+        let empty = HashSet::new();
+        self.submission_pending_ids_with_uris(submitted, &empty, failures)
+    }
+
+    fn submission_pending_ids_with_uris(
+        &mut self,
+        submitted: &HashSet<String>,
+        submitted_uris: &HashSet<String>,
+        failures: &mut Vec<String>,
+    ) -> Vec<String> {
         let mut pending = Vec::new();
-        let mut accounted = HashSet::new();
-        for &(id, _) in &self.pending_jobs {
+        let mut accounted: HashSet<String> = HashSet::new();
+        for (id, _) in &self.pending_jobs {
             match id {
-                Some(id) if accounted.insert(id) => pending.push(id.to_owned()),
+                Some(id) if accounted.insert(id.as_ref().to_owned()) => pending.push(id.as_ref().to_owned()),
                 None => failures.push("MCP remote job is pending without a job ID".into()),
                 _ => {}
             }
         }
         // Only a sole job can claim output from the entire envelope. Wait
         // for extraction to decide its fate, including native image blocks.
-        let multiple = self.ids.windows(2).any(|ids| ids[0] != ids[1]);
+        let multiple = self.ids.windows(2).any(|ids| ids[0].as_ref() != ids[1].as_ref());
         if !multiple && self.pending_jobs.is_empty() && self.failed_jobs.is_empty() {
             return pending;
         }
-        accounted.extend(self.completed_ids.iter().flatten().copied());
-        accounted.extend(self.failed_jobs.iter().filter_map(|&(id, _)| id));
+        accounted.extend(self.completed_ids.iter().flatten().map(|id| id.as_ref().to_owned()));
+        accounted.extend(self.failed_jobs.iter().filter_map(|(id, _)| id.as_ref().map(|s| s.as_ref().to_owned())));
         let mut promoted = false;
-        for (&(id, payload), &order) in self.unsettled_jobs.iter().zip(&self.unsettled_orders) {
-            if accounted.contains(id) { continue; }
+        for ((id, payload), &order) in self.unsettled_jobs.iter().zip(&self.unsettled_orders) {
+            if accounted.contains(id.as_ref()) { continue; }
             let mut ids = Vec::new();
             collect_asset_ids_from_json(payload, submitted, &mut ids);
             let mut image = false;
-            collect_urls_from_json(payload, false, submitted, &mut |_, is_image| image |= is_image);
+            collect_urls_from_json_ex(payload, false, false, false, submitted, submitted_uris, &mut |_, is_image| image |= is_image);
             if image || !ids.is_empty() {
-                accounted.insert(id);
-                self.completed_ids.push(Some(id));
+                accounted.insert(id.as_ref().to_owned());
+                self.completed_ids.push(Some(id.clone()));
                 self.completed_payloads.push(payload);
-                self.completed_payload_ids.push(id);
+                self.completed_payload_ids.push(id.clone());
                 self.completed_payload_submitted.push(false);
                 self.completed_orders.push(order);
                 promoted = true;
             }
         }
         if promoted {
-            let mut paired: Vec<(usize, &'a str, bool, &'a Value)> = self.completed_orders.drain(..)
+            let mut paired: Vec<(usize, Cow<'a, str>, bool, &'a Value)> = self.completed_orders.drain(..)
                 .zip(self.completed_payload_ids.drain(..))
                 .zip(self.completed_payload_submitted.drain(..))
                 .zip(self.completed_payloads.drain(..))
@@ -3386,22 +3483,170 @@ impl<'a> RemoteJob<'a> {
                 self.completed_payloads.push(payload);
             }
         }
-        for &id in &self.ids {
-            if accounted.insert(id) { pending.push(id.to_owned()); }
+        for id in &self.ids {
+            if accounted.insert(id.as_ref().to_owned()) { pending.push(id.as_ref().to_owned()); }
         }
         pending
     }
 
-    fn pending(&self, polling: Option<&str>) -> Option<(Option<&'a str>, &'a str)> {
-        self.pending_jobs.iter().copied().find(|(id, _)| id.is_some() && (polling.is_none() || *id == polling))
-            .or_else(|| self.pending_jobs.iter().copied().find(|(id, _)| id.is_none()))
+    fn pending(&self, polling: Option<&str>) -> Option<(Option<&str>, &'a str)> {
+        self.pending_jobs
+            .iter()
+            .find(|(id, _)| id.is_some() && (polling.is_none() || id.as_deref() == polling))
+            .or_else(|| self.pending_jobs.iter().find(|(id, _)| id.is_none()))
+            .map(|(id, status)| (id.as_deref(), *status))
     }
 }
 
+fn object_has_direct_output(
+    val: &Value,
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+) -> bool {
+    if let Some(items) = val.as_array() {
+        return items.iter().any(|item| object_has_direct_output(item, submitted_ids, submitted_uris));
+    }
+    let Some(map) = val.as_object() else { return false };
+    if submitted_object(val, submitted_ids) {
+        return independent_outputs(val, submitted_ids).any(|child| {
+            let mut found = false;
+            collect_urls_from_json_ex(child, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            if found { return true; }
+            let mut ids = Vec::new();
+            collect_asset_ids_from_json(child, submitted_ids, &mut ids);
+            !ids.is_empty()
+        });
+    }
+    let img_obj = matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
+        || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
+    for (k, v) in map {
+        if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+            continue;
+        }
+        let name = normalized_output_key(k);
+        if name == "metadata" {
+            let mut found = false;
+            visit_metadata_output_asset_ids(v, Some(submitted_ids), &mut |_| found = true);
+            if found { return true; }
+            continue;
+        }
+        let field = output_field(&name, v);
+        if matches!(field, OutputField::Metadata | OutputField::Links) {
+            continue;
+        }
+        let mut found = false;
+        match field {
+            OutputField::Base64Image => {
+                if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return true;
+                }
+            }
+            OutputField::Image => {
+                collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            }
+            OutputField::DirectUrl => {
+                collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            }
+            OutputField::ImageUrlOnly => {
+                if img_obj {
+                    collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+                }
+            }
+            OutputField::Url => {
+                let image = img_obj || v.as_str().is_some_and(is_direct_image_string);
+                collect_urls_from_json_ex(v, image, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            }
+            OutputField::Container => {
+                collect_urls_from_json_ex(v, img_obj, false, true, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            }
+            OutputField::Other => {
+                collect_urls_from_json_ex(v, false, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            }
+            OutputField::Metadata | OutputField::Links => {}
+        }
+        if found { return true; }
+        let (child_out_obj, child_scalar) = asset_field_context(&name, img_obj);
+        if child_out_obj || child_scalar {
+            let mut ids = Vec::new();
+            collect_asset_ids_inner(v, child_out_obj, child_scalar, Some(submitted_ids), &mut ids);
+            if !ids.is_empty() { return true; }
+        }
+    }
+    false
+}
+
+fn reply_has_direct_output(
+    reply: &Value,
+    blocks: &[Value],
+    text_slots: &[ContentTextSlot],
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+) -> bool {
+    if let Some(sc) = reply.get("structuredContent").filter(|v| !v.is_null()) {
+        if object_has_direct_output(sc, submitted_ids, submitted_uris) {
+            return true;
+        }
+    } else if reply.get("content").is_none() && object_has_direct_output(reply, submitted_ids, submitted_uris) {
+        return true;
+    }
+    for (item, slot) in blocks.iter().zip(text_slots) {
+        if submitted_object(item, submitted_ids) { continue; }
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "image" {
+            if item.get("data").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                return true;
+            }
+            if item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str)
+                .is_some_and(|u| !submitted_uris.contains(u.trim()))
+            {
+                return true;
+            }
+        } else if matches!(kind, "resource" | "resource_link") {
+            let res = item.get("resource").unwrap_or(item);
+            if submitted_object(res, submitted_ids) { continue; }
+            if res.get("blob").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                return true;
+            }
+            if res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str)
+                .is_some_and(|u| !submitted_uris.contains(u.trim()))
+            {
+                return true;
+            }
+        } else if let ContentTextSlot::Json(val, false) = slot {
+            if object_has_direct_output(val, submitted_ids, submitted_uris) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn contains_pending_or_failed_job(value: &Value) -> bool {
+    let empty = HashSet::new();
+    contains_pending_or_failed_job_ex(value, &empty, &empty)
+}
+
+fn contains_pending_or_failed_job_ex(
+    value: &Value,
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+) -> bool {
     let mut job = RemoteJob::default();
-    job.inspect(value, false);
-    !job.pending_jobs.is_empty() || !job.failed_jobs.is_empty()
+    job.inspect_with_submitted(value, false, submitted_ids, false);
+    if !job.failed_jobs.is_empty() {
+        return true;
+    }
+    if job.pending_jobs.is_empty() {
+        return false;
+    }
+    if job.ids.is_empty()
+        && job.pending_jobs.iter().all(|(id, s)| id.is_none() && is_soft_submit_status(s))
+        && object_has_direct_output(value, submitted_ids, submitted_uris)
+    {
+        return false;
+    }
+    true
 }
 
 // A submitted representation owns all of its derivatives. An envelope
@@ -3438,6 +3683,62 @@ fn collect_submitted_ids(value: &Value, ids: &mut HashSet<String>) {
     }
 }
 
+fn collect_submitted_uris(value: &Value, uris: &mut HashSet<String>) {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("https://")
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("data:image/")
+            {
+                uris.insert(trimmed.to_owned());
+            } else if let Some(path) = trimmed.strip_prefix("file://") {
+                uris.insert(trimmed.to_owned());
+                if !path.is_empty() {
+                    uris.insert(path.to_owned());
+                }
+            } else if (trimmed.starts_with('/') || is_windows_drive_path(trimmed))
+                && has_image_extension(trimmed)
+            {
+                uris.insert(trimmed.to_owned());
+                uris.insert(format!("file://{trimmed}"));
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_submitted_uris(v, uris)),
+        Value::Object(map) => map.values().for_each(|v| collect_submitted_uris(v, uris)),
+        _ => {}
+    }
+}
+
+// Scenario's completed job replies place generated output IDs at `job.metadata.assetIds`.
+// Only extract explicit plural `assetIds` / `asset_ids` arrays (never singular `asset_id`
+// or arbitrary URLs/logos inside `metadata`, and never on pending/failed/submitted objects).
+fn visit_metadata_output_asset_ids<'a>(
+    meta: &'a Value,
+    submitted_ids: Option<&HashSet<String>>,
+    visit: &mut impl FnMut(&'a str),
+) {
+    let Some(map) = meta.as_object() else { return };
+    for key in [
+        "assetIds", "asset_ids",
+        "outputAssetIds", "output_asset_ids",
+        "generatedAssetIds", "generated_asset_ids",
+    ] {
+        let Some(arr) = map.get(key).and_then(Value::as_array) else { continue };
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if s.starts_with("asset_")
+                    && s.len() > 8
+                    && !s.contains(char::is_whitespace)
+                    && !submitted_ids.is_some_and(|ids| ids.contains(s))
+                {
+                    visit(s);
+                }
+            }
+        }
+    }
+}
+
 enum AssetContext { Upload, Generation }
 
 fn find_asset_id_in_json(val: &Value, context: AssetContext) -> Option<String> {
@@ -3463,10 +3764,23 @@ fn asset_field_context(name: &str, output_object: bool) -> (bool, bool) {
     (object, scalar)
 }
 
-fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet<String>, out: &mut Vec<String>) {
+fn collect_asset_ids_inner(
+    val: &Value,
+    output_object: bool,
+    scalar: bool,
+    submitted_ids: Option<&HashSet<String>>,
+    out: &mut Vec<String>,
+) {
+    let empty_uris = HashSet::new();
+    let mut seen: HashSet<String> = out.iter().cloned().collect();
     fn visit(
-        val: &Value, output_object: bool, scalar: bool,
-        submitted_ids: Option<&HashSet<String>>, seen: &mut HashSet<String>, out: &mut Vec<String>,
+        val: &Value,
+        output_object: bool,
+        scalar: bool,
+        submitted_ids: Option<&HashSet<String>>,
+        empty_uris: &HashSet<String>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
     ) {
         match val {
             Value::String(s) if scalar && s.starts_with("asset_") && s.len() > 8
@@ -3474,15 +3788,15 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                 && seen.insert(s.clone()) => out.push(s.clone()),
             Value::Array(items) => {
                 for item in items {
-                    visit(item, output_object, scalar, submitted_ids, seen, out);
+                    visit(item, output_object, scalar, submitted_ids, empty_uris, seen, out);
                 }
             }
             Value::Object(map) => {
                 if let Some(ids) = submitted_ids {
-                    if contains_pending_or_failed_job(val) { return; }
+                    if contains_pending_or_failed_job_ex(val, ids, empty_uris) { return; }
                     if submitted_object(val, ids) {
                         for child in independent_outputs(val, ids) {
-                            visit(child, true, true, submitted_ids, seen, out);
+                            visit(child, true, true, submitted_ids, empty_uris, seen, out);
                         }
                         return;
                     }
@@ -3492,24 +3806,35 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
                 for (key, value) in map {
                     let name = normalized_output_key(key);
+                    if name == "metadata" {
+                        visit_metadata_output_asset_ids(value, submitted_ids, &mut |id| {
+                            if seen.insert(id.to_owned()) {
+                                out.push(id.to_owned());
+                            }
+                        });
+                        continue;
+                    }
                     if matches!(output_field(&name, value), OutputField::Metadata | OutputField::Links) {
                         continue;
                     }
                     let (object, scalar) = asset_field_context(&name, output_object);
                     if name != "id" || !is_explicit_job_type(val) {
-                        visit(value, object, scalar, submitted_ids, seen, out);
+                        visit(value, object, scalar, submitted_ids, empty_uris, seen, out);
                     }
                 }
             }
             _ => {}
         }
     }
+    visit(val, output_object, scalar, submitted_ids, &empty_uris, &mut seen, out);
+}
+
+fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet<String>, out: &mut Vec<String>) {
     // query_mcp_tool wraps unstructured replies in { text, raw }. Only
     // uploads can treat the bare root id inside that wrapper as an asset.
     let upload = matches!(context, AssetContext::Upload);
     let root = if upload && val.get("text").is_some() { val.get("raw").unwrap_or(val) } else { val };
-    let mut seen = out.iter().cloned().collect();
-    visit(root, upload, false, (!upload).then_some(submitted_ids), &mut seen, out);
+    collect_asset_ids_inner(root, upload, false, (!upload).then_some(submitted_ids), out);
 }
 
 /// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
@@ -3630,11 +3955,29 @@ where
     let mut text_output = String::new();
     let mut submitted_ids = HashSet::new();
     collect_submitted_ids(&arguments, &mut submitted_ids);
+    let mut submitted_uris = HashSet::new();
+    collect_submitted_uris(&arguments, &mut submitted_uris);
     let mut asset_ids = Vec::new();
     let team_id = arguments.get("team_id").and_then(Value::as_str);
     let project_id = arguments.get("project_id").and_then(Value::as_str);
     let has_tool = |name: &str| server.cached_tools.iter().any(|tool| tool.name == name);
     let can_get = has_tool("job_get");
+    let tool_job_id_value = |tool_name: &str, param_name: &str, jid: &str| -> Value {
+        let is_int = server.cached_tools.iter()
+            .find(|t| t.name == tool_name)
+            .and_then(|t| t.input_schema.get("properties")?.get(param_name))
+            .and_then(|prop| {
+                prop.get("type").and_then(Value::as_str)
+                    .or_else(|| prop.get("items")?.get("type")?.as_str())
+            })
+            .is_some_and(|ty| matches!(ty, "integer" | "number"));
+        if is_int {
+            if let Ok(n) = jid.parse::<i64>() {
+                return json!(n);
+            }
+        }
+        json!(jid)
+    };
     let call = |params, deadline: Instant| {
         let timeout = Some(deadline.saturating_duration_since(Instant::now()));
         if server.transport == "stdio" {
@@ -3689,9 +4032,9 @@ where
                 // trailing thumbnail never skips an earlier full-res URL.
                 let dl_cap = 4usize.saturating_sub(existing_assets);
                 let mut dl_slots = Vec::new();
-                let mut dl_seen_urls = Vec::new();
+                let mut dl_seen_urls = HashSet::new();
                 let mut dl_seen_ids = HashSet::new();
-                collect_ordered_slots(&reply, &[], job_dir, server, &submitted_ids,
+                collect_ordered_slots_with_uris(&reply, &[], job_dir, server, &submitted_ids, &submitted_uris,
                     &mut dl_seen_urls, &mut dl_seen_ids, false, output, &mut dl_slots, next_file_idx, dl_cap);
                 let mut resolved: Vec<Option<McpOutputAsset>> = dl_slots.iter_mut().map(|slot| match slot {
                     OrderedSlot::Ready(asset) => asset.take(),
@@ -3749,22 +4092,37 @@ where
                 job.inspect_with_submitted(value, false, &submitted_ids, *block_submitted);
             }
         }
-        for &(id, status) in &job.failed_jobs {
-            let name = id.or(polling).unwrap_or("unknown");
-            let message = format!("Remote AI job {name} ended with status '{status}'");
+        for ((id, status), detail) in job.failed_jobs.iter().zip(&job.failed_details) {
+            let name = id.as_deref().or(polling).unwrap_or("unknown");
+            let message = match detail {
+                Some(d) => format!("Remote AI job {name} ended with status '{status}': {d}"),
+                None => format!("Remote AI job {name} ended with status '{status}'"),
+            };
             if !failures.contains(&message) { failures.push(message); }
+        }
+        // An anonymous `created` / `submitted` reply (e.g. HTTP 201 Created) that already
+        // attaches a non-echoed output image/asset is a synchronous completion, not an
+        // unpollable pending job.
+        if polling.is_none()
+            && job.failed_jobs.is_empty()
+            && job.ids.is_empty()
+            && !job.pending_jobs.is_empty()
+            && job.pending_jobs.iter().all(|(id, s)| id.is_none() && is_soft_submit_status(s))
+            && reply_has_direct_output(reply, blocks, &text_slots, &submitted_ids, &submitted_uris)
+        {
+            job.pending_jobs.clear();
         }
         let pending = job.pending(polling).map(|(_, status)| status.to_owned());
         if polling.is_some() && (pending.is_some() || !job.failed_jobs.is_empty()) {
             return Ok((Vec::new(), pending, !job.failed_jobs.is_empty()));
         }
         let mut pending_ids = if polling.is_none() {
-            job.submission_pending_ids(&submitted_ids, failures)
+            job.submission_pending_ids_with_uris(&submitted_ids, &submitted_uris, failures)
         } else {
             Vec::new()
         };
-        let non_terminal: HashSet<&str> = job.pending_jobs.iter().filter_map(|&(id, _)| id)
-            .chain(job.failed_jobs.iter().filter_map(|&(id, _)| id))
+        let non_terminal: HashSet<&str> = job.pending_jobs.iter().filter_map(|(id, _)| id.as_deref())
+            .chain(job.failed_jobs.iter().filter_map(|(id, _)| id.as_deref()))
             .chain(pending_ids.iter().map(String::as_str))
             .collect();
         let mut completed = Vec::new();
@@ -3774,15 +4132,15 @@ where
             // a submitted-marked text block, or a stale completed copy of a job
             // that is still pending/failed. Exclude submitted blocks from image
             // extraction while still allowing their text captions below.
-            for ((&cid, &block_sub), &value) in job.completed_payload_ids.iter()
+            for ((cid, &block_sub), &value) in job.completed_payload_ids.iter()
                 .zip(&job.completed_payload_submitted)
                 .zip(&job.completed_payloads)
             {
-                if block_sub || non_terminal.contains(cid) { continue; }
+                if block_sub || non_terminal.contains(cid.as_ref()) { continue; }
                 if !completed.contains(value) { completed.push(value.clone()); }
             }
         }
-        let terminal = job.completed_ids.contains(&polling)
+        let terminal = job.completed_ids.iter().any(|id| id.as_deref() == polling)
             && !polling.is_some_and(|p| non_terminal.contains(p));
         let assets_before = output.assets.len();
         let (source, values): (&Value, &[Value]) = if mixed { (&Value::Null, &completed) } else { (reply, &[]) };
@@ -3790,7 +4148,7 @@ where
         // Phase 1 (zero network, exact source order): walk reply/completed records
         // in true source order (interleaving JSON text blocks, native blocks, URLs,
         // and asset IDs) and materialize every instant local/inline PNG immediately.
-        let mut seen_urls = Vec::new();
+        let mut seen_urls = HashSet::new();
         let mut seen_ids = HashSet::new();
         let expired = || limit.is_some_and(|end| Instant::now() >= end);
         let timeout = "MCP remote job timed out during image retrieval";
@@ -3799,10 +4157,10 @@ where
         let cap = 8usize.saturating_sub(output.assets.len());
         if !timed_out {
             if !source.is_null() {
-                collect_ordered_slots(source, &[], job_dir, server, &submitted_ids,
+                collect_ordered_slots_with_uris(source, &[], job_dir, server, &submitted_ids, &submitted_uris,
                     &mut seen_urls, &mut seen_ids, true, &mut output, &mut slots, &mut next_file_idx, cap);
             } else {
-                collect_ordered_slots(&Value::Null, values, job_dir, server, &submitted_ids,
+                collect_ordered_slots_with_uris(&Value::Null, values, job_dir, server, &submitted_ids, &submitted_uris,
                     &mut seen_urls, &mut seen_ids, true, &mut output, &mut slots, &mut next_file_idx, cap);
             }
             // Phase 2 (network, per-slot deadline guarded — preserves both local PNGs and source order;
@@ -3854,9 +4212,9 @@ where
         // Only explicit completed text is a surviving output. Transport
         // acknowledgements, error messages, and stale copies of pending/failed
         // jobs do not turn a failure into success.
-        for (&cid, &value) in job.completed_payload_ids.iter().zip(&job.completed_payloads) {
-            if non_terminal.contains(cid) { continue; }
-            if let Some(text) = completed_job_text_for(value, Some(cid)) {
+        for (cid, &value) in job.completed_payload_ids.iter().zip(&job.completed_payloads) {
+            if non_terminal.contains(cid.as_ref()) { continue; }
+            if let Some(text) = completed_job_text_for(value, Some(cid.as_ref())) {
                 if seen_text.insert(text.to_owned()) {
                     completed_text.push(text.to_owned());
                 }
@@ -3866,8 +4224,10 @@ where
         // returned it. Deduplication only governs download and publication.
         let has_output = assets_before != output.assets.len() || !seen_ids.is_empty();
         if polling.is_none() && !mixed && !has_output {
-            if let Some(&id) = job.ids.first() {
-                if !job.completed_ids.contains(&Some(id)) { pending_ids.push(id.to_owned()); }
+            if let Some(id) = job.ids.first() {
+                if !job.completed_ids.iter().any(|c| c.as_deref() == Some(id.as_ref())) {
+                    pending_ids.push(id.as_ref().to_owned());
+                }
             }
         }
         // Raw reply text is safe only when the entire reply survived inspection.
@@ -3933,13 +4293,13 @@ where
             }
             args["response_format"] = json!("json");
             let tool = if use_wait {
-                args["job_ids"] = json!([jid]);
+                args["job_ids"] = json!([tool_job_id_value("jobs_wait", "job_ids", jid)]);
                 if let Some(project) = project_id.filter(|s| !s.trim().is_empty()) {
                     args["project_id"] = json!(project);
                 }
                 "jobs_wait"
             } else {
-                args["job_id"] = json!(jid);
+                args["job_id"] = tool_job_id_value("job_get", "job_id", jid);
                 "job_get"
             };
             let exchange = call(json!({"name":tool, "arguments":args}), deadline);
@@ -5013,7 +5373,7 @@ fn extract_result_assets(
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
-    extract_payload_assets(result, &[], job_dir, server, submitted_ids, &mut Vec::new(), output, None);
+    extract_payload_assets(result, &[], job_dir, server, submitted_ids, &mut HashSet::new(), output, None);
 }
 
 enum OrderedSlot {
@@ -5029,15 +5389,16 @@ fn extract_payload_assets(
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
-    seen_urls: &mut Vec<String>,
+    seen_urls: &mut HashSet<String>,
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
     let mut slots = Vec::new();
     let mut seen_ids = HashSet::new();
+    let empty_uris = HashSet::new();
     let mut next_idx = output.assets.len();
     let cap = 8usize.saturating_sub(output.assets.len());
-    collect_ordered_slots(result, payloads, job_dir, server, submitted_ids, seen_urls, &mut seen_ids, false, output, &mut slots, &mut next_idx, cap);
+    collect_ordered_slots_with_uris(result, payloads, job_dir, server, submitted_ids, &empty_uris, seen_urls, &mut seen_ids, false, output, &mut slots, &mut next_idx, cap);
     let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
         OrderedSlot::Ready(asset) => asset.take(),
         _ => None,
@@ -5060,6 +5421,7 @@ fn extract_payload_assets(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn collect_ordered_slots(
     result: &Value,
@@ -5067,7 +5429,27 @@ fn collect_ordered_slots(
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
-    seen_urls: &mut Vec<String>,
+    seen_urls: &mut HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+    include_ids: bool,
+    output: &mut McpToolOutput,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_cap: usize,
+) {
+    let empty_uris = HashSet::new();
+    collect_ordered_slots_with_uris(result, payloads, job_dir, server, submitted_ids, &empty_uris, seen_urls, seen_ids, include_ids, output, slots, next_file_idx, local_cap);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ordered_slots_with_uris(
+    result: &Value,
+    payloads: &[Value],
+    job_dir: &Path,
+    server: &McpServerConfig,
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+    seen_urls: &mut HashSet<String>,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     output: &mut McpToolOutput,
@@ -5077,7 +5459,7 @@ fn collect_ordered_slots(
 ) {
     let mut local_saved = slots.iter().filter(|s| matches!(s, OrderedSlot::Ready(_))).count();
     if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
-        collect_json_slots(sc, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+        collect_json_slots_with_uris(sc, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
         // Reconstruct split JSON fragments even alongside complete JSON siblings
@@ -5104,7 +5486,7 @@ fn collect_ordered_slots(
                         }
                     }
                 } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
-                    collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
+                    collect_uri_slot(uri, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
@@ -5125,19 +5507,19 @@ fn collect_ordered_slots(
                 } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
                     let image = mime.is_some_and(|mime| mime.starts_with("image/"));
                     if image || kind == "resource" {
-                        collect_uri_slot(uri, image, job_dir, server, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
+                        collect_uri_slot(uri, image, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
             } else if kind == "text" {
                 match text_slot {
                     ContentTextSlot::Json(val, any_submitted) => {
                         if !any_submitted {
-                            collect_json_slots(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+                            collect_json_slots_with_uris(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, &mut local_saved, local_cap);
                         }
                     }
                     ContentTextSlot::Prose => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            collect_text_slots(text, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+                            collect_text_slots(text, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, &mut local_saved, local_cap);
                         }
                     }
                     ContentTextSlot::ConsumedFragment(_) | ContentTextSlot::Incomplete | ContentTextSlot::NotText => {}
@@ -5145,20 +5527,21 @@ fn collect_ordered_slots(
             }
         }
     } else if result.get("structuredContent").is_none() && !result.is_null() {
-        collect_json_slots(result, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+        collect_json_slots_with_uris(result, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
 
     for payload in payloads {
-        collect_json_slots(payload, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, &mut local_saved, local_cap);
+        collect_json_slots_with_uris(payload, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, &mut local_saved, local_cap);
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn collect_json_slots(
     val: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut Vec<String>,
+    seen_urls: &mut HashSet<String>,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     submitted_ids: &HashSet<String>,
@@ -5168,21 +5551,45 @@ fn collect_json_slots(
     local_saved: &mut usize,
     local_cap: usize,
 ) {
-    // Walk JSON once in exact traversal order so interleaved asset IDs and
-    // image URLs/data URIs preserve their original relative order.
+    let empty_uris = HashSet::new();
+    collect_json_slots_with_uris(val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, &empty_uris, output, slots, next_file_idx, local_saved, local_cap);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_json_slots_with_uris(
+    val: &Value,
+    job_dir: &Path,
+    server: &McpServerConfig,
+    seen_urls: &mut HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+    include_ids: bool,
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+    output: &mut McpToolOutput,
+    slots: &mut Vec<OrderedSlot>,
+    next_file_idx: &mut usize,
+    local_saved: &mut usize,
+    local_cap: usize,
+) {
+    // Walk JSON once in exact traversal order so interleaved asset IDs,
+    // inline b64_json images, and image URLs/data URIs preserve original order.
     enum JsonSlot<'a> {
         Uri(&'a str, bool),
+        Base64(&'a str),
         AssetId(&'a str),
     }
     #[allow(clippy::too_many_arguments)]
     fn walk(
         val: &Value,
         image_context: bool,
+        in_links: bool,
+        container_strings: bool,
         output_object: bool,
         scalar_id: bool,
         include_ids: bool,
         emit_uri: bool,
         submitted_ids: &HashSet<String>,
+        submitted_uris: &HashSet<String>,
         visit: &mut impl FnMut(JsonSlot<'_>),
     ) {
         match val {
@@ -5192,26 +5599,30 @@ fn collect_json_slots(
                 {
                     visit(JsonSlot::AssetId(s));
                 }
+                if submitted_uris.contains(s.trim()) {
+                    return;
+                }
+                let effective_image = image_context || (container_strings && is_direct_image_string(s));
                 if emit_uri
-                    && ((image_context && s.starts_with("data:image/"))
+                    && ((effective_image && s.starts_with("data:image/"))
                         || s.starts_with("https://")
                         || s.starts_with("http://")
                         || s.starts_with("file://")
                         || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s)))
                 {
-                    visit(JsonSlot::Uri(s, image_context));
+                    visit(JsonSlot::Uri(s, effective_image));
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    walk(item, image_context, output_object, scalar_id, include_ids, emit_uri, submitted_ids, visit);
+                    walk(item, image_context, in_links, container_strings, output_object, scalar_id, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
                 }
             }
             Value::Object(map) => {
-                if contains_pending_or_failed_job(val) { return; }
+                if contains_pending_or_failed_job_ex(val, submitted_ids, submitted_uris) { return; }
                 if submitted_object(val, submitted_ids) {
                     for child in independent_outputs(val, submitted_ids) {
-                        walk(child, true, true, true, include_ids, emit_uri, submitted_ids, visit);
+                        walk(child, true, false, false, true, true, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
                     }
                     return;
                 }
@@ -5220,17 +5631,45 @@ fn collect_json_slots(
                 let img_obj = image_context || typed_output;
                 let out_obj = output_object || typed_output;
                 for (k, v) in map {
-                    if v.as_str().is_some_and(|id| submitted_ids.contains(id)) { continue; }
+                    if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+                        continue;
+                    }
                     let name = normalized_output_key(k);
+                    if name == "metadata" {
+                        if include_ids {
+                            visit_metadata_output_asset_ids(v, Some(submitted_ids), &mut |id| {
+                                visit(JsonSlot::AssetId(id));
+                            });
+                        }
+                        continue;
+                    }
                     let field = output_field(&name, v);
                     if matches!(field, OutputField::Metadata) { continue; }
+                    if matches!(field, OutputField::Base64Image)
+                        || (img_obj && matches!(name.as_str(), "b64" | "base64"))
+                    {
+                        if emit_uri {
+                            if let Some(b64) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                visit(JsonSlot::Base64(b64));
+                            } else if let Some(arr) = v.as_array() {
+                                for item in arr {
+                                    if let Some(b64) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                        visit(JsonSlot::Base64(b64));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let child_in_links = in_links || matches!(field, OutputField::Links);
+                    let child_container = matches!(field, OutputField::Container);
                     let child_image = match field {
-                        OutputField::Metadata => continue,
+                        OutputField::Metadata | OutputField::Base64Image => continue,
                         OutputField::Links | OutputField::Other => false,
                         OutputField::Image => true,
+                        OutputField::DirectUrl => !in_links || img_obj || v.as_str().is_some_and(is_direct_image_string),
                         OutputField::ImageUrlOnly => img_obj,
-                        OutputField::Url => img_obj || v.as_str().is_some_and(|s|
-                            has_image_extension(s) || s.starts_with("data:image/")),
+                        OutputField::Url => img_obj || v.as_str().is_some_and(is_direct_image_string),
                         OutputField::Container => img_obj,
                     };
                     let skip_uri = !emit_uri
@@ -5242,11 +5681,14 @@ fn collect_json_slots(
                     walk(
                         v,
                         if skip_uri { false } else { child_image },
+                        child_in_links,
+                        if skip_uri { false } else { child_container },
                         child_out_obj,
                         child_scalar,
                         include_ids && !skip_id,
                         !skip_uri,
                         submitted_ids,
+                        submitted_uris,
                         visit,
                     );
                 }
@@ -5262,13 +5704,25 @@ fn collect_json_slots(
             image,
             false,
             false,
+            false,
+            false,
             include_ids,
             true,
             submitted_ids,
+            submitted_uris,
             &mut |event| match event {
                 JsonSlot::Uri(uri, is_image) => {
                     if is_image {
-                        collect_uri_slot(uri, true, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                        collect_uri_slot(uri, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                    }
+                }
+                JsonSlot::Base64(b64) => {
+                    if *local_saved < local_cap {
+                        if let Some(asset) = decode_raw_base64_image(b64, job_dir, *next_file_idx) {
+                            *next_file_idx += 1;
+                            *local_saved += 1;
+                            slots.push(OrderedSlot::Ready(Some(asset)));
+                        }
                     }
                 }
                 JsonSlot::AssetId(id) => {
@@ -5286,17 +5740,18 @@ fn extract_assets_from_text(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut Vec<String>,
+    seen_urls: &mut HashSet<String>,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
     let mut slots = Vec::new();
     let mut seen_ids = HashSet::new();
+    let empty_uris = HashSet::new();
     let mut next_idx = output.assets.len();
     let mut local_saved = 0usize;
     let cap = 8usize.saturating_sub(output.assets.len());
-    collect_text_slots(text, job_dir, server, seen_urls, &mut seen_ids, false, submitted_ids, output, &mut slots, &mut next_idx, &mut local_saved, cap);
+    collect_text_slots(text, job_dir, server, seen_urls, &mut seen_ids, false, submitted_ids, &empty_uris, output, &mut slots, &mut next_idx, &mut local_saved, cap);
     let mut resolved: Vec<Option<McpOutputAsset>> = slots.iter_mut().map(|slot| match slot {
         OrderedSlot::Ready(asset) => asset.take(),
         _ => None,
@@ -5324,10 +5779,11 @@ fn collect_text_slots(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut Vec<String>,
+    seen_urls: &mut HashSet<String>,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
     next_file_idx: &mut usize,
@@ -5336,16 +5792,22 @@ fn collect_text_slots(
 ) {
     // Parse first: a raw scan would also decode metadata such as a provider logo.
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-        collect_json_slots(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, output, slots, next_file_idx, local_saved, local_cap);
+        collect_json_slots_with_uris(&val, job_dir, server, seen_urls, seen_ids, include_ids, submitted_ids, submitted_uris, output, slots, next_file_idx, local_saved, local_cap);
         return;
     }
 
     if *local_saved < local_cap {
         if let Some(pos) = text.find("data:image/") {
-            if let Some(asset) = decode_data_image(&text[pos..], job_dir, *next_file_idx) {
-                *next_file_idx += 1;
-                *local_saved += 1;
-                slots.push(OrderedSlot::Ready(Some(asset)));
+            let slice = &text[pos..];
+            let end = slice.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>'))
+                .unwrap_or(slice.len());
+            let data_uri = &slice[..end];
+            if !submitted_uris.contains(data_uri) {
+                if let Some(asset) = decode_data_image(data_uri, job_dir, *next_file_idx) {
+                    *next_file_idx += 1;
+                    *local_saved += 1;
+                    slots.push(OrderedSlot::Ready(Some(asset)));
+                }
             }
         }
     }
@@ -5367,7 +5829,7 @@ fn collect_text_slots(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_slot(tok, false, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                collect_uri_slot(tok, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         } else if server.transport == "stdio" && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
@@ -5376,7 +5838,7 @@ fn collect_text_slots(
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_slot(tok, false, job_dir, server, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                collect_uri_slot(tok, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         }
     }
@@ -5388,6 +5850,15 @@ fn decode_data_image(uri: &str, job_dir: &Path, file_idx: usize) -> Option<McpOu
         .unwrap_or(b64.len());
     let bytes = base64_decode(&b64[..end]).ok()?;
     save_verified_image(&bytes, mime, "Data URI", job_dir, file_idx)
+}
+
+fn decode_raw_base64_image(raw: &str, job_dir: &Path, file_idx: usize) -> Option<McpOutputAsset> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("data:image/") {
+        return decode_data_image(trimmed, job_dir, file_idx);
+    }
+    let bytes = base64_decode(trimmed).ok()?;
+    save_verified_image(&bytes, "", "Base64 image", job_dir, file_idx)
 }
 
 fn is_windows_drive_path(s: &str) -> bool {
@@ -5402,10 +5873,16 @@ fn has_image_extension(uri: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext))
 }
 
+fn is_direct_image_string(s: &str) -> bool {
+    has_image_extension(s) || s.starts_with("data:image/")
+}
+
 enum OutputField {
     Metadata,
     Links,
     Image,
+    Base64Image,
+    DirectUrl,
     ImageUrlOnly,
     Url,
     Container,
@@ -5437,43 +5914,66 @@ fn output_field(name: &str, value: &Value) -> OutputField {
         | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
         | "portalurl" | "accounturl" | "profileurl" | "docsurl" => OutputField::Metadata,
         "links" => OutputField::Links,
+        "b64json" | "imagebase64" | "base64image" | "imageb64" | "b64image" => OutputField::Base64Image,
         "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs" | "generated"
         | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
         | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
         | "cdnurl" | "fullurl" | "resulturl"
-        | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => OutputField::Image,
-        "url" | "uri" | "href" | "link" => OutputField::Url,
+        | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls"
+        | "path" | "paths" | "filepath" | "filepaths" | "outputpath" | "outputpaths"
+        | "file" | "filename" | "filenames" | "savedto" | "savedpath" | "savedfile"
+        | "localpath" | "outpath" | "imagefile" | "outputfile" | "resultpath" => OutputField::Image,
+        "url" | "uri" => OutputField::DirectUrl,
+        "href" | "link" => OutputField::Url,
         "data" | "result" | "results" | "items" | "files" | "artifacts" | "media"
         | "content" | "payload" => OutputField::Container,
         _ => OutputField::Other,
     }
 }
 
+#[cfg(test)]
 fn collect_urls_from_json(
     val: &Value, image_context: bool, submitted_ids: &HashSet<String>,
     visit: &mut impl FnMut(&str, bool),
 ) {
+    let empty_uris = HashSet::new();
+    collect_urls_from_json_ex(val, image_context, false, false, submitted_ids, &empty_uris, visit);
+}
+
+fn collect_urls_from_json_ex(
+    val: &Value,
+    image_context: bool,
+    in_links: bool,
+    container_strings: bool,
+    submitted_ids: &HashSet<String>,
+    submitted_uris: &HashSet<String>,
+    visit: &mut impl FnMut(&str, bool),
+) {
     match val {
         Value::String(s) => {
-            if (image_context && s.starts_with("data:image/"))
+            if submitted_uris.contains(s.trim()) {
+                return;
+            }
+            let effective_image = image_context || (container_strings && is_direct_image_string(s));
+            if (effective_image && s.starts_with("data:image/"))
                 || s.starts_with("https://")
                 || s.starts_with("http://")
                 || s.starts_with("file://")
                 || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
             {
-                visit(s, image_context);
+                visit(s, effective_image);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_urls_from_json(item, image_context, submitted_ids, visit);
+                collect_urls_from_json_ex(item, image_context, in_links, container_strings, submitted_ids, submitted_uris, visit);
             }
         }
         Value::Object(map) => {
-            if contains_pending_or_failed_job(val) { return; }
+            if contains_pending_or_failed_job_ex(val, submitted_ids, submitted_uris) { return; }
             if submitted_object(val, submitted_ids) {
                 for child in independent_outputs(val, submitted_ids) {
-                    collect_urls_from_json(child, true, submitted_ids, visit);
+                    collect_urls_from_json_ex(child, true, false, false, submitted_ids, submitted_uris, visit);
                 }
                 return;
             }
@@ -5481,46 +5981,70 @@ fn collect_urls_from_json(
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                if v.as_str().is_some_and(|id| submitted_ids.contains(id)) { continue; }
-                let image = match output_field(&normalized_output_key(k), v) {
-                    OutputField::Metadata => continue,
+                if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+                    continue;
+                }
+                let name = normalized_output_key(k);
+                let field = output_field(&name, v);
+                if matches!(field, OutputField::Base64Image)
+                    || (image_object && matches!(name.as_str(), "b64" | "base64"))
+                {
+                    if let Some(b64) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        visit(b64, true);
+                    } else if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            if let Some(b64) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                visit(b64, true);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let child_in_links = in_links || matches!(field, OutputField::Links);
+                let child_container = matches!(field, OutputField::Container);
+                let image = match field {
+                    OutputField::Metadata | OutputField::Base64Image => continue,
                     OutputField::Links if !image_context => continue,
                     // Re-evaluate explicit download keys without promoting every href.
                     OutputField::Links | OutputField::Other => false,
                     OutputField::Image => true,
+                    OutputField::DirectUrl => !in_links || image_object || v.as_str().is_some_and(is_direct_image_string),
                     OutputField::ImageUrlOnly => if image_object { true } else { continue },
-                    OutputField::Url => image_object || v.as_str().is_some_and(|s|
-                        has_image_extension(s) || s.starts_with("data:image/")),
+                    OutputField::Url => image_object || v.as_str().is_some_and(is_direct_image_string),
                     OutputField::Container => image_object,
                 };
-                collect_urls_from_json(v, image, submitted_ids, visit);
+                collect_urls_from_json_ex(v, image, child_in_links, child_container, submitted_ids, submitted_uris, visit);
             }
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_uri_slot(
     uri: &str,
     image_expected: bool,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen: &mut Vec<String>,
+    submitted_uris: &HashSet<String>,
+    seen: &mut HashSet<String>,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
     next_file_idx: &mut usize,
     local_saved: &mut usize,
     local_cap: usize,
 ) {
+    if submitted_uris.contains(uri.trim()) {
+        return;
+    }
     let is_http = uri.starts_with("https://") || uri.starts_with("http://");
     // A URL previously seen in prose may be identified as an image later.
     if image_expected && is_http {
         output.image_expected = true;
     }
-    if seen.iter().any(|u| u == uri) {
+    if !seen.insert(uri.to_string()) {
         return;
     }
-    seen.push(uri.to_string());
 
     if image_expected && uri.starts_with("data:image/") {
         if *local_saved < local_cap {
@@ -6807,7 +7331,7 @@ for line in sys.stdin:
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
             assert!(job.completed_ids.is_empty());
-            assert_eq!(job.unsettled_jobs, [("B", &json!({"id":"B"}))]);
+            assert_eq!(job.unsettled_jobs, [(Cow::Borrowed("B"), &json!({"id":"B"}))]);
         }
         for original in [
             json!({"job":{"id":"B"},"asset_id":"asset_render_B"}),
@@ -6837,9 +7361,9 @@ for line in sys.stdin:
                 let mut job = RemoteJob::default();
                 job.inspect(&reply, false);
                 if status == "failed" {
-                    assert_eq!(job.failed_jobs, [(Some("B"), "failed")], "{reply}");
+                    assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")], "{reply}");
                 } else {
-                    assert_eq!(job.pending_jobs, [(Some("B"), "running")], "{reply}");
+                    assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")], "{reply}");
                 }
                 assert!(job.completed_ids.is_empty());
                 assert!(find_asset_id_in_json(&reply, AssetContext::Generation).is_none());
@@ -6857,14 +7381,14 @@ for line in sys.stdin:
                     let reply = json!({"status":status,"data":data});
                     let mut job = RemoteJob::default();
                     job.inspect(&reply, false);
-                    assert!(!job.completed_ids.contains(&Some("B")));
+                    assert!(!job.completed_ids.contains(&Some(Cow::Borrowed("B"))));
                     if status == "running" {
-                        assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+                        assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
                     } else {
-                        assert_eq!(job.unsettled_jobs, [("B", &json!({"id":"B"}))]);
+                        assert_eq!(job.unsettled_jobs, [(Cow::Borrowed("B"), &json!({"id":"B"}))]);
                     }
                     if !single {
-                        assert_eq!(job.completed_ids, [Some("A")]);
+                        assert_eq!(job.completed_ids, [Some(Cow::Borrowed("A"))]);
                         let mut failures = Vec::new();
                         assert_eq!(job.submission_pending_ids(&HashSet::new(), &mut failures), ["B"]);
                         assert!(failures.is_empty());
@@ -6881,7 +7405,7 @@ for line in sys.stdin:
         assert!(!empty_job_list(&reply, false, false));
         let mut job = RemoteJob::default();
         job.inspect(&reply, false);
-        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Generation complete"));
         for ack in [
             json!({"status":"success","data":[]}),
@@ -6900,7 +7424,7 @@ for line in sys.stdin:
         ] {
             let mut job = RemoteJob::default();
             job.inspect(&done, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         }
     }
 
@@ -6978,7 +7502,7 @@ for line in sys.stdin:
             "error":"Generation failed","asset_id":"asset_bad_B"}});
         let mut job = RemoteJob::default();
         job.inspect(&failed, false);
-        assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+        assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
         assert!(job.completed_payloads.is_empty());
         assert!(find_asset_id_in_json(&failed, AssetContext::Generation).is_none());
         let ack = json!({"status":"success","job":{"id":"B","result":{"jobs":[]}}});
@@ -6990,7 +7514,7 @@ for line in sys.stdin:
             "job":{"id":"B","status":"completed"}});
         let mut job = RemoteJob::default();
         job.inspect(&terminal, false);
-        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         assert_eq!(job.completed_payloads, [&terminal["job"]]);
     }
 
@@ -7233,7 +7757,7 @@ for line in sys.stdin:
         let mut seen = HashSet::new();
         for value in job.completed_payloads {
             collect_asset_ids_from_json(value, &submitted, &mut found);
-            collect_json_slots(value, Path::new("."), &server, &mut Vec::new(), &mut seen, true, &submitted,
+            collect_json_slots(value, Path::new("."), &server, &mut HashSet::new(), &mut seen, true, &submitted,
                 &mut McpToolOutput::default(), &mut slots, &mut 0, &mut 0, 8);
         }
         ids.splice(..0, ["asset_final_A".to_owned(), "asset_final_B".to_owned()]);
@@ -7259,7 +7783,7 @@ for line in sys.stdin:
             let reply = json!({"job_id":"B","state":"completed","output_text":"Final","data":data});
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.completed_ids, [Some("B")], "{reply}");
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))], "{reply}");
             assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"));
         }
     }
@@ -7277,7 +7801,7 @@ for line in sys.stdin:
         ] {
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.completed_ids, [Some("B")], "{reply}");
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))], "{reply}");
             if reply.get("data") != Some(&json!([])) {
                 assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"), "{reply}");
             }
@@ -7306,7 +7830,7 @@ for line in sys.stdin:
             "jobs":[{"id":"B","status":"done","output_text":"Final"}],"result":{"status":"success"}});
         let mut job = RemoteJob::default();
         job.inspect(&reply, true);
-        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Final"));
         reply["output_text"] = json!("Parent");
         reply["jobs"] = json!([{"id":"B","text":"Preview"}]);
@@ -7351,7 +7875,7 @@ for line in sys.stdin:
             })).unwrap();
             let mut slots = Vec::new();
             collect_ordered_slots(&reply, &[], Path::new("."), &server, &HashSet::new(),
-                &mut Vec::new(), &mut HashSet::new(), true, &mut McpToolOutput::default(),
+                &mut HashSet::new(), &mut HashSet::new(), true, &mut McpToolOutput::default(),
                 &mut slots, &mut 0, 8);
             assert!(slots.is_empty(), "{reply}");
             scope_poll_reply(&mut reply, "B");
@@ -7372,7 +7896,7 @@ for line in sys.stdin:
             let payloads = extract_json_payloads(&poll);
             job.inspect(&poll, false);
             for value in &payloads { job.inspect(value, false); }
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
             assert!(job.failed_jobs.is_empty());
         }
         let mut poll = json!({"status":"running","content":[{"type":"text",
@@ -7475,7 +7999,7 @@ for line in sys.stdin:
             assert!(reply["structuredContent"].get("metadata").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
         }
 
@@ -7601,7 +8125,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
             assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Caption"));
         }
 
@@ -7717,7 +8241,7 @@ for line in sys.stdin:
             assert_eq!(reply["structuredContent"]["status"], "running");
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
         }
 
@@ -7750,7 +8274,7 @@ for line in sys.stdin:
             assert_eq!(parsed["output"]["asset_id"], "asset_final_B");
             let mut job = RemoteJob::default();
             job.inspect(&parsed, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         }
 
         // M28-04: foreign `errors: [{job_id: X}]` strips aggregate failure even next to singular `job: {id: B}`
@@ -7851,7 +8375,7 @@ for line in sys.stdin:
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
             assert!(job.failed_jobs.is_empty());
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
         }
 
         // L28-01: whitespace-only block between quoted property key and `:` still reconstructs split JSON
@@ -7884,7 +8408,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
             assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Caption"));
         }
 
@@ -7943,7 +8467,7 @@ for line in sys.stdin:
                 "id":"s","name":"Studio","url":"https://studio.example/mcp"
             })).unwrap();
             let val = json!({"asset_ids":["asset_00002","asset_00000","asset_00002","asset_00001"]});
-            let mut seen_urls = Vec::new();
+            let mut seen_urls = HashSet::new();
             let mut seen_ids = HashSet::new();
             let mut out = McpToolOutput::default();
             let mut slots = Vec::new();
@@ -8087,7 +8611,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+            assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             assert!(job.completed_ids.is_empty());
             assert!(find_asset_id_in_json(&reply, AssetContext::Generation).is_none());
         }
@@ -8146,7 +8670,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+            assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             assert!(job.pending_jobs.is_empty());
         }
 
@@ -8159,7 +8683,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
             assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Caption"));
         }
     }
@@ -8225,7 +8749,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&completed_reply, false);
-            assert_eq!(job.completed_ids, [Some("B")]);
+            assert_eq!(job.completed_ids, [Some(Cow::Borrowed("B"))]);
             assert_eq!(completed_job_text(job.completed_payloads[0]), Some("Generation complete"));
 
             let explicit_fail = json!({
@@ -8236,7 +8760,7 @@ for line in sys.stdin:
             });
             let mut job2 = RemoteJob::default();
             job2.inspect(&explicit_fail, false);
-            assert_eq!(job2.failed_jobs, [(Some("B"), "failed")]);
+            assert_eq!(job2.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             assert!(job2.pending_jobs.is_empty());
             assert!(job2.completed_ids.is_empty());
         }
@@ -8257,9 +8781,9 @@ for line in sys.stdin:
             assert!(job.completed_ids.is_empty(), "{reply}");
             assert!(job.completed_payloads.is_empty(), "{reply}");
             if parent_status == "failed" {
-                assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+                assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             } else {
-                assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+                assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             }
         }
 
@@ -8277,7 +8801,7 @@ for line in sys.stdin:
             assert!(reply["structuredContent"].get("input").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
         }
 
@@ -8435,7 +8959,7 @@ for line in sys.stdin:
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
             assert!(job.completed_ids.is_empty(), "{reply}");
-            assert_eq!(job.unsettled_jobs, [("B", &json!({"id":"B"}))]);
+            assert_eq!(job.unsettled_jobs, [(Cow::Borrowed("B"), &json!({"id":"B"}))]);
         }
 
         // M-03: cross-block pruning preserves outer lifecycle on a text-only single-job reply
@@ -8477,7 +9001,7 @@ for line in sys.stdin:
             assert!(reply["structuredContent"].get("results").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
 
             // Contrast: non-empty sibling `results` that dropped a foreign job DOES strip outer status
@@ -8502,7 +9026,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.failed_jobs.is_empty());
             assert!(job.completed_ids.is_empty());
 
@@ -8514,7 +9038,7 @@ for line in sys.stdin:
             });
             let mut job2 = RemoteJob::default();
             job2.inspect(&explicit_fail, false);
-            assert_eq!(job2.failed_jobs, [(Some("B"), "failed")]);
+            assert_eq!(job2.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
         }
 
         // M-06: explicit failed parent collapses multiple same-owner/anonymous completed children
@@ -8527,7 +9051,7 @@ for line in sys.stdin:
             });
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+            assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             assert!(job.completed_ids.is_empty());
             assert!(job.completed_payloads.is_empty());
         }
@@ -8844,7 +9368,7 @@ for line in sys.stdin:
             let reply = json!({"job_id":"B","status":"running","data":data});
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")], "{reply}");
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")], "{reply}");
             assert!(job.failed_jobs.is_empty(), "{reply}");
             assert!(job.completed_ids.is_empty(), "{reply}");
         }
@@ -8865,7 +9389,7 @@ for line in sys.stdin:
             assert!(reply["data"].get("related").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
 
             // And `metadata` inside an owned descendant is pruned cleanly as non-sibling metadata
@@ -8904,7 +9428,7 @@ for line in sys.stdin:
             assert_eq!(reply["results"][0]["state"], "running");
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
             assert!(job.completed_payloads.is_empty());
         }
@@ -9188,7 +9712,7 @@ for line in sys.stdin:
             assert!(reply["results"][0].get("image_url").is_none());
             let mut job = RemoteJob::default();
             job.inspect(&reply, false);
-            assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+            assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             assert!(job.completed_ids.is_empty());
         }
         // End-to-end M-02 stdio poll: running wrapper keeps polling and never downloads preview
@@ -9333,10 +9857,10 @@ for line in sys.stdin:
                     assert!(job.completed_ids.is_empty(), "{reply}");
                     assert!(job.completed_payloads.is_empty(), "{reply}");
                     if status == "failed" {
-                        assert_eq!(job.failed_jobs, [(Some("B"), "failed")], "{reply}");
-                        assert_eq!(job.pending_jobs, [(Some("C"), "running")], "{reply}");
+                        assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")], "{reply}");
+                        assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("C")), "running")], "{reply}");
                     } else {
-                        assert_eq!(job.pending_jobs, [(Some("B"), "running"), (Some("C"), "running")], "{reply}");
+                        assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running"), (Some(Cow::Borrowed("C")), "running")], "{reply}");
                     }
                 }
             }
@@ -9479,9 +10003,9 @@ for line in sys.stdin:
             job.inspect(&reply, false);
             assert!(job.completed_ids.is_empty(), "{reply}");
             if status == "running" {
-                assert_eq!(job.pending_jobs, [(Some("B"), "running")]);
+                assert_eq!(job.pending_jobs, [(Some(Cow::Borrowed("B")), "running")]);
             } else {
-                assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+                assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             }
         }
 
@@ -9542,9 +10066,9 @@ for line in sys.stdin:
             job.inspect(&reply, false);
             assert!(job.completed_ids.is_empty(), "{reply}");
             if status == "failed" {
-                assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+                assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("B")), "failed")]);
             } else {
-                assert!(job.pending_jobs.contains(&(Some("B"), "running")));
+                assert!(job.pending_jobs.contains(&(Some(Cow::Borrowed("B")), "running")));
             }
         }
 
@@ -9684,7 +10208,7 @@ for line in sys.stdin:
             "job":{"id":"B","status":"completed"}});
         let mut job = RemoteJob::default();
         job.inspect(&terminal, false);
-        assert!(job.completed_ids.contains(&Some("B")));
+        assert!(job.completed_ids.contains(&Some(Cow::Borrowed("B"))));
     }
 
     #[test]
@@ -9843,7 +10367,7 @@ for line in sys.stdin:
         let payload = json!({"id":"B","status":"completed","image_url":"https://example.invalid/out.png"});
         let mut output = McpToolOutput::default();
         extract_payload_assets(&Value::Null, &[payload], &std::env::temp_dir(), &server, &HashSet::new(),
-            &mut Vec::new(), &mut output, Some(Instant::now()));
+            &mut HashSet::new(), &mut output, Some(Instant::now()));
         assert!(output.assets.is_empty());
         assert_eq!(output.download_attempts, 1);
         assert!(output.warnings[0].contains("deadline expired"));
@@ -10030,9 +10554,9 @@ time.sleep(5)
         let mut job = RemoteJob::default();
         for payload in &payloads { job.inspect(payload, false); }
         assert_eq!(job.pending(None), Some((Some("job_B"), "running")));
-        assert_eq!(job.completed_ids, [Some("job_A")]);
-        assert_eq!(job.failed_jobs, [(Some("job_C"), "failed")]);
-        assert!(!job.completed_ids.contains(&Some("job_B")));
+        assert_eq!(job.completed_ids, [Some(Cow::Borrowed("job_A"))]);
+        assert_eq!(job.failed_jobs, [(Some(Cow::Borrowed("job_C")), "failed")]);
+        assert!(!job.completed_ids.contains(&Some(Cow::Borrowed("job_B"))));
         let mut mixed = json!({"jobs":[
             {"id":"job_A","status":"queued","asset_id":"asset_echo_123"},
             {"id":"job_B","status":"completed","asset_id":"asset_render_456"}
@@ -10472,7 +10996,7 @@ for line in sys.stdin:
             (format!("Rendered image ({uri})"), 1),
         ] {
             let mut output = McpToolOutput::default();
-            extract_assets_from_text(&text, &dir, &server, &mut Vec::new(), &HashSet::new(), &mut output, None);
+            extract_assets_from_text(&text, &dir, &server, &mut HashSet::new(), &HashSet::new(), &mut output, None);
             assert_eq!(output.assets.len(), expected, "{text}");
             assert!(output.warnings.is_empty());
             assert_eq!(output.download_attempts, 0);
@@ -10939,5 +11463,251 @@ for line in sys.stdin:
         assert!(!urls.iter().any(|(u, _)| u.contains("hooks.example.com")));
         assert!(!urls.iter().any(|(u, _)| u.contains("api.example.com/jobs")));
         assert!(!urls.iter().any(|(u, img)| u.contains("api.example.com/info") && *img));
+    }
+
+    #[test]
+    fn fable_round7_real_world_mcp_probes() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-fable-r7"));
+        fs::create_dir_all(&dir).unwrap();
+        let png_bytes = base64_decode(SAMPLE_PNG_B64).unwrap();
+        let local_out = dir.join("stdio_out.png");
+        fs::write(&local_out, &png_bytes).unwrap();
+
+        // Single local HTTP server serving:
+        //  - GET /a.png, /files/abc123, /out.png -> valid PNG
+        //  - GET /blur.png, /input.png, /foreign.png -> valid PNG + tracked hit counter!
+        //  - POST /mcp -> scripted JSON-RPC replies per probe
+        use std::collections::VecDeque;
+        let script: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let fetched_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_script = Arc::clone(&script);
+        let srv_fetched = Arc::clone(&fetched_paths);
+        let srv_stop = Arc::clone(&stop);
+        let srv_png = png_bytes.clone();
+        let server_thread = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !srv_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_full_http_req(&mut stream);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+                        if method == "GET" {
+                            srv_fetched.lock().unwrap().push(path.to_owned());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                srv_png.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&srv_png);
+                            continue;
+                        }
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let rpc: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                        let rpc_id = rpc.get("id").cloned().unwrap_or(json!(1));
+                        let rpc_method = rpc["method"].as_str().unwrap_or("");
+                        let reply_val = if rpc_method == "initialize" {
+                            json!({
+                                "jsonrpc":"2.0", "id":rpc_id,
+                                "result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"probe","version":"1.0"}}
+                            })
+                        } else if rpc_method == "notifications/initialized" {
+                            let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        } else {
+                            let next = srv_script.lock().unwrap().pop_front()
+                                .unwrap_or_else(|| json!({"content":[]}));
+                            json!({"jsonrpc":"2.0", "id":rpc_id, "result":next})
+                        };
+                        let payload = reply_val.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let make_http_server = |tools: &[&str]| -> McpServerConfig {
+            let cached: Vec<Value> = tools.iter().map(|name| json!({"name":name,"description":""})).collect();
+            serde_json::from_value(json!({
+                "id":"probe", "name":"Probe", "url":format!("{origin}/mcp"),
+                "cachedTools": cached
+            })).unwrap()
+        };
+        let run_http = |tools: &[&str], args: Value, replies: Vec<Value>, timeout: Duration| {
+            {
+                let mut q = script.lock().unwrap();
+                q.clear();
+                q.extend(replies);
+            }
+            fetched_paths.lock().unwrap().clear();
+            let sub = dir.join(crate::unique_work_stem("case"));
+            fs::create_dir_all(&sub).unwrap();
+            let srv = make_http_server(tools);
+            let cancel = AtomicBool::new(false);
+            invoke_with_poll_timeout(&srv, "generate", args, &sub, &cancel, |_| {}, timeout)
+        };
+
+        // 1. {"result": "https://.../a.png"}
+        let out = run_http(&[], json!({}), vec![json!({"content":[{"type":"text","text":json!({"result":format!("{origin}/a.png")}).to_string()}]})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "result URL must import 1 asset");
+
+        // 2. {"url": "https://.../files/abc123"} (extensionless URL)
+        let out = run_http(&[], json!({}), vec![json!({"content":[{"type":"text","text":json!({"url":format!("{origin}/files/abc123")}).to_string()}]})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "extensionless url must import 1 asset");
+
+        // 3. stdio {"path": ".../out.png"} and file_path, output_path, file, filename, saved_to
+        #[cfg(unix)]
+        {
+            let py = dir.join("stdio_probe.py");
+            fs::write(&py, format!(r#"import json, sys
+OUT = {out_path:?}
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    rid = req['id']
+    if req.get('method') == 'initialize':
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"s","version":"1"}}}}}}))
+        sys.stdout.flush()
+    elif req.get('method') == 'tools/call':
+        key = req['params']['arguments']['key']
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":json.dumps({{key: OUT}})}}]}}}}))
+        sys.stdout.flush()
+        break
+"#, out_path = local_out.to_string_lossy())).unwrap();
+            let srv: McpServerConfig = serde_json::from_value(json!({
+                "id":"stdio-probe","name":"Stdio","transport":"stdio",
+                "command":"python3","args":[py.to_string_lossy()]
+            })).unwrap();
+            for key in ["path", "file_path", "output_path", "file", "filename", "saved_to"] {
+                let sub = dir.join(crate::unique_work_stem(&format!("stdio-{key}")));
+                fs::create_dir_all(&sub).unwrap();
+                let cancel = AtomicBool::new(false);
+                let out = invoke_with_poll_timeout(&srv, "generate", json!({"key": key}), &sub, &cancel, |_| {}, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("stdio key {key} failed: {e}"));
+                assert_eq!(out.assets.len(), 1, "stdio key {key} must import 1 asset");
+            }
+        }
+
+        // 4. status: "created" / "submitted" with image attached succeeds (JSON URL and native image block);
+        //    bare status: "created" with no image still fails with "pending without a job ID".
+        for st in ["created", "submitted"] {
+            let out = run_http(&[], json!({}), vec![json!({"structuredContent":{"status":st,"url":format!("{origin}/a.png")}})], Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("status {st} with image failed: {e}"));
+            assert_eq!(out.assets.len(), 1, "{st} with URL");
+        }
+        let out = run_http(&[], json!({}), vec![json!({"content":[
+            {"type":"text","text":json!({"status":"created"}).to_string()},
+            {"type":"image","data":SAMPLE_PNG_B64,"mimeType":"image/png"}
+        ]})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "created with sibling image block");
+        let err = run_http(&[], json!({}), vec![json!({"structuredContent":{"status":"created"}})], Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("pending without a job ID"), "{err}");
+
+        // 5. {"success": false, "error": "NSFW..."} fails and never imports attached URL
+        let err = run_http(&[], json!({}), vec![json!({"content":[{"type":"text","text":json!({
+            "success": false, "error": "NSFW content detected", "url": format!("{origin}/blur.png")
+        }).to_string()}]})], Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("NSFW content detected"), "{err}");
+        assert!(fetched_paths.lock().unwrap().is_empty(), "must not download URL on success:false");
+
+        // 6. status: "rejected" with preview_url fails and NEVER downloads preview_url
+        let err = run_http(&[], json!({}), vec![json!({"structuredContent":{
+            "status":"rejected", "preview_url": format!("{origin}/blur.png")
+        }})], Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("rejected"), "{err}");
+        assert!(fetched_paths.lock().unwrap().is_empty(), "must not download preview_url on rejected");
+
+        // 7. status: "timed_out" fails immediately instead of polling to the deadline
+        let t0 = Instant::now();
+        let err = run_http(&["job_get"], json!({}), vec![
+            json!({"structuredContent":{"job_id":"j_to","status":"running"}}),
+            json!({"structuredContent":{"job_id":"j_to","status":"timed_out"}}),
+        ], Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("timed_out"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "timed_out polled instead of failing fast: {:?}", t0.elapsed());
+
+        // 8. fal.ai IN_QUEUE: fails cleanly without polling tool (never empty Ok), and polls cleanly with job_get
+        let err = run_http(&[], json!({}), vec![json!({"structuredContent":{
+            "status":"IN_QUEUE", "request_id":"fal_req_1"
+        }})], Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("fal_req_1") && err.contains("without a polling tool"), "{err}");
+        let err = run_http(&[], json!({}), vec![json!({"structuredContent":{"status":"IN_QUEUE"}})], Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("pending without a job ID"), "{err}");
+        let out = run_http(&["job_get"], json!({}), vec![
+            json!({"structuredContent":{"status":"IN_QUEUE","request_id":"fal_req_2"}}),
+            json!({"structuredContent":{"status":"COMPLETED","request_id":"fal_req_2","images":[{"url":format!("{origin}/out.png")}]}}),
+        ], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "fal IN_QUEUE -> COMPLETED must import 1 asset");
+
+        // 9. Scenario job.metadata.assetIds imports via asset_download
+        let out = run_http(&["job_get", "asset_download"], json!({}), vec![
+            json!({"structuredContent":{"job":{"id":"scen_1","status":"queued"}}}),
+            json!({"structuredContent":{"job":{"id":"scen_1","status":"success","metadata":{"assetIds":["asset_scen_out_1"]}}}}),
+            json!({"content":[{"type":"image","data":SAMPLE_PNG_B64,"mimeType":"image/png"}]}),
+        ], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "job.metadata.assetIds must download 1 asset");
+
+        // 10. Echoed input image URL is NOT imported as output
+        let input_url = format!("{origin}/input.png");
+        let out = run_http(&[], json!({"image_url": input_url}), vec![json!({"structuredContent":{
+            "status":"completed", "url": input_url
+        }})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 0, "echoed input URL alone must produce 0 assets");
+        assert!(fetched_paths.lock().unwrap().is_empty(), "must not even download echoed input URL");
+        let out = run_http(&[], json!({"image_url": input_url}), vec![json!({"structuredContent":{
+            "images": [input_url, format!("{origin}/out.png")]
+        }})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "only the non-echoed output URL should be imported");
+        assert_eq!(*fetched_paths.lock().unwrap(), vec!["/out.png".to_owned()]);
+
+        // 11. Numeric job IDs (both job_id: 12345 and id: 42) poll and import cleanly
+        let out = run_http(&["job_get"], json!({}), vec![
+            json!({"structuredContent":{"job_id":12345,"status":"running"}}),
+            json!({"structuredContent":{"job_id":12345,"status":"completed","url":format!("{origin}/out.png")}}),
+        ], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "numeric job_id must complete");
+        let out = run_http(&["job_get"], json!({}), vec![
+            json!({"structuredContent":{"id":42,"status":"queued"}}),
+            json!({"structuredContent":{"id":42,"status":"completed","url":format!("{origin}/out.png")}}),
+        ], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "numeric id must complete");
+
+        // 12. OpenAI b64_json is decoded and verified
+        let out = run_http(&[], json!({}), vec![json!({"content":[{"type":"text","text":json!({
+            "created": 1700000000,
+            "data": [{"b64_json": SAMPLE_PNG_B64}]
+        }).to_string()}]})], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "OpenAI b64_json must decode 1 verified PNG");
+
+        // 13. Foreign job under generation_id is dropped during polling and never attributed to polled job
+        let out = run_http(&["job_get"], json!({}), vec![
+            json!({"structuredContent":{"job_id":"job_mine","status":"running"}}),
+            json!({"structuredContent":{"jobs":[
+                {"generation_id":"gen_foreign","status":"completed","url":format!("{origin}/foreign.png")},
+                {"job_id":"job_mine","status":"completed","url":format!("{origin}/out.png")}
+            ]}}),
+        ], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.assets.len(), 1, "foreign generation_id must be excluded");
+        assert_eq!(*fetched_paths.lock().unwrap(), vec!["/out.png".to_owned()]);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

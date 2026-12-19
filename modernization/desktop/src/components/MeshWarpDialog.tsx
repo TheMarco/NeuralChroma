@@ -23,6 +23,7 @@ interface MeshWarpDialogProps {
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onCommit: (
@@ -261,6 +262,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onCommit,
@@ -299,7 +301,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     if (!isTauri) return;
     let alive = true;
     srcBufRef.current = null;
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 720).then((buf) => {
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 720, targetComponent).then((buf) => {
       if (!alive) return;
       srcBufRef.current = buf;
       setDims({ w: buf.w, h: buf.h });
@@ -323,7 +325,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       disposeCachedWarp(glCacheRef.current, true);
       glCacheRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   useEffect(() => {
     if (open && glCacheRef.current && canvasRef.current) {
@@ -370,6 +372,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
+      component: src.component ?? targetComponent,
     };
     setCommitError(null);
     const verts = buildWarpVerts(mode, corners, mesh);

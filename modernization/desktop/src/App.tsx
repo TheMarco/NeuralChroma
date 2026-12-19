@@ -7451,6 +7451,8 @@ export const App: React.FC = () => {
   const handleApplyLut = useCallback(
     async (opts: { preset?: LutPresetId; cubePath?: string; strength: number; asNewLayer: boolean }) => {
       if (!doc || !activeLayer) return;
+      const targetComp: "layer" | "mask" =
+        activeTarget?.component === "mask" && activeLayer.hasMask ? "mask" : "layer";
       setBusyCmd(true);
       try {
         const env = await docCommand<{
@@ -7461,6 +7463,7 @@ export const App: React.FC = () => {
           ...boundDocument(doc),
           arguments: {
             layerId: activeLayer.id,
+            component: targetComp,
             ...(opts.preset ? { preset: opts.preset } : {}),
             ...(opts.cubePath ? { cubePath: opts.cubePath } : {}),
             strength: opts.strength,
@@ -7470,7 +7473,10 @@ export const App: React.FC = () => {
         recordCommandTiming("layer.applyLut", env);
         if (env.ok && env.data) {
           if (env.data.snapshot) applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          announce(`Applied 3D LUT (${opts.cubePath ? opts.cubePath.split("/").pop() : opts.preset})`);
+          announce(
+            `Applied 3D LUT (${opts.cubePath ? opts.cubePath.split("/").pop() : opts.preset})` +
+              (targetComp === "mask" && !opts.asNewLayer ? " to mask" : "")
+          );
         } else {
           handleProtocolFailure("layer.applyLut", env);
         }
@@ -7478,7 +7484,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [activeLayer, activeTarget, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
   const handleApplyRangeMask = useCallback(
@@ -7858,6 +7864,8 @@ export const App: React.FC = () => {
       meta?: StudioCommitMeta
     ) => {
       if (!doc || !activeLayer) return;
+      const targetComp: "layer" | "mask" =
+        meta?.component ?? (activeTarget?.component === "mask" && activeLayer.hasMask ? "mask" : "layer");
       setBusyCmd(true);
       try {
         const env = await layerCommitRgbaBytes({
@@ -7866,6 +7874,7 @@ export const App: React.FC = () => {
           expectedSession: meta?.expectedSession ?? requireWorkerSession(doc),
           baseRevision: meta?.baseRevision,
           layerId: activeLayer.id,
+          component: asNewLayer ? undefined : targetComp,
           width,
           height,
           rgba,
@@ -8203,10 +8212,13 @@ export const App: React.FC = () => {
         blendMode?: string;
         expectedSession?: string;
         baseRevision?: number;
+        component?: "layer" | "mask";
       }
     ) => {
       if (!doc) return;
       if (!asNewLayerName && !activeLayer) return;
+      const targetComp: "layer" | "mask" =
+        opts?.component ?? (activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer");
       setBusyCmd(true);
       try {
         const isFloat32 = rgba instanceof Float32Array;
@@ -8216,6 +8228,7 @@ export const App: React.FC = () => {
           expectedSession: opts?.expectedSession ?? requireWorkerSession(doc),
           baseRevision: opts?.baseRevision,
           layerId: activeLayer?.id,
+          component: asNewLayerName ? undefined : targetComp,
           width,
           height,
           rgba,
@@ -17417,6 +17430,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setColorStudioOpen(false)}
           onApplyPresetLut={(preset) => handleApplyLut({ preset, strength: 0.9, asNewLayer: true })}
@@ -17435,6 +17449,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setLiquifyOpen(false)}
           onCommit={(rgba, w, h, meta) => handleCommitWebglLayerPixels(rgba, w, h, "Liquify", undefined, meta)}
@@ -17449,6 +17464,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setMeshWarpOpen(false)}
           onCommit={(rgba, w, h, meta) =>
@@ -17564,6 +17580,7 @@ export const App: React.FC = () => {
           incarnation={doc.incarnation}
           precision={doc.precision}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setDepthStudioOpen(false)}
           onCommit={(rgba, w, h, name, meta) =>
@@ -17580,6 +17597,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           initialXmpPreset={pendingXmpPreset}
           busy={busyCmd}
           onClose={() => {
@@ -17697,6 +17715,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setChannelsStudioOpen(false)}
           onApplyRgbaToLayer={(rgba, w, h, asNewLayerName, meta) =>
@@ -17759,6 +17778,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setRelightOpen(false)}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>
@@ -17892,6 +17912,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
           onClose={() => setCreativeFxOpen(false)}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>

@@ -656,6 +656,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Grade a layer using a built-in preset or a local .cube file. External agents may use presets only.",
             json!({
                 "layerId": "string",
+                "component": "'layer'|'mask' (default 'layer')",
                 "preset": "'teal-orange'|'kodak-portra'|'fuji-velvia'|'matte-film'|'noir-bw'|'bleach-bypass' (required without cubePath)",
                 "cubePath": "string? (absolute .cube file path, overrides preset, desktop only)",
                 "strength": "number? (0..1, default 1)",
@@ -684,7 +685,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "layer.exportPng", "layer", false, false, false,
             "Write a layer or mask to PNG or raw pixels. With preserveDepth, deep images export as 32-bit floats for raw or 16-bit samples for PNG.",
-            json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "preserveDepth": "bool?", "bitDepth": "8 | 16 | 32 (float, raw only), default 8" }),
+            json!({ "layerId": "string", "path": "string", "mask": "bool?", "asRgba": "bool?", "raw": "bool?", "preserveDepth": "bool?", "bitDepth": "8 | 16 | 32 (float, raw only), default 8" }),
             "{ x, y, width, height, path, revision, disabled?, bitDepth? }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/layer.png" }),
         ),
@@ -692,7 +693,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "layer.replacePixels", "layer", true, true, false,
             "Replace layer pixels from a PNG or raw RGBA file on disk (desktop only).",
             json!({
-                "layerId": "string", "path": "string (absolute path)", "raw": "bool? (default false)",
+                "layerId": "string", "component": "'layer'|'mask' (default 'layer')", "path": "string (absolute path)", "raw": "bool? (default false)",
                 "bitDepth": "8 | 16 | 32 (float), default 8", "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)"
             }),
             "{ dirtyRegions, snapshot }",

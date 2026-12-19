@@ -49,6 +49,7 @@ interface DepthStudioDialogProps {
   incarnation: number;
   precision?: string;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onCommit: (
@@ -168,6 +169,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   incarnation,
   precision,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onCommit,
@@ -196,7 +198,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   // Matches worker component check (gimp_image_get_component_type != GIMP_COMPONENT_TYPE_U8):
   // u8-non-linear, u8-linear, u8-perceptual are 8-bit; u16/u32/half/float require float32 buffers.
   const requiresDeepBuffer = Boolean(precision && !precision.startsWith("u8"));
-  const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}` : null;
+  const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}:${targetComponent}` : null;
   const [focusDepth, setFocusDepth] = useState(0.82);
   const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
   const [aperture, setAperture] = useState(14);
@@ -369,7 +371,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         incarnation,
         layerId: layer.id,
       }),
-      loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 680)
+      loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 680, targetComponent)
         .then((buf) => ({ buf, err: null as string | null }))
         .catch((err) => ({ buf: null as StudioSourceBuffer | null, err: String(err) })),
     ])
@@ -409,9 +411,13 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         srcStudioRef.current = studioRes.buf;
         const sArr = res.sourcePng;
         const dArr = res.depthPng;
-        const sUrl = URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
+        const sUrl =
+          targetComponent === "mask" && studioRes.buf
+            ? studioRes.buf.previewCanvas.toDataURL("image/png")
+            : URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
         const dUrl = URL.createObjectURL(new Blob([new Uint8Array(dArr)], { type: "image/png" }));
-        urls.push(sUrl, dUrl);
+        if (sUrl.startsWith("blob:")) urls.push(sUrl);
+        urls.push(dUrl);
         const sImg = new Image();
         const dImg = new Image();
         let loaded = 0;
@@ -488,7 +494,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       disposeDepthGl(previewGlRef.current, true);
       previewGlRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey, targetComponent]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -560,6 +566,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         ? {
             expectedSession: studioBuf?.session ?? depthMetaRef.current?.session,
             baseRevision: studioBuf?.revision ?? depthMetaRef.current?.revision,
+            component: studioBuf?.component ?? targetComponent,
           }
         : undefined;
     try {
@@ -680,7 +687,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       const w = studioBuf?.w ?? sImg.width;
       const h = studioBuf?.h ?? sImg.height;
       const out = renderDepthU8(() => {
-        if (sImg.width !== w || sImg.height !== h) return null;
+        if (targetComponent === "mask" || sImg.width !== w || sImg.height !== h) return null;
         const off = document.createElement("canvas");
         off.width = w;
         off.height = h;

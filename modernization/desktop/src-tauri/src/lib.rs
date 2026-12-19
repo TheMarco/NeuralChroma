@@ -177,7 +177,7 @@ fn worker_active_request() -> Option<worker::ActiveRequestInfo> {
 #[tauri::command]
 fn cancel_worker_request(state: State<'_, AppState>) -> bool {
     let guard = state.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
-    guard.pending.is_empty() && worker::force_kill_active_worker()
+    guard.pending.is_empty() && worker::cancel_active_request()
 }
 
 #[tauri::command]
@@ -5192,26 +5192,33 @@ async fn layer_export_studio_buffer(
     incarnation: u64,
     expected_session: String,
     layer_id: String,
+    component: Option<String>,
 ) -> Result<Response, String> {
     let state = state.async_handles();
+    let target_mask = component.as_deref() == Some("mask");
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        export_studio_frame(&state.worker, &dir, &expected_session, &document, incarnation, &layer_id).map(Response::new)
+        export_studio_frame_component(&state.worker, &dir, &expected_session, &document, incarnation, &layer_id, target_mask).map(Response::new)
     })
     .await
     .map_err(|e| format!("Studio export failed: {e}"))?
 }
 
-fn export_studio_frame(
+fn export_studio_frame_component(
     worker: &Mutex<WorkerHost>, dir: &Path, session: &str, document: &str, incarnation: u64, layer_id: &str,
+    target_mask: bool,
 ) -> Result<Vec<u8>, String> {
     let mut temps = TempFileGuard::default();
     let path = temps.path(dir, "studio", "rgba");
     let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+    let export_args = if target_mask {
+        json!({"layerId":layer_id, "path":path, "raw":true, "preserveDepth":true, "mask":true, "asRgba":true})
+    } else {
+        json!({"layerId":layer_id, "path":path, "raw":true, "preserveDepth":true})
+    };
     let (env, _, _) = host
-        .request_bound("layer.exportPng", Some(session), Some(document), Some(incarnation), None,
-            json!({"layerId":layer_id, "path":path, "raw":true, "preserveDepth":true}))
+        .request_bound("layer.exportPng", Some(session), Some(document), Some(incarnation), None, export_args)
         .map_err(host_error)?;
     if env["ok"] != true {
         return Err(worker_step_error(&env));
@@ -5221,7 +5228,8 @@ fn export_studio_frame(
     drop(host);
     let meta = json!({"width":data["width"], "height":data["height"],
         "offsetX":data["x"], "offsetY":data["y"], "bitDepth":data["bitDepth"],
-        "revision":revision, "session":session, "linear":data["linear"]});
+        "revision":revision, "session":session, "linear":data["linear"],
+        "component": if target_mask { "mask" } else { "layer" }});
     let bytes = std::fs::read(path).map_err(|e| format!("Reading studio pixels: {e}"))?;
     worker::pack_binary_frame(&meta, &bytes).map_err(host_error)
 }
@@ -5235,6 +5243,8 @@ struct StudioCommit {
     #[serde(default)]
     base_revision: Option<u64>,
     layer_id: Option<String>,
+    #[serde(default)]
+    component: Option<String>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -5310,7 +5320,7 @@ fn commit_studio_pixels(
     emit: impl FnOnce(AgentDocumentEvent<'_>),
 ) -> Result<Value, String> {
     let depth = validate_studio_pixels(&meta, &rgba)?;
-    let StudioCommit {document, incarnation, layer_id, width, height, as_new_layer_name,
+    let StudioCommit {document, incarnation, layer_id, component, width, height, as_new_layer_name,
         offset_x, offset_y, place_at_origin, expected_session, base_revision, ..} = meta;
     // The protocol uses signed revisions, with -1 reserved for an unbound edit.
     let base_revision = base_revision.map(i64::try_from).transpose()
@@ -5331,8 +5341,12 @@ fn commit_studio_pixels(
         ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y, "raw":true,
             "bitDepth":depth, "width":width, "height":height}))
     } else {
-        ("layer.replacePixels", json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
-            "width":width, "height":height}))
+        let mut replace = json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
+            "width":width, "height":height});
+        if component.as_deref() == Some("mask") {
+            replace["component"] = json!("mask");
+        }
+        ("layer.replacePixels", replace)
     };
     let (env, _, _) = host.request_bound(cmd, Some(&expected_session), Some(&document), Some(incarnation), base_revision, args)
         .map_err(host_error)?;
@@ -11950,6 +11964,12 @@ mod unit_tests {
 mod real_worker_tests {
     use super::*;
 
+    fn export_studio_frame(
+        worker: &Mutex<WorkerHost>, dir: &Path, session: &str, document: &str, incarnation: u64, layer_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        export_studio_frame_component(worker, dir, session, document, incarnation, layer_id, false)
+    }
+
     fn fetch_document_snapshot(
         worker: &Arc<Mutex<WorkerHost>>,
         document: &str,
@@ -16626,6 +16646,224 @@ mod real_worker_tests {
             json!({"destPath": dir.join("vision.xcf")})).unwrap().0;
         assert_eq!(saved["data"]["snapshot"]["dirty"], false, "{saved}");
         let _ = worker.request("document.close", Some(&new_doc), Some(new_inc), None, json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_round7_psd_malformed_exif_xmp_preflight_warns_without_staging() {
+        let dir = std::env::temp_dir().join(unique_work_stem("psd-bad-meta-preflight"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let psd_path = dir.join("bad_meta.psd");
+        // Build a minimal valid 2x2 RGB 8-bit PSD with hostile garbage in resources 1058 (EXIF) & 1060 (XMP).
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes()); // version 1
+        psd.extend_from_slice(&[0u8; 6]);           // reserved
+        psd.extend_from_slice(&3u16.to_be_bytes()); // 3 channels (RGB)
+        psd.extend_from_slice(&2u32.to_be_bytes()); // height = 2
+        psd.extend_from_slice(&2u32.to_be_bytes()); // width = 2
+        psd.extend_from_slice(&8u16.to_be_bytes()); // 8-bit
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data = 0
+        let mut res = Vec::new();
+        for (res_id, payload) in [(1058u16, b"NOT_A_TIFF_EXIF_PACKET!!" as &[u8]), (1060u16, b"\x00\xffbad xmp\x00")] {
+            res.extend_from_slice(b"8BIM");
+            res.extend_from_slice(&res_id.to_be_bytes());
+            res.extend_from_slice(&[0u8, 0u8]); // empty pascal string (padded to even)
+            res.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            res.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                res.push(0);
+            }
+        }
+        psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&res);
+        psd.extend_from_slice(&0u32.to_be_bytes()); // layer & mask section = 0
+        psd.extend_from_slice(&0u16.to_be_bytes()); // raw image data compression = 0
+        psd.extend_from_slice(&[200u8; 12]);        // 3 planes * 2x2 pixels
+        std::fs::write(&psd_path, &psd).unwrap();
+
+        let imported = formats::prepare_external_import(&psd_path, &dir).expect("PSD should import cleanly");
+        assert!(imported.exif_path.is_none(), "malformed EXIF should not be staged");
+        assert!(imported.xmp_path.is_none(), "malformed XMP should not be staged");
+        assert!(imported.warnings.iter().any(|w| w.contains("EXIF")), "{:?}", imported.warnings);
+        assert!(imported.warnings.iter().any(|w| w.contains("XMP")), "{:?}", imported.warnings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_worker_fable_round7_exif_crash_idle_cancel_dup_undo_and_mask_targets() {
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(unique_work_stem("r7-real-worker"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Malformed EXIF & XMP packets in document.finalizeImport must return clean ok=false
+        //    and NEVER crash/SIGABRT the worker (even with valid TIFF header + corrupt IFD!).
+        let (created, _, _) = host
+            .request("document.create", None, None, None, json!({ "width": 32, "height": 32, "background": "white" }))
+            .expect("create doc");
+        assert_eq!(created["ok"], true, "{created}");
+        let doc = created["data"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+        let bad_cases: [(&str, &str, &[u8]); 4] = [
+            ("exifPath", "garbage.exif", b"NOT_EXIF_AT_ALL_0123456789"),
+            ("exifPath", "corrupt_ifd.exif", b"II*\x00\x08\x00\x00\x00\xff\xff\xde\xad\xbe\xef"),
+            ("xmpPath", "garbage.xmp", b"\x00\x01not valid xml"),
+            ("xmpPath", "broken_xml.xmp", b"<?xpacket begin=''?><x:xmpmeta><rdf:RDF><broken"),
+        ];
+        for (arg_key, fname, payload) in bad_cases {
+            let fpath = dir.join(fname);
+            std::fs::write(&fpath, payload).unwrap();
+            let (resp, _, _) = host
+                .request("document.finalizeImport", Some(&doc), Some(inc), None, json!({ arg_key: fpath }))
+                .unwrap_or_else(|e| panic!("worker crashed on {fname}: {e:?}"));
+            assert_eq!(resp["ok"], false, "{fname} must fail cleanly: {resp}");
+            assert_eq!(resp["error"]["target"], arg_key, "{fname}: {resp}");
+        }
+        // Worker MUST still be alive and healthy after all 4 hostile metadata packets!
+        let (alive, _, _) = host.request("document.snapshot", Some(&doc), Some(inc), None, json!({})).expect("worker survived");
+        assert_eq!(alive["ok"], true);
+
+        // 2. Cancel on an idle worker must return false and NEVER kill the worker.
+        assert!(!worker::cancel_active_request(), "cancel_active_request must be false when idle");
+        let (still_alive, _, _) = host.request("document.snapshot", Some(&doc), Some(inc), None, json!({})).expect("idle cancel kept worker alive");
+        assert_eq!(still_alive["ok"], true);
+
+        // 3. Duplicating a styled layer (including with dx/dy) must create exactly 1 undo step!
+        let (styled_layer, _, _) = host
+            .request("layer.create", Some(&doc), Some(inc), None, json!({ "name": "Styled", "fill": "white" }))
+            .expect("create styled layer");
+        let styled_id = styled_layer["data"]["layerId"].as_str().unwrap().to_string();
+        let (fx, _, _) = host
+            .request(
+                "layer.applyStyle",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": styled_id, "styles": { "dropShadow": { "enabled": true, "blur": 4 } } }),
+            )
+            .expect("apply style");
+        assert_eq!(fx["ok"], true, "{fx}");
+        let undo_before = fx["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap();
+        let layers_before = fx["data"]["snapshot"]["layers"].as_array().unwrap().len();
+        let (dup, _, _) = host
+            .request(
+                "layer.duplicate",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": styled_id, "dx": 5, "dy": 5 }),
+            )
+            .expect("duplicate styled layer");
+        assert_eq!(dup["ok"], true, "{dup}");
+        assert_eq!(
+            dup["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(),
+            undo_before + 1,
+            "duplicating a styled layer must push exactly 1 undo step"
+        );
+        let (undone, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo dup");
+        assert_eq!(
+            undone["data"]["snapshot"]["layers"].as_array().unwrap().len(),
+            layers_before,
+            "single undo must remove duplicated styled layer cleanly"
+        );
+
+        // 4. LUT and Studio commits target ONLY the mask when component == "mask", leaving layer RGB untouched!
+        let (ml, _, _) = host
+            .request("layer.create", Some(&doc), Some(inc), None, json!({ "name": "Masked", "fill": "transparent" }))
+            .expect("create masked layer");
+        let mid = ml["data"]["layerId"].as_str().unwrap().to_string();
+        let (filled, _, _) = host
+            .request("layer.fill", Some(&doc), Some(inc), None, json!({ "layerId": mid, "colorHex": "#ff0000" }))
+            .expect("fill red");
+        assert_eq!(filled["ok"], true);
+        let (masked, _, _) = host
+            .request("mask.add", Some(&doc), Some(inc), None, json!({ "layerId": mid, "mode": "white" }))
+            .expect("add white mask");
+        assert_eq!(masked["ok"], true);
+        // Set mask to mid-gray (128) via replacePixels component:"mask"
+        let gray_rgba = [128u8, 128, 128, 255].repeat(32 * 32);
+        let gray_path = dir.join("mask_gray.rgba");
+        std::fs::write(&gray_path, &gray_rgba).unwrap();
+        let (set_mask, _, _) = host
+            .request(
+                "layer.replacePixels",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": mid, "component": "mask", "path": gray_path, "raw": true, "bitDepth": 8, "width": 32, "height": 32 }),
+            )
+            .expect("seed gray mask");
+        assert_eq!(set_mask["ok"], true, "{set_mask}");
+
+        let read_raw = |h: &mut WorkerHost, is_mask: bool, tag: &str| -> Vec<u8> {
+            let out_p = dir.join(format!("{tag}.rgba"));
+            let (exp, _, _) = h
+                .request(
+                    "layer.exportPng",
+                    Some(&doc),
+                    Some(inc),
+                    None,
+                    json!({ "layerId": mid, "path": out_p, "mask": is_mask, "asRgba": true, "raw": true, "bitDepth": 8 }),
+                )
+                .expect("export raw");
+            assert_eq!(exp["ok"], true, "{exp}");
+            std::fs::read(&out_p).unwrap()
+        };
+        let layer_before = read_raw(&mut host, false, "layer_before");
+        let mask_before = read_raw(&mut host, true, "mask_before");
+        assert_eq!(&layer_before[..4], &[255, 0, 0, 255]);
+        assert!((mask_before[0] as i32 - 128).abs() <= 1, "mask={:?}", &mask_before[..4]);
+
+        // 4a. Apply 3D LUT in-place with component:"mask" -> layer stays red, mask changes!
+        let (lut_res, _, _) = host
+            .request(
+                "layer.applyLut",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": mid, "component": "mask", "preset": "noir-bw", "strength": 1.0, "asNewLayer": false }),
+            )
+            .expect("mask lut");
+        assert_eq!(lut_res["ok"], true, "{lut_res}");
+        let layer_after_lut = read_raw(&mut host, false, "layer_after_lut");
+        let mask_after_lut = read_raw(&mut host, true, "mask_after_lut");
+        assert_eq!(layer_after_lut, layer_before, "mask LUT must NOT modify layer RGB pixels");
+        assert_ne!(mask_after_lut[0], mask_before[0], "mask LUT must modify mask pixels");
+
+        // 4b. Studio export/commit pipeline with component:"mask" -> layer stays red, mask becomes 64!
+        let session = host.session_id().unwrap().to_owned();
+        let worker_mutex = Mutex::new(host);
+        let frame = export_studio_frame_component(&worker_mutex, &dir, &session, &doc, inc, &mid, true)
+            .expect("export mask studio frame");
+        let hdr_end = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let meta: Value = serde_json::from_slice(&frame[4..hdr_end]).unwrap();
+        assert_eq!(meta["component"], "mask");
+        let new_mask = [64u8, 64, 64, 255].repeat(32 * 32);
+        let commit_hdr = json!({
+            "expectedSession": meta["session"],
+            "baseRevision": meta["revision"],
+            "document": doc,
+            "incarnation": inc,
+            "layerId": mid,
+            "component": "mask",
+            "width": 32,
+            "height": 32,
+            "bitDepth": 8
+        });
+        let packed = worker::pack_binary_frame(&commit_hdr, &new_mask).unwrap();
+        let (args, px) = unpack_studio_frame(&packed).unwrap();
+        let committed = commit_studio_pixels(&worker_mutex, &dir, args, px, |_| unreachable!()).unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let mut host = worker_mutex.into_inner().unwrap();
+        let layer_after_studio = read_raw(&mut host, false, "layer_after_studio");
+        let mask_after_studio = read_raw(&mut host, true, "mask_after_studio");
+        assert_eq!(layer_after_studio, layer_before, "mask studio commit must NOT modify layer RGB pixels");
+        assert!((mask_after_studio[0] as i32 - 64).abs() <= 1, "mask should be ~64, got {:?}", &mask_after_studio[..4]);
+
+        let _ = host.request("document.close", Some(&doc), Some(inc), None, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

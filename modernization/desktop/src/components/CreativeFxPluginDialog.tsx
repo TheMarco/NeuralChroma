@@ -495,6 +495,7 @@ interface CreativeFxPluginDialogProps {
   documentId: string | null;
   incarnation: number | null;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onCommit: (
@@ -519,6 +520,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onCommit,
@@ -531,6 +533,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     h: number;
     revision?: number;
     session?: string;
+    component?: "layer" | "mask";
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -610,7 +613,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 500)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 500, targetComponent)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -618,6 +621,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
           h: buf.h,
           revision: buf.revision,
           session: buf.session,
+          component: buf.component ?? targetComponent,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -634,7 +638,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   // Flatten typed params into numeric dictionary for safeKernel AST
   const numericKernelParams = useMemo(() => {
@@ -877,7 +881,11 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }
     const src = srcRef.current;
     if (!src) return;
-    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+      component: src.component ?? targetComponent,
+    };
     const label =
       tab === "fx"
         ? PRO_FX_LIST.find((f) => f.id === activeFx)?.name ?? "Creative FX"

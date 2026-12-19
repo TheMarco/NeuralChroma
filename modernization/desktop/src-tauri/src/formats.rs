@@ -1304,6 +1304,26 @@ struct PsdResourceMeta {
     warnings: Vec<String>,
 }
 
+fn is_plausible_psd_exif(payload: &[u8]) -> bool {
+    let raw = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+    if raw.len() < 8 {
+        return false;
+    }
+    let ifd_offset = match &raw[0..4] {
+        b"II\x2a\x00" => u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize,
+        b"MM\x00\x2a" => u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize,
+        _ => return false,
+    };
+    ifd_offset >= 8 && ifd_offset + 2 <= raw.len()
+}
+
+fn is_plausible_psd_xmp(payload: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return false;
+    };
+    text.contains("<x:xmpmeta") || text.contains("<rdf:RDF") || text.contains("<?xpacket")
+}
+
 /// Parse resolution and stage binary Photoshop resources in the private import directory.
 fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
     let mut meta = PsdResourceMeta::default();
@@ -1357,6 +1377,10 @@ fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
                 let limit = if res_id == 1039 { MAX_ICC_BYTES } else { MAX_METADATA_BYTES };
                 if payload.len() > limit {
                     meta.warnings.push(format!("Embedded {kind} exceeds the resource limit."));
+                } else if res_id == 1058 && !is_plausible_psd_exif(payload) {
+                    meta.warnings.push("Embedded Photoshop EXIF resource is malformed and was skipped.".into());
+                } else if res_id == 1060 && !is_plausible_psd_xmp(payload) {
+                    meta.warnings.push("Embedded Photoshop XMP resource is malformed and was skipped.".into());
                 } else if let Err(err) = fs::write(&path, payload) {
                     meta.warnings.push(format!("Could not stage embedded {kind}: {err}"));
                 } else {

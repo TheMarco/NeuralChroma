@@ -4,6 +4,7 @@ import type { CompiledPixelKernel } from "./safeKernel";
 export interface StudioCommitMeta {
   expectedSession?: string;
   baseRevision?: number;
+  component?: "layer" | "mask";
 }
 
 export interface StudioSourceBuffer {
@@ -16,6 +17,8 @@ export interface StudioSourceBuffer {
   revision?: number;
   /** Worker session captured when this studio buffer was exported. */
   session?: string;
+  /** Layer component ("layer" or "mask") captured when this studio buffer was exported. */
+  component?: "layer" | "mask";
   /** True when the underlying document precision is linear light. */
   linear?: boolean;
   /** Display-clamped 8-bit full-resolution RGBA (always available for fast UI/preview). */
@@ -212,9 +215,10 @@ export async function loadStudioSourceBuffer(
   incarnation: number,
   workerSession: string,
   layerId: string,
-  maxPreviewDim = 520
+  maxPreviewDim = 520,
+  component: "layer" | "mask" = "layer"
 ): Promise<StudioSourceBuffer> {
-  const res = await layerExportStudioBuffer(documentId, incarnation, workerSession, layerId);
+  const res = await layerExportStudioBuffer(documentId, incarnation, workerSession, layerId, component);
   const { width: w, height: h, offsetX, offsetY } = res;
   let rgba8: Uint8ClampedArray;
   let rgbaF32: Float32Array | null = null;
@@ -272,6 +276,7 @@ export async function loadStudioSourceBuffer(
     bitDepth,
     revision: res.revision,
     session: res.session,
+    component: res.component ?? component,
     linear: res.linear,
     rgba8,
     rgbaF32,

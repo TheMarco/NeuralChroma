@@ -32,6 +32,7 @@ interface LiquifyStudioDialogProps {
   documentId: string | null;
   incarnation: number;
   layer: LayerNode | null;
+  targetComponent?: "layer" | "mask";
   busy: boolean;
   onClose: () => void;
   onCommit: (
@@ -89,6 +90,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   documentId,
   incarnation,
   layer,
+  targetComponent = "layer",
   busy,
   onClose,
   onCommit,
@@ -191,7 +193,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     if (!isTauri) return;
     let alive = true;
     srcBufRef.current = null;
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 740).then((buf) => {
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 740, targetComponent).then((buf) => {
       if (!alive) return;
       srcBufRef.current = buf;
       setDims({ w: buf.w, h: buf.h });
@@ -266,7 +268,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       }
       glRef.current = null;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
     const f = fieldRef.current;
@@ -338,6 +340,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
+      component: src.component ?? targetComponent,
     };
     try {
       if (src.rgbaF32) {
