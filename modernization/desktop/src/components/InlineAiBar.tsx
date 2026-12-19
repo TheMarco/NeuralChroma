@@ -352,6 +352,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
             autoAppliedJobIdRef.current !== fresh.jobId
           ) {
             autoAppliedJobIdRef.current = fresh.jobId;
+            if (fresh.warnings && fresh.warnings.length > 0) {
+              setInlineError(fresh.warnings.join(" · ").slice(0, 220));
+            }
             void applyCompletedJobAsset(fresh, 0, genId);
           } else if (fresh.state === "completed" && fresh.assets.length === 0) {
             setStartedAtMs(null);
@@ -376,6 +379,15 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
 
   const handleRun = useCallback(async () => {
     if (!selectedTarget) return;
+    const preResolvedSourceLayerId = resolveInlineSourceLayerId(
+      activeLayer?.id ?? null,
+      previewLayerId,
+      originLayerIdRef.current
+    );
+    if (scope === "layer" && !preResolvedSourceLayerId) {
+      setInlineError("Select a layer before running AI in Active Layer scope.");
+      return;
+    }
     if (!selectedTarget.promptOptional && !prompt.trim()) {
       setInlineError(
         'Type a short prompt first — e.g. "make her eyes green" or "warm studio rim light".'
@@ -1068,7 +1080,15 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
                   <button
                     type="button"
                     className="btn btn-primary btn-xs inline-ai-go"
-                    disabled={!selectedTarget}
+                    disabled={
+                      !selectedTarget ||
+                      (scope === "layer" &&
+                        !resolveInlineSourceLayerId(
+                          activeLayer?.id ?? null,
+                          previewLayerId,
+                          originLayerIdRef.current
+                        ))
+                    }
                     title={costEst ? `${costEst.label} — ${costEst.detail}` : undefined}
                     onClick={() => void handleRun()}
                   >

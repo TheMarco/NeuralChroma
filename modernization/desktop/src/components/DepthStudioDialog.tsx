@@ -39,6 +39,7 @@ void main() {
 
 const FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_img;
 uniform sampler2D u_depth;
@@ -88,8 +89,8 @@ void main() {
     col = acc / wsum;
   }
 
-  // 2. Interactive 3D Depth-Normal Relighting
-  if (u_lightIntensity > 0.01) {
+  // 2. Interactive 3D Depth-Normal Relighting (skip fully transparent pixels to preserve hidden RGB)
+  if (u_lightIntensity > 0.01 && col.a > 1e-6) {
     float dx = texture(u_depth, clamp(v_uv + vec2(u_texel.x * 3.0, 0.0), 0.0, 1.0)).r
              - texture(u_depth, clamp(v_uv - vec2(u_texel.x * 3.0, 0.0), 0.0, 1.0)).r;
     float dy = texture(u_depth, clamp(v_uv + vec2(0.0, u_texel.y * 3.0), 0.0, 1.0)).r
@@ -105,7 +106,7 @@ void main() {
   }
 
   // 3. 3D Atmospheric Depth Fog (stronger in far background where d -> 0)
-  if (u_fogDensity > 0.005) {
+  if (u_fogDensity > 0.005 && col.a > 1e-6) {
     float farFactor = pow(clamp(1.0 - d, 0.0, 1.0), 1.45);
     float fogAmt = clamp(farFactor * u_fogDensity, 0.0, 0.92);
     col.rgb = mix(col.rgb, u_fogColor, fogAmt);
@@ -141,6 +142,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const srcImgRef = useRef<HTMLImageElement | null>(null);
   const srcStudioRef = useRef<StudioSourceBuffer | null>(null);
+  const depthMetaRef = useRef<{ revision?: number; session?: string } | null>(null);
   const depthImgRef = useRef<HTMLImageElement | null>(null);
   const depthDataRef = useRef<{ w: number; h: number; data: Uint8ClampedArray } | null>(null);
   const previewGlRef = useRef<{
@@ -157,7 +159,9 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const requiresDeepBuffer = Boolean(precision && precision !== "u8-non-linear");
+  // Matches worker component check (gimp_image_get_component_type != GIMP_COMPONENT_TYPE_U8):
+  // u8-non-linear, u8-linear, u8-perceptual are 8-bit; u16/u32/half/float require float32 buffers.
+  const requiresDeepBuffer = Boolean(precision && !precision.startsWith("u8"));
   const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}` : null;
   const [focusDepth, setFocusDepth] = useState(0.82);
   const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
@@ -295,6 +299,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   useEffect(() => {
     srcImgRef.current = null;
     srcStudioRef.current = null;
+    depthMetaRef.current = null;
     depthImgRef.current = null;
     depthDataRef.current = null;
     setLoadedKey(null);
@@ -320,10 +325,25 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           if (alive) setLoading(false);
           return;
         }
+        const depthRev = typeof res.meta?.revision === "number" ? res.meta.revision : undefined;
+        const depthSess = typeof res.meta?.session === "string" && res.meta.session ? res.meta.session : undefined;
+        depthMetaRef.current = { revision: depthRev, session: depthSess };
         if (requiresDeepBuffer && (!studioRes.buf || !studioRes.buf.rgbaF32)) {
           setLoadError(
             studioRes.err ||
               `Could not load high-bit-depth buffer for ${precision} document; refusing silent 8-bit downgrade.`
+          );
+          setLoadedKey(null);
+          setLoading(false);
+          return;
+        }
+        if (
+          depthRev !== undefined &&
+          studioRes.buf?.revision !== undefined &&
+          depthRev !== studioRes.buf.revision
+        ) {
+          setLoadError(
+            "Layer changed while computing depth map — close and reopen 3D Depth Studio to stay synchronized."
           );
           setLoadedKey(null);
           setLoading(false);
@@ -439,13 +459,26 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       setLoadError(`High-bit-depth buffer unavailable for ${precision} document; commit blocked.`);
       return;
     }
-    const commitMeta = studioBuf
-      ? { expectedSession: studioBuf.session, baseRevision: studioBuf.revision }
-      : undefined;
+    const commitMeta: StudioCommitMeta | undefined =
+      studioBuf || depthMetaRef.current
+        ? {
+            expectedSession: studioBuf?.session ?? depthMetaRef.current?.session,
+            baseRevision: studioBuf?.revision ?? depthMetaRef.current?.revision,
+          }
+        : undefined;
     if (studioBuf?.rgbaF32) {
       const sw = studioBuf.w;
       const sh = studioBuf.h;
-      const premulF32 = premultiplyRgbaF32(studioBuf.rgbaF32);
+      // Neutral pass-through: bit-exact identity preserving HDR > 1.0, signed floats, AND hidden RGB on alpha=0!
+      if (aperture <= 0.01 && fogDensity <= 0.005 && lightIntensity <= 0.01) {
+        await onCommit(studioBuf.rgbaF32.slice(), sw, sh, `${layer.name} · 3D Depth FX`, commitMeta);
+        onClose();
+        return;
+      }
+      // Only premultiply when bokeh aperture is active; with aperture <= 0.01 there is zero neighbor blending
+      // so straight upload preserves hidden RGB on alpha=0 pixels even when relight/fog runs!
+      const usePremul = aperture > 0.01;
+      const uploadF32 = usePremul ? premultiplyRgbaF32(studioBuf.rgbaF32) : studioBuf.rgbaF32;
       const gpuF32 = renderWebGL2ToFloat32(sw, sh, (gl) => {
         if (!gl.getExtension("OES_texture_float_linear")) return false;
         const mk = (type: number, s: string) => {
@@ -474,7 +507,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, premulF32);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, uploadF32);
 
         const tDepth = gl.createTexture()!;
         gl.bindTexture(gl.TEXTURE_2D, tDepth);
@@ -502,7 +535,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const [lr, lg, lb] = hexToRgb01(lightColor);
         gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
         gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), 0);
-        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), usePremul ? 1 : 0);
         gl.uniform1i(gl.getUniformLocation(prog, "u_preserveHdr"), 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 

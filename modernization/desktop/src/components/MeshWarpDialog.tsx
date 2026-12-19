@@ -134,6 +134,7 @@ function initCachedWarpGl(
   }`;
   const fs = `#version 300 es
   precision highp float;
+  precision highp sampler2D;
   in vec2 v_uv;
   uniform sampler2D u_tex;
   out vec4 outColor;
@@ -190,17 +191,18 @@ function drawCachedWarp(
   mode: WarpMode,
   corners: Array<[number, number]>,
   mesh: Array<[number, number]>,
-  blend = true
+  blend = false
 ): void {
   const { gl, prog, vao, buf, tex, texLoc } = ctx;
   const verts = buildWarpVerts(mode, corners, mesh);
   gl.viewport(0, 0, width, height);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
-  // H12: Disable blending when baking to straight RGBA readPixels so alpha is never squared!
+  // H12 / Wave 3c: Keep blending off for both preview and commit bake on the cleared
+  // non-premultiplied canvas so straight RGBA output is never alpha-squared!
   if (blend) {
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   } else {
     gl.disable(gl.BLEND);
   }
@@ -365,6 +367,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         }`;
         const fs = `#version 300 es
         precision highp float;
+        precision highp sampler2D;
         in vec2 v_uv;
         uniform sampler2D u_tex;
         out vec4 outColor;

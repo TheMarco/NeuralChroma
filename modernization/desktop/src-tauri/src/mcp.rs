@@ -3370,26 +3370,24 @@ fn extract_result_assets(
                             output.assets.push(asset);
                         }
                     }
+                } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
+                    collect_uri_asset(uri, true, job_dir, server, &mut seen_urls, output);
                 }
-            } else if kind == "resource" {
-                if let Some(res) = item.get("resource") {
-                    if let Some(b64) = res.get("blob").and_then(Value::as_str) {
-                        let mime = res
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("image/png");
-                        if let Ok(bytes) = base64_decode(b64) {
-                            if let Some(asset) =
-                                save_verified_image(&bytes, mime, "MCP resource", job_dir, output.assets.len())
-                            {
-                                output.assets.push(asset);
-                            }
+            } else if matches!(kind, "resource" | "resource_link") {
+                let res = item.get("resource").unwrap_or(item);
+                let mime = res.get("mimeType").or_else(|| item.get("mimeType")).and_then(Value::as_str);
+                if let Some(b64) = res.get("blob").and_then(Value::as_str) {
+                    if let Ok(bytes) = base64_decode(b64) {
+                        if let Some(asset) = save_verified_image(&bytes, mime.unwrap_or("image/png"),
+                            "MCP resource", job_dir, output.assets.len())
+                        {
+                            output.assets.push(asset);
                         }
-                    } else if let Some(uri) = res.get("uri").and_then(Value::as_str) {
-                        if res["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/")) {
-                            output.image_expected = true;
-                        }
-                        collect_uri_asset(uri, job_dir, server, &mut seen_urls, output);
+                    }
+                } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
+                    let image = mime.is_some_and(|mime| mime.starts_with("image/"));
+                    if image || kind == "resource" {
+                        collect_uri_asset(uri, image, job_dir, server, &mut seen_urls, output);
                     }
                 }
             } else if kind == "text" {
@@ -3400,12 +3398,15 @@ fn extract_result_assets(
         }
     }
 
-    if let Some(structured) = result.get("structuredContent") {
-        let mut urls = Vec::new();
-        collect_urls_from_json(structured, &mut urls);
-        for u in urls {
-            collect_uri_asset(&u, job_dir, server, &mut seen_urls, output);
-        }
+    let structured = result.get("structuredContent");
+    if structured.is_some() || result.get("content").is_none() {
+        // Some tools return a bare output object. Only fetch explicit image
+        // fields from that form, leaving unrelated result metadata alone.
+        collect_urls_from_json(structured.unwrap_or(result), false, &mut |uri, image| {
+            if image || structured.is_some() {
+                collect_uri_asset(uri, image, job_dir, server, &mut seen_urls, output);
+            }
+        });
     }
 }
 
@@ -3438,11 +3439,9 @@ fn extract_assets_from_text(
 
     // 2. If text is JSON, extract URL/path fields cleanly
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-        let mut urls = Vec::new();
-        collect_urls_from_json(&val, &mut urls);
-        for u in urls {
-            collect_uri_asset(&u, job_dir, server, seen_urls, output);
-        }
+        collect_urls_from_json(&val, false, &mut |uri, image| {
+            collect_uri_asset(uri, image, job_dir, server, seen_urls, output);
+        });
         return;
     }
 
@@ -3463,7 +3462,7 @@ fn extract_assets_from_text(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_asset(tok, job_dir, server, seen_urls, output);
+                collect_uri_asset(tok, false, job_dir, server, seen_urls, output);
             }
         } else if server.transport == "stdio" && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
@@ -3472,7 +3471,7 @@ fn extract_assets_from_text(
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_asset(tok, job_dir, server, seen_urls, output);
+                collect_uri_asset(tok, false, job_dir, server, seen_urls, output);
             }
         }
     }
@@ -3485,7 +3484,7 @@ fn is_windows_drive_path(s: &str) -> bool {
         && matches!(s.as_bytes()[2], b'\\' | b'/')
 }
 
-fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
+fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnMut(&str, bool)) {
     match val {
         Value::String(s) => {
             let lower = s.to_ascii_lowercase();
@@ -3498,21 +3497,30 @@ fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
                 || s.starts_with("file://")
                 || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_ext)
             {
-                out.push(s.clone());
+                visit(s, image_context);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_urls_from_json(item, out);
+                collect_urls_from_json(item, image_context, visit);
             }
         }
         Value::Object(map) => {
+            let image_object = image_context
+                || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
+                || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                let kl = k.to_ascii_lowercase();
-                if kl == "app_url" || kl == "appurl" || kl == "dashboard_url" || kl == "web_url" {
-                    continue;
-                }
-                collect_urls_from_json(v, out);
+                // Inherit output intent through arrays and URL fields only.
+                // A documentation link inside an output is still just a link.
+                let image = match k.to_ascii_lowercase().replace('_', "").as_str() {
+                    "appurl" | "dashboardurl" | "weburl" => continue,
+                    "image" | "images" | "asset" | "assets" | "output" | "outputs"
+                    | "imageurl" | "asseturl" | "outputurl" | "fileurl"
+                    | "imageurls" | "asseturls" | "outputurls" | "fileurls" => true,
+                    "url" | "uri" => image_object,
+                    _ => false,
+                };
+                collect_urls_from_json(v, image, visit);
             }
         }
         _ => {}
@@ -3521,11 +3529,16 @@ fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
 
 fn collect_uri_asset(
     uri: &str,
+    image_expected: bool,
     job_dir: &Path,
     server: &McpServerConfig,
     seen: &mut Vec<String>,
     output: &mut McpToolOutput,
 ) {
+    // A URL previously seen in prose may be identified as an image later.
+    if image_expected && (uri.starts_with("https://") || uri.starts_with("http://")) {
+        output.image_expected = true;
+    }
     if output.assets.len() >= 8 || seen.iter().any(|u| u == uri) {
         return;
     }
@@ -4477,6 +4490,78 @@ for line in sys.stdin:
         assert_uncredentialed(image_download_request(&agent, &mut Some(&server), &same));
     }
 
+    fn running_image_job() -> McpRunJob {
+        serde_json::from_value(json!({
+            "jobId":"job", "serverId":"image", "serverName":"Image", "toolName":"generate",
+            "state":"running", "createdAtMs":0, "assets":[], "textOutput":""
+        })).unwrap()
+    }
+
+    #[test]
+    fn wave3c_mcp_extensionless_image_http_401_fails_job() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":format!("{origin}/mcp")
+        })).unwrap();
+        let http = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_full_http_req(&mut stream);
+            assert!(request.starts_with("GET /asset/abc?signature=private "));
+            stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let result = json!({"structuredContent":{"image_url":format!("{origin}/asset/abc?signature=private")}});
+        let mut output = McpToolOutput::default();
+        extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+        assert!(output.image_expected);
+        let mut job = running_image_job();
+        job.finish_tool(output);
+        assert_eq!(job.state, "failed");
+        assert_eq!(job.error.as_deref(), Some("Image download failed: HTTP 401"));
+        http.join().unwrap();
+    }
+
+    #[test]
+    fn wave3c_mcp_structured_image_intent_survives_arrays_text_and_deduplication() {
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        // Unconfigured HTTP destinations fail validation without opening a socket.
+        let uri = "http://example.com/asset/abc?signature=private";
+        for result in [
+            json!({"image_url":uri}),
+            json!({"structuredContent":{"image_url":uri}}),
+            json!({"structuredContent":{"imageUrl":uri}}),
+            json!({"structuredContent":{"output_url":uri}}),
+            json!({"structuredContent":{"outputUrl":uri}}),
+            json!({"structuredContent":{"file_url":uri}}),
+            json!({"structuredContent":{"images":[uri]}}),
+            json!({"structuredContent":{"outputs":[{"url":uri}]}}),
+            json!({"content":[{"type":"resource","resource":{"uri":uri,"mimeType":"image/png"}}]}),
+            json!({"content":[{"type":"resource_link","uri":uri,"mimeType":"image/png"}]}),
+            json!({"content":[{"type":"text","text":json!({"image":{"url":uri}}).to_string()}]}),
+            json!({"content":[{"type":"text","text":uri}],"structuredContent":{"asset_url":uri}}),
+        ] {
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            assert!(output.image_expected, "{result}");
+            assert_eq!(output.warnings.len(), 1);
+            let mut job = running_image_job();
+            job.finish_tool(output);
+            assert_eq!(job.state, "failed");
+            assert_eq!(job.error.as_ref(), job.warnings.first());
+        }
+        let mut output = McpToolOutput::default();
+        let result = json!({"content":[{"type":"text","text":"See https://docs.example.com/guide"}],
+            "structuredContent":{"documentation":{"url":uri}}});
+        extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+        assert!(!output.image_expected);
+        let mut job = running_image_job();
+        job.finish_tool(output);
+        assert_eq!(job.state, "completed");
+        assert!(job.error.is_none());
+    }
+
     #[test]
     fn wave3b_mcp_failed_download_reaches_job_and_preserves_partial_results() {
         let server: McpServerConfig = serde_json::from_value(json!({
@@ -4496,10 +4581,7 @@ for line in sys.stdin:
             }
             let mut output = McpToolOutput::default();
             extract_result_assets(&result, &dir, &server, &mut output);
-            let mut job: McpRunJob = serde_json::from_value(json!({
-                "jobId":"job", "serverId":"image", "serverName":"Image", "toolName":"generate",
-                "state":"running", "createdAtMs":0, "assets":[], "textOutput":""
-            })).unwrap();
+            let mut job = running_image_job();
             assert!(job.warnings.is_empty());
             job.finish_tool(output);
             assert_eq!(job.warnings.len(), 1);

@@ -2615,7 +2615,9 @@ export const App: React.FC = () => {
           return false;
         }
 
-        if ((paintTool === "clone" || paintTool === "heal") && !st.cloneSource) {
+        const resolvedCloneSource =
+          opts?.cloneSource !== undefined ? opts.cloneSource : st.cloneSource;
+        if ((paintTool === "clone" || paintTool === "heal") && !resolvedCloneSource) {
           setUnstuckNotice({
             id: "need-clone-source",
             tone: "info",

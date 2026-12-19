@@ -3846,20 +3846,25 @@ fn capture_depth_map(
     let export = LayerExport::capture(worker, expected_session, document, incarnation, None,
         layer_id, &src, !native)?;
     let bytes = std::fs::read(&src).map_err(|e| format!("Read depth source: {e}"))?;
-    if native {
+    let mut map = if native {
         let out = temps.path(dir, "depth", "png");
         let meta = vision::run_macos_helper(&["depth-map", &src.to_string_lossy(), &out.to_string_lossy()])?;
         let depth = std::fs::read(out).map_err(|e| format!("Read depth PNG: {e}"))?;
-        Ok(DepthMap {meta, depth, source: bytes})
+        DepthMap {meta, depth, source: bytes}
     } else {
         let (w, h) = (export.width, export.height);
         let d = vision::fallback_depth_map_rgba(&bytes, w, h);
-        Ok(DepthMap {
+        DepthMap {
             meta: json!({"ok":true,"engine":"Offline Cross-Platform Engine"}),
             depth: formats::encode_rgba_png(w as u32, h as u32, &d),
             source: formats::encode_rgba_png(w as u32, h as u32, &bytes),
-        })
-    }
+        }
+    };
+    // Use the source export's identity, even if the worker changed during inference.
+    let meta = map.meta.as_object_mut().ok_or("Invalid depth map metadata")?;
+    meta.insert("revision".into(), export.revision.into());
+    meta.insert("session".into(), export.session.into());
+    Ok(map)
 }
 
 #[tauri::command]
@@ -11652,6 +11657,78 @@ mod real_worker_tests {
         assert_ne!(edited["fxLayerId"], copied[0]["id"]);
     }
 
+    fn force_legacy_fx_collision(path: &Path) {
+        // Reproduce an old duplicate without adding a test-only worker command.
+        // XCF stores a NUL-terminated parasite name, flags, size, then payload.
+        // Replace only the fixed-size UUIDs so all XCF offsets stay intact.
+        let mut xcf = std::fs::read(path).unwrap();
+        for key in [b"nc-layer-uid\0".as_slice(), b"nc-fx-owner-uid\0"] {
+            let offsets: Vec<_> = xcf.windows(key.len()).enumerate()
+                .filter_map(|(i, name)| (name == key).then_some(i + key.len() + 8)).collect();
+            assert_eq!(offsets.len(), 2);
+            for offset in offsets {
+                assert_eq!(&xcf[offset - 4..offset], &37u32.to_be_bytes());
+                xcf[offset..offset + 36].copy_from_slice(b"12345678-1234-4123-8123-123456789abc");
+            }
+        }
+        std::fs::write(path, xcf).unwrap();
+    }
+
+    #[test]
+    fn wave3c_same_parent_colliding_uid_never_steals_or_deletes_original_fx() {
+        let (worker, snap) = wave2_document(json!({"width":64,"height":48}));
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let group = request("layer.create", json!({"kind":"group","name":"Owners"}));
+        // Original's FX comes first, so a UID-only search would always steal it.
+        for name in ["Duplicate", "Original"] {
+            let layer = request("layer.create", json!({"parentId":group["layerId"],"name":name,"fill":"white"}));
+            request("layer.applyStyle", json!({"layerId":layer["layerId"],
+                "styles":{"dropShadow":{"enabled":true,"blur":2}}}));
+        }
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "same-parent-fx", "xcf");
+        request("document.saveCopy", json!({"destPath":path}));
+        request("document.close", json!({}));
+        force_legacy_fx_collision(&path);
+
+        // Reopen for every edit so even a direct disable sees the collision.
+        for action in ["restyle", "disable", "missing"] {
+            let opened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
+            let snap = &opened["snapshot"];
+            let request = |cmd, args| protected_test_request(&worker, snap, cmd, args);
+            let group = &snap["layers"][0];
+            let before = group["children"].as_array().unwrap();
+            assert_eq!(before.len(), 4);
+            assert_eq!(before[1]["name"], "Original");
+            assert_eq!(before[3]["name"], "Duplicate");
+            let id = &before[3]["id"];
+            if action == "missing" {
+                request("layer.delete", json!({"layerId":before[2]["id"]}));
+                // Duplicate now borders Original's FX on its noncanonical side.
+                request("layer.reorder", json!({"layerId":id,"parentId":group["id"],"position":0}));
+            }
+            let styles = if action == "restyle" {
+                json!({"dropShadow":{"enabled":true,"blur":7}})
+            } else {
+                json!({})
+            };
+            let edited = request("layer.applyStyle", json!({"layerId":id,"styles":styles}));
+            let after = edited["snapshot"]["layers"][0]["children"].as_array().unwrap();
+            let original_at = usize::from(action == "missing");
+            assert_eq!(&after[original_at..original_at + 2], &before[..2], "{action}");
+            if action == "restyle" {
+                assert_eq!(after.len(), 4);
+                assert_eq!(after[2]["id"], edited["fxLayerId"]);
+                assert_ne!(after[2]["id"], before[2]["id"]);
+                assert_eq!(after[3]["id"], *id);
+            } else {
+                assert_eq!(after.len(), 3);
+                assert_eq!(after[if action == "missing" { 0 } else { 2 }]["id"], *id);
+            }
+            request("document.close", json!({}));
+        }
+    }
+
     #[test]
     fn wave3b_legacy_colliding_uid_retags_sibling_fx_without_stacking_or_touching_original() {
         let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
@@ -11666,21 +11743,7 @@ mod real_worker_tests {
         let path = temps.path(&std::env::temp_dir(), "legacy-fx", "xcf");
         request("document.saveCopy", json!({"destPath":path}));
         request("document.close", json!({}));
-
-        // Reproduce an old duplicate without adding a test-only worker command.
-        // XCF stores a NUL-terminated parasite name, flags, size, then payload.
-        // Replace only the fixed-size UUIDs so all XCF offsets stay intact.
-        let mut xcf = std::fs::read(&path).unwrap();
-        for key in [b"nc-layer-uid\0".as_slice(), b"nc-fx-owner-uid\0"] {
-            let offsets: Vec<_> = xcf.windows(key.len()).enumerate()
-                .filter_map(|(i, name)| (name == key).then_some(i + key.len() + 8)).collect();
-            assert_eq!(offsets.len(), 2);
-            for offset in offsets {
-                assert_eq!(&xcf[offset - 4..offset], &37u32.to_be_bytes());
-                xcf[offset..offset + 36].copy_from_slice(b"12345678-1234-4123-8123-123456789abc");
-            }
-        }
-        std::fs::write(&path, xcf).unwrap();
+        force_legacy_fx_collision(&path);
         let reopened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
         let next = &reopened["snapshot"];
         let children = |snapshot: &Value, name: &str| {
@@ -11874,6 +11937,20 @@ mod real_worker_tests {
         assert_eq!(legacy["offsetX"], -2);
         assert_eq!(legacy["offsetY"], 0);
         assert!(unpack_studio_commit(&InvokeBody::Raw(vec![255; 5])).is_err());
+    }
+
+    #[test]
+    fn wave3c_depth_frame_keeps_export_revision_and_session() {
+        let (worker, snap) = wave2_document(json!({"width":64,"height":48,"background":"#112244"}));
+        let id = snap["layers"][0]["id"].as_str().unwrap();
+        let edited = protected_test_request(&worker, &snap, "layer.fill", json!({"layerId":id,"colorHex":"#ff0000"}));
+        let frame = capture_depth_map(&std::env::temp_dir(), &worker, snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), snap["session"].as_str(), id).unwrap().frame().unwrap();
+        let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&frame[4..4+n]).unwrap();
+        assert_eq!(header["meta"]["session"], snap["session"]);
+        assert_eq!(header["meta"]["revision"], edited["snapshot"]["revision"]);
+        assert_ne!(header["meta"]["revision"], snap["revision"]);
     }
 
     #[test]

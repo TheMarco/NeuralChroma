@@ -432,6 +432,9 @@ export async function executeInlineAiTarget(params: {
   hasSelection: boolean;
 }): Promise<McpRunJob> {
   const { target, prompt, scope, documentId, incarnation, activeLayerId, hasSelection } = params;
+  if (scope === "layer" && !activeLayerId) {
+    throw new Error("Select a layer before running AI in Active Layer scope.");
+  }
   const trimmedPrompt = prompt.trim();
 
   if (target.kind === "scenario-model") {
@@ -471,7 +474,7 @@ export async function executeInlineAiTarget(params: {
         if (mapping.supportsWidthHeight) {
           modelParams["__nc_match_aspect__"] = true;
         }
-      } else if (scope === "layer" && activeLayerId) {
+      } else if (scope === "layer") {
         bindings[`parameters.${mapping.imageKey}`] = {
           source: "active-layer",
           format: imgFmt,
@@ -518,7 +521,7 @@ export async function executeInlineAiTarget(params: {
       if (meta.maskKey) {
         bindings[meta.maskKey] = { source: "selection-mask", format: "data-uri" };
       }
-    } else if (scope === "layer" && activeLayerId) {
+    } else if (scope === "layer") {
       bindings[meta.imageKey] = { source: "active-layer", format: "data-uri" };
     } else {
       bindings[meta.imageKey] = { source: "full-canvas", format: "data-uri" };

@@ -16,6 +16,7 @@ const MAX_PSD_PIXEL_BUDGET: usize = 256_000_000; // 256 MP safety cap against ma
 
 const MAX_PSD_TOTAL_PIXELS: usize = 1_536_000_000;
 const MAX_PSD_NO_PAYLOAD_PIXELS: usize = 16_000_000;
+const MAX_PSD_PADDED_CHANNEL_BYTES: usize = 1_048_576;
 const MAX_PSD_TINY_FILE_PIXELS: usize = 32_000_000;
 static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -25,6 +26,15 @@ enum PsdLayerError {
     Decode(String),
     HostileLimit(&'static str),
     CumulativeLimit(&'static str),
+}
+
+impl PsdLayerError {
+    fn into_message(self) -> String {
+        match self {
+            Self::HostileLimit(reason) | Self::CumulativeLimit(reason) => reason.to_owned(),
+            Self::Decode(reason) => reason,
+        }
+    }
 }
 
 impl From<String> for PsdLayerError {
@@ -270,17 +280,21 @@ fn packbits_encode(row: &[u8]) -> Vec<u8> {
     out
 }
 
-fn packbits_decode(src: &[u8], expected: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(expected);
+// The same run parser counts coverage in preflight and writes samples in decode.
+fn packbits_decode(src: &[u8], expected: usize, mut out: Option<&mut Vec<u8>>) -> usize {
+    let mut written = 0;
     let mut i = 0;
-    while i < src.len() && out.len() < expected {
+    while i < src.len() && written < expected {
         let header = src[i] as i8;
         i += 1;
         if header >= 0 {
             let count = (header as usize) + 1;
             let end = (i + count).min(src.len());
-            let take = (expected - out.len()).min(end - i);
-            out.extend_from_slice(&src[i..i + take]);
+            let take = (expected - written).min(end - i);
+            if let Some(dst) = &mut out {
+                dst.extend_from_slice(&src[i..i + take]);
+            }
+            written += take;
             i = end;
         } else if header != -128 {
             let count = (1 - (header as i32)) as usize;
@@ -289,14 +303,13 @@ fn packbits_decode(src: &[u8], expected: usize) -> Vec<u8> {
             }
             let val = src[i];
             i += 1;
-            let take = (expected - out.len()).min(count);
-            out.resize(out.len() + take, val);
+            written += (expected - written).min(count);
+            if let Some(dst) = &mut out {
+                dst.resize(written, val);
+            }
         }
     }
-    if out.len() < expected {
-        out.resize(expected, 0);
-    }
-    out
+    written
 }
 
 // Canonical GimpLayerMode nicknames, shared by both directions and the live worker test.
@@ -930,6 +943,62 @@ fn is_psb_long_block(key: &[u8]) -> bool {
     )
 }
 
+// With no destination, validate coverage without materializing the plane.
+// Only small channels retain the importer's tolerance for missing samples.
+fn read_psd_payload(
+    channel: &[u8], rows: usize, is_psb: bool, expected: usize, mut out: Option<&mut Vec<u8>>,
+) -> Result<u16, PsdLayerError> {
+    let strict = expected > MAX_PSD_PADDED_CHANNEL_BYTES;
+    let Some((word, payload)) = channel.split_first_chunk::<2>() else {
+        return Err(if strict {
+            PsdLayerError::HostileLimit("Missing PSD channel compression")
+        } else {
+            "PSD channel data truncated".into()
+        });
+    };
+    let comp = u16::from_be_bytes(*word);
+    match comp {
+        0 => {
+            if strict && payload.len() < expected {
+                return Err(PsdLayerError::HostileLimit("Truncated raw PSD channel payload"));
+            }
+            if let Some(dst) = &mut out {
+                dst.extend_from_slice(&payload[..payload.len().min(expected)]);
+            }
+        }
+        1 => {
+            // Row lengths are metadata. Even the longest PackBits repeat
+            // produces at most 128 samples per two encoded bytes.
+            let table = rows.checked_mul(if is_psb { 4 } else { 2 }).ok_or("PSD RLE table overflow")?;
+            let runs = payload.get(table..).unwrap_or_default();
+            if strict && runs.len().saturating_mul(64) < expected {
+                return Err(PsdLayerError::HostileLimit("Insufficient RLE PSD channel payload"));
+            }
+            let written = packbits_decode(runs, expected, out.as_deref_mut());
+            if strict && written < expected {
+                return Err(PsdLayerError::HostileLimit("Insufficient RLE PSD channel payload"));
+            }
+        }
+        2 | 3 => {
+            let mut decoder = ZlibDecoder::new(payload).take(expected as u64);
+            let written = match &mut out {
+                Some(dst) => std::io::copy(&mut decoder, *dst),
+                None => std::io::copy(&mut decoder, &mut std::io::sink()),
+            };
+            if strict && !matches!(written, Ok(n) if n == expected as u64) {
+                return Err(PsdLayerError::HostileLimit("Insufficient ZIP PSD channel payload"));
+            }
+            written.map_err(|e| format!("Failed inflating ZIP PSD channel: {e}"))?;
+        }
+        _ if strict => return Err(PsdLayerError::HostileLimit("Unsupported PSD channel compression")),
+        _ => return Err(format!("Unsupported PSD channel compression {comp}").into()),
+    }
+    if let Some(dst) = out {
+        dst.resize(expected, 0);
+    }
+    Ok(comp)
+}
+
 fn decode_psd_channel(
     ch_slice: &[u8],
     width: usize,
@@ -937,28 +1006,20 @@ fn decode_psd_channel(
     depth: u16,
     is_psb: bool,
     channel_id: i16,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, PsdLayerError> {
     let max_dim = if is_psb { MAX_PSB_DIM } else { MAX_PSD_DIM } as usize;
     if width > max_dim || height > max_dim {
-        return Err(format!("PSD channel dimensions {width}x{height} exceed format limit"));
+        return Err(format!("PSD channel dimensions {width}x{height} exceed format limit").into());
     }
-    let npix = width
-        .checked_mul(height)
-        .ok_or_else(|| "PSD channel dimension overflow".to_string())?;
+    let npix = checked_psd_pixels(width, height)?;
     if npix == 0 {
         return Ok(Vec::new());
-    }
-    if npix > MAX_PSD_PIXEL_BUDGET {
-        return Err(format!("PSD channel pixel count ({npix}) exceeds safety budget"));
-    }
-    if ch_slice.len() < 2 {
-        return Err("PSD channel data truncated".into());
     }
     let bps = match depth {
         8 => 1usize,
         16 => 2usize,
         32 => 4usize,
-        _ => return Err(format!("Unsupported PSD bit depth {depth}")),
+        _ => return Err(format!("Unsupported PSD bit depth {depth}").into()),
     };
     let row_bytes = width
         .checked_mul(bps)
@@ -966,42 +1027,8 @@ fn decode_psd_channel(
     let total_bytes = row_bytes
         .checked_mul(height)
         .ok_or_else(|| "PSD total byte overflow".to_string())?;
-    let comp = u16::from_be_bytes([ch_slice[0], ch_slice[1]]);
-
-    let mut raw: Vec<u8> = match comp {
-        0 => {
-            let take = ch_slice[2..].len().min(total_bytes);
-            let mut v = Vec::with_capacity(total_bytes);
-            v.extend_from_slice(&ch_slice[2..2 + take]);
-            v.resize(total_bytes, 0);
-            v
-        }
-        1 => {
-            let entry_bytes: usize = if is_psb { 4 } else { 2 };
-            let table_end = height
-                .checked_mul(entry_bytes)
-                .and_then(|n| n.checked_add(2))
-                .ok_or_else(|| "PSD RLE scanline table overflow".to_string())?;
-            if table_end > ch_slice.len() {
-                vec![0u8; total_bytes]
-            } else {
-                packbits_decode(&ch_slice[table_end..], total_bytes)
-            }
-        }
-        2 | 3 => {
-            let mut decoder = ZlibDecoder::new(&ch_slice[2..]).take((total_bytes as u64).saturating_add(1));
-            let mut out = Vec::with_capacity(total_bytes.min(16 * 1024 * 1024));
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| format!("Failed inflating ZIP PSD channel: {e}"))?;
-            if out.len() > total_bytes {
-                out.truncate(total_bytes);
-            }
-            out.resize(total_bytes, 0);
-            out
-        }
-        _ => return Err(format!("Unsupported PSD channel compression {comp}")),
-    };
+    let mut raw = Vec::new();
+    let comp = read_psd_payload(ch_slice, height, is_psb, total_bytes, Some(&mut raw))?;
 
     // Undo Adobe horizontal delta prediction for compression = 3 (ZIP with prediction)
     if comp == 3 {
@@ -1069,7 +1096,7 @@ fn decode_psd_channel(
             }
             Ok(out)
         }
-        _ => Err(format!("Unsupported PSD bit depth {depth}")),
+        _ => Err(format!("Unsupported PSD bit depth {depth}").into()),
     }
 }
 
@@ -1199,10 +1226,8 @@ fn psd_layer_info(
 
 #[cfg(test)]
 fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
-    read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers)| (w, h, layers)).map_err(|err| match err {
-        PsdLayerError::HostileLimit(reason) | PsdLayerError::CumulativeLimit(reason) => reason.to_owned(),
-        PsdLayerError::Decode(reason) => reason,
-    })
+    read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers)| (w, h, layers))
+        .map_err(PsdLayerError::into_message)
 }
 
 /// Pure-Rust Adobe PSD v1 + PSB v2 multi-layer parser.
@@ -1286,6 +1311,18 @@ fn read_psd_layers(
         flags: u8,
     }
 
+    impl RawMaskInfo {
+        fn dimensions(self, max_dim: u32) -> Result<(usize, usize), PsdLayerError> {
+            let w = self.right.saturating_sub(self.left).max(0) as usize;
+            let h = self.bottom.saturating_sub(self.top).max(0) as usize;
+            if w > max_dim as usize || h > max_dim as usize {
+                return Err(PsdLayerError::HostileLimit("PSD mask dimensions exceed format limit"));
+            }
+            checked_psd_pixels(w, h)?;
+            Ok((w, h))
+        }
+    }
+
     struct RawLayerRec {
         top: i32,
         left: i32,
@@ -1299,6 +1336,7 @@ fn read_psd_layers(
         name: String,
         divider_type: u32, // 0=normal, 1=open group, 2=closed group, 3=bounding divider
         mask_info: Option<RawMaskInfo>,
+        secondary_mask: Option<RawMaskInfo>,
     }
 
     let mut recs = Vec::with_capacity(count.min(256));
@@ -1315,9 +1353,6 @@ fn read_psd_layers(
         for _ in 0..ch_count {
             let cid = read_i16_be(&data, &mut pos)?;
             let clen = read_len_ver(&data, &mut pos, is_psb)?;
-            if clen > data.len() {
-                return Err("PSD layer channel length exceeds file size".into());
-            }
             channels.push((cid, clen));
         }
         if pos + 16 > data.len() || &data[pos..pos + 4] != b"8BIM" {
@@ -1344,29 +1379,37 @@ fn read_psd_layers(
         if mask_end > extra_end {
             return Err("PSD mask data truncated".into());
         }
-        let mask_info = if mask_len >= 20 {
+        let (mask_info, secondary_mask) = if mask_len >= 20 {
             let mask = &data[pos..mask_end];
             let rendered = channels.iter().any(|&(id, _)| id == -2);
             // As in psd-load.c, the optional real mask immediately follows the
             // 18-byte header. Parameter data and padding are trailing bytes,
             // skipped at mask_end whether the header is 18 or 36 bytes long.
-            let real = !rendered && mask_len >= 36 && channels.iter().any(|&(id, _)| id == -3);
-            let (mut mp, flags, default_color) = if real {
-                (20, mask[18], mask[19])
-            } else {
-                (0, mask[17], mask[16])
+            let read_mask = |mut mp, channel_id, flags, default_color| -> Result<RawMaskInfo, String> {
+                Ok(RawMaskInfo {
+                    channel_id,
+                    top: read_i32_be(mask, &mut mp)?,
+                    left: read_i32_be(mask, &mut mp)?,
+                    bottom: read_i32_be(mask, &mut mp)?,
+                    right: read_i32_be(mask, &mut mp)?,
+                    default_color,
+                    flags,
+                })
             };
-            Some(RawMaskInfo {
-                channel_id: if rendered { -2 } else { -3 },
-                top: read_i32_be(mask, &mut mp)?,
-                left: read_i32_be(mask, &mut mp)?,
-                bottom: read_i32_be(mask, &mut mp)?,
-                right: read_i32_be(mask, &mut mp)?,
-                default_color,
-                flags,
-            })
+            let primary = read_mask(0, if rendered { -2 } else { -3 }, mask[17], mask[16])?;
+            let real = if channels.iter().any(|&(id, _)| id == -3) {
+                Some(if mask_len >= 36 {
+                    read_mask(20, -3, mask[18], mask[19])?
+                } else {
+                    RawMaskInfo { channel_id: -3, ..primary }
+                })
+            } else {
+                None
+            };
+            // Import the rendered mask preferentially, but validate both payloads.
+            if rendered { (Some(primary), real) } else { (Some(real.unwrap_or(primary)), None) }
         } else {
-            None
+            (None, None)
         };
         pos = mask_end;
 
@@ -1471,6 +1514,7 @@ fn read_psd_layers(
             name,
             divider_type,
             mask_info,
+            secondary_mask,
         });
     }
 
@@ -1499,6 +1543,8 @@ fn read_psd_layers(
     let mut total = 0usize;
     let mut channel_pos = pos;
     let mut sizes = Vec::with_capacity(recs.len());
+    let bytes_per_sample = usize::from(effective_depth / 8);
+    let colors = match color_mode { 1 => 1, 3 => 3, _ => 4 };
     for rec in &recs {
         let lw = rec.right.saturating_sub(rec.left).max(0) as usize;
         let lh = rec.bottom.saturating_sub(rec.top).max(0) as usize;
@@ -1506,41 +1552,47 @@ fn read_psd_layers(
             return Err(PsdLayerError::HostileLimit("PSD layer dimensions exceed format limit"));
         }
         let npix = checked_psd_pixels(lw, lh)?;
-        // Neither the compression word nor an RLE row-length table carries
-        // pixels. Never count bytes from a following block or merged preview.
-        let mut has_pixels = false;
-        for &(id, len) in &rec.channels {
-            let end = channel_pos.saturating_add(len);
-            if matches!(id, -1..=3) && len > 2 && end <= info_end {
-                let row_size = if is_psb { 4 } else { 2 };
-                let rle = data[channel_pos..channel_pos + 2] == [0, 1];
-                has_pixels |= !rle || len > 2 + lh * row_size;
-            }
-            channel_pos = end;
-        }
-        if npix > MAX_PSD_NO_PAYLOAD_PIXELS && !has_pixels {
-            return Err(PsdLayerError::HostileLimit("PSD layer without pixel data exceeds pixel budget"));
-        }
         total = total.saturating_add(npix);
         let tw = if lw == 0 { doc_width as usize } else { lw };
         let th = if lh == 0 { doc_height as usize } else { lh };
         let mut projected = 0;
+        let mask_size = rec.mask_info.map(|mi| mi.dimensions(max_dim)).transpose()?;
+        let secondary_size = rec.secondary_mask.map(|mi| mi.dimensions(max_dim)).transpose()?;
         if let Some(mi) = rec.mask_info {
-            let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
-            let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
-            if mw > max_dim as usize || mh > max_dim as usize {
-                return Err(PsdLayerError::HostileLimit("PSD mask dimensions exceed format limit"));
-            }
-            let mask_pixels = checked_psd_pixels(mw, mh)?;
-            for &(cid, len) in &rec.channels {
-                if cid == mi.channel_id && len >= 2 {
-                    total = total.saturating_add(mask_pixels);
-                }
-            }
             if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == mi.channel_id) {
                 projected = checked_psd_pixels(tw, th)?;
                 total = total.saturating_add(projected);
             }
+        }
+        let mut has_pixels = false;
+        for &(id, len) in &rec.channels {
+            let start = channel_pos;
+            channel_pos = channel_pos.saturating_add(len);
+            let (w, h) = if matches!(id, -2 | -3) {
+                let size = if rec.mask_info.is_some_and(|mi| mi.channel_id == id) {
+                    mask_size
+                } else {
+                    secondary_size
+                };
+                let Some((mw, mh)) = size else { continue };
+                total = total.saturating_add(mw * mh);
+                (mw, mh)
+            } else {
+                (lw, lh)
+            };
+            // Pixel counts are bounded above, including each mask's own rect.
+            // Never credit padding, the following channel or the merged preview.
+            let expected = w * h * bytes_per_sample;
+            if expected > MAX_PSD_PADDED_CHANNEL_BYTES {
+                if channel_pos > info_end {
+                    return Err(PsdLayerError::HostileLimit("Truncated PSD channel data"));
+                }
+                read_psd_payload(&data[start..channel_pos], h, is_psb, expected, None)?;
+                has_pixels |= (-1..colors).contains(&id);
+            }
+        }
+        if npix > MAX_PSD_NO_PAYLOAD_PIXELS && !has_pixels {
+            return Err(PsdLayerError::HostileLimit("PSD layer without pixel data exceeds pixel budget"));
         }
         if data.len() < 4096 && total > MAX_PSD_TINY_FILE_PIXELS {
             return Err(PsdLayerError::HostileLimit("Tiny PSD exceeds layer and mask pixel budget"));
@@ -1868,30 +1920,14 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         0 => {
             data[pos..].get(..total_all).ok_or("PSD composite pixels truncated")?.to_vec()
         }
-        1 => {
-            let entry_bytes: usize = if is_psb { 4 } else { 2 };
-            let table_bytes = h
-                .checked_mul(channels)
-                .and_then(|n| n.checked_mul(entry_bytes))
-                .ok_or_else(|| "PSD composite RLE table overflow".to_string())?;
-            let next_pos = pos
-                .checked_add(table_bytes)
-                .ok_or_else(|| "PSD composite RLE offset overflow".to_string())?;
-            if next_pos > data.len() {
+        1 | 2 => {
+            let rows = h * channels; // bounded by MAX_PSB_DIM and MAX_PSD_CHANNELS
+            if comp == 1 && data.len() - pos < rows * (if is_psb { 4 } else { 2 }) {
                 return Err("PSD composite RLE table truncated".into());
             }
-            pos = next_pos;
-            packbits_decode(&data[pos..], total_all)
-        }
-        2 => {
-            let mut dec = ZlibDecoder::new(&data[pos..]).take((total_all as u64).saturating_add(1));
-            let mut out = Vec::with_capacity(total_all.min(16 * 1024 * 1024));
-            dec.read_to_end(&mut out)
-                .map_err(|e| format!("Failed inflating composite PSD: {e}"))?;
-            if out.len() > total_all {
-                out.truncate(total_all);
-            }
-            out.resize(total_all, 0);
+            let mut out = Vec::new();
+            read_psd_payload(&data[pos - 2..], rows, is_psb, total_all, Some(&mut out))
+                .map_err(PsdLayerError::into_message)?;
             out
         }
         _ => return Err(format!("Unsupported PSD composite compression {comp}")),
@@ -1904,7 +1940,8 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
         ch_blob.extend_from_slice(&0u16.to_be_bytes());
         ch_blob.extend_from_slice(slice);
         let cid = if c == colors { -1 } else { c as i16 };
-        planes.push(decode_psd_channel(&ch_blob, w, h, depth, is_psb, cid)?);
+        planes.push(decode_psd_channel(&ch_blob, w, h, depth, is_psb, cid)
+            .map_err(PsdLayerError::into_message)?);
     }
 
     write_psd_pixels(dst_png, width, height, depth, color_mode, [
@@ -2586,42 +2623,50 @@ mod tests {
         data
     }
 
+    // A valid one-pixel merged image would make an accidental fallback succeed.
+    fn preflight_psd(side: u32, count: u16, channel: &[u8], mask: bool) -> Vec<u8> {
+        let mut record = [0, 0, side, side].map(u32::to_be_bytes).concat();
+        record.extend_from_slice(&u16::from(!channel.is_empty()).to_be_bytes());
+        if !channel.is_empty() {
+            record.extend_from_slice(&0i16.to_be_bytes());
+            push_len_ver(&mut record, channel.len(), false);
+        }
+        record.extend_from_slice(b"8BIMnorm");
+        record.extend_from_slice(&[255, 0, 0, 0]);
+        let mask_len = if mask { 20 } else { 0 };
+        push_len_ver(&mut record, 12 + mask_len, false);
+        push_len_ver(&mut record, mask_len, false);
+        record.resize(record.len() + mask_len + 8, 0);
+        let mut info = count.to_be_bytes().to_vec();
+        info.extend_from_slice(&record.repeat(count as usize));
+        info.extend_from_slice(&channel.repeat(count as usize));
+        if info.len() % 2 != 0 {
+            info.push(0);
+        }
+        let mut data = solid_psd(1, 1, 1, None);
+        data.truncate(34); // header, color mode data and resources
+        push_len_ver(&mut data, info.len() + 8, false);
+        push_len_ver(&mut data, info.len(), false);
+        data.extend_from_slice(&info);
+        data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 73]);
+        data
+    }
+
     #[test]
     fn wave3b_psd_nonempty_layers_preflight_before_allocating_or_flattening() {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-preflight"));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.psd");
-        // A valid one-pixel merged image would make an accidental fallback succeed.
         let mut rle_table = vec![0, 1];
         rle_table.resize(2 + 4100 * 2, 0);
         for (side, count, channel, mask, expected) in [
             (16000u32, 1u16, vec![], false, "without pixel data"),
-            (4100, 1, vec![0, 0], false, "without pixel data"),
-            (4100, 1, rle_table, false, "without pixel data"),
+            (4100, 1, vec![0, 0], false, "Truncated raw PSD channel payload"),
+            (4100, 1, rle_table, false, "Insufficient RLE PSD channel payload"),
             (4000, 3, vec![], false, "layer and mask"),
             (3000, 2, vec![], true, "layer and mask"),
         ] {
-            let mut record = [0, 0, side, side].map(u32::to_be_bytes).concat();
-            record.extend_from_slice(&u16::from(!channel.is_empty()).to_be_bytes());
-            if !channel.is_empty() {
-                record.extend_from_slice(&0i16.to_be_bytes());
-                push_len_ver(&mut record, channel.len(), false);
-            }
-            record.extend_from_slice(b"8BIMnorm");
-            record.extend_from_slice(&[255, 0, 0, 0]);
-            let mask_len = if mask { 20 } else { 0 };
-            push_len_ver(&mut record, 12 + mask_len, false);
-            push_len_ver(&mut record, mask_len, false);
-            record.resize(record.len() + mask_len + 8, 0);
-            let mut info = count.to_be_bytes().to_vec();
-            info.extend_from_slice(&record.repeat(count as usize));
-            info.extend_from_slice(&channel);
-            let mut data = solid_psd(1, 1, 1, None);
-            data.truncate(34); // header, color mode data and resources
-            push_len_ver(&mut data, info.len() + 8, false);
-            push_len_ver(&mut data, info.len(), false);
-            data.extend_from_slice(&info);
-            data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 73]);
+            let data = preflight_psd(side, count, &channel, mask);
             if side == 16000 {
                 assert!(data.len() < 512);
             }
@@ -2632,6 +2677,61 @@ mod tests {
             assert!(prepare_external_import(&path, &dir).unwrap_err().contains(expected));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave3c_psd_truncated_large_channels_never_allocate_or_flatten() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-coverage"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("padded.psd");
+        let mut zip = ZlibEncoder::new(Vec::new(), Compression::default());
+        zip.write_all(&[73]).unwrap();
+        let compressed = zip.finish().unwrap();
+        let mut rle = vec![0, 1];
+        rle.resize(2 + 16_000 * 2, 0);
+        rle.push(73);
+        for (channel, reason) in [
+            (vec![0, 0, 73], "Truncated raw PSD channel payload"),
+            (vec![0, 1, 73], "Insufficient RLE PSD channel payload"),
+            (rle, "Insufficient RLE PSD channel payload"),
+            ([&[0, 2][..], &compressed].concat(), "Insufficient ZIP PSD channel payload"),
+            ([&[0, 3][..], &compressed].concat(), "Insufficient ZIP PSD channel payload"),
+        ] {
+            let mut data = preflight_psd(16_000, 1, &channel, false);
+            // Pad outside the channel so neither the tiny-file limit nor EOF protects us.
+            data.resize(data.len().max(4096), 0);
+            fs::write(&path, data).unwrap();
+            assert!(matches!(read_psd_layers(&path, &dir, &mut Vec::new()),
+                Err(PsdLayerError::HostileLimit(message)) if message == reason));
+            assert!(!dir.join("psd-layer-000.png").exists());
+            assert_eq!(prepare_external_import(&path, &dir).unwrap_err(), reason);
+            assert!(matches!(decode_psd_channel(&channel, 16_000, 16_000, 8, false, 0),
+                Err(PsdLayerError::HostileLimit(message)) if message == reason));
+        }
+
+        // A valid color channel must not hide a truncated mask with different bounds.
+        let mut mask = [0i32, 0, 2048, 1024].map(i32::to_be_bytes).concat();
+        mask.extend_from_slice(&[255, 0, 0, 0]);
+        fs::write(&path, solid_psd(1, 1, 1, Some((&mask, &[73])))).unwrap();
+        assert!(matches!(read_psd_layers(&path, &dir, &mut Vec::new()),
+            Err(PsdLayerError::HostileLimit("Truncated raw PSD channel payload"))));
+        assert!(!dir.join("psd-layer-000.png").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave3c_psd_checks_actual_rle_coverage_and_sample_depth() {
+        // Exactly enough bytes at 64x expansion, but every run is a no-op.
+        let mut channel = vec![0, 1];
+        channel.resize(2 + 1024 * 4, 0);
+        channel.resize(channel.len() + 2_097_152 / 64, 0x80);
+        assert!(matches!(decode_psd_channel(&channel, 1024, 1024, 16, true, -2),
+            Err(PsdLayerError::HostileLimit("Insufficient RLE PSD channel payload"))));
+        assert!(matches!(decode_psd_channel(&[0, 0, 1], 1024, 1024, 32, false, -3),
+            Err(PsdLayerError::HostileLimit("Truncated raw PSD channel payload"))));
+        let padded = decode_psd_channel(&[0, 0, 1], 1024, 1024, 8, false, 0).unwrap();
+        assert_eq!(padded.len(), MAX_PSD_PADDED_CHANNEL_BYTES);
+        assert_eq!(padded[..2], [1, 0]);
     }
 
     #[test]

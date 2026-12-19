@@ -49,6 +49,7 @@ void main() {
 
 const FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_img;
 uniform sampler2D u_disp; // RG = (dx, dy) normalized displacement, B = freeze mask [0..1]

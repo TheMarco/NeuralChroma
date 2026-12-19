@@ -8535,9 +8535,48 @@ uid_used_by_other_layer (GimpContainer *layers,
 }
 
 static GimpLayer *
+find_adjacent_fx_companion (GimpContainer *siblings,
+                            GimpLayer     *layer,
+                            const gchar   *old_uid,
+                            const gchar   *legacy_id)
+{
+  gint index = gimp_item_get_index (GIMP_ITEM (layer));
+  gint count = gimp_container_get_n_children (siblings);
+  gint offset;
+
+  if (index < 0)
+    return NULL;
+
+  /* apply_style_cmd inserts FX immediately above its owner (index - 1).
+   * A legacy FX below us may instead be in the next owner's canonical slot. */
+  for (offset = -1; offset <= 1; offset += 2)
+    {
+      GimpItem    *candidate;
+      const gchar *owner;
+
+      if (index + offset < 0 || index + offset >= count)
+        continue;
+      candidate = GIMP_ITEM (gimp_container_get_child_by_index (siblings, index + offset));
+      owner = parasite_string (candidate, FX_OWNER_PARASITE_NAME);
+      if (owner ? ! str_eq (owner, old_uid) :
+          ! str_eq (parasite_string (candidate, FX_HOST_PARASITE_NAME), legacy_id))
+        continue;
+
+      if (offset == 1 && owner && index + 2 < count)
+        {
+          GimpItem *below = GIMP_ITEM (gimp_container_get_child_by_index (siblings, index + 2));
+
+          if (str_eq (parasite_string (below, LAYER_UID_PARASITE_NAME), owner))
+            continue;
+        }
+      return GIMP_LAYER (candidate);
+    }
+  return NULL;
+}
+
+static GimpLayer *
 find_fx_companion (GimpContainer *layers,
                    const gchar   *uid,
-                   const gchar   *legacy_id,
                    gboolean       recursive)
 {
   gint i;
@@ -8547,13 +8586,12 @@ find_fx_companion (GimpContainer *layers,
       GimpLayer   *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
       const gchar *owner = parasite_string (GIMP_ITEM (cand), FX_OWNER_PARASITE_NAME);
 
-      if (owner ? str_eq (owner, uid) :
-          (legacy_id && str_eq (parasite_string (GIMP_ITEM (cand), FX_HOST_PARASITE_NAME), legacy_id)))
+      if (str_eq (owner, uid))
         return cand;
       if (recursive)
         {
           GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
-          GimpLayer     *found = find_fx_companion (children, uid, legacy_id, TRUE);
+          GimpLayer     *found = find_fx_companion (children, uid, TRUE);
 
           if (found)
             return found;
@@ -8640,10 +8678,8 @@ apply_style_cmd (Request   *r,
     {
       const gchar *old_uid = uid;
 
-      /* Legacy group copies shared their owner's UID. Only the sibling
-       * companion belongs to this copy. Resolve it before replacing the
-       * parasite that owns old_uid. */
-      existing_fx = find_fx_companion (siblings, old_uid, host_id_str, FALSE);
+      /* Resolve ambiguous copies before replacing the parasite owning old_uid. */
+      existing_fx = find_adjacent_fx_companion (siblings, layer, old_uid, host_id_str);
       new_uid = g_uuid_string_random ();
       uid = new_uid;
       attach_uid (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, uid, TRUE);
@@ -8652,9 +8688,9 @@ apply_style_cmd (Request   *r,
     }
   else
     {
-      existing_fx = find_fx_companion (siblings, uid, NULL, FALSE);
+      existing_fx = find_fx_companion (siblings, uid, FALSE);
       if (! existing_fx)
-        existing_fx = find_fx_companion (layers, uid, NULL, TRUE);
+        existing_fx = find_fx_companion (layers, uid, TRUE);
     }
 
   if (! any_enabled)

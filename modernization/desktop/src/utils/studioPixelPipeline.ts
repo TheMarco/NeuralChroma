@@ -1245,7 +1245,7 @@ export function renderDepthStudioFloat32(
       let cg = pa > 1e-6 ? pg / pa : coc <= 0.35 ? src[o + 1] : 0;
       let cb = pa > 1e-6 ? pb / pa : coc <= 0.35 ? src[o + 2] : 0;
 
-      if (p.lightIntensity > 0.01) {
+      if (p.lightIntensity > 0.01 && ca > 1e-6) {
         const dx = sampleDepth(u + texelX * 3, v) - sampleDepth(u - texelX * 3, v);
         const dy = sampleDepth(u, v + texelY * 3) - sampleDepth(u, v - texelY * 3);
         const nx0 = -dx * 4.5;
@@ -1269,7 +1269,7 @@ export function renderDepthStudioFloat32(
         cb += cb * lb * gain;
       }
 
-      if (p.fogDensity > 0.005) {
+      if (p.fogDensity > 0.005 && ca > 1e-6) {
         const farFactor = Math.pow(Math.max(0, Math.min(1, 1 - d)), 1.45);
         const fogAmt = Math.max(0, Math.min(0.92, farFactor * p.fogDensity));
         cr = cr * (1 - fogAmt) + fr * fogAmt;

@@ -11,7 +11,7 @@ import {
   computeUnmaskedPlacement,
   simplifyStrokeDouglasPeucker,
 } from "../utils/aiPlacement";
-import { resolveInlineSourceLayerId } from "../utils/inlineMcp";
+import { executeInlineAiTarget, resolveInlineSourceLayerId } from "../utils/inlineMcp";
 import type { PaintCoord } from "../protocol";
 
 describe("Round 2 Blocking #5: Escape works in <select>, number, and color inputs while text inputs own Escape", () => {
@@ -144,5 +144,40 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
     // 4. User manually selects a different layer before regenerating: switches to new layer
     const switched = resolveInlineSourceLayerId("layer-other", "layer-preview-2", regen2);
     expect(switched).toBe("layer-other");
+  });
+
+  it("Wave 3c #11: executeInlineAiTarget refuses Layer scope without an active layer instead of uploading Full Canvas", async () => {
+    await expect(
+      executeInlineAiTarget({
+        target: {
+          key: "direct:srv:edit",
+          kind: "direct-tool",
+          serverId: "srv",
+          serverName: "Test MCP",
+          label: "Test Edit",
+          shortLabel: "Edit",
+          description: "Edit image",
+          tool: {
+            name: "edit_image",
+            description: "Edit image",
+            inputSchema: {
+              type: "object",
+              properties: {
+                prompt: { type: "string" },
+                image_url: { type: "string" },
+              },
+            },
+          },
+          promptOptional: false,
+          acceptsImage: true,
+        },
+        prompt: "add glow",
+        scope: "layer",
+        documentId: "doc-1",
+        incarnation: 1,
+        activeLayerId: null,
+        hasSelection: false,
+      })
+    ).rejects.toThrow(/Select a layer before running AI in Active Layer scope/i);
   });
 });

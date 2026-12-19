@@ -3070,7 +3070,7 @@ export class TileCanvasController {
           if (tail && tail.tool === this.tool) {
             const lp = tail.points.length > 0 ? tail.points[tail.points.length - 1] : tail.startCoord;
             prevEnd = { x: lp.x, y: lp.y };
-          } else if (this.recordedStrokePoints.length > 0) {
+          } else if (this.recordedStrokePoints.length > 0 && this.activeStrokeTool === this.tool) {
             const lp = this.recordedStrokePoints[this.recordedStrokePoints.length - 1];
             prevEnd = { x: lp.x, y: lp.y };
           } else if (
@@ -3109,20 +3109,29 @@ export class TileCanvasController {
             qProvisional.push({ x: interp.x, y: interp.y });
           }
         }
+        let queuedCloneSource: { x: number; y: number } | null = null;
         if (this.tool === "clone" || this.tool === "heal") {
           this.cloneStrokeStartDoc = { x: qStart.x, y: qStart.y };
-          if (this.cloneSource && (!this.cloneAligned || !this.cloneAlignedOffset)) {
-            this.cloneAlignedOffset = {
-              x: this.cloneSource.x - qStart.x,
-              y: this.cloneSource.y - qStart.y,
-            };
+          if (this.cloneSource) {
+            if (this.cloneAligned && this.cloneAlignedOffset) {
+              queuedCloneSource = {
+                x: qStart.x + this.cloneAlignedOffset.x,
+                y: qStart.y + this.cloneAlignedOffset.y,
+              };
+            } else {
+              this.cloneAlignedOffset = {
+                x: this.cloneSource.x - qStart.x,
+                y: this.cloneSource.y - qStart.y,
+              };
+              queuedCloneSource = { ...this.cloneSource };
+            }
           }
         }
         this.queuedStrokes.push({
           pointerId: ev.pointerId,
           tool: this.tool,
           colorHex: this.samplePrevColor,
-          cloneSource: this.cloneSource ? { ...this.cloneSource } : null,
+          cloneSource: queuedCloneSource,
           cloneAligned: this.cloneAligned,
           startCoord: qCoord,
           altInverted,
@@ -3169,14 +3178,23 @@ export class TileCanvasController {
         timeMs,
       };
 
-      // Clone/Heal live offset crosshair tracking
+      // Clone/Heal live offset crosshair tracking & aligned per-stroke source computation
+      let directCloneSource: { x: number; y: number } | null = null;
       if (this.tool === "clone" || this.tool === "heal") {
         this.cloneStrokeStartDoc = { x: startPt.x, y: startPt.y };
-        if (this.cloneSource && (!this.cloneAligned || !this.cloneAlignedOffset)) {
-          this.cloneAlignedOffset = {
-            x: this.cloneSource.x - startPt.x,
-            y: this.cloneSource.y - startPt.y,
-          };
+        if (this.cloneSource) {
+          if (this.cloneAligned && this.cloneAlignedOffset) {
+            directCloneSource = {
+              x: startPt.x + this.cloneAlignedOffset.x,
+              y: startPt.y + this.cloneAlignedOffset.y,
+            };
+          } else {
+            this.cloneAlignedOffset = {
+              x: this.cloneSource.x - startPt.x,
+              y: this.cloneSource.y - startPt.y,
+            };
+            directCloneSource = { ...this.cloneSource };
+          }
         }
       }
 
@@ -3223,7 +3241,7 @@ export class TileCanvasController {
           altInverted,
           brushSize: this.brushSize,
           paintTool: this.tool,
-          cloneSource: this.cloneSource ? { ...this.cloneSource } : null,
+          cloneSource: directCloneSource,
           cloneAligned: this.cloneAligned,
         })
         .then((accepted) => {
