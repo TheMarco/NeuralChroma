@@ -25,8 +25,50 @@ export interface StudioSourceBuffer {
   pw: number;
   ph: number;
   previewRgba: Uint8ClampedArray;
+  /** Unclipped Float32 downsampled preview (present on >8-bit docs so HDR Develop preview matches commit!). */
+  previewRgbaF32: Float32Array | null;
   /** 8-bit preview canvas ready for drawImage / WebGL2 preview textures. */
   previewCanvas: HTMLCanvasElement;
+}
+
+/** Downsamples a Float32 RGBA buffer without clamping HDR > 1.0 or signed < 0 values (box/nearest area average). */
+export function downsampleRgbaFloat32(
+  src: Float32Array,
+  sw: number,
+  sh: number,
+  dw: number,
+  dh: number
+): Float32Array {
+  if (sw === dw && sh === dh) return src.slice();
+  const out = new Float32Array(dw * dh * 4);
+  const scaleX = sw / dw;
+  const scaleY = sh / dh;
+  for (let y = 0; y < dh; y++) {
+    const y0 = Math.floor(y * scaleY);
+    const y1 = Math.max(y0 + 1, Math.min(sh, Math.ceil((y + 1) * scaleY)));
+    for (let x = 0; x < dw; x++) {
+      const x0 = Math.floor(x * scaleX);
+      const x1 = Math.max(x0 + 1, Math.min(sw, Math.ceil((x + 1) * scaleX)));
+      let r = 0, g = 0, b = 0, a = 0, count = 0;
+      for (let sy = y0; sy < y1; sy++) {
+        for (let sx = x0; sx < x1; sx++) {
+          const o = (sy * sw + sx) * 4;
+          r += src[o];
+          g += src[o + 1];
+          b += src[o + 2];
+          a += src[o + 3];
+          count += 1;
+        }
+      }
+      const inv = 1 / Math.max(1, count);
+      const dst = (y * dw + x) * 4;
+      out[dst] = r * inv;
+      out[dst + 1] = g * inv;
+      out[dst + 2] = b * inv;
+      out[dst + 3] = a * inv;
+    }
+  }
+  return out;
 }
 
 /** Extended sRGB transfer function (matches babl R'G'B' <-> linear RGB, preserving HDR > 1 and signed < 0). */
@@ -143,6 +185,7 @@ export async function loadStudioSourceBuffer(
   const pctx = previewCanvas.getContext("2d")!;
   pctx.drawImage(fullCanvas, 0, 0, pw, ph);
   const previewRgba = pctx.getImageData(0, 0, pw, ph).data;
+  const previewRgbaF32 = rgbaF32 ? downsampleRgbaFloat32(rgbaF32, w, h, pw, ph) : null;
 
   return {
     w,
@@ -158,6 +201,7 @@ export async function loadStudioSourceBuffer(
     pw,
     ph,
     previewRgba,
+    previewRgbaF32,
     previewCanvas,
   };
 }

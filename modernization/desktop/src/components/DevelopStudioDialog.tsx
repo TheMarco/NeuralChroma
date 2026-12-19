@@ -77,6 +77,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     previewW: number;
     previewH: number;
     previewRgba: Uint8ClampedArray;
+    previewRgbaF32: Float32Array | null;
   } | null>(null);
 
   const [tab, setTab] = useState<DevelopTab>("basic");
@@ -310,6 +311,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
           previewW: buf.pw,
           previewH: buf.ph,
           previewRgba: buf.previewRgba,
+          previewRgbaF32: buf.previewRgbaF32,
         };
         setLoading(false);
       })
@@ -322,11 +324,22 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   }, [open, documentId, incarnation, layer?.id]);
 
   // Unified single-source-of-truth Develop pipeline: preview and commit execute the exact
-  // same float32 math (processDevelopFloat32) so highlights, contrast, and vibrance never diverge!
-  const processBuffer = (src: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray => {
-    const f32 = new Float32Array(src.length);
-    for (let i = 0; i < src.length; i++) {
-      f32[i] = src[i] / 255;
+  // same float32 math (processDevelopFloat32), using unclipped HDR float32 preview input
+  // whenever available so HDR highlights (e.g. RGB 2.0 at -2 EV) match the Float32 commit!
+  const processBuffer = (
+    src: Uint8ClampedArray,
+    w: number,
+    h: number,
+    srcF32?: Float32Array | null
+  ): Uint8ClampedArray => {
+    let f32: Float32Array;
+    if (srcF32) {
+      f32 = srcF32;
+    } else {
+      f32 = new Float32Array(src.length);
+      for (let i = 0; i < src.length; i++) {
+        f32[i] = src[i] / 255;
+      }
     }
     const graded = processDevelopFloat32(f32, w, h, {
       exposure,
@@ -361,7 +374,9 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     c.height = src.previewH;
     const ctx = c.getContext("2d");
     if (!ctx) return;
-    const px = showBefore ? src.previewRgba : processBuffer(src.previewRgba, src.previewW, src.previewH);
+    const px = showBefore
+      ? src.previewRgba
+      : processBuffer(src.previewRgba, src.previewW, src.previewH, src.previewRgbaF32);
     ctx.putImageData(new ImageData(new Uint8ClampedArray(px), src.previewW, src.previewH), 0, 0);
   }, [
     open,

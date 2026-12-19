@@ -149,9 +149,20 @@ function initCachedWarpGl(
   if (!compiled) return null;
   const { prog, vsh, fsh } = compiled;
 
-  const vao = gl.createVertexArray()!;
+  drainGlErrors(gl);
+  const vao = gl.createVertexArray();
+  const buf = gl.createBuffer();
+  const tex = gl.createTexture();
+  if (!vao || !buf || !tex) {
+    if (tex) gl.deleteTexture(tex);
+    if (buf) gl.deleteBuffer(buf);
+    if (vao) gl.deleteVertexArray(vao);
+    gl.deleteShader(vsh);
+    gl.deleteShader(fsh);
+    gl.deleteProgram(prog);
+    return null;
+  }
   gl.bindVertexArray(vao);
-  const buf = gl.createBuffer()!;
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
@@ -159,7 +170,6 @@ function initCachedWarpGl(
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
   gl.bindVertexArray(null);
 
-  const tex = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -172,6 +182,17 @@ function initCachedWarpGl(
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  }
+  if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
+    if (!gl.isContextLost()) {
+      gl.deleteTexture(tex);
+      gl.deleteBuffer(buf);
+      gl.deleteVertexArray(vao);
+      gl.deleteShader(vsh);
+      gl.deleteShader(fsh);
+      gl.deleteProgram(prog);
+    }
+    return null;
   }
 
   return { gl, prog, vsh, fsh, vao, buf, tex, texLoc: gl.getUniformLocation(prog, "u_tex") };

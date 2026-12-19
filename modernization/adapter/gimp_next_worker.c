@@ -8516,29 +8516,10 @@ remap_duplicated_subtree_uids (GimpItem *root)
   remap_item_uids (root, uids, TRUE);
 }
 
-static gboolean
-uid_used_by_other_layer (GimpContainer *layers,
-                         const gchar   *uid,
-                         GimpLayer     *self)
-{
-  gint i;
-
-  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
-    {
-      GimpLayer *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
-
-      if ((cand != self && str_eq (parasite_string (GIMP_ITEM (cand), LAYER_UID_PARASITE_NAME), uid)) ||
-          uid_used_by_other_layer (gimp_viewable_get_children (GIMP_VIEWABLE (cand)), uid, self))
-        return TRUE;
-    }
-  return FALSE;
-}
-
 static GimpLayer *
 find_adjacent_fx_companion (GimpContainer *siblings,
                             GimpLayer     *layer,
-                            const gchar   *old_uid,
-                            const gchar   *legacy_id)
+                            const gchar   *old_uid)
 {
   gint              index = gimp_item_get_index (GIMP_ITEM (layer));
   gint              count = gimp_container_get_n_children (siblings);
@@ -8546,6 +8527,7 @@ find_adjacent_fx_companion (GimpContainer *siblings,
   gint              named_owners = 0, named_fx = 0;
   const gchar      *name = gimp_object_get_name (layer);
   g_autofree gchar *fx_name = g_strdup_printf ("%s · fx", name);
+  g_autofree gchar *legacy_id = g_strdup_printf ("layer-%d", gimp_item_get_id (GIMP_ITEM (layer)));
   GimpLayer        *match = NULL;
   gint              i, offset;
 
@@ -8604,6 +8586,40 @@ find_adjacent_fx_companion (GimpContainer *siblings,
       match = GIMP_LAYER (candidate);
     }
   return match;
+}
+
+typedef struct
+{
+  GimpLayer *owner;
+  GimpLayer *fx;
+} FxOwnerPair;
+
+/* Resolve every pair against the original sibling counts. Retagging as we
+ * walk could make an ambiguous FX look unique to the last remaining owner. */
+static void
+collect_colliding_fx_owners (GimpContainer *layers,
+                             const gchar   *uid,
+                             GimpLayer     *self,
+                             GArray        *pairs)
+{
+  gint i;
+
+  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
+    {
+      GimpLayer *other = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      GimpItem  *item = GIMP_ITEM (other);
+
+      if (other != self && str_eq (parasite_string (item, LAYER_UID_PARASITE_NAME), uid) &&
+          ! parasite_string (item, FX_OWNER_PARASITE_NAME) &&
+          ! parasite_string (item, FX_HOST_PARASITE_NAME))
+        {
+          FxOwnerPair pair = { other, find_adjacent_fx_companion (layers, other, uid) };
+
+          g_array_append_val (pairs, pair);
+        }
+      collect_colliding_fx_owners (gimp_viewable_get_children (GIMP_VIEWABLE (other)),
+                                   uid, self, pairs);
+    }
 }
 
 static GimpLayer *
@@ -8671,9 +8687,9 @@ apply_style_cmd (Request   *r,
   JsonObject  *dshadow_o = NULL, *bevel_o = NULL, *col_o = NULL, *grad_o = NULL;
   gboolean     has_stroke = FALSE, has_oglow = FALSE, has_iglow = FALSE, has_ishadow = FALSE;
   gboolean     has_dshadow = FALSE, has_bevel = FALSE, has_col = FALSE, has_grad = FALSE;
-  g_autofree gchar *host_id_str = g_strdup_printf ("layer-%d", gimp_item_get_id (GIMP_ITEM (layer)));
   const gchar *uid = parasite_string (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME);
   g_autofree gchar *new_uid = NULL;
+  g_autoptr (GArray) collisions = g_array_new (FALSE, FALSE, sizeof (FxOwnerPair));
   GimpLayer   *existing_fx;
   GimpLayer   *parent = gimp_layer_get_parent (layer);
   GimpContainer *layers = gimp_image_get_layers (image);
@@ -8706,12 +8722,24 @@ apply_style_cmd (Request   *r,
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update Layer Styles");
   attach_parasite_json (GIMP_ITEM (layer), STYLES_PARASITE_NAME, styles, TRUE);
-  if (! uid || uid_used_by_other_layer (layers, uid, layer))
+  if (uid)
+    collect_colliding_fx_owners (layers, uid, layer, collisions);
+  if (! uid || collisions->len)
     {
-      const gchar *old_uid = uid;
+      guint i;
 
-      /* Resolve ambiguous copies before replacing the parasite owning old_uid. */
-      existing_fx = find_adjacent_fx_companion (siblings, layer, old_uid, host_id_str);
+      existing_fx = find_adjacent_fx_companion (siblings, layer, uid);
+      /* Leave ambiguous companions on the old UID, with no owner to claim
+       * them on a subsequent edit. Keep each proven pair together. */
+      for (i = 0; i < collisions->len; i++)
+        {
+          FxOwnerPair pair = g_array_index (collisions, FxOwnerPair, i);
+          g_autofree gchar *other_uid = g_uuid_string_random ();
+
+          attach_uid (GIMP_ITEM (pair.owner), LAYER_UID_PARASITE_NAME, other_uid, TRUE);
+          if (pair.fx && pair.fx != existing_fx)
+            attach_uid (GIMP_ITEM (pair.fx), FX_OWNER_PARASITE_NAME, other_uid, TRUE);
+        }
       new_uid = g_uuid_string_random ();
       uid = new_uid;
       attach_uid (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, uid, TRUE);

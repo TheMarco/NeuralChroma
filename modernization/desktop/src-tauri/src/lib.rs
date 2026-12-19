@@ -11709,22 +11709,27 @@ mod real_worker_tests {
         std::fs::write(path, xcf).unwrap();
     }
 
-    #[test]
-    fn wave3c_same_parent_colliding_uid_never_steals_or_deletes_original_fx() {
+    fn same_parent_fx_fixture(temps: &mut TempFileGuard, names: [&str; 2]) -> (Mutex<WorkerHost>, PathBuf) {
         let (worker, snap) = wave2_document(json!({"width":64,"height":48}));
         let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
         let group = request("layer.create", json!({"kind":"group","name":"Owners"}));
-        // Original's FX comes first, so a UID-only search would always steal it.
-        for name in ["Duplicate", "Original"] {
+        for name in names {
             let layer = request("layer.create", json!({"parentId":group["layerId"],"name":name,"fill":"white"}));
             request("layer.applyStyle", json!({"layerId":layer["layerId"],
                 "styles":{"dropShadow":{"enabled":true,"blur":2}}}));
         }
-        let mut temps = TempFileGuard::default();
         let path = temps.path(&std::env::temp_dir(), "same-parent-fx", "xcf");
         request("document.saveCopy", json!({"destPath":path}));
         request("document.close", json!({}));
         force_legacy_fx_collision(&path);
+        (worker, path)
+    }
+
+    #[test]
+    fn wave3c_same_parent_colliding_uid_never_steals_or_deletes_original_fx() {
+        let mut temps = TempFileGuard::default();
+        // Original's FX comes first, so a UID-only search would always steal it.
+        let (worker, path) = same_parent_fx_fixture(&mut temps, ["Duplicate", "Original"]);
 
         // Reopen for every edit so even a direct disable sees the collision.
         for (position, missing, restyle) in [
@@ -11770,11 +11775,58 @@ mod real_worker_tests {
                 assert_eq!(after[duplicate_at - 1]["id"], edited["fxLayerId"]);
                 assert_ne!(edited["fxLayerId"], before[0]["id"]);
             }
-            // The original still owns its FX parasite, even when separated.
             let disabled = request("layer.applyStyle", json!({"layerId":before[1]["id"],"styles":{}}));
             let remaining = disabled["snapshot"]["layers"][0]["children"].as_array().unwrap();
-            assert_eq!(remaining.len(), after.len() - 1);
-            assert!(!remaining.iter().any(|item| item["id"] == before[0]["id"]));
+            if position == 3 {
+                // Only the intact stack had an unambiguous adjacent pair for Original.
+                assert_eq!(remaining.len(), after.len() - 1);
+                assert!(!remaining.iter().any(|item| item["id"] == before[0]["id"]));
+            } else {
+                assert_eq!(remaining.len(), after.len());
+                assert!(remaining.contains(&before[0]));
+            }
+            request("document.close", json!({}));
+        }
+    }
+
+    #[test]
+    fn wave4b_colliding_fx_survives_both_duplicate_first_and_original_first_disable() {
+        let mut temps = TempFileGuard::default();
+        let (worker, path) = same_parent_fx_fixture(&mut temps, ["Original", "Duplicate"]);
+        for (missing, original_first) in [(true, false), (true, true), (false, true)] {
+            let opened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
+            let snap = &opened["snapshot"];
+            let request = |cmd, args| protected_test_request(&worker, snap, cmd, args);
+            let group = &snap["layers"][0];
+            let before = group["children"].as_array().unwrap();
+            let [duplicate_fx, duplicate, original_fx, original] = before.as_slice() else {
+                panic!("unexpected FX stack: {before:?}");
+            };
+            assert_eq!(duplicate["name"], "Duplicate");
+            assert_eq!(original["name"], "Original");
+            if missing {
+                request("layer.delete", json!({"layerId":duplicate_fx["id"]}));
+                let moved = request("layer.reorder", json!({"layerId":duplicate["id"],
+                    "parentId":group["id"],"position":1}));
+                assert_eq!(moved["snapshot"]["layers"][0]["children"], json!([original_fx, duplicate, original]));
+            }
+            let (first, second) = if original_first { (original, duplicate) } else { (duplicate, original) };
+            let disable = |owner: &Value| request("layer.applyStyle", json!({"layerId":owner["id"],"styles":{}}));
+            let edited = disable(first);
+            let after = edited["snapshot"]["layers"][0]["children"].as_array().unwrap();
+            assert_eq!(after.len(), 3);
+            assert_eq!(&after[0], if missing { original_fx } else { duplicate_fx });
+            assert_eq!(after[1]["id"], duplicate["id"]);
+            assert_eq!(after[2]["id"], original["id"]);
+
+            let disabled = disable(second);
+            let remaining = disabled["snapshot"]["layers"][0]["children"].as_array().unwrap();
+            assert_eq!(remaining.len(), 2 + usize::from(missing));
+            if missing {
+                assert_eq!(&remaining[0], original_fx);
+            }
+            assert_eq!(remaining[remaining.len() - 2]["id"], duplicate["id"]);
+            assert_eq!(remaining.last().unwrap()["id"], original["id"]);
             request("document.close", json!({}));
         }
     }

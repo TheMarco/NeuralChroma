@@ -18,9 +18,11 @@ export function computeUnmaskedPlacement(params: {
   const iw = Math.max(1, Math.round(params.imageWidth));
   const ih = Math.max(1, Math.round(params.imageHeight));
 
-  // Scale proportionally both UP and DOWN to fit inside the target box without stretching
-  // (so e.g. a 1536x1024 AI result fills a 6000x4000 canvas instead of landing as a postage stamp).
-  const scale = Math.min(tw / iw, th / ih);
+  // Match Rust's 16,384 px fit ceiling BEFORE computing proportional contain scale so
+  // oversized targets (e.g. 20480x3072) never clamp one axis independently or skew centering!
+  const fitW = Math.min(tw, 16384);
+  const fitH = Math.min(th, 16384);
+  const scale = Math.min(fitW / iw, fitH / ih);
   const outW = Math.max(1, Math.min(16384, Math.round(iw * scale)));
   const outH = Math.max(1, Math.min(16384, Math.round(ih * scale)));
   const x = Math.round(params.targetX + (tw - outW) / 2);

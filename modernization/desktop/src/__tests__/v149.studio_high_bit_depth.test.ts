@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { compilePixelKernel } from "../utils/safeKernel";
 import {
   createCheckedWebGL2Program,
+  downsampleRgbaFloat32,
   extendedLinearToSrgb,
   extendedSrgbToLinear,
   extractChannelPlateFloat32,
+  float32ToRgba8,
   premultiplyRgba8,
   premultiplyRgbaF32,
   processBlendIfFloat32,
@@ -480,5 +482,46 @@ describe("Round 2 Blocking #6: All 8 pixel studios preserve >8-bit (16-bit & 32-
     const pixels = renderWebGL2ToFloat32(1, 2, () => true, () => okGl as unknown as WebGL2RenderingContext);
     expect(pixels).not.toBeNull();
     expect(Array.from(pixels!)).toEqual([0.75, 0.75, 0.75, 1, 0.25, 0.25, 0.25, 1]);
+  });
+
+  it("Wave 4b M3: Unclipped HDR Float32 Develop preview matches Float32 commit at negative exposure (-2 EV)", () => {
+    // 4x2 HDR Float32 image with RGB = 2.0 (above 1.0 SDR ceiling!)
+    const hdr = new Float32Array(4 * 2 * 4);
+    for (let i = 0; i < hdr.length; i += 4) {
+      hdr[i] = 2.0;
+      hdr[i + 1] = 2.0;
+      hdr[i + 2] = 2.0;
+      hdr[i + 3] = 1.0;
+    }
+    const previewF32 = downsampleRgbaFloat32(hdr, 4, 2, 2, 1);
+    expect(previewF32[0]).toBeCloseTo(2.0, 5);
+
+    const params = {
+      exposure: -2.0,
+      contrast: 0,
+      dehaze: 0,
+      clarity: 0,
+      vibrance: 0,
+      temp: 0,
+      tint: 0,
+      hslBands: [],
+      hslAdj: {},
+      splitShadowHex: "#000000",
+      splitHighHex: "#ffffff",
+      splitStrength: 0,
+      gradMapEnabled: false,
+      gradShadowHex: "#000000",
+      gradMidHex: "#808080",
+      gradHighHex: "#ffffff",
+      gradMix: 0,
+      toneMode: "none" as const,
+      hdrGain: 1,
+      hdrComp: 0.5,
+    };
+    const commitDisplay = float32ToRgba8(processDevelopFloat32(hdr, 4, 2, params));
+    const previewDisplay = float32ToRgba8(processDevelopFloat32(previewF32, 2, 1, params));
+    // Both preview and committed display MUST match identically (255, NOT clipped 137)!
+    expect(previewDisplay[0]).toBe(commitDisplay[0]);
+    expect(previewDisplay[0]).toBe(255);
   });
 });

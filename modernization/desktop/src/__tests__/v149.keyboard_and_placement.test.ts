@@ -90,6 +90,17 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
       imageHeight: 1024,
     });
     expect(square).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
+
+    // Oversized target (>16384 px) caps target BEFORE scaling so centering matches Rust fit output!
+    const oversized = computeUnmaskedPlacement({
+      targetX: 0,
+      targetY: 0,
+      targetWidth: 20480,
+      targetHeight: 3072,
+      imageWidth: 16384,
+      imageHeight: 2048,
+    });
+    expect(oversized).toEqual({ x: 2048, y: 512, width: 16384, height: 2048 });
   });
 
   it("scales oversized images proportionally (contain) without aspect distortion and respects non-zero Active Layer offsets", () => {
