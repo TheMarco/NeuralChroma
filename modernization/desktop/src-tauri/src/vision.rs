@@ -5,7 +5,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,7 +73,7 @@ pub fn run_macos_helper(args: &[&str]) -> Result<Value, String> {
     let helper = find_macos_helper().ok_or_else(|| {
         "Apple Vision / Metal helper (neuralchroma-macos-helper) not found in bundle".to_string()
     })?;
-    let out = Command::new(&helper)
+    let out = crate::cli_command(&helper)
         .args(args)
         .output()
         .map_err(|e| format!("Failed launching neuralchroma-macos-helper: {e}"))?;
@@ -1008,7 +1007,7 @@ pub struct PlatformCapabilities {
 pub fn detect_platform_capabilities() -> PlatformCapabilities {
     let has_apple = cfg!(target_os = "macos") && find_macos_helper().is_some();
     let has_colorsync = cfg!(target_os = "macos") && Path::new("/usr/bin/sips").is_file();
-    let has_tesseract = Command::new("tesseract").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_tesseract = crate::cli_command("tesseract").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
     let engine_label = if has_apple {
         "Apple Neural Engine & Metal".to_string()
     } else {

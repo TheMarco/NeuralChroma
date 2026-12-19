@@ -6,11 +6,13 @@ import {
   StudioSourceBuffer,
   createCheckedWebGL2Program,
   drainGlErrors,
+  float32ToRgba8,
   loadStudioSourceBuffer,
   premultiplyRgba8,
   premultiplyRgbaF32,
   rasterizeWarpTrianglesFloat32,
   renderWebGL2ToFloat32,
+  rgba8ToFloat32,
 } from "../utils/studioPixelPipeline";
 
 type WarpMode = "perspective" | "mesh";
@@ -274,6 +276,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [previewSize, setPreviewSize] = useState<{ w: number; h: number }>({ w: 680, h: 420 });
+  const [commitError, setCommitError] = useState<string | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -281,6 +284,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     if (open) {
       setCorners(IDENTITY_CORNERS.map((p) => [p[0], p[1]]));
       setMesh(makeIdentityMesh());
+      setCommitError(null);
       if (!el.open) el.showModal();
     } else if (el.open) {
       el.close();
@@ -365,108 +369,132 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       expectedSession: src.session,
       baseRevision: src.revision,
     };
-    if (src.rgbaF32) {
-      const verts = buildWarpVerts(mode, corners, mesh);
-      const premulF32 = premultiplyRgbaF32(src.rgbaF32);
-      const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
-        if (!gl.getExtension("OES_texture_float_linear")) return false;
-        const vs = `#version 300 es
-        precision highp float;
-        layout(location = 0) in vec2 a_pos;
-        layout(location = 1) in vec2 a_uv;
-        out vec2 v_uv;
-        void main() {
-          v_uv = a_uv;
-          gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);
-        }`;
-        const fs = `#version 300 es
-        precision highp float;
-        precision highp sampler2D;
-        in vec2 v_uv;
-        uniform sampler2D u_tex;
-        out vec4 outColor;
-        void main() {
-          vec4 c = texture(u_tex, v_uv);
-          outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
-        }`;
-        const compiled = createCheckedWebGL2Program(gl, vs, fs);
-        if (!compiled) return false;
-        const { prog, vsh, fsh } = compiled;
-        const vao = gl.createVertexArray();
-        const buf = gl.createBuffer();
-        const tex = gl.createTexture();
-        if (!vao || !buf || !tex) {
-          if (tex) gl.deleteTexture(tex);
-          if (buf) gl.deleteBuffer(buf);
-          if (vao) gl.deleteVertexArray(vao);
-          gl.deleteShader(vsh);
-          gl.deleteShader(fsh);
-          gl.deleteProgram(prog);
-          return false;
-        }
+    setCommitError(null);
+    const verts = buildWarpVerts(mode, corners, mesh);
+    try {
+      if (src.rgbaF32) {
+        let gpuF32: Float32Array | null = null;
         try {
-          gl.bindVertexArray(vao);
-          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-          gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-          gl.enableVertexAttribArray(0);
-          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-          gl.enableVertexAttribArray(1);
-          gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
-          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
-          gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-          gl.disable(gl.BLEND);
-          gl.useProgram(prog);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
-          gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
-          return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
-        } finally {
-          if (!gl.isContextLost()) {
-            gl.deleteTexture(tex);
-            gl.deleteBuffer(buf);
-            gl.deleteVertexArray(vao);
-            gl.deleteShader(vsh);
-            gl.deleteShader(fsh);
-            gl.deleteProgram(prog);
+          const premulF32 = premultiplyRgbaF32(src.rgbaF32);
+          gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
+            if (!gl.getExtension("OES_texture_float_linear")) return false;
+            const vs = `#version 300 es
+            precision highp float;
+            layout(location = 0) in vec2 a_pos;
+            layout(location = 1) in vec2 a_uv;
+            out vec2 v_uv;
+            void main() {
+              v_uv = a_uv;
+              gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);
+            }`;
+            const fs = `#version 300 es
+            precision highp float;
+            precision highp sampler2D;
+            in vec2 v_uv;
+            uniform sampler2D u_tex;
+            out vec4 outColor;
+            void main() {
+              vec4 c = texture(u_tex, v_uv);
+              outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
+            }`;
+            const compiled = createCheckedWebGL2Program(gl, vs, fs);
+            if (!compiled) return false;
+            const { prog, vsh, fsh } = compiled;
+            const vao = gl.createVertexArray();
+            const buf = gl.createBuffer();
+            const tex = gl.createTexture();
+            if (!vao || !buf || !tex) {
+              if (tex) gl.deleteTexture(tex);
+              if (buf) gl.deleteBuffer(buf);
+              if (vao) gl.deleteVertexArray(vao);
+              gl.deleteShader(vsh);
+              gl.deleteShader(fsh);
+              gl.deleteProgram(prog);
+              return false;
+            }
+            try {
+              gl.bindVertexArray(vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+              gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+              gl.enableVertexAttribArray(0);
+              gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+              gl.enableVertexAttribArray(1);
+              gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
+              gl.clearColor(0, 0, 0, 0);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+              gl.disable(gl.BLEND);
+              gl.useProgram(prog);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+              gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
+              return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
+            } finally {
+              if (!gl.isContextLost()) {
+                gl.deleteTexture(tex);
+                gl.deleteBuffer(buf);
+                gl.deleteVertexArray(vao);
+                gl.deleteShader(vsh);
+                gl.deleteShader(fsh);
+                gl.deleteProgram(prog);
+              }
+            }
+          });
+        } catch {
+          gpuF32 = null;
+        }
+        const outF32 = gpuF32 ?? rasterizeWarpTrianglesFloat32(src.rgbaF32, src.w, src.h, verts);
+        await onCommit(outF32, src.w, src.h, commitMeta);
+        onClose();
+        return;
+      }
+
+      let out: Uint8Array | null = null;
+      const off = document.createElement("canvas");
+      off.width = src.w;
+      off.height = src.h;
+      const ctx = initCachedWarpGl(off, { width: src.w, height: src.h, rgba8: src.rgba8 });
+      if (ctx && !ctx.gl.isContextLost()) {
+        drainGlErrors(ctx.gl);
+        drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
+        if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+          const pixels = new Uint8Array(src.w * src.h * 4);
+          ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
+          if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
+            const stride = src.w * 4;
+            const rowTmp = new Uint8Array(stride);
+            const halfH = Math.floor(src.h / 2);
+            for (let y = 0; y < halfH; y++) {
+              const topOff = y * stride;
+              const botOff = (src.h - 1 - y) * stride;
+              rowTmp.set(pixels.subarray(topOff, topOff + stride));
+              pixels.copyWithin(topOff, botOff, botOff + stride);
+              pixels.set(rowTmp, botOff);
+            }
+            out = pixels;
           }
         }
-      });
-      const outF32 = gpuF32 ?? rasterizeWarpTrianglesFloat32(src.rgbaF32, src.w, src.h, verts);
-      await onCommit(outF32, src.w, src.h, commitMeta);
-      onClose();
-      return;
-    }
-    const off = document.createElement("canvas");
-    off.width = src.w;
-    off.height = src.h;
-    const ctx = initCachedWarpGl(off, { width: src.w, height: src.h, rgba8: src.rgba8 });
-    if (!ctx || ctx.gl.isContextLost()) return;
-    drainGlErrors(ctx.gl);
-    drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
-    let out: Uint8Array | null = null;
-    if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-      const flipped = new Uint8Array(src.w * src.h * 4);
-      ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
-      if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-        out = new Uint8Array(src.w * src.h * 4);
-        const stride = src.w * 4;
-        for (let y = 0; y < src.h; y++) {
-          out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
-        }
+        disposeCachedWarp(ctx, true);
       }
+      if (!out) {
+        // Pure-TS CPU fallback so an 8-bit Mesh/Perspective Warp commit NEVER silently fails on GPU OOM/context loss!
+        const f32 = rasterizeWarpTrianglesFloat32(rgba8ToFloat32(src.rgba8), src.w, src.h, verts);
+        out = new Uint8Array(float32ToRgba8(f32).buffer);
+      }
+      await onCommit(out, src.w, src.h, commitMeta);
+      onClose();
+    } catch (err) {
+      setCommitError(
+        `Warp commit failed (GPU/memory limit): ${err instanceof Error ? err.message : String(err)}`
+      );
     }
-    disposeCachedWarp(ctx, true);
-    if (!out) return;
-    await onCommit(out, src.w, src.h, commitMeta);
-    onClose();
   };
 
   return (
@@ -631,6 +659,11 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         </div>
       </div>
 
+      {commitError && (
+        <div className="status-banner is-error" role="alert" style={{ margin: "0 16px 8px" }}>
+          {commitError}
+        </div>
+      )}
       <div className="dialog-footer">
         <button type="button" className="btn btn-secondary" onClick={onClose}>
           Cancel

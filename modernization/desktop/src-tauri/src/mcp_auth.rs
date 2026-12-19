@@ -1,7 +1,8 @@
 use crate::mcp::{
-    connect_and_list_tools, detect_provider_hint, extract_header, http_get_raw, http_post_form_raw,
-    http_post_for_server, load_mcp_servers, now_ms, parse_mcp_servers_json, title_case, upsert_mcp_server,
-    url_origin, validate_http_url, McpConnectResult, McpOAuthState, McpServerConfig,
+    connect_and_list_tools, detect_provider_hint, extract_header, http_get_raw_ex,
+    http_post_for_server_ex, http_post_form_raw_ex, load_mcp_servers, now_ms,
+    parse_mcp_servers_json, title_case, upsert_mcp_server, url_origin, validate_http_url,
+    McpConnectResult, McpOAuthState, McpServerConfig,
 };
 use crate::recovery::sha256_bytes;
 use serde::{Deserialize, Serialize};
@@ -195,9 +196,14 @@ impl McpOAuthManager {
 }
 
 // Keep the original MCP authority across every discovery and token request.
+#[cfg(test)]
 fn validate_oauth_url(url: &str, server: &str) -> Result<(), String> {
+    validate_oauth_url_ex(url, server, false)
+}
+
+fn validate_oauth_url_ex(url: &str, server: &str, allow_private_network: bool) -> Result<(), String> {
     // The shared agent resolves and checks DNS when it opens each connection.
-    crate::mcp::validate_outbound_fetch_url(url, Some(server)).map(|_| ())
+    crate::mcp::validate_outbound_fetch_url_ex(url, Some(server), allow_private_network).map(|_| ())
 }
 
 fn same_http_origin(url: &str, server: &str) -> bool {
@@ -206,12 +212,21 @@ fn same_http_origin(url: &str, server: &str) -> bool {
 }
 
 /// Discovers OAuth 2.1 authorization server metadata via RFC 9728 + RFC 8414 + OIDC fallback.
+#[allow(dead_code)]
 pub fn discover_oauth_metadata(
     server_url: &str,
     www_authenticate: Option<&str>,
 ) -> Result<OAuthMetadata, String> {
+    discover_oauth_metadata_ex(server_url, www_authenticate, false)
+}
+
+pub fn discover_oauth_metadata_ex(
+    server_url: &str,
+    www_authenticate: Option<&str>,
+    allow_private_network: bool,
+) -> Result<OAuthMetadata, String> {
     let url = server_url.trim();
-    validate_oauth_url(url, url)?;
+    validate_oauth_url_ex(url, url, allow_private_network)?;
     let origin = url_origin(url)
         .ok_or_else(|| "Invalid MCP server URL for OAuth discovery".to_string())?;
     let empty_hdrs = HashMap::new();
@@ -221,7 +236,7 @@ pub fn discover_oauth_metadata(
     if let Some(wa) = www_authenticate {
         if let Some(rm) = extract_www_auth_param(wa, "resource_metadata") {
             // S4 fix: only accept resource_metadata on the matching server origin
-            if validate_oauth_url(&rm, url).is_ok()
+            if validate_oauth_url_ex(&rm, url, allow_private_network).is_ok()
                 && same_http_origin(&rm, url)
             {
                 prm_candidates.push(rm);
@@ -240,13 +255,13 @@ pub fn discover_oauth_metadata(
     let mut prm_scopes: Option<String> = None;
 
     for cand in &prm_candidates {
-        validate_oauth_url(cand, url)?;
-        if let Ok((status, _, body)) = http_get_raw(cand, Some(url), &empty_hdrs, 10) {
+        validate_oauth_url_ex(cand, url, allow_private_network)?;
+        if let Ok((status, _, body)) = http_get_raw_ex(cand, Some(url), &empty_hdrs, 10, allow_private_network) {
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
                     if let Some(res) = val.get("resource").and_then(Value::as_str) {
                         // S4 fix: advertised RFC 9728 `resource` MUST match configured server origin!
-                        if validate_oauth_url(res, url).is_err()
+                        if validate_oauth_url_ex(res, url, allow_private_network).is_err()
                             || !same_http_origin(res, url)
                         {
                             return Err(format!(
@@ -266,7 +281,7 @@ pub fn discover_oauth_metadata(
                             if let Some(base) = item.as_str() {
                                 let clean_base = base.trim().trim_end_matches('/');
                                 // S1/S4 fix: strictly validate every authorization_server URL before querying
-                                if validate_oauth_url(clean_base, url).is_ok() {
+                                if validate_oauth_url_ex(clean_base, url, allow_private_network).is_ok() {
                                     auth_server_bases.push(clean_base.to_string());
                                 }
                             }
@@ -304,8 +319,8 @@ pub fn discover_oauth_metadata(
         as_urls.push(format!("{base}/.well-known/openid-configuration"));
 
         for as_url in as_urls {
-            validate_oauth_url(&as_url, url)?;
-            if let Ok((status, _, body)) = http_get_raw(&as_url, Some(url), &empty_hdrs, 10) {
+            validate_oauth_url_ex(&as_url, url, allow_private_network)?;
+            if let Ok((status, _, body)) = http_get_raw_ex(&as_url, Some(url), &empty_hdrs, 10, allow_private_network) {
                 if (200..300).contains(&status) {
                     if let Ok(val) = serde_json::from_str::<Value>(&body) {
                         // S4 fix: validate RFC 8414 `issuer` matches the queried authorization server!
@@ -321,12 +336,12 @@ pub fn discover_oauth_metadata(
                             .get("authorization_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| crate::mcp::validate_browser_destination(u, url).is_ok());
+                            .filter(|u| crate::mcp::validate_browser_destination_ex(u, url, allow_private_network).is_ok());
                         let tok_ep = val
                             .get("token_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| validate_oauth_url(u, url).is_ok());
+                            .filter(|u| validate_oauth_url_ex(u, url, allow_private_network).is_ok());
                         if let (Some(authorization_endpoint), Some(token_endpoint)) =
                             (auth_ep, tok_ep)
                         {
@@ -334,7 +349,7 @@ pub fn discover_oauth_metadata(
                                 .get("registration_endpoint")
                                 .and_then(Value::as_str)
                                 .map(|s| s.trim().to_string())
-                                .filter(|u| validate_oauth_url(u, url).is_ok());
+                                .filter(|u| validate_oauth_url_ex(u, url, allow_private_network).is_ok());
                             let as_scopes = val
                                 .get("scopes_supported")
                                 .and_then(Value::as_array)
@@ -372,11 +387,12 @@ fn run_oauth_browser_flow<F>(
 where
     F: FnMut(&str, Option<String>, String),
 {
-    validate_oauth_url(&server.url, &server.url)?;
+    let allow_priv = server.allow_private_network;
+    validate_oauth_url_ex(&server.url, &server.url, allow_priv)?;
     // 1. Lightweight probe to harvest any WWW-Authenticate header
     let empty_hdrs = HashMap::new();
     let probe_wa = if server.url.trim_end_matches('/').ends_with("/sse") {
-        http_get_raw(&server.url, Some(&server.url), &empty_hdrs, 8)
+        http_get_raw_ex(&server.url, Some(&server.url), &empty_hdrs, 8, allow_priv)
             .ok()
             .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
     } else {
@@ -390,12 +406,12 @@ where
                 "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        http_post_for_server(&server.url, Some(&server.url), &empty_hdrs, None, &init_probe.to_string(), 8)
+        http_post_for_server_ex(&server.url, Some(&server.url), &empty_hdrs, None, &init_probe.to_string(), 8, allow_priv)
             .ok()
             .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
     };
 
-    let meta = discover_oauth_metadata(&server.url, probe_wa.as_deref())?;
+    let meta = discover_oauth_metadata_ex(&server.url, probe_wa.as_deref(), allow_priv)?;
 
     if cancel.load(Ordering::SeqCst) {
         return Err("Sign-in canceled".to_string());
@@ -422,7 +438,7 @@ where
         .and_then(|o| o.client_secret.clone());
 
     if let Some(reg_ep) = &meta.registration_endpoint {
-        validate_oauth_url(reg_ep, &server.url)?;
+        validate_oauth_url_ex(reg_ep, &server.url, allow_priv)?;
         let reg_body = json!({
             "client_name": "NeuralChroma",
             "redirect_uris": [redirect_uri],
@@ -431,7 +447,7 @@ where
             "token_endpoint_auth_method": "none"
         });
         if let Ok((status, _, body)) =
-            http_post_for_server(reg_ep, Some(&server.url), &empty_hdrs, None, &reg_body.to_string(), 15)
+            http_post_for_server_ex(reg_ep, Some(&server.url), &empty_hdrs, None, &reg_body.to_string(), 15, allow_priv)
         {
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
@@ -597,8 +613,8 @@ where
         }
     }
 
-    validate_oauth_url(&meta.token_endpoint, &server.url)?;
-    let (status, _, body) = http_post_form_raw(&meta.token_endpoint, Some(&server.url), &empty_hdrs, &form, 20)?;
+    validate_oauth_url_ex(&meta.token_endpoint, &server.url, allow_priv)?;
+    let (status, _, body) = http_post_form_raw_ex(&meta.token_endpoint, Some(&server.url), &empty_hdrs, &form, 20, allow_priv)?;
     if !(200..300).contains(&status) {
         let preview: String = body.chars().take(260).collect();
         return Err(format!("Token exchange failed (HTTP {status}): {preview}"));
@@ -683,10 +699,10 @@ pub fn maybe_refresh_oauth_token(
     }
 
     let empty = HashMap::new();
-    if validate_oauth_url(&tok_ep, &server.url).is_err() {
+    if validate_oauth_url_ex(&tok_ep, &server.url, server.allow_private_network).is_err() {
         return false;
     }
-    let Ok((status, _, body)) = http_post_form_raw(&tok_ep, Some(&server.url), &empty, &form, 15) else {
+    let Ok((status, _, body)) = http_post_form_raw_ex(&tok_ep, Some(&server.url), &empty, &form, 15, server.allow_private_network) else {
         return false;
     };
     if !(200..300).contains(&status) {
@@ -1011,6 +1027,7 @@ pub fn parse_quick_connect_input(raw: &str) -> Result<Vec<McpServerConfig>, Stri
         last_connected_ms: None,
         last_server_info: None,
         last_error: None,
+        allow_private_network: false,
     }
     .sanitized()])
 }
@@ -1059,6 +1076,7 @@ fn build_url_server(url: &str, explicit_name: Option<&str>) -> McpServerConfig {
         last_connected_ms: None,
         last_server_info: None,
         last_error: None,
+        allow_private_network: false,
     }
     .sanitized()
 }

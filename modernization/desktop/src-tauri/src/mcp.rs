@@ -95,6 +95,10 @@ pub struct McpServerConfig {
     pub last_server_info: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Opt-in per-server allowance for private/corporate internal DNS (e.g. https://mcp.corp.example.com -> 10.x)
+    /// and same-host LAN OAuth on another port. Off by default.
+    #[serde(default)]
+    pub allow_private_network: bool,
 }
 
 fn default_provider_hint() -> String {
@@ -1519,6 +1523,10 @@ fn parse_single_mcp_entry(key: &str, entry: &Value) -> Result<McpServerConfig, S
         last_connected_ms: None,
         last_server_info: None,
         last_error: None,
+        allow_private_network: obj
+            .get("allowPrivateNetwork")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
     .sanitized())
 }
@@ -1626,9 +1634,10 @@ pub fn connect_and_list_tools(
             www_authenticate,
             preview,
         }) => {
-            let meta = crate::mcp_auth::discover_oauth_metadata(
+            let meta = crate::mcp_auth::discover_oauth_metadata_ex(
                 &updated.url,
                 www_authenticate.as_deref(),
+                updated.allow_private_network,
             );
             let oauth_supported = meta.is_ok();
             let friendly = if oauth_supported {
@@ -1862,7 +1871,11 @@ pub fn upload_scenario_asset(
         if start >= bytes.len() {
             break;
         }
-        let agent = outbound_agent(put_url, (server.transport != "stdio").then_some(server.url.as_str()))?
+        let agent = outbound_agent_ex(
+            put_url,
+            (server.transport != "stdio").then_some(server.url.as_str()),
+            server.allow_private_network,
+        )?
             .timeout(Duration::from_secs(120))
             .build();
         let resp = agent
@@ -2047,10 +2060,27 @@ fn same_origin(url: &tauri::Url, server: &str) -> bool {
     tauri::Url::parse(server.trim()).is_ok_and(|s| s.origin() == url.origin())
 }
 
+fn same_host_for_private_network(url: &tauri::Url, server: &str) -> bool {
+    let Ok(s) = tauri::Url::parse(server.trim()) else {
+        return false;
+    };
+    let (Some(uh), Some(sh)) = (url.host_str(), s.host_str()) else {
+        return false;
+    };
+    uh.eq_ignore_ascii_case(sh) && matches!(url.scheme(), "http" | "https")
+}
+
 /// Check every address at connect time. Configuring a public HTTPS name
-/// does not authorize that name to resolve to internal services.
+/// does not authorize that name to resolve to internal services unless
+/// `allow_private_network` is explicitly enabled on that server.
 pub(crate) fn validate_outbound_fetch_url(
     url: &str, server: Option<&str>,
+) -> Result<(tauri::Url, McpResolver), String> {
+    validate_outbound_fetch_url_ex(url, server, false)
+}
+
+pub(crate) fn validate_outbound_fetch_url_ex(
+    url: &str, server: Option<&str>, allow_private_network: bool,
 ) -> Result<(tauri::Url, McpResolver), String> {
     validate_http_url(url, true)?;
     let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
@@ -2059,13 +2089,15 @@ pub(crate) fn validate_outbound_fetch_url(
     }
     let host = parsed.host_str().ok_or("Missing outbound host")?;
     let authority = normalized_authority(&parsed)?;
-    let configured = server.is_some_and(|s| same_origin(&parsed, s));
+    let configured = server.is_some_and(|s| {
+        same_origin(&parsed, s) || (allow_private_network && same_host_for_private_network(&parsed, s))
+    });
     let require_lan = parsed.scheme() == "http";
     if !configured && (require_lan || host == "localhost") {
         return Err("Only the configured local service may use HTTP or localhost".into());
     }
     let resolver = McpResolver {
-        allowed_server_authority: (configured && (require_lan || is_local_host(host)))
+        allowed_server_authority: (configured && (require_lan || is_local_host(host) || allow_private_network))
             .then(|| authority.clone()),
         require_lan,
     };
@@ -2075,8 +2107,17 @@ pub(crate) fn validate_outbound_fetch_url(
     Ok((parsed, resolver))
 }
 
+#[cfg(test)]
 fn outbound_agent(url: &str, server: Option<&str>) -> Result<ureq::AgentBuilder, String> {
-    let (_, resolver) = validate_outbound_fetch_url(url, server)?;
+    outbound_agent_ex(url, server, false)
+}
+
+fn outbound_agent_ex(
+    url: &str,
+    server: Option<&str>,
+    allow_private_network: bool,
+) -> Result<ureq::AgentBuilder, String> {
+    let (_, resolver) = validate_outbound_fetch_url_ex(url, server, allow_private_network)?;
     Ok(ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .resolver(resolver)
@@ -2089,20 +2130,39 @@ struct OutboundChain<'a> {
     target: tauri::Url,
     configured: Option<&'a str>,
     send_headers: bool,
+    allow_private_network: bool,
     hops: u8,
 }
 
 impl<'a> OutboundChain<'a> {
+    #[cfg(test)]
     fn new(url: &str, server: Option<&'a str>) -> Result<Self, String> {
+        Self::new_ex(url, server, false)
+    }
+
+    fn new_ex(url: &str, server: Option<&'a str>, allow_private_network: bool) -> Result<Self, String> {
         validate_http_url(url, true)?;
         let target = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
-        let configured = server.filter(|s| same_origin(&target, s));
-        Ok(Self { target, configured, send_headers: configured.is_some(), hops: 0 })
+        let configured = server.filter(|s| {
+            same_origin(&target, s) || (allow_private_network && same_host_for_private_network(&target, s))
+        });
+        let send_headers = server.is_some_and(|s| same_origin(&target, s));
+        Ok(Self {
+            target,
+            configured,
+            send_headers,
+            allow_private_network,
+            hops: 0,
+        })
     }
 
     fn image(url: &'a str, server: &'a McpServerConfig) -> Result<Self, String> {
         let stdio = server.transport == "stdio";
-        let mut chain = Self::new(url, (!stdio).then_some(server.url.as_str()))?;
+        let mut chain = Self::new_ex(
+            url,
+            (!stdio).then_some(server.url.as_str()),
+            server.allow_private_network,
+        )?;
         if (stdio || is_loopback_url(&server.url)) && is_loopback_url(chain.target.as_str()) {
             chain.configured = Some(url);
         }
@@ -2110,7 +2170,7 @@ impl<'a> OutboundChain<'a> {
     }
 
     fn agent(&self) -> Result<ureq::AgentBuilder, String> {
-        outbound_agent(self.target.as_str(), self.configured)
+        outbound_agent_ex(self.target.as_str(), self.configured, self.allow_private_network)
     }
 
     fn redirect(&mut self, location: &str, allow_cross_origin: bool) -> Result<(), String> {
@@ -2124,6 +2184,7 @@ impl<'a> OutboundChain<'a> {
             }
             self.configured = None;
             self.send_headers = false;
+            self.allow_private_network = false;
         }
         self.target = next;
         self.hops += 1;
@@ -2132,9 +2193,18 @@ impl<'a> OutboundChain<'a> {
 }
 
 // The browser opens the authorization page itself, outside the HTTP agent.
+#[cfg(test)]
 pub(crate) fn validate_browser_destination(url: &str, server: &str) -> Result<(), String> {
+    validate_browser_destination_ex(url, server, false)
+}
+
+pub(crate) fn validate_browser_destination_ex(
+    url: &str,
+    server: &str,
+    allow_private_network: bool,
+) -> Result<(), String> {
     use ureq::Resolver;
-    let (parsed, resolver) = validate_outbound_fetch_url(url, Some(server))?;
+    let (parsed, resolver) = validate_outbound_fetch_url_ex(url, Some(server), allow_private_network)?;
     resolver.resolve(&normalized_authority(&parsed)?).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -2232,7 +2302,10 @@ pub fn fit_image_to_png_dimensions_with_mode(
     };
     let (sw, sh) = (img.width(), img.height());
     if contain {
-        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+        // Cap automatic upscaling at 4.0x so standard 1024/1536 AI outputs still fill 6000x4000
+        // canvases (~3.91x), while tiny 256x256 outputs never blow up 15x into blurred smears.
+        const MAX_AI_UPSCALE: f64 = 4.0;
+        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64).min(MAX_AI_UPSCALE);
         w = (sw as f64 * scale).round().max(1.0) as u32;
         h = (sh as f64 * scale).round().max(1.0) as u32;
     }
@@ -2810,10 +2883,11 @@ fn run_http_exchange_detailed(
     }
 
     let headers = effective_headers(server);
+    let allow_priv = server.allow_private_network;
 
     // Explicit legacy HTTP+SSE endpoints (e.g. https://mcp.replicate.com/sse)
     if url.trim_end_matches('/').ends_with("/sse") {
-        return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds);
+        return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds, allow_priv);
     }
 
     let init_req = json!({
@@ -2827,14 +2901,14 @@ fn run_http_exchange_detailed(
         }
     });
 
-    let init_res = http_post_jsonrpc_detailed(url, &headers, None, &init_req, 1, server.timeout_seconds);
+    let init_res = http_post_jsonrpc_detailed(url, &headers, None, &init_req, 1, server.timeout_seconds, allow_priv);
     let (init_val, session_id) = match init_res {
         Ok(v) => v,
         Err(HttpExchangeError::Other(msg))
             if msg.starts_with("HTTP 405 ") || msg.starts_with("HTTP 404 ") =>
         {
             // Fallback to legacy HTTP+SSE GET stream if server rejects Streamable HTTP POST
-            return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds);
+            return run_legacy_sse_exchange(url, &headers, method, params, server.timeout_seconds, allow_priv);
         }
         Err(e) => return Err(e),
     };
@@ -2846,7 +2920,7 @@ fn run_http_exchange_detailed(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_for_server(url, Some(url), &headers, session_id.as_deref(), &notif.to_string(), 15);
+    let _ = http_post_for_server_ex(url, Some(url), &headers, session_id.as_deref(), &notif.to_string(), 15, allow_priv);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -2861,6 +2935,7 @@ fn run_http_exchange_detailed(
         &call_req,
         2,
         server.timeout_seconds,
+        allow_priv,
     )?;
     Ok((server_info, call_val))
 }
@@ -2872,8 +2947,10 @@ fn run_legacy_sse_exchange(
     method: &str,
     params: Value,
     timeout_secs: u64,
+    allow_private_network: bool,
 ) -> Result<(String, Value), HttpExchangeError> {
-    let mut chain = OutboundChain::new(sse_url, Some(sse_url)).map_err(HttpExchangeError::Other)?;
+    let mut chain = OutboundChain::new_ex(sse_url, Some(sse_url), allow_private_network)
+        .map_err(HttpExchangeError::Other)?;
     let stream = loop {
         let agent = chain.agent().map_err(HttpExchangeError::Other)?
             .timeout_connect(Duration::from_secs(15))
@@ -3023,7 +3100,7 @@ fn run_legacy_sse_exchange(
 
     let send_and_read = |body: &Value, id: u64| -> Result<Value, HttpExchangeError> {
         let (status, resp_hdrs, resp_body) =
-            http_post_for_server(&post_url, Some(sse_url), headers, None, &body.to_string(), timeout_secs)
+            http_post_for_server_ex(&post_url, Some(sse_url), headers, None, &body.to_string(), timeout_secs, allow_private_network)
                 .map_err(HttpExchangeError::Other)?;
         if status == 401 || status == 403 {
             return Err(HttpExchangeError::Unauthorized {
@@ -3070,7 +3147,7 @@ fn run_legacy_sse_exchange(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_for_server(&post_url, Some(sse_url), headers, None, &notif.to_string(), 15);
+    let _ = http_post_for_server_ex(&post_url, Some(sse_url), headers, None, &notif.to_string(), 15, allow_private_network);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -3111,9 +3188,10 @@ fn http_post_jsonrpc_detailed(
     body: &Value,
     expected_id: u64,
     timeout_secs: u64,
+    allow_private_network: bool,
 ) -> Result<(Value, Option<String>), HttpExchangeError> {
     let (status, resp_headers, resp_body) =
-        http_post_for_server(url, Some(url), headers, session_id, &body.to_string(), timeout_secs)
+        http_post_for_server_ex(url, Some(url), headers, session_id, &body.to_string(), timeout_secs, allow_private_network)
             .map_err(HttpExchangeError::Other)?;
     if status == 401 || status == 403 {
         return Err(HttpExchangeError::Unauthorized {
@@ -3153,7 +3231,19 @@ pub(crate) fn http_post_for_server(
     body_json: &str,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
-    http_request_raw(
+    http_post_for_server_ex(url, server, headers, session_id, body_json, timeout_secs, false)
+}
+
+pub(crate) fn http_post_for_server_ex(
+    url: &str,
+    server: Option<&str>,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body_json: &str,
+    timeout_secs: u64,
+    allow_private_network: bool,
+) -> Result<(u16, String, String), String> {
+    http_request_raw_ex(
         "POST",
         url,
         server,
@@ -3161,26 +3251,29 @@ pub(crate) fn http_post_for_server(
         session_id,
         Some(("application/json", body_json.as_bytes())),
         timeout_secs,
+        allow_private_network,
     )
 }
 
-pub(crate) fn http_get_raw(
+pub(crate) fn http_get_raw_ex(
     url: &str,
     server: Option<&str>,
     headers: &HashMap<String, String>,
     timeout_secs: u64,
+    allow_private_network: bool,
 ) -> Result<(u16, String, String), String> {
-    http_request_raw("GET", url, server, headers, None, None, timeout_secs)
+    http_request_raw_ex("GET", url, server, headers, None, None, timeout_secs, allow_private_network)
 }
 
-pub(crate) fn http_post_form_raw(
+pub(crate) fn http_post_form_raw_ex(
     url: &str,
     server: Option<&str>,
     headers: &HashMap<String, String>,
     form_body: &str,
     timeout_secs: u64,
+    allow_private_network: bool,
 ) -> Result<(u16, String, String), String> {
-    http_request_raw(
+    http_request_raw_ex(
         "POST",
         url,
         server,
@@ -3188,11 +3281,11 @@ pub(crate) fn http_post_form_raw(
         None,
         Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
         timeout_secs,
+        allow_private_network,
     )
 }
 
-/// Validate each hop manually. POST bodies (including OAuth grants and
-/// Vision prompts) may only be replayed within their original origin.
+#[cfg(test)]
 fn http_request_raw(
     method: &str,
     url: &str,
@@ -3202,12 +3295,28 @@ fn http_request_raw(
     body: Option<(&str, &[u8])>,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
+    http_request_raw_ex(method, url, server, headers, session_id, body, timeout_secs, false)
+}
+
+/// Validate each hop manually. POST bodies (including OAuth grants and
+/// Vision prompts) may only be replayed within their original origin.
+#[allow(clippy::too_many_arguments)]
+fn http_request_raw_ex(
+    method: &str,
+    url: &str,
+    server: Option<&str>,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body: Option<(&str, &[u8])>,
+    timeout_secs: u64,
+    allow_private_network: bool,
+) -> Result<(u16, String, String), String> {
     if let Some(sid) = session_id {
         if sid.chars().any(|c| c.is_control()) {
             return Err("Invalid control characters in Mcp-Session-Id".to_string());
         }
     }
-    let mut chain = OutboundChain::new(url, server)?;
+    let mut chain = OutboundChain::new_ex(url, server, allow_private_network)?;
     let format_headers = |resp: &ureq::Response| -> String {
         let mut raw = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
         for name in resp.headers_names() {
@@ -3548,16 +3657,23 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                // Image descriptors may nest arbitrary provider-specific keys.
-                // Only explicit non-image metadata breaks the inherited intent.
-                let image = match k.to_ascii_lowercase().replace('_', "").as_str() {
-                    "appurl" | "dashboardurl" | "weburl" => continue,
-                    "docs" | "documentation" | "help" | "website" | "homepage"
-                    | "terms" | "privacy" | "errorurl" => false,
+                // Only extract nested URLs from allow-listed image/container keys so non-image
+                // metadata links (billing, webhook, status, docs, portal) never fail an image job.
+                let norm = k.to_ascii_lowercase().replace('_', "");
+                let image = match norm.as_str() {
+                    "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
+                    | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
+                    | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
+                    | "portalurl" | "accounturl" | "profileurl" | "docsurl" => continue,
                     "image" | "images" | "asset" | "assets" | "output" | "outputs"
-                    | "imageurl" | "asseturl" | "outputurl" | "fileurl"
-                    | "imageurls" | "asseturls" | "outputurls" | "fileurls" => true,
-                    _ => image_object,
+                    | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
+                    | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
+                    | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
+                    | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => true,
+                    "url" | "uri" | "href" | "src" | "link" | "data" | "result" | "results"
+                    | "items" | "files" | "artifacts" | "media" | "content" | "payload" => image_object,
+                    _ if v.is_object() || v.is_array() => image_object,
+                    _ => false,
                 };
                 collect_urls_from_json(v, image, visit);
             }
@@ -3852,6 +3968,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
 
         let conn = connect_and_list_tools(&tmp, cfg);
@@ -4029,6 +4146,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
 
         let conn = connect_and_list_tools(&tmp, cfg);
@@ -4186,6 +4304,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
 
         let asset_id = upload_scenario_asset(
@@ -4279,6 +4398,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
 
         save_mcp_servers(&tmp, &[srv]).expect("save with keychain");
@@ -4342,6 +4462,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
         save_mcp_servers(&tmp, &[srv.clone()]).expect("save");
         let raw_json = fs::read_to_string(store_path(&tmp)).unwrap();
@@ -5050,6 +5171,7 @@ for line in sys.stdin:
             last_connected_ms: None,
             last_server_info: None,
             last_error: None,
+            allow_private_network: false,
         };
         let (_info, val) = run_stdio_exchange(&srv, "tools/call", json!({"name":"check","arguments":{}}))
             .expect("stdio env check");
@@ -5062,5 +5184,42 @@ for line in sys.stdin:
         );
         assert_eq!(parsed["explicitEnv"], json!("allowed-explicit-val"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave6_private_network_opt_in_and_nested_url_allowlist() {
+        // 1. Corporate internal DNS (https://mcp.corp.example.com/mcp -> 10.0.0.5) is blocked by default,
+        //    allowed ONLY when allow_private_network = true on that server!
+        let corp = "https://mcp.corp.example.com/mcp";
+        let (_, default_res) = validate_outbound_fetch_url_ex(corp, Some(corp), false).unwrap();
+        assert!(default_res.check_ip("mcp.corp.example.com:443", IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))).is_err());
+        let (_, opt_in_res) = validate_outbound_fetch_url_ex(corp, Some(corp), true).unwrap();
+        assert!(opt_in_res.check_ip("mcp.corp.example.com:443", IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))).is_ok());
+
+        // 2. Self-hosted OAuth on another port of the same LAN host is blocked by default,
+        //    allowed when allow_private_network = true (still NEVER allows arbitrary other hosts!).
+        let lan_srv = "http://192.168.1.50:8188/mcp";
+        let lan_oauth = "http://192.168.1.50:8080/oauth/token";
+        assert!(validate_outbound_fetch_url_ex(lan_oauth, Some(lan_srv), false).is_err());
+        assert!(validate_outbound_fetch_url_ex(lan_oauth, Some(lan_srv), true).is_ok());
+        assert!(validate_outbound_fetch_url_ex("http://192.168.1.99:8080/oauth/token", Some(lan_srv), true).is_err());
+
+        // 3. Nested non-image metadata URLs (billing_url, webhook_url, status_url) inside image results
+        //    MUST NOT be collected as expected images!
+        let payload = json!({
+            "type": "image",
+            "download_url": "https://cdn.example.com/out/123",
+            "billing_url": "https://billing.example.com/invoice/1",
+            "webhook_url": "https://hooks.example.com/cb",
+            "status_url": "https://api.example.com/jobs/1",
+            "custom_metadata_link": "https://api.example.com/info"
+        });
+        let mut urls: Vec<(String, bool)> = Vec::new();
+        collect_urls_from_json(&payload, false, &mut |u, img| urls.push((u.to_string(), img)));
+        assert!(urls.iter().any(|(u, img)| u == "https://cdn.example.com/out/123" && *img));
+        assert!(!urls.iter().any(|(u, _)| u.contains("billing.example.com")));
+        assert!(!urls.iter().any(|(u, _)| u.contains("hooks.example.com")));
+        assert!(!urls.iter().any(|(u, _)| u.contains("api.example.com/jobs")));
+        assert!(!urls.iter().any(|(u, img)| u.contains("api.example.com/info") && *img));
     }
 }

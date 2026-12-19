@@ -109,6 +109,16 @@ export function premultiplyRgbaF32(src: Float32Array): Float32Array {
   return out;
 }
 
+/** Converts display-range RGBA8 into straight Float32 RGBA (0..1) for CPU warp fallback when WebGL2 fails. */
+export function rgba8ToFloat32(src: Uint8ClampedArray | Uint8Array): Float32Array {
+  const out = new Float32Array(src.length);
+  const inv = 1 / 255;
+  for (let i = 0; i < src.length; i++) {
+    out[i] = src[i] * inv;
+  }
+  return out;
+}
+
 /** Premultiply straight RGBA8 before GPU bilinear filtering to prevent dark/colored alpha fringes. */
 export function premultiplyRgba8(src: Uint8ClampedArray | Uint8Array): Uint8Array {
   const out = new Uint8Array(src.length);
@@ -346,16 +356,26 @@ export function renderWebGL2ToFloat32(
     gl.viewport(0, 0, w, h);
     const ok = renderFn(gl);
     if (ok && !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-      const flipped = new Float32Array(w * h * 4);
-      gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, flipped);
+      // Flip bottom-up WebGL rows in-place with a single 1-row scratch buffer (saves 384 MB on 24 MP!).
+      const pixels = new Float32Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, pixels);
       if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-        out = new Float32Array(w * h * 4);
         const stride = w * 4;
-        for (let y = 0; y < h; y++) {
-          out.set(flipped.subarray((h - 1 - y) * stride, (h - y) * stride), y * stride);
+        const rowTmp = new Float32Array(stride);
+        const halfH = Math.floor(h / 2);
+        for (let y = 0; y < halfH; y++) {
+          const topOff = y * stride;
+          const botOff = (h - 1 - y) * stride;
+          rowTmp.set(pixels.subarray(topOff, topOff + stride));
+          pixels.copyWithin(topOff, botOff, botOff + stride);
+          pixels.set(rowTmp, botOff);
         }
+        out = pixels;
       }
     }
+  } catch {
+    // Gracefully handle JS heap RangeError / OOM on huge float textures and let caller fall back cleanly.
+    out = null;
   } finally {
     if (!gl.isContextLost()) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);

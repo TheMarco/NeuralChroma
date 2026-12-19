@@ -41,7 +41,7 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
   });
 
   it("H2 & H6: .hdr imports natively via C worker at 32-bit float, 16-bit PSD uses u16-non-linear, and 8-bit GPU studios disclose conversion on >8-bit docs", () => {
-    expect(appSrc).toContain('extRes.bitDepth === 16\n                    ? "u16-non-linear"');
+    expect(appSrc).toMatch(/extRes\.bitDepth === 16\s+\?\s+"u16-non-linear"/);
     expect(appSrc).toContain('if (!isFloat32 && doc.precision !== "u8-non-linear")');
     // .hdr must NOT be routed through 8-bit external importer
     const isExternalStart = appSrc.indexOf("const isExternal =");

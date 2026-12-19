@@ -15,10 +15,12 @@ import {
   StudioSourceBuffer,
   createCheckedWebGL2Program,
   drainGlErrors,
+  float32ToRgba8,
   loadStudioSourceBuffer,
   premultiplyRgba8,
   premultiplyRgbaF32,
   renderWebGL2ToFloat32,
+  rgba8ToFloat32,
   warpLiquifyFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -119,6 +121,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   const [showFreeze, setShowFreeze] = useState(true);
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [cursorUv, setCursorUv] = useState<{ u: number; v: number } | null>(null);
+  const [commitError, setCommitError] = useState<string | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -127,6 +130,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       fieldRef.current.fill(0);
       undoStackRef.current = [];
       setUndoDepth(0);
+      setCommitError(null);
       if (!el.open) el.showModal();
     } else if (el.open) {
       el.close();
@@ -328,193 +332,217 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   const handleCommit = async () => {
     const src = srcBufRef.current;
     if (!src || dims.w < 1 || dims.h < 1) return;
+    setCommitError(null);
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
     };
-    if (src.rgbaF32) {
-      // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — premultiplied filtering, zero 8-bit quantization!
-      const premulF32 = premultiplyRgbaF32(src.rgbaF32);
-      const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
-        const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
-        if (!hasLin) return false;
-        const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
-        if (!compiled) return false;
-        const { prog, vsh, fsh } = compiled;
-        const vao = gl.createVertexArray();
-        const vbuf = gl.createBuffer();
-        const imgTex = gl.createTexture();
-        const dispTex = gl.createTexture();
-        if (!vao || !vbuf || !imgTex || !dispTex) {
-          if (imgTex) gl.deleteTexture(imgTex);
-          if (dispTex) gl.deleteTexture(dispTex);
-          if (vbuf) gl.deleteBuffer(vbuf);
-          if (vao) gl.deleteVertexArray(vao);
-          gl.deleteShader(vsh);
-          gl.deleteShader(fsh);
-          gl.deleteProgram(prog);
-          return false;
-        }
+    try {
+      if (src.rgbaF32) {
+        // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — premultiplied filtering, zero 8-bit quantization!
+        let gpuF32: Float32Array | null = null;
         try {
-          gl.bindVertexArray(vao);
-          gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-          gl.enableVertexAttribArray(0);
-          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          const premulF32 = premultiplyRgbaF32(src.rgbaF32);
+          gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
+            const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
+            if (!hasLin) return false;
+            const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+            if (!compiled) return false;
+            const { prog, vsh, fsh } = compiled;
+            const vao = gl.createVertexArray();
+            const vbuf = gl.createBuffer();
+            const imgTex = gl.createTexture();
+            const dispTex = gl.createTexture();
+            if (!vao || !vbuf || !imgTex || !dispTex) {
+              if (imgTex) gl.deleteTexture(imgTex);
+              if (dispTex) gl.deleteTexture(dispTex);
+              if (vbuf) gl.deleteBuffer(vbuf);
+              if (vao) gl.deleteVertexArray(vao);
+              gl.deleteShader(vsh);
+              gl.deleteShader(fsh);
+              gl.deleteProgram(prog);
+              return false;
+            }
+            try {
+              gl.bindVertexArray(vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
+              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+              gl.enableVertexAttribArray(0);
+              gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-          gl.bindTexture(gl.TEXTURE_2D, imgTex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
-          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
+              gl.bindTexture(gl.TEXTURE_2D, imgTex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-          gl.bindTexture(gl.TEXTURE_2D, dispTex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
-          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
+              gl.bindTexture(gl.TEXTURE_2D, dispTex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
-          gl.useProgram(prog);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, imgTex);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, dispTex);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
-          gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-          return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
-        } finally {
-          if (!gl.isContextLost()) {
-            gl.deleteTexture(imgTex);
-            gl.deleteTexture(dispTex);
-            gl.deleteBuffer(vbuf);
-            gl.deleteVertexArray(vao);
-            gl.deleteShader(vsh);
-            gl.deleteShader(fsh);
-            gl.deleteProgram(prog);
+              gl.useProgram(prog);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, imgTex);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+              gl.activeTexture(gl.TEXTURE1);
+              gl.bindTexture(gl.TEXTURE_2D, dispTex);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+              gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+              return !gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR;
+            } finally {
+              if (!gl.isContextLost()) {
+                gl.deleteTexture(imgTex);
+                gl.deleteTexture(dispTex);
+                gl.deleteBuffer(vbuf);
+                gl.deleteVertexArray(vao);
+                gl.deleteShader(vsh);
+                gl.deleteShader(fsh);
+                gl.deleteProgram(prog);
+              }
+            }
+          });
+        } catch {
+          gpuF32 = null;
+        }
+        const outF32 =
+          gpuF32 ?? warpLiquifyFloat32(src.rgbaF32, src.w, src.h, fieldRef.current, GRID_W, GRID_H);
+        await onCommit(outF32, src.w, src.h, commitMeta);
+        onClose();
+        return;
+      }
+
+      // Render full-resolution baked RGBA8 offscreen via WebGL2, falling back to CPU warp on any GL error!
+      let out: Uint8Array | null = null;
+      const off = document.createElement("canvas");
+      off.width = src.w;
+      off.height = src.h;
+      const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+      if (gl && !gl.isContextLost()) {
+        const hasFloatLinear = Boolean(gl.getExtension("OES_texture_float_linear"));
+        const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
+        if (!compiled) {
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+        } else {
+          const { prog, vsh, fsh } = compiled;
+          drainGlErrors(gl);
+          const vao = gl.createVertexArray();
+          const buf = gl.createBuffer();
+          let imgTex: WebGLTexture | null = null;
+          let dispTex: WebGLTexture | null = null;
+          const cleanupGl = () => {
+            if (!gl.isContextLost()) {
+              if (imgTex) gl.deleteTexture(imgTex);
+              if (dispTex) gl.deleteTexture(dispTex);
+              if (buf) gl.deleteBuffer(buf);
+              if (vao) gl.deleteVertexArray(vao);
+              gl.deleteShader(vsh);
+              gl.deleteShader(fsh);
+              gl.deleteProgram(prog);
+            }
+            gl.getExtension("WEBGL_lose_context")?.loseContext();
+          };
+          let ready = Boolean(vao && buf);
+          if (ready) {
+            gl.bindVertexArray(vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+            if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
           }
+          if (ready) {
+            imgTex = gl.createTexture();
+            if (!imgTex) {
+              ready = false;
+            } else {
+              gl.bindTexture(gl.TEXTURE_2D, imgTex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              const premul8 = premultiplyRgba8(src.rgba8);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
+              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
+            }
+          }
+          if (ready) {
+            dispTex = gl.createTexture();
+            if (!dispTex) {
+              ready = false;
+            } else {
+              gl.bindTexture(gl.TEXTURE_2D, dispTex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              const dispFilter = hasFloatLinear ? gl.LINEAR : gl.NEAREST;
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, dispFilter);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, dispFilter);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+              if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) ready = false;
+            }
+          }
+          if (ready) {
+            gl.viewport(0, 0, src.w, src.h);
+            gl.useProgram(prog);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, imgTex);
+            gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, dispTex);
+            gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+            gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+            gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+            gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+              const pixels = new Uint8Array(src.w * src.h * 4);
+              gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+              if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+                const stride = src.w * 4;
+                const rowTmp = new Uint8Array(stride);
+                const halfH = Math.floor(src.h / 2);
+                for (let y = 0; y < halfH; y++) {
+                  const topOff = y * stride;
+                  const botOff = (src.h - 1 - y) * stride;
+                  rowTmp.set(pixels.subarray(topOff, topOff + stride));
+                  pixels.copyWithin(topOff, botOff, botOff + stride);
+                  pixels.set(rowTmp, botOff);
+                }
+                out = pixels;
+              }
+            }
+          }
+          cleanupGl();
         }
-      });
-      const outF32 =
-        gpuF32 ?? warpLiquifyFloat32(src.rgbaF32, src.w, src.h, fieldRef.current, GRID_W, GRID_H);
-      await onCommit(outF32, src.w, src.h, commitMeta);
+      }
+      if (!out) {
+        // Pure-TS CPU fallback so an 8-bit Liquify commit NEVER silently fails on GPU OOM/context loss!
+        const f32 = warpLiquifyFloat32(
+          rgba8ToFloat32(src.rgba8),
+          src.w,
+          src.h,
+          fieldRef.current,
+          GRID_W,
+          GRID_H
+        );
+        out = new Uint8Array(float32ToRgba8(f32).buffer);
+      }
+      await onCommit(out, src.w, src.h, commitMeta);
       onClose();
-      return;
+    } catch (err) {
+      setCommitError(
+        `Liquify commit failed (GPU/memory limit): ${err instanceof Error ? err.message : String(err)}`
+      );
     }
-    // Render full-resolution baked RGBA8 offscreen via WebGL2!
-    const off = document.createElement("canvas");
-    off.width = src.w;
-    off.height = src.h;
-    const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
-    if (!gl || gl.isContextLost()) return;
-    const hasFloatLinear = Boolean(gl.getExtension("OES_texture_float_linear"));
-    const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
-    if (!compiled) {
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
-      return;
-    }
-    const { prog, vsh, fsh } = compiled;
-    drainGlErrors(gl);
-    const vao = gl.createVertexArray();
-    const buf = gl.createBuffer();
-    let imgTex: WebGLTexture | null = null;
-    let dispTex: WebGLTexture | null = null;
-    const cleanupGl = () => {
-      if (!gl.isContextLost()) {
-        if (imgTex) gl.deleteTexture(imgTex);
-        if (dispTex) gl.deleteTexture(dispTex);
-        if (buf) gl.deleteBuffer(buf);
-        if (vao) gl.deleteVertexArray(vao);
-        gl.deleteShader(vsh);
-        gl.deleteShader(fsh);
-        gl.deleteProgram(prog);
-      }
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
-    };
-    if (!vao || !buf) {
-      cleanupGl();
-      return;
-    }
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
-      cleanupGl();
-      return;
-    }
-
-    imgTex = gl.createTexture();
-    if (!imgTex) {
-      cleanupGl();
-      return;
-    }
-    gl.bindTexture(gl.TEXTURE_2D, imgTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    const premul8 = premultiplyRgba8(src.rgba8);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
-    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
-      cleanupGl();
-      return;
-    }
-
-    dispTex = gl.createTexture();
-    if (!dispTex) {
-      cleanupGl();
-      return;
-    }
-    gl.bindTexture(gl.TEXTURE_2D, dispTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const dispFilter = hasFloatLinear ? gl.LINEAR : gl.NEAREST;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, dispFilter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, dispFilter);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
-    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
-      cleanupGl();
-      return;
-    }
-
-    gl.viewport(0, 0, src.w, src.h);
-    gl.useProgram(prog);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, imgTex);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, dispTex);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    let out: Uint8Array | null = null;
-    if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-      const flipped = new Uint8Array(src.w * src.h * 4);
-      gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
-      if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
-        out = new Uint8Array(src.w * src.h * 4);
-        const stride = src.w * 4;
-        for (let y = 0; y < src.h; y++) {
-          out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
-        }
-      }
-    }
-    cleanupGl();
-    if (!out) return;
-    await onCommit(out, src.w, src.h, commitMeta);
-    onClose();
   };
 
   if (!open || !layer) return null;
@@ -695,6 +723,11 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         </div>
       </div>
 
+      {commitError && (
+        <div className="status-banner is-error" role="alert" style={{ margin: "0 16px 8px" }}>
+          {commitError}
+        </div>
+      )}
       <div className="dialog-footer">
         <button type="button" className="btn btn-secondary" onClick={onClose}>
           Cancel

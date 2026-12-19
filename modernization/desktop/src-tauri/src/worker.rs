@@ -15,6 +15,106 @@ use std::time::Instant;
 /// a genuinely wedged C worker without holding the WorkerHost mutex or auto-killing slow legitimate operations.
 static ACTIVE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
 
+/// Lock-free in-flight command telemetry so the UI can display elapsed time and offer
+/// cooperative cancellation when a worker call runs long (without ever acquiring the worker mutex!).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveRequestInfo {
+    pub command: String,
+    pub elapsed_ms: u64,
+    pub pid: Option<u32>,
+}
+
+static ACTIVE_REQUEST: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+fn active_request_slot() -> &'static Mutex<Option<(String, Instant)>> {
+    ACTIVE_REQUEST.get_or_init(|| Mutex::new(None))
+}
+
+struct ActiveRequestGuard;
+
+impl ActiveRequestGuard {
+    fn enter(command: &str) -> Self {
+        if let Ok(mut g) = active_request_slot().lock() {
+            *g = Some((command.to_string(), Instant::now()));
+        }
+        Self
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = active_request_slot().lock() {
+            *g = None;
+        }
+    }
+}
+
+pub fn active_request_info() -> Option<ActiveRequestInfo> {
+    let guard = active_request_slot().lock().ok()?;
+    let (cmd, started) = guard.as_ref()?;
+    Some(ActiveRequestInfo {
+        command: cmd.clone(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        pid: active_worker_pid(),
+    })
+}
+
+/// Sweeps stale orphaned worker temp dirs (`gimp-next-worker-*` / `gimp-3.2-*` older than 2h)
+/// and stale staging subdirs under `config_dir` (older than 24h) so temp dirs never accumulate on disk.
+pub fn sweep_stale_temp_dirs(config_dir: &Path) {
+    use std::time::Duration;
+    let is_older_than = |path: &Path, age: Duration| -> bool {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|e| e >= age)
+    };
+    let tmp_root = env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&tmp_root) {
+        let two_hours = Duration::from_secs(2 * 60 * 60);
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if (name.starts_with("gimp-next-worker-") || name.starts_with("gimp-3.2-"))
+                && is_older_than(&p, two_hours)
+            {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+    let one_day = Duration::from_secs(24 * 60 * 60);
+    for sub in [
+        "external-import",
+        "mcp-jobs",
+        "assist-jobs",
+        "photo-merge-tmp",
+        "vision-work",
+        "gen-expand-tmp",
+        "window-captures",
+    ] {
+        let dir = config_dir.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_older_than(&p, one_day) {
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Only arm a short handshake timeout on fast health probes (`session.ping`);
 /// never auto-kill slow legitimate operations (large PSD/XCF saves, heavy GEGL filters, exports)!
 pub(crate) fn request_timeout_secs(command: &str) -> Option<u64> {
@@ -603,6 +703,13 @@ impl WorkerHost {
         }
 
         let profile = WorkerProfile::create()?;
+        // Confine GIMP's own temporary dirs (`gimp-3.2-*`) and GEGL swap inside the RAII profile dir
+        // so shutting down or killing the worker never leaks directories into the host $TMPDIR.
+        let child_tmp = profile.0.join("tmp");
+        let _ = std::fs::create_dir_all(&child_tmp);
+        cmd.env("TMPDIR", &child_tmp)
+            .env("TEMP", &child_tmp)
+            .env("TMP", &child_tmp);
         cmd.arg("--gimpdir").arg(&profile.0);
         let mut child = cmd.spawn().map_err(|err| {
             HostError::new(
@@ -764,6 +871,7 @@ impl WorkerHost {
         }
 
         let started = Instant::now();
+        let _active_req = ActiveRequestGuard::enter(command);
         let timeout_secs = request_timeout_secs(command);
         let io_result = self.exchange_frame(&json_bytes, timeout_secs);
         let host_ms = started.elapsed().as_secs_f64() * 1000.0;

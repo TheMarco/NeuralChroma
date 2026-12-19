@@ -101,6 +101,18 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
       imageHeight: 2048,
     });
     expect(oversized).toEqual({ x: 2048, y: 512, width: 16384, height: 2048 });
+
+    // Wave 6: Tiny 256x256 output on 6000x4000 canvas caps upscale at 4.0x (1024x1024 centered),
+    // preventing extreme 15.6x blurry blowup while 1536x1024 (3.91x) still fills 6000x4000!
+    const tiny = computeUnmaskedPlacement({
+      targetX: 0,
+      targetY: 0,
+      targetWidth: 6000,
+      targetHeight: 4000,
+      imageWidth: 256,
+      imageHeight: 256,
+    });
+    expect(tiny).toEqual({ x: 2488, y: 1488, width: 1024, height: 1024 });
   });
 
   it("scales oversized images proportionally (contain) without aspect distortion and respects non-zero Active Layer offsets", () => {

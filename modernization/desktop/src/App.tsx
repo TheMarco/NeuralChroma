@@ -78,6 +78,7 @@ import appIconUrl from "./assets/app-icon.png";
 import {
   AbrBrushTip,
   ActiveTarget,
+  ActiveWorkerRequestInfo,
   AlignMode,
   AssistConfig,
   AssistJob,
@@ -143,6 +144,8 @@ import {
   getPlatformCapabilities,
   getSafeModeStatus,
   getStartupOpenPaths,
+  cancelWorkerRequest,
+  getWorkerActiveRequest,
   getWorkerStatus,
   getWorkspacePrefs,
   importAbrBrushes,
@@ -918,6 +921,7 @@ export const App: React.FC = () => {
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
+  const [slowWorkerReq, setSlowWorkerReq] = useState<ActiveWorkerRequestInfo | null>(null);
   const [politeAnnouncement, setPoliteAnnouncement] = useState("");
   const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
   const [blurPreview, setBlurPreview] = useState<{
@@ -6140,10 +6144,15 @@ export const App: React.FC = () => {
   }, [restartConfirmOpen]);
 
   const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
-    // Never rely on window.confirm() (async/blocked in Tauri WKWebView); open a real native <dialog> when unsaved docs exist!
-    const dirtyTabs = tabsRef.current.filter(
-      (t) => t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty
-    );
+    // Capture currently open tabs so Restart Engine automatically reopens their latest
+    // recovery checkpoints (or clean source files) instead of discarding open work!
+    const prevTabs = tabsRef.current.map((t) => ({
+      recoveryKey: t.recoveryKey,
+      name: t.snapshot.name,
+      sourcePath: t.snapshot.path || t.snapshot.importedPath || "",
+      dirty: Boolean(t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty),
+    }));
+    const dirtyTabs = prevTabs.filter((t) => t.dirty);
     if (confirmedDiscard !== true && dirtyTabs.length > 0) {
       setRestartConfirmOpen(true);
       return;
@@ -6192,9 +6201,53 @@ export const App: React.FC = () => {
       freshTextLayerIdRef.current = null;
       setSplitCompareActive(false);
       controllerRef.current?.setSplitCompare(false);
+
+      // Reopen previously open documents from their latest verified recovery checkpoint (or clean disk file).
+      let reopenedCount = 0;
+      let recoveredCount = 0;
+      const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      if (isTauriEnv && prevTabs.length > 0) {
+        const checkpoints = await listRecoverable().catch((): RecoveryEntry[] => []);
+        const byKey = new Map(checkpoints.map((cp) => [cp.docKey, cp]));
+        for (const prev of prevTabs) {
+          const cp = prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined;
+          if (cp && cp.checkpointPath) {
+            await openAnyPath(cp.checkpointPath);
+            setTabs((cur) =>
+              cur.map((t) =>
+                t.snapshot.path === cp.checkpointPath
+                  ? {
+                      ...t,
+                      recoveredFromCheckpoint: true,
+                      suggestedSavePath: cp.sourcePath || prev.sourcePath || "",
+                      recoveryKey: cp.docKey,
+                      displayNameOverride: cp.displayName || prev.name || undefined,
+                      snapshot: {
+                        ...t.snapshot,
+                        name: cp.displayName || prev.name || t.snapshot.name,
+                        dirty: true,
+                      },
+                    }
+                  : t
+              )
+            );
+            reopenedCount += 1;
+            recoveredCount += 1;
+          } else if (prev.sourcePath) {
+            await openAnyPath(prev.sourcePath);
+            reopenedCount += 1;
+          }
+        }
+      }
+
       setBanner({
         severity: "info",
-        message: `Engine worker restarted cleanly (PID ${status.pid}). Reopen a project to continue.`,
+        message:
+          reopenedCount > 0
+            ? `Engine worker restarted (PID ${status.pid}) and restored ${reopenedCount} tab${reopenedCount === 1 ? "" : "s"}${
+                recoveredCount > 0 ? ` (${recoveredCount} from recovery checkpoint)` : ""
+              }.`
+            : `Engine worker restarted cleanly (PID ${status.pid}). Reopen a project to continue.`,
       });
       announce("Engine worker restarted");
     } catch (err) {
@@ -6205,7 +6258,35 @@ export const App: React.FC = () => {
     } finally {
       setBusyCmd(false);
     }
-  }, [announce, restorePreMaskColorsIfNeeded]);
+  }, [announce, openAnyPath, restorePreMaskColorsIfNeeded]);
+
+  // Poll lock-free worker progress while a command is busy so a >6s hung operation surfaces a non-blocking Cancel & Recover control!
+  useEffect(() => {
+    const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!busyCmd || !isTauriEnv) {
+      setSlowWorkerReq(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = () => {
+      void getWorkerActiveRequest()
+        .then((info) => {
+          if (cancelled) return;
+          if (info && info.elapsedMs >= 6000) {
+            setSlowWorkerReq(info);
+          } else {
+            setSlowWorkerReq(null);
+          }
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(poll, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      setSlowWorkerReq(null);
+    };
+  }, [busyCmd]);
 
   // Layer selection (with stable Shift-range anchor & Cmd/Ctrl multi-toggle including primary deselect)
   const handleSelectTarget = useCallback(
@@ -18133,6 +18214,34 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {slowWorkerReq && (
+        <div
+          className="skill-rec-pill glass-island"
+          role="status"
+          aria-label="Long-running engine operation"
+          style={{ bottom: isRecordingSkill ? 66 : 20 }}
+        >
+          <span className="agent-dot is-rec" />
+          <span className="tabular">
+            Engine busy ({slowWorkerReq.command} · {Math.round(slowWorkerReq.elapsedMs / 1000)}s)
+          </span>
+          <button
+            type="button"
+            className="btn btn-danger btn-xs"
+            onClick={() => {
+              setSlowWorkerReq(null);
+              void cancelWorkerRequest()
+                .catch(() => false)
+                .finally(() => {
+                  void handleRestartWorker(true);
+                });
+            }}
+          >
+            Cancel &amp; Recover
+          </button>
+        </div>
+      )}
+
       {isRecordingSkill && (
         <div className="skill-rec-pill glass-island" role="status" aria-label="Recording Macro Skill">
           <span className="agent-dot is-rec" />
@@ -18404,7 +18513,7 @@ export const App: React.FC = () => {
             <strong>
               {tabs.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint).length} unsaved document(s)
             </strong>{" "}
-            open. Restarting the GIMP engine worker will close all open tabs without saving pending edits.
+            open. Restarting the GIMP engine worker will automatically reopen each tab from its latest verified 15-second recovery checkpoint (edits made since the last checkpoint may be lost).
           </p>
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, opacity: 0.85 }}>
             {tabs
@@ -18427,7 +18536,7 @@ export const App: React.FC = () => {
             className="btn btn-danger"
             onClick={() => void handleRestartWorker(true)}
           >
-            Restart Engine &amp; Discard Unsaved
+            Restart Engine &amp; Recover Checkpoints
           </button>
         </div>
       </dialog>

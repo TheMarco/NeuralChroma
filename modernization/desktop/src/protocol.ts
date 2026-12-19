@@ -831,6 +831,20 @@ export async function getWorkerStatus(): Promise<WorkerStatus> {
   return invoke<WorkerStatus>("worker_status");
 }
 
+export interface ActiveWorkerRequestInfo {
+  command: string;
+  elapsedMs: number;
+  pid?: number | null;
+}
+
+export async function getWorkerActiveRequest(): Promise<ActiveWorkerRequestInfo | null> {
+  return invoke<ActiveWorkerRequestInfo | null>("worker_active_request");
+}
+
+export async function cancelWorkerRequest(): Promise<boolean> {
+  return invoke<boolean>("cancel_worker_request");
+}
+
 export async function restartWorker(): Promise<WorkerStatus> {
   return invoke<WorkerStatus>("worker_restart");
 }
@@ -1314,6 +1328,7 @@ export interface McpServerConfig {
   lastConnectedMs?: number | null;
   lastServerInfo?: string | null;
   lastError?: string | null;
+  allowPrivateNetwork?: boolean;
 }
 
 export interface McpConnectResult {

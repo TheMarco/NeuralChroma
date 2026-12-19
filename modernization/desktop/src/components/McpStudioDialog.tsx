@@ -356,6 +356,7 @@ interface EditorDraft {
   headersText: string;
   envText: string;
   timeoutSeconds: number;
+  allowPrivateNetwork: boolean;
 }
 
 function formatShellArgs(args: string[]): string {
@@ -1138,6 +1139,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       headersText: mapToLines(srv.headers),
       envText: mapToLines(srv.env),
       timeoutSeconds: srv.timeoutSeconds || 120,
+      allowPrivateNetwork: Boolean(srv.allowPrivateNetwork),
     });
   }, []);
 
@@ -1168,6 +1170,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
         lastConnectedMs: existing?.lastConnectedMs ?? null,
         lastServerInfo: existing?.lastServerInfo ?? null,
         lastError: null,
+        allowPrivateNetwork: editingServer.allowPrivateNetwork,
       };
       if (!isTauri) {
         const next = [
@@ -2139,6 +2142,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                           headersText: "",
                           envText: "",
                           timeoutSeconds: 120,
+                          allowPrivateNetwork: false,
                         }
                   );
                 }}
@@ -2271,6 +2275,19 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         )
                       }
                     />
+                    <span className="field-label">Network</span>
+                    <label className="checkbox-label" style={{ fontSize: 11.5 }}>
+                      <input
+                        type="checkbox"
+                        checked={editingServer.allowPrivateNetwork}
+                        onChange={(e) =>
+                          setEditingServer((s) =>
+                            s ? { ...s, allowPrivateNetwork: e.target.checked } : s
+                          )
+                        }
+                      />
+                      <span>Allow private / corporate network (internal DNS, VPN, LAN OAuth)</span>
+                    </label>
                   </>
                 ) : (
                   <>

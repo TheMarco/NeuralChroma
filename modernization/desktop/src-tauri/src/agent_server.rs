@@ -1858,6 +1858,21 @@ fn loopback_authority(authority: &str, require_port: bool) -> bool {
     })
 }
 
+fn loopback_authority_for_port(authority: &str, expected_port: Option<u16>) -> bool {
+    if !loopback_authority(authority, false) {
+        return false;
+    }
+    if let Some(exp) = expected_port {
+        if let Some((_, port_str)) = authority.rsplit_once(':') {
+            // Only compare port when not bare IPv6 "[::1]"
+            if !authority.ends_with(']') {
+                return port_str.parse::<u16>().ok() == Some(exp);
+            }
+        }
+    }
+    true
+}
+
 fn is_allowed_origin(origin: &str) -> bool {
     let origin = origin.to_ascii_lowercase();
     matches!(origin.as_str(), "tauri://localhost" | "https://tauri.localhost")
@@ -1936,7 +1951,7 @@ where
                     let h = Arc::clone(&handler);
                     let tok = Arc::clone(&expected_token);
                     std::thread::spawn(move || {
-                        let _ = handle_http_conn(stream, &tok, &*h);
+                        let _ = handle_http_conn(stream, port, &tok, &*h);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1951,6 +1966,7 @@ where
 
 fn handle_http_conn<F>(
     stream: TcpStream,
+    bound_port: u16,
     expected_token: &Mutex<Option<String>>,
     handler: &F,
 ) -> std::io::Result<()>
@@ -1959,13 +1975,28 @@ where
 {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
     let reader = BufReader::new(stream.try_clone()?);
-    serve_http_request(reader, stream, expected_token, handler)
+    serve_http_request_on_port(reader, stream, Some(bound_port), expected_token, handler)
 }
 
+#[cfg(test)]
 fn serve_http_request<F>(
+    reader: impl BufRead,
+    stream: impl Write,
+    expected_token: &Mutex<Option<String>>,
+    handler: &F,
+) -> std::io::Result<()>
+where
+    F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String),
+{
+    serve_http_request_on_port(reader, stream, None, expected_token, handler)
+}
+
+fn serve_http_request_on_port<F>(
     mut reader: impl BufRead,
     mut stream: impl Write,
+    bound_port: Option<u16>,
     expected_token: &Mutex<Option<String>>,
     handler: &F,
 ) -> std::io::Result<()>
@@ -2041,7 +2072,7 @@ where
         }
     }
     let content_len = content_len.unwrap_or(0);
-    if !host_header.as_deref().is_some_and(|h| loopback_authority(h, false)) {
+    if !host_header.as_deref().is_some_and(|h| loopback_authority_for_port(h, bound_port)) {
         return write_resp(&mut stream, 403, "application/json",
             r#"{"error":"Forbidden Host header — loopback only"}"#, "");
     }

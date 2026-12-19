@@ -84,6 +84,21 @@ struct AppState {
     startup_open_paths: Mutex<Vec<String>>,
     dirty_docs_count: Arc<std::sync::atomic::AtomicUsize>,
     allow_exit: Arc<std::sync::atomic::AtomicBool>,
+    _instance_lock: Mutex<Option<recovery::AppInstanceLock>>,
+}
+
+#[tauri::command]
+fn worker_active_request() -> Option<worker::ActiveRequestInfo> {
+    worker::active_request_info()
+}
+
+#[tauri::command]
+fn cancel_worker_request() -> bool {
+    let had_pid = worker::active_worker_pid().is_some();
+    if had_pid {
+        worker::force_kill_active_worker();
+    }
+    had_pid
 }
 
 #[tauri::command]
@@ -577,12 +592,25 @@ async fn local_generative_expand(
     .map_err(|e| format!("Generative expand task failed: {e}"))?
 }
 
+const MAX_OUTPAINT_PIXELS: usize = 128 * 1024 * 1024;
+
 fn outpaint_border(
     src: &[u8], (sw, sh): (usize, usize), (cw, ch): (usize, usize),
     (nw, nh): (usize, usize), (cx, cy): (i32, i32), (lx, ly): (i32, i32),
-) -> (Vec<u8>, Vec<bool>) {
-    let mut expanded = vec![0; nw * nh * 4];
-    let mut mask = vec![false; nw * nh];
+) -> Result<(Vec<u8>, Vec<bool>), String> {
+    let pixels = nw
+        .checked_mul(nh)
+        .ok_or_else(|| "Expanded canvas pixel count overflows".to_string())?;
+    if pixels == 0 || pixels > MAX_OUTPAINT_PIXELS {
+        return Err(format!(
+            "Expanded canvas ({nw}x{nh}) exceeds outpaint memory limit ({MAX_OUTPAINT_PIXELS} pixels)"
+        ));
+    }
+    let byte_len = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "Expanded canvas byte size overflows".to_string())?;
+    let mut expanded = vec![0; byte_len];
+    let mut mask = vec![false; pixels];
     for y in 0..nh {
         for x in 0..nw {
             let sx = x as i64 - i64::from(lx);
@@ -604,7 +632,7 @@ fn outpaint_border(
             }
         }
     }
-    (expanded, mask)
+    Ok((expanded, mask))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,7 +676,7 @@ fn local_generative_expand_sync(
         return Err("Expanded layer offset out of range".into());
     }
     let (mut expanded, mask) = outpaint_border(&src_rgba, (export.width, export.height),
-        (export.canvas_width, export.canvas_height), (nw, nh), (off_x, off_y), (layer_x, layer_y));
+        (export.canvas_width, export.canvas_height), (nw, nh), (off_x, off_y), (layer_x, layer_y))?;
     vision::patchmatch_inpaint_rgba(&mut expanded, &mask, nw, nh);
 
     let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
@@ -6824,6 +6852,7 @@ fn resolve_mcp_document(
     agent: &Arc<agent_server::AgentServerManager>,
     session: Option<&str>,
     args: &Value,
+    mutating: bool,
 ) -> Result<(String, u64), String> {
     let docs = list_worker_documents(worker)?;
     let selected = if let Some(target) = args.get("document") {
@@ -6835,6 +6864,13 @@ fn resolve_mcp_document(
         (doc["document"].as_str().ok_or("Missing document ID")?.to_owned(),
          doc["incarnation"].as_u64().ok_or("Missing document incarnation")?)
     } else {
+        if session.is_none() && mutating && docs.len() > 1 {
+            return Err(
+                "Multiple documents are open and no Mcp-Session-Id or explicit 'document' argument was supplied. \
+                 Pass 'document' explicitly or initialize an MCP session first so you do not edit the wrong tab."
+                    .to_string(),
+            );
+        }
         let live = |(doc, inc): &(String, u64)| docs.iter()
             .any(|d| d["document"] == *doc && d["incarnation"] == *inc);
         let bound = session.and_then(|id| {
@@ -6908,7 +6944,28 @@ fn handle_neuralchroma_mcp_rpc(
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     let work_dir = config_dir.join("agent-work");
 
-    let resolve_doc = || resolve_mcp_document(worker, agent, mcp_session, &params["arguments"]);
+    let resolve_tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let resolve_is_mutating = rpc_method == "tools/call"
+        && !matches!(
+            resolve_tool_name,
+            "" | "neuralchroma_scene_graph"
+                | "neuralchroma_render_annotated"
+                | "neuralchroma_export_preview"
+                | "neuralchroma_visual_diff"
+                | "neuralchroma_list_commands"
+                | "neuralchroma_describe_command"
+                | "neuralchroma_list_documents"
+                | "neuralchroma_list_fonts"
+        );
+    let resolve_doc = || {
+        resolve_mcp_document(
+            worker,
+            agent,
+            mcp_session,
+            &params["arguments"],
+            resolve_is_mutating,
+        )
+    };
     let execute_steps = |doc: &str, inc: u64, steps: &[Value], atomic: bool| {
         execute_agent_steps_opts(app, worker, agent, &work_dir, doc, inc, steps,
             "external-agent", atomic, mcp_session)
@@ -9256,7 +9313,17 @@ pub fn run() {
                 let _ = app.set_menu(menu);
             }
             let state: State<'_, AppState> = app.state();
-            state.agent.set_config_dir(resolve_config_dir(app.handle()));
+            let config_dir = resolve_config_dir(app.handle());
+            state.agent.set_config_dir(config_dir.clone());
+            if let Ok(lock) = recovery::AppInstanceLock::try_acquire(&config_dir) {
+                if let Ok(mut guard) = state._instance_lock.lock() {
+                    *guard = lock;
+                }
+            }
+            let sweep_dir = config_dir.clone();
+            std::thread::spawn(move || {
+                worker::sweep_stale_temp_dirs(&sweep_dir);
+            });
             #[cfg(target_os = "macos")]
             macos_terminate_guard::install(app.handle().clone());
             Ok(())
@@ -9316,8 +9383,11 @@ pub fn run() {
             startup_open_paths: Mutex::new(cli_paths),
             dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            _instance_lock: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
+            worker_active_request,
+            cancel_worker_request,
             set_dirty_docs_count,
             confirm_app_exit,
             check_for_updates,
@@ -10285,6 +10355,7 @@ mod m3_recovery_rehearsal {
             startup_open_paths: Mutex::new(Vec::new()),
             dirty_docs_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             allow_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            _instance_lock: Mutex::new(None),
         };
         {
             let mut h = state.worker.lock().unwrap();
@@ -10577,8 +10648,8 @@ mod unit_tests {
             };
             assert_eq!(meta.alias_effect, expected, "{}", meta.name);
         }
-        assert_eq!(names.len(), 124);
-        assert_eq!(worker::allowed_json_commands().len(), 118);
+        assert_eq!(names.len(), 125);
+        assert_eq!(worker::allowed_json_commands().len(), 119);
         for name in creators {
             assert!(names.contains(name), "{name}");
         }
@@ -12091,7 +12162,7 @@ mod real_worker_tests {
     #[test]
     fn wave2_expand_protects_offset_transparency_and_gaps() {
         let src = [1, 2, 3, 0, 10, 20, 30, 255];
-        let (mut data, mask) = outpaint_border(&src, (2, 1), (6, 4), (10, 8), (2, 2), (4, 3));
+        let (mut data, mask) = outpaint_border(&src, (2, 1), (6, 4), (10, 8), (2, 2), (4, 3)).unwrap();
         assert_eq!(mask.iter().filter(|&&m| m).count(), 80 - 24);
         vision::patchmatch_inpaint_rgba(&mut data, &mask, 10, 8);
         assert_eq!(data[34*4..36*4], src);
@@ -13902,6 +13973,30 @@ mod real_worker_tests {
         assert_eq!(est["ok"], true);
         assert!(est["data"]["bytes"].as_u64().unwrap_or(0) > 0);
         let _ = host.request("document.close", Some(&fdid), Some(finc), None, json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave6_outpaint_overflow_and_instance_lock_checks() {
+        // 1. outpaint_border rejects integer overflow and >128 MP allocations cleanly without panicking!
+        let src = vec![255u8; 4 * 4 * 4];
+        assert!(outpaint_border(&src, (4, 4), (4, 4), (usize::MAX, 2), (0, 0), (0, 0)).is_err());
+        assert!(outpaint_border(&src, (4, 4), (4, 4), (20000, 20000), (0, 0), (0, 0)).is_err());
+
+        // 2. AppInstanceLock holds exclusive cross-process OS lock and detects secondary instance
+        let dir = std::env::temp_dir().join(format!("nc-wave6-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = recovery::AppInstanceLock::try_acquire(&dir).expect("acquire first lock");
+        assert!(first.is_some());
+        assert!(!recovery::is_secondary_instance());
+        let second = recovery::AppInstanceLock::try_acquire(&dir).expect("attempt second lock");
+        assert!(second.is_none());
+        assert!(recovery::is_secondary_instance());
+        drop(first);
+        let third = recovery::AppInstanceLock::try_acquire(&dir).expect("reacquire after drop");
+        assert!(third.is_some());
+        assert!(!recovery::is_secondary_instance());
+        drop(third);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

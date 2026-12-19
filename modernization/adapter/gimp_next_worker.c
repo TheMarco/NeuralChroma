@@ -10297,7 +10297,7 @@ static const CommandSpec commands[] =
   { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
   { "document.saveCopy",      RUN_IDLE,    save_copy,           0,        { "read:document", "write:destination" } },
   { "document.exportImage",   RUN_IDLE,    export_image,        0,        { "read:document", "write:destination" } },
-  { "document.finalizeImport",RUN_IDLE,    finalize_import_document, 0,   { "edit:document" } },
+  { "document.finalizeImport",RUN_IDLE,    finalize_import_document, 0,   { "edit:document", "read:file" } },
   { "document.close",         RUN_ACTIVE,  close_document,      0,        { "edit:document" } },
   { "export.recipeRun",       RUN_IDLE,    export_recipe,       0,        { "read:document", "write:destination" } },
   { "export.estimateSize",    RUN_IDLE,    export_estimate_size,0,        { "read:document" } },

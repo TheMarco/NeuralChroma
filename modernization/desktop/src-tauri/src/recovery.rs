@@ -3,13 +3,50 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_GENERATIONS: usize = 2;
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static SECONDARY_INSTANCE: AtomicBool = AtomicBool::new(false);
+
+/// Cross-process OS file lock guarding single-instance ownership of recovery cleanup.
+/// If a second NeuralChroma process launches while another holds this lock, the OS keeps
+/// the lock until the primary process exits or crashes, and the secondary instance avoids
+/// quarantining or deleting checkpoints owned by the live primary instance.
+pub struct AppInstanceLock {
+    _file: fs::File,
+}
+
+impl AppInstanceLock {
+    pub fn try_acquire(config_dir: &Path) -> Result<Option<Self>, String> {
+        fs::create_dir_all(config_dir).map_err(|e| format!("Create config dir: {e}"))?;
+        let lock_path = config_dir.join("neuralchroma.instance.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Open instance lock: {e}"))?;
+        match file.try_lock() {
+            Ok(()) => {
+                SECONDARY_INSTANCE.store(false, Ordering::SeqCst);
+                Ok(Some(Self { _file: file }))
+            }
+            Err(_) => {
+                SECONDARY_INSTANCE.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub fn is_secondary_instance() -> bool {
+    SECONDARY_INSTANCE.load(Ordering::SeqCst)
+}
 
 // Serialize the entire read/modify/rename cycle across app instances. A live
 // writer keeps an OS lock too, so a long checksum cannot be mistaken for a crash.
@@ -408,7 +445,7 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
         if verify_xcf_checksum(&cp, &entry.sha256) {
             refresh_source_status(&mut entry);
             valid.push(entry);
-        } else if lock.is_some() {
+        } else if lock.is_some() && !is_secondary_instance() {
             quarantine_file(&root, &cp);
             changed = true;
         }

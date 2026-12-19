@@ -143,7 +143,7 @@ describe("v1.2.2 regressions: native dialogs, Color Balance, Linux packaging, Ho
     expect(codeOnly).not.toMatch(/\bwindow\.alert\s*\(/);
     expect(codeOnly).not.toMatch(/\bwindow\.prompt\s*\(/);
     expect(appSrc).toContain("restartConfirmOpen");
-    expect(appSrc).toContain("Restart Engine &amp; Discard Unsaved");
+    expect(appSrc).toContain("Restart Engine &amp; Recover Checkpoints");
   });
 
   it("wires gimp:color-balance live editing across protocol, EffectsInspector, and LayerTree", () => {
