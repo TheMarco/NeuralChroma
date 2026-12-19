@@ -19,6 +19,14 @@ interface ExportRecipesDialogProps {
   onRunRecipe: (recipe: ExportRecipe) => Promise<void>;
 }
 
+export function validRecipeFilename(filename: string, format: ExportRecipe["format"]): boolean {
+  if (!filename || filename !== filename.trim() || /[\\/\0]/.test(filename)) return false;
+  const dot = filename.lastIndexOf(".");
+  if (dot < 1) return false;
+  const ext = filename.slice(dot + 1).toLowerCase();
+  return ext === format || (format === "jpeg" && ext === "jpg") || (format === "tiff" && ext === "tif");
+}
+
 function makeDefaultRecipe(doc: DocumentSnapshot): ExportRecipe {
   const flat = flattenLayers(doc.layers);
   const firstGroup = flat.find((e) => e.layer.kind === "group")?.layer;
@@ -82,6 +90,7 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
     return findLayerById(doc.layers, draft.sourceLayerId);
   }, [doc.layers, draft.sourceKind, draft.sourceLayerId]);
 
+  const invalidOutput = draft.outputs.some((out) => !validRecipeFilename(out.filename, draft.format));
   const missingBinding =
     draft.sourceKind !== "document" && !boundNode;
 
@@ -410,6 +419,7 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
                   type="text"
                   aria-label={`Output ${idx + 1} filename`}
                   className="text-input"
+                  aria-invalid={!validRecipeFilename(out.filename, draft.format)}
                   value={out.filename}
                   onChange={(e) => updateOutput(idx, { filename: e.target.value })}
                 />
@@ -436,6 +446,11 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
           })}
         </div>
 
+        {invalidOutput && (
+          <div className="resolved-note is-error" role="alert">
+            Each output needs a filename with a matching {draft.format.toUpperCase()} extension.
+          </div>
+        )}
         {errorMsg && (
           <div className="resolved-note is-error" role="alert">
             {errorMsg}
@@ -468,7 +483,7 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
         <button
           type="button"
           className="btn btn-secondary"
-          disabled={busy}
+          disabled={busy || invalidOutput}
           onClick={() => void handleSave()}
         >
           Save Recipe
@@ -476,7 +491,7 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={busy || missingBinding}
+          disabled={busy || missingBinding || invalidOutput}
           onClick={() => {
             void onRunRecipe(draft);
             onClose();

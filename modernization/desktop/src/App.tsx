@@ -180,6 +180,10 @@ import {
   saveWorkspacePrefs,
   setDirtyDocsCount,
 } from "./protocol";
+import {
+  PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
+  psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
+} from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
 import {
   classifyEscapeTarget,
@@ -353,6 +357,7 @@ interface OpenTab {
   recoveryKey?: string;
   /** True when opened from a crash-recovery checkpoint — forces Save As so Cmd+S never overwrites recovery/. */
   recoveredFromCheckpoint?: boolean;
+  recoveredRevision?: number;
   /** Original source path suggested in Save As when saving a recovered document. */
   suggestedSavePath?: string;
   /** Friendly document title preserved across worker snapshots for recovered checkpoints. */
@@ -920,6 +925,7 @@ export const App: React.FC = () => {
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
+  const restartWithCancelRef = useRef(false);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
   const [slowWorkerReq, setSlowWorkerReq] = useState<ActiveWorkerRequestInfo | null>(null);
@@ -3521,13 +3527,73 @@ export const App: React.FC = () => {
   // D6 / M7 fix: continuous 15-second max-interval checkpointing across ALL dirty tabs,
   // keyed by (session, document, incarnation) with bounded retry backoff on transient errors.
   const checkpointedRevRef = useRef<Record<string, number>>({});
+  const checkpointWritesRef = useRef(new Map<string, Promise<void>>());
   const failedCheckpointBackoffRef = useRef<Record<string, { rev: number; retryAfterMs: number }>>({});
+  const checkpointTab = useCallback((tab: OpenTab) => {
+    const s = latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
+    if (!s.dirty && !tab.uncertainDirty) return;
+    const cpKey = checkpointKey(s);
+    if (checkpointWritesRef.current.has(cpKey) || checkpointedRevRef.current[cpKey] === s.revision) {
+      return;
+    }
+    const failInfo = failedCheckpointBackoffRef.current[cpKey];
+    if (failInfo && failInfo.rev === s.revision && Date.now() < failInfo.retryAfterMs) {
+      return;
+    }
+    let docKey = tab.recoveryKey;
+    if (!docKey) {
+      docKey = makeRecoveryKey(s);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.snapshot.document === s.document && !t.recoveryKey
+            ? { ...t, recoveryKey: docKey }
+            : t
+        )
+      );
+    }
+    const write = saveRecoveryCheckpoint({
+      expectedSession: s.session,
+      document: s.document,
+      incarnation: s.incarnation,
+      docKey,
+      displayName: tab.displayNameOverride || s.name,
+      sourcePath: tab.recoveredFromCheckpoint ? (tab.suggestedSavePath || "") : s.path,
+      currentPath: s.path,
+      revision: s.revision,
+      width: s.width,
+      height: s.height,
+    })
+      .then((entry) => {
+        delete failedCheckpointBackoffRef.current[cpKey];
+        if (entry && typeof entry.revision === "number") {
+          checkpointedRevRef.current[cpKey] = entry.revision;
+          setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
+        }
+        void listRecoverable().then(setRecoverable).catch(() => {});
+      })
+      .catch((err) => {
+        delete checkpointedRevRef.current[cpKey];
+        failedCheckpointBackoffRef.current[cpKey] = {
+          rev: s.revision,
+          retryAfterMs: Date.now() + 30_000,
+        };
+        setBanner({
+          severity: "warning",
+          message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
+        });
+      })
+      .finally(() => {
+        if (checkpointWritesRef.current.get(cpKey) === write) checkpointWritesRef.current.delete(cpKey);
+      });
+    checkpointWritesRef.current.set(cpKey, write);
+  }, []);
+
   useEffect(() => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     const id = window.setInterval(() => {
-      const now = Date.now();
+      if (restartingWorkerRef.current) return;
       const dirtyTabs = tabsRef.current.filter(
         (t) => t.snapshot.dirty || t.uncertainDirty
       );
@@ -3540,65 +3606,18 @@ export const App: React.FC = () => {
           (activeStrokeIdRef.current !== null ||
             controllerRef.current?.hasActivePaintInteraction() ||
             opacityGestureRef.current !== null ||
+            blendPreviewOrigRef.current !== null ||
+            blendPreviewInFlightRef.current !== null ||
             blurPreviewRef.current !== null ||
             pendingInteractionCountRef.current > 0)
         ) {
           continue;
         }
-        const cpKey = `${s.session ?? ""}:${s.document}:${s.incarnation}`;
-        if (checkpointedRevRef.current[cpKey] === s.revision) {
-          continue;
-        }
-        const failInfo = failedCheckpointBackoffRef.current[cpKey];
-        if (failInfo && failInfo.rev === s.revision && now < failInfo.retryAfterMs) {
-          continue;
-        }
-        let docKey = tab.recoveryKey;
-        if (!docKey) {
-          docKey = makeRecoveryKey(s);
-          setTabs((prev) =>
-            prev.map((t) =>
-              t.snapshot.document === s.document && !t.recoveryKey
-                ? { ...t, recoveryKey: docKey }
-                : t
-            )
-          );
-        }
-        checkpointedRevRef.current[cpKey] = s.revision;
-        void saveRecoveryCheckpoint({
-          expectedSession: s.session,
-          document: s.document,
-          incarnation: s.incarnation,
-          docKey,
-          displayName: tab.displayNameOverride || s.name,
-          sourcePath: tab.recoveredFromCheckpoint ? (tab.suggestedSavePath || "") : s.path,
-          currentPath: s.path,
-          revision: s.revision,
-          width: s.width,
-          height: s.height,
-        })
-          .then((entry) => {
-            delete failedCheckpointBackoffRef.current[cpKey];
-            if (entry && typeof entry.revision === "number") {
-              setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
-            }
-            void listRecoverable().then(setRecoverable).catch(() => {});
-          })
-          .catch((err) => {
-            delete checkpointedRevRef.current[cpKey];
-            failedCheckpointBackoffRef.current[cpKey] = {
-              rev: s.revision,
-              retryAfterMs: Date.now() + 30_000,
-            };
-            setBanner({
-              severity: "warning",
-              message: `Autosave recovery checkpoint failed for ${tab.displayNameOverride || s.name}: ${String(err)}`,
-            });
-          });
+        checkpointTab(tab);
       }
     }, 15000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [checkpointTab]);
 
   const closeAllPopovers = useCallback(
     (
@@ -4228,6 +4247,7 @@ export const App: React.FC = () => {
             selectedFilterId: null,
             recoveryKey: makeRecoveryKey(snap),
             recoveredFromCheckpoint: openedFromRecovery,
+            recoveredRevision: openedFromRecovery ? snap.revision : undefined,
           },
         ]);
         switchActiveTab(snap.document);
@@ -4807,33 +4827,25 @@ export const App: React.FC = () => {
   // Coalesced text update queue so dragging color wells or scrubbing typography sliders
   // never races stale document revisions or floods the undo stack.
   const textUpdateInFlightRef = useRef(false);
-  const textUpdatePendingRef = useRef<{
-    docId: string;
-    incarnation: number;
-    params: TextUpdatePayload;
-  } | null>(null);
+  const textUpdatePendingRef = useRef(new PendingTextUpdates());
 
   // M3/UX6 Unified Typography, Selection, Canvas Size & Align handlers
   const handleUpdateText = useCallback(
     async (params: TextUpdatePayload) => {
       const initialDoc = stateRef.current.doc ?? doc;
       if (!initialDoc) return;
-      textUpdatePendingRef.current = {
-        docId: initialDoc.document,
-        incarnation: initialDoc.incarnation,
-        params,
-      };
+      textUpdatePendingRef.current.enqueue(initialDoc, params);
       if (textUpdateInFlightRef.current) return;
       textUpdateInFlightRef.current = true;
       try {
-        while (textUpdatePendingRef.current) {
-          const job = textUpdatePendingRef.current;
-          textUpdatePendingRef.current = null;
+        while (true) {
+          const job = textUpdatePendingRef.current.take();
+          if (!job) break;
           const liveDoc =
             latestSnapshotByDocRef.current.get(job.docId) ??
             tabsRef.current.find((t) => t.snapshot.document === job.docId)?.snapshot ??
             null;
-          if (!liveDoc || liveDoc.incarnation !== job.incarnation) continue;
+          if (!liveDoc || liveDoc.incarnation !== job.incarnation || liveDoc.session !== job.session) continue;
           const p = job.params;
           const args: Record<string, unknown> = { layerId: p.layerId };
           if (p.content !== undefined) args.content = p.content;
@@ -4855,7 +4867,11 @@ export const App: React.FC = () => {
             incarnation: liveDoc.incarnation,
             baseRevision: liveDoc.revision,
             arguments: args,
+          }).catch((error) => {
+            setBanner({ severity: "error", message: `Text update failed: ${error}` });
+            return null;
           });
+          if (!env) continue;
           recordCommandTiming("text.update", env);
           if (env.ok && env.data?.snapshot) {
             applySnapshot(env.data.snapshot, env.data.dirtyRegions);
@@ -5069,15 +5085,10 @@ export const App: React.FC = () => {
         Boolean(targetTab?.recoveredFromCheckpoint) ||
         isInternalRecoveryPath(targetDoc.path);
       if (mustChooseDest) {
-        const ensureXcfExtension = (p: string): string => {
-          if (/\.xcf(\.(gz|bz2|xz))?$/i.test(p)) return p;
-          const replaced = p.replace(/\.[a-z0-9]{1,8}$/i, ".xcf");
-          return replaced === p ? `${p}.xcf` : replaced;
-        };
         const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|tiff?|hdr|exr|ps[db])$/i, "");
         const safeTabSuggested =
           targetTab?.suggestedSavePath && !isInternalRecoveryPath(targetTab.suggestedSavePath)
-            ? ensureXcfExtension(targetTab.suggestedSavePath)
+            ? suggestedXcfPath(targetTab.suggestedSavePath)
             : "";
         const suggested = safeTabSuggested
           ? safeTabSuggested
@@ -5136,9 +5147,9 @@ export const App: React.FC = () => {
         );
         const docKey = targetTab?.recoveryKey || targetDoc.path || targetDoc.document;
         if (!isInternalRecoveryPath(env.data.destPath)) {
-          void discardRecovery(docKey).then(() =>
-            setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
-          );
+          void discardRecovery(docKey)
+            .then(() => setRecoverable((r) => r.filter((x) => x.docKey !== docKey)))
+            .catch((error) => setBanner({ severity: "warning", message: `Saved, but could not clear recovery: ${error}` }));
         }
         setBanner({
           severity: "info",
@@ -5813,7 +5824,7 @@ export const App: React.FC = () => {
           width: fitW,
           height: fitH,
           mode: "contain",
-        }).catch(() => ({ path: asset.path, width: fitW, height: fitH }));
+        });
         const placed = computeUnmaskedPlacement({
           targetX,
           targetY,
@@ -5846,6 +5857,12 @@ export const App: React.FC = () => {
           handleProtocolFailure("layer.placeLinked", env);
           return null;
         }
+      } catch (err) {
+        setBanner({
+          severity: "error",
+          message: `Failed to place AI result: ${String(err)}`,
+        });
+        return null;
       } finally {
         setBusyCmd(false);
       }
@@ -6264,29 +6281,43 @@ export const App: React.FC = () => {
     }
   }, [restartConfirmOpen]);
 
-  const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
-    const ensureXcfExtension = (p: string): string => {
-      if (!p) return "";
-      if (/\.xcf(\.(gz|bz2|xz))?$/i.test(p)) return p;
-      const replaced = p.replace(/\.[a-z0-9]{1,8}$/i, ".xcf");
-      return replaced === p ? `${p}.xcf` : replaced;
-    };
+  const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelFirst = false) => {
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
-    const prevTabs = tabsRef.current.map((t) => ({
-      recoveryKey: t.recoveryKey,
-      name: t.snapshot.name,
-      suggestedSavePath: safeUserPath(t.suggestedSavePath),
-      projectPath: safeUserPath(t.snapshot.path),
-      reopenPath: safeUserPath(t.snapshot.path) || safeUserPath(t.snapshot.importedPath),
-      dirty: Boolean(t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty),
-    }));
-    const dirtyTabs = prevTabs.filter((t) => t.dirty);
-    if (confirmedDiscard !== true && dirtyTabs.length > 0) {
-      setRestartConfirmOpen(true);
+    const prevTabs = tabsRef.current.map((t) => {
+      const snap = latestDocument(t.snapshot, latestSnapshotByDocRef.current);
+      const projectPath = safeUserPath(snap.path);
+      return {
+        recoveryKey: t.recoveryKey,
+        name: snap.name,
+        suggestedSavePath: safeUserPath(t.suggestedSavePath),
+        projectPath,
+        reopenPath: projectPath || safeUserPath(snap.importedPath),
+        dirty: needsSave({ ...t, snapshot: snap }),
+        uncertainDirty: t.uncertainDirty,
+        revision: snap.revision,
+        checkpointKey: checkpointKey(snap),
+        recoveredPath: t.recoveredFromCheckpoint && t.recoveredRevision === snap.revision ? snap.path : undefined,
+      };
+    });
+    const decision = await restartDecision(prevTabs.some((t) => t.dirty), confirmedDiscard,
+      cancelFirst ? cancelWorkerRequest : undefined);
+    if (decision !== "restart") {
+      restartWithCancelRef.current = decision === "confirm" && cancelFirst;
+      if (decision === "cancel-failed") {
+        setRestartConfirmOpen(false);
+        setBanner({
+          severity: "warning",
+          message: "Cancellation failed. The engine has not been restarted — use Restart Engine to force a fresh worker.",
+        });
+      } else {
+        setRestartConfirmOpen(true);
+      }
       return;
     }
+    restartWithCancelRef.current = false;
+    setSlowWorkerReq(null);
     setRestartConfirmOpen(false);
     restartingWorkerRef.current = true;
     setBusyCmd(true);
@@ -6297,6 +6328,10 @@ export const App: React.FC = () => {
       tabSwitchGenRef.current += 1;
       nudgeQueueRef.current.items = [];
       restorePreMaskColorsIfNeeded();
+      // A checkpoint may finish while cancellation is in progress. Count it
+      // only once the host has verified the file and published the manifest.
+      await Promise.allSettled(prevTabs.map((tab) => checkpointWritesRef.current.get(tab.checkpointKey)));
+      const completedRevisions = checkpointedRevRef.current;
       checkpointedRevRef.current = {};
       failedCheckpointBackoffRef.current = {};
       latestSnapshotByDocRef.current.clear();
@@ -6337,13 +6372,19 @@ export const App: React.FC = () => {
       let reopenedCount = 0;
       let recoveredCount = 0;
       let failedCount = 0;
+      let lostCount = 0;
       const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (isTauriEnv && prevTabs.length > 0) {
         const checkpoints = await listRecoverable().catch((): RecoveryEntry[] => []);
         const byKey = new Map(checkpoints.map((cp) => [cp.docKey, cp]));
         for (const prev of prevTabs) {
-          const cp = prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined;
-          if (cp && cp.checkpointPath) {
+          const source = restartSource(
+            { ...prev, checkpointRevision: completedRevisions[prev.checkpointKey] },
+            prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined
+          );
+          const cp = source.recovery;
+          if (source.lostEdits) lostCount += 1;
+          if (cp) {
             const ok = await openAnyPath(cp.checkpointPath, { preserveBusy: true });
             if (ok) {
               const rawSuggested =
@@ -6351,7 +6392,7 @@ export const App: React.FC = () => {
                 prev.suggestedSavePath ||
                 prev.projectPath ||
                 prev.reopenPath;
-              const safeSuggested = rawSuggested ? ensureXcfExtension(rawSuggested) : "";
+              const safeSuggested = rawSuggested ? suggestedXcfPath(rawSuggested) : "";
               setTabs((cur) =>
                 cur.map((t) =>
                   t.snapshot.path === cp.checkpointPath
@@ -6375,31 +6416,27 @@ export const App: React.FC = () => {
             } else {
               failedCount += 1;
             }
-          } else if (prev.reopenPath) {
-            const ok = await openAnyPath(prev.reopenPath, { preserveBusy: true });
+          } else if (source.path) {
+            const ok = await openAnyPath(source.path, { preserveBusy: true });
             if (ok) {
               reopenedCount += 1;
             } else {
               failedCount += 1;
             }
+          } else {
+            failedCount += 1;
           }
         }
       }
 
-      setBanner({
-        severity: failedCount > 0 ? "warning" : "info",
-        message:
-          failedCount > 0
-            ? `Engine worker restarted (PID ${status.pid}): restored ${reopenedCount} tab${
-                reopenedCount === 1 ? "" : "s"
-              }, but ${failedCount} tab${failedCount === 1 ? "" : "s"} could not be reopened.`
-            : reopenedCount > 0
-            ? `Engine worker restarted (PID ${status.pid}) and restored ${reopenedCount} tab${
-                reopenedCount === 1 ? "" : "s"
-              }${recoveredCount > 0 ? ` (${recoveredCount} from recovery checkpoint)` : ""}.`
-            : `Engine worker restarted cleanly (PID ${status.pid}). Reopen a project to continue.`,
-      });
-      announce("Engine worker restarted");
+      const report = [
+        `Engine restarted (PID ${status.pid}). Reopened ${reopenedCount} of ${prevTabs.length} tabs.`,
+        recoveredCount ? `${recoveredCount} restored from checkpoints.` : "",
+        failedCount ? `${failedCount} could not be reopened.` : "",
+        lostCount ? `Uncheckpointed edits were lost in ${lostCount} tab${lostCount === 1 ? "" : "s"}.` : "",
+      ].filter(Boolean).join(" ");
+      setBanner({ severity: failedCount || lostCount ? "warning" : "info", message: report });
+      announce(report);
     } catch (err) {
       setBanner({
         severity: "error",
@@ -7767,8 +7804,9 @@ export const App: React.FC = () => {
             candidatePath: conflict.candidatePath,
             invertMask: conflict.invertMask,
           });
-          const importedSnap = res.envelope?.ok ? res.envelope.data?.snapshot : undefined;
-          if (importedSnap) {
+          const detached = res.envelope?.ok ? res.envelope.data?.snapshot : undefined;
+          if (detached) {
+            const importedSnap = { ...detached, dirty: true };
             const firstL = pickDefaultLayer(importedSnap.layers);
             const newTab: OpenTab = {
               snapshot: importedSnap,
@@ -7779,6 +7817,8 @@ export const App: React.FC = () => {
             };
             latestSnapshotByDocRef.current.set(importedSnap.document, importedSnap);
             setTabs((prev) => [...prev, newTab]);
+            // The staged image is gone. Start the first autosave now.
+            checkpointTab(newTab);
             await switchActiveTab(importedSnap.document);
             setBanner(null);
             announce("Opened pending local AI result as a new document");
@@ -7841,7 +7881,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, applySnapshot, runLocalVisionOnTarget, switchActiveTab]
+    [announce, applySnapshot, checkpointTab, runLocalVisionOnTarget, switchActiveTab]
   );
 
   const handleLocalRefineMask = useCallback(
@@ -7990,8 +8030,9 @@ export const App: React.FC = () => {
 
   const handlePlacePathAsLayer = useCallback(
     async (filePath: string) => {
-      const currentDoc = tabsRef.current.find((t) => t.snapshot.document === activeDocIdRef.current)?.snapshot ?? doc;
-      if (!currentDoc) return;
+      const active = tabsRef.current.find((t) => t.snapshot.document === activeDocIdRef.current)?.snapshot ?? doc;
+      if (!active) return;
+      const currentDoc = latestDocument(active, latestSnapshotByDocRef.current);
       setBusyCmd(true);
       try {
         const isExternal = /\.(psd|psb|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
@@ -8012,8 +8053,10 @@ export const App: React.FC = () => {
               const rootGrp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
                 "layer.create",
                 {
+                  expectedSession: currentDoc.session,
                   document: docId,
                   incarnation: inc,
+                  baseRevision: latestDocument(currentDoc, latestSnapshotByDocRef.current).revision,
                   arguments: { kind: "group", name: imp.name || "Imported PSD", position: 0 },
                 }
               );
@@ -8023,107 +8066,87 @@ export const App: React.FC = () => {
               }
               latestSnap = rootGrp.data.snapshot;
               const rootGroupId = rootGrp.data.layerId;
+              const failed: string[] = [];
+              const warnings = [...(imp.warnings ?? [])];
               const idMap = new Map<string, string>();
               const pendingGroupMasks: Array<{ layerId: string; maskPngPath: string; maskDisabled: boolean }> = [];
               for (const pl of imp.layers) {
                 const parentId = pl.parentId ? idMap.get(pl.parentId) ?? rootGroupId : rootGroupId;
-                let lid: string | undefined;
-                if (pl.kind === "group") {
-                  const grp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
-                    "layer.create",
-                    {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: { kind: "group", name: pl.name || "Group", parentId, position: 0 },
-                    }
-                  );
-                  if (grp.ok && grp.data?.snapshot) {
-                    latestSnap = grp.data.snapshot;
-                    lid = grp.data.layerId;
-                  }
-                } else {
-                  const pasted = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
-                    "layer.pastePng",
-                    {
-                      document: docId,
-                      incarnation: inc,
-                      arguments: {
-                        path: pl.pngPath,
-                        x: pl.x,
-                        y: pl.y,
-                        name: pl.name || "Layer",
-                        parentId,
-                        position: 0,
-                      },
-                    }
-                  );
-                  if (pasted.ok && pasted.data?.snapshot) {
-                    latestSnap = pasted.data.snapshot;
-                    lid = pasted.data.layerId;
-                  }
+                const command = pl.kind === "group" ? "layer.create" : "layer.pastePng";
+                const result = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(command, {
+                  expectedSession: currentDoc.session,
+                  document: docId,
+                  incarnation: inc,
+                  arguments: pl.kind === "group"
+                    ? { kind: "group", name: pl.name || "Group", parentId, position: 0 }
+                    : psdPasteArguments(pl, parentId, imp.iccPath),
+                });
+                if (!result.ok || !result.data?.snapshot || !result.data.layerId) {
+                  failed.push(`${pl.name || "Layer"}: ${result.error?.message ?? "missing layer result"}`);
+                  continue;
                 }
-                if (lid) {
-                  if (pl.id) idMap.set(pl.id, lid);
-                  if (pl.mode && pl.mode !== "normal") {
-                    const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
-                      document: docId, incarnation: inc, arguments: { layerId: lid, mode: pl.mode },
+                latestSnap = result.data.snapshot;
+                const lid = result.data.layerId;
+                if (pl.id) idMap.set(pl.id, lid);
+                if (pl.mode && pl.mode !== "normal") {
+                  const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
+                    document: docId, incarnation: inc, arguments: { layerId: lid, mode: pl.mode },
+                  });
+                  if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
+                }
+                if (pl.opacity < 0.995) {
+                  const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
+                    document: docId, incarnation: inc, arguments: { layerId: lid },
+                  });
+                  if (ob.ok && ob.data?.gestureId) {
+                    const gid = ob.data.gestureId;
+                    const ou = await docCommand("opacity.update", {
+                      document: docId, incarnation: inc, arguments: { gestureId: gid, opacity: pl.opacity },
                     });
-                    if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
-                  }
-                  if (pl.opacity < 0.995) {
-                    const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
-                      document: docId, incarnation: inc, arguments: { layerId: lid },
-                    });
-                    if (ob.ok && ob.data?.gestureId) {
-                      const gid = ob.data.gestureId;
-                      const ou = await docCommand("opacity.update", {
-                        document: docId, incarnation: inc, arguments: { gestureId: gid, opacity: pl.opacity },
+                    if (ou.ok) {
+                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                        document: docId, incarnation: inc, arguments: { gestureId: gid },
                       });
-                      if (ou.ok) {
-                        const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
-                          document: docId, incarnation: inc, arguments: { gestureId: gid },
-                        });
-                        if (oc.ok && oc.data?.snapshot) {
-                          latestSnap = oc.data.snapshot;
-                        } else {
-                          await docCommand("opacity.cancel", {
-                            document: docId, incarnation: inc, arguments: { gestureId: gid },
-                          }).catch(() => {});
-                        }
+                      if (oc.ok && oc.data?.snapshot) {
+                        latestSnap = oc.data.snapshot;
                       } else {
                         await docCommand("opacity.cancel", {
                           document: docId, incarnation: inc, arguments: { gestureId: gid },
                         }).catch(() => {});
                       }
+                    } else {
+                      await docCommand("opacity.cancel", {
+                        document: docId, incarnation: inc, arguments: { gestureId: gid },
+                      }).catch(() => {});
                     }
                   }
-                  if (!pl.visible) {
-                    const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
-                      document: docId, incarnation: inc, arguments: { layerId: lid, visible: false },
+                }
+                if (!pl.visible) {
+                  const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
+                    document: docId, incarnation: inc, arguments: { layerId: lid, visible: false },
+                  });
+                  if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
+                }
+                if (pl.clipped) {
+                  const cl = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setClipping", {
+                    document: docId, incarnation: inc, arguments: { layerId: lid, clipped: true },
+                  });
+                  if (cl.ok && cl.data?.snapshot) latestSnap = cl.data.snapshot;
+                }
+                if (pl.maskPngPath) {
+                  if (pl.kind === "group") {
+                    pendingGroupMasks.push({ layerId: lid, maskPngPath: pl.maskPngPath, maskDisabled: pl.maskDisabled });
+                  } else {
+                    const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
+                      document: docId, incarnation: inc, arguments: { layerId: lid, path: pl.maskPngPath, cropToLayer: false },
                     });
-                    if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
-                  }
-                  if (pl.clipped) {
-                    const cl = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setClipping", {
-                      document: docId, incarnation: inc, arguments: { layerId: lid, clipped: true },
-                    });
-                    if (cl.ok && cl.data?.snapshot) latestSnap = cl.data.snapshot;
-                  }
-                  if (pl.maskPngPath) {
-                    if (pl.kind === "group") {
-                      pendingGroupMasks.push({ layerId: lid, maskPngPath: pl.maskPngPath, maskDisabled: pl.maskDisabled });
-                    } else {
-                      const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
-                        document: docId, incarnation: inc, arguments: { layerId: lid, path: pl.maskPngPath, cropToLayer: false },
-                      });
-                      if (mk.ok && mk.data?.snapshot) {
-                        latestSnap = mk.data.snapshot;
-                        if (pl.maskDisabled) {
-                          const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
-                            document: docId, incarnation: inc, arguments: { layerId: lid, disabled: true },
-                          });
-                          if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
-                        }
+                    if (mk.ok && mk.data?.snapshot) {
+                      latestSnap = mk.data.snapshot;
+                      if (pl.maskDisabled) {
+                        const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
+                          document: docId, incarnation: inc, arguments: { layerId: lid, disabled: true },
+                        });
+                        if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
                       }
                     }
                   }
@@ -8144,7 +8167,9 @@ export const App: React.FC = () => {
                 }
               }
               applySnapshot(latestSnap, undefined, { layerId: rootGroupId, component: "layer" });
-              announce(`Placed PSD "${imp.name}" (${imp.layers.length} layers) as group`);
+              const summary = placementSummary(imp.name, imp.layers.length, failed, warnings);
+              if (summary.warning) setBanner({ severity: "warning", message: summary.message });
+              announce(summary.message);
               return;
             }
             const embedPath = imp.rasterPath ?? imp.layers[0]?.pngPath;
@@ -8159,7 +8184,10 @@ export const App: React.FC = () => {
             }>("layer.pastePng", {
               document: currentDoc.document,
               incarnation: currentDoc.incarnation,
-              arguments: { path: embedPath, x: 0, y: 0, name: imp.name || "Dropped Layer", position: 0 },
+              expectedSession: currentDoc.session,
+              baseRevision: latestDocument(currentDoc, latestSnapshotByDocRef.current).revision,
+              arguments: { path: embedPath, x: 0, y: 0, name: imp.name || "Dropped Layer", position: 0,
+                ...(imp.iccPath ? { iccPath: imp.iccPath } : {}) },
             });
             recordCommandTiming("layer.pastePng", pasted);
             if (pasted.ok && pasted.data?.snapshot) {
@@ -8183,6 +8211,7 @@ export const App: React.FC = () => {
         }>("layer.placeLinked", {
           document: currentDoc.document,
           incarnation: currentDoc.incarnation,
+          expectedSession: currentDoc.session,
           baseRevision: currentDoc.revision,
           arguments: { path: filePath, x: 0, y: 0 },
         });
@@ -9753,6 +9782,7 @@ export const App: React.FC = () => {
         snapshot: DocumentSnapshot;
         dirtyRegions?: DirtyRect[];
       }>("layer.setMode", {
+        expectedSession: currentDoc.session,
         document: currentDoc.document,
         incarnation: currentDoc.incarnation,
         arguments: cmdArgs,
@@ -9767,6 +9797,16 @@ export const App: React.FC = () => {
         );
       } else {
         handleProtocolFailure("layer.setMode", env);
+        // A rejected commit may have rolled back a non-undoable hover preview.
+        const fresh = await docCommand<{ snapshot: DocumentSnapshot }>("document.snapshot", {
+          expectedSession: currentDoc.session,
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
+        }).catch(() => null);
+        if (fresh?.ok && fresh.data?.snapshot) {
+          applySnapshot(fresh.data.snapshot);
+          controllerRef.current?.invalidateAll({ document: currentDoc.document, incarnation: currentDoc.incarnation });
+        }
       }
     },
     [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds]
@@ -10216,10 +10256,7 @@ export const App: React.FC = () => {
     [activeLayer, beginOpacityGesture, doc, flushOpacityUpdate]
   );
 
-  const commitOpacityGesture = useCallback(async (finalValue?: number) => {
-    if (finalValue !== undefined) {
-      opacityPendingPreBeginRef.current = finalValue;
-    }
+  const commitOpacityGesture = useCallback(async () => {
     if (opacityBeginPromiseRef.current) {
       await opacityBeginPromiseRef.current;
     }
@@ -10228,9 +10265,6 @@ export const App: React.FC = () => {
       setOpacityDraft(null);
       opacityPendingPreBeginRef.current = null;
       return;
-    }
-    if (finalValue !== undefined) {
-      g.pendingValue = finalValue;
     }
     while (
       opacityGestureRef.current === g &&
@@ -10761,6 +10795,29 @@ export const App: React.FC = () => {
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
 
+  const applyHistorySnapshot = useCallback((snap: DocumentSnapshot, regions?: DirtyRect[]) => {
+    applySnapshot(snap, regions);
+    if (snap.dirty || !snap.path || isInternalRecoveryPath(snap.path)) return;
+    const tab = tabsRef.current.find((t) => t.snapshot.document === snap.document);
+    if (tab?.uncertainDirty || tab?.recoveredFromCheckpoint ||
+        latestSnapshotByDocRef.current.get(snap.document) !== snap) return;
+    const key = checkpointKey(snap);
+    const docKey = tab?.recoveryKey || snap.path;
+    // A write already in flight can publish after undo. Discard it before the next autosave.
+    const cleanup = Promise.resolve(checkpointWritesRef.current.get(key))
+      .then(() => {
+        delete checkpointedRevRef.current[key];
+        delete failedCheckpointBackoffRef.current[key];
+        return discardRecovery(docKey);
+      })
+      .then(() => setRecoverable((entries) => entries.filter((entry) => entry.docKey !== docKey)))
+      .catch((error) => setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` }))
+      .finally(() => {
+        if (checkpointWritesRef.current.get(key) === cleanup) checkpointWritesRef.current.delete(key);
+      });
+    checkpointWritesRef.current.set(key, cleanup);
+  }, [applySnapshot]);
+
   // Undo / Redo
   const handleUndo = useCallback(async () => {
     if (!doc) return;
@@ -10778,14 +10835,14 @@ export const App: React.FC = () => {
     });
     recordCommandTiming("history.undo", env);
     if (env.ok && env.data?.snapshot) {
-      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
       announce("Undid last action");
     } else {
       handleProtocolFailure("history.undo", env);
     }
   }, [
     announce,
-    applySnapshot,
+    applyHistorySnapshot,
     cancelOpacityGesture,
     doc,
     handleAbortBlurPreview,
@@ -10810,14 +10867,14 @@ export const App: React.FC = () => {
     });
     recordCommandTiming("history.redo", env);
     if (env.ok && env.data?.snapshot) {
-      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
       announce("Redid action");
     } else {
       handleProtocolFailure("history.redo", env);
     }
   }, [
     announce,
-    applySnapshot,
+    applyHistorySnapshot,
     cancelOpacityGesture,
     doc,
     handleAbortBlurPreview,
@@ -10844,7 +10901,7 @@ export const App: React.FC = () => {
       });
       recordCommandTiming("history.jump", env);
       if (env.ok && env.data?.snapshot) {
-        applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+        applyHistorySnapshot(env.data.snapshot, env.data.dirtyRegions);
         announce(`${direction === "undo" ? "Rewound" : "Redid"} ${steps} history steps`);
       } else {
         handleProtocolFailure("history.jump", env);
@@ -10852,7 +10909,7 @@ export const App: React.FC = () => {
     },
     [
       announce,
-      applySnapshot,
+      applyHistorySnapshot,
       cancelOpacityGesture,
       doc,
       handleAbortBlurPreview,
@@ -14354,9 +14411,9 @@ export const App: React.FC = () => {
     : "No target";
 
   const availableBlendModes = useMemo(() => {
-    const isGroup = activeLayer?.kind === "group";
-    return BLEND_MODES.filter((m) => !m.groupOnly || isGroup);
-  }, [activeLayer?.kind]);
+    const allGroups = allowGroupModes(activeLayer, selectedLayers);
+    return BLEND_MODES.filter((m) => !m.groupOnly || allGroups);
+  }, [activeLayer, selectedLayers]);
 
   // Context-sensitive "Suggested Next" actions for the ⌘K Command Palette
   const suggestedPaletteIds = useMemo(() => {
@@ -14559,9 +14616,16 @@ export const App: React.FC = () => {
                   void openRec();
                 }}
                 onDiscardRecovery={(docKey) =>
-                  void discardRecovery(docKey).then(() =>
-                    setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
-                  )
+                  void discardRecovery(docKey)
+                    .then(() =>
+                      setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
+                    )
+                    .catch((err) =>
+                      setBanner({
+                        severity: "warning",
+                        message: `Could not discard recovery checkpoint: ${String(err)}`,
+                      })
+                    )
                 }
                 onOpenBatch={() => setAutomationOpen(true)}
                 onOpenMcpStudio={() => {
@@ -16941,11 +17005,9 @@ export const App: React.FC = () => {
                                 : `${Math.round(v * 100)}%`
                             }
                             disabled={busyCmd}
-                            onStart={() => {
-                              if (activeLayer) void beginOpacityGesture(activeLayer);
-                            }}
+                            requireDrag={selectedIds.length > 1}
                             onChange={(v) => void handleOpacityChange(v)}
-                            onEnd={(v) => void commitOpacityGesture(v)}
+                            onEnd={() => void commitOpacityGesture()}
                             onCancel={() => void cancelOpacityGesture()}
                           />
 
@@ -18510,15 +18572,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger btn-xs"
-            onClick={() => {
-              restartingWorkerRef.current = true;
-              setSlowWorkerReq(null);
-              void cancelWorkerRequest()
-                .catch(() => false)
-                .finally(() => {
-                  void handleRestartWorker(true);
-                });
-            }}
+            onClick={() => void handleRestartWorker(false, true)}
           >
             Cancel &amp; Recover
           </button>
@@ -18794,13 +18848,13 @@ export const App: React.FC = () => {
           <p style={{ margin: 0, lineHeight: 1.5 }}>
             You currently have{" "}
             <strong>
-              {tabs.filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint).length} unsaved document(s)
+              {tabs.filter(needsSave).length} unsaved document(s)
             </strong>{" "}
-            open. Restarting the GIMP engine worker will automatically reopen each tab from its latest verified 15-second recovery checkpoint (edits made since the last checkpoint may be lost).
+            open. Restarting stops the current operation. Unsaved edits since the last verified checkpoint will be lost. Unsaved tabs without a checkpoint or source file cannot be reopened.
           </p>
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, opacity: 0.85 }}>
             {tabs
-              .filter((t) => t.snapshot.dirty || t.recoveredFromCheckpoint)
+              .filter(needsSave)
               .map((t) => (
                 <li key={t.snapshot.document}>{t.snapshot.name}</li>
               ))}
@@ -18817,7 +18871,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger"
-            onClick={() => void handleRestartWorker(true)}
+            onClick={() => void handleRestartWorker(true, restartWithCancelRef.current)}
           >
             Restart Engine &amp; Recover Checkpoints
           </button>

@@ -83,28 +83,38 @@ fn worker_dir_owner_alive(name: &str, dir: &Path) -> bool {
     let Ok(pid) = pid_str.parse::<u32>() else {
         return true;
     };
-    if pid == std::process::id() {
-        return true;
+    process_is_alive(pid)
+}
+
+#[cfg(unix)]
+pub(crate) fn process_is_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
     }
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        if pid <= i32::MAX as u32 {
-            let rc = unsafe { kill(pid as i32, 0) };
-            if rc == 0 {
-                return true;
-            }
-            if let Some(code) = std::io::Error::last_os_error().raw_os_error() {
-                // EPERM (1) means the process exists under another user.
-                if code == 1 {
-                    return true;
-                }
-            }
-        }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
     }
-    false
+    // Signal zero checks for existence. EPERM also means the process is live.
+    unsafe { kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) }
+}
+
+#[cfg(windows)]
+pub(crate) fn process_is_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, timeout: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(0x00100000, 0, pid); // SYNCHRONIZE
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() != Some(87); // invalid PID
+        }
+        let alive = WaitForSingleObject(handle, 0) != 0;
+        CloseHandle(handle);
+        alive
+    }
 }
 
 /// Sweeps stale orphaned worker temp dirs (`gimp-next-worker-*` whose owning process is dead
@@ -119,7 +129,11 @@ pub fn sweep_stale_temp_dirs(config_dir: &Path) {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|e| e >= age)
     };
-    let tmp_root = env::temp_dir();
+    sweep_temp_roots(config_dir, &env::temp_dir(), is_older_than);
+}
+
+fn sweep_temp_roots(config_dir: &Path, tmp_root: &Path, is_older_than: impl Fn(&Path, std::time::Duration) -> bool) {
+    use std::time::Duration;
     if let Ok(entries) = std::fs::read_dir(&tmp_root) {
         let two_hours = Duration::from_secs(2 * 60 * 60);
         for entry in entries.flatten() {
@@ -139,10 +153,9 @@ pub fn sweep_stale_temp_dirs(config_dir: &Path) {
         }
     }
     let one_day = Duration::from_secs(24 * 60 * 60);
+    // mcp-jobs and assist-jobs contain linked source files referenced by saved projects.
     for sub in [
-        "external-import",
-        "mcp-jobs",
-        "assist-jobs",
+        "external-imports",
         "photo-merge-tmp",
         "vision-work",
         "gen-expand-tmp",
@@ -183,23 +196,18 @@ pub fn active_worker_pid() -> Option<u32> {
     }
 }
 
-pub fn force_kill_active_worker() {
-    let pid = ACTIVE_WORKER_PID.swap(0, Ordering::SeqCst);
-    if pid == 0 {
-        return;
-    }
+pub fn force_kill_active_worker() -> bool {
+    let Some(pid) = active_worker_pid() else { return false };
     #[cfg(unix)]
-    {
-        let _ = crate::cli_command("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-    }
+    let status = crate::cli_command("kill").args(["-9", &pid.to_string()]).status();
     #[cfg(windows)]
-    {
-        let _ = crate::cli_command("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .status();
+    let status = crate::cli_command("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
+
+    if !status.is_ok_and(|s| s.success()) {
+        return false;
     }
+    let _ = ACTIVE_WORKER_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    true
 }
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -311,6 +319,13 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
         "batch.resizeExport" => {
             validate_abs_path(arguments.get("inputPath"), "inputPath")?;
             validate_abs_path(arguments.get("destPath"), "destPath")
+        }
+        "layer.pastePng" => {
+            validate_abs_path(arguments.get("path"), "path")?;
+            if let Some(path) = arguments.get("iccPath") {
+                validate_abs_path(Some(path), "iccPath")?;
+            }
+            Ok(())
         }
         "image.colorProfile" if arguments.get("iccPath").is_some() => {
             validate_abs_path(arguments.get("iccPath"), "iccPath")
@@ -1122,9 +1137,12 @@ pub fn pack_tile_response(
 }
 
 pub fn pack_binary_frame(meta: &Value, pixels: &[u8]) -> Result<Vec<u8>, HostError> {
-    let meta_bytes = serde_json::to_vec(meta)
+    let mut meta_bytes = serde_json::to_vec(meta)
         .map_err(|e| HostError::new("SERIALIZE_ERROR", e.to_string()))?;
 
+    // JSON permits trailing spaces. Include them in the length so the pixel
+    // offset after the u32 header is valid for a zero-copy Float32Array.
+    meta_bytes.resize(meta_bytes.len().next_multiple_of(4), b' ');
     let mut packed = Vec::with_capacity(4 + meta_bytes.len() + pixels.len());
     let len = u32::try_from(meta_bytes.len())
         .map_err(|_| HostError::new("SERIALIZE_ERROR", "Frame metadata too large"))?;
@@ -1141,6 +1159,38 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_sweep_keeps_linked_assets_and_removes_only_old_external_imports() {
+        let root = env::temp_dir().join(crate::unique_work_stem("sweep"));
+        for sub in ["mcp-jobs", "assist-jobs", "external-imports"] {
+            for age in ["old", "fresh"] {
+                let dir = root.join(sub).join(age);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("linked.png"), b"source").unwrap();
+            }
+        }
+        sweep_temp_roots(&root, &root, |p, limit| {
+            limit.as_secs() == 86400 && p.ends_with("old")
+        });
+        for sub in ["mcp-jobs", "assist-jobs", "external-imports"] {
+            assert!(root.join(sub).join("fresh/linked.png").exists());
+            assert_eq!(root.join(sub).join("old/linked.png").exists(), sub != "external-imports");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn binary_frame_alignment_covers_every_json_length_remainder() {
+        for n in 0..4 {
+            let header = json!({"id": "x".repeat(n)});
+            let frame = pack_binary_frame(&header, &[1, 2, 3, 4]).unwrap();
+            let offset = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+            assert_eq!(offset % 4, 0);
+            assert_eq!(serde_json::from_slice::<Value>(&frame[4..offset]).unwrap(), header);
+            assert_eq!(&frame[offset..], &[1, 2, 3, 4]);
+        }
+    }
 
     #[test]
     fn validates_command_allowlist_and_arguments() {

@@ -1202,6 +1202,7 @@ gimp_next_import_image (GimpNextSession  *session,
     GimpMetadata *metadata = gimp_metadata_load_from_file (file, NULL);
     gdouble       xres = 0.0, yres = 0.0;
     gboolean      got_res = FALSE;
+    gboolean      swapped_axes = FALSE;
 
     if (metadata)
       {
@@ -1217,6 +1218,11 @@ gimp_next_import_image (GimpNextSession  *session,
         if (orient != GEXIV2_ORIENTATION_UNSPECIFIED &&
             orient != GEXIV2_ORIENTATION_NORMAL)
           {
+            if (orient == GEXIV2_ORIENTATION_ROT_90 ||
+                orient == GEXIV2_ORIENTATION_ROT_270 ||
+                orient == GEXIV2_ORIENTATION_ROT_90_HFLIP ||
+                orient == GEXIV2_ORIENTATION_ROT_90_VFLIP)
+              swapped_axes = TRUE;
             gimp_image_apply_metadata_orientation (image,
                                                    gimp_get_user_context (session->gimp),
                                                    metadata, NULL);
@@ -1253,6 +1259,13 @@ gimp_next_import_image (GimpNextSession  *session,
 
     if (! got_res && g_str_equal (format, "jpeg"))
       got_res = extract_jfif_dpi (path, &xres, &yres);
+
+    if (got_res && swapped_axes)
+      {
+        gdouble tmp = xres;
+        xres = yres;
+        yres = tmp;
+      }
 
     if (got_res && xres >= 1.0 && yres >= 1.0 && xres <= 2400.0 && yres <= 2400.0)
       gimp_image_set_resolution (image, xres, yres);
@@ -1413,13 +1426,11 @@ has_xcf_extension (const gchar *path)
 
   if (! path || ! *path)
     return FALSE;
+  /* Native writer emits uncompressed XCF streams (with internal tile compression),
+   * never outer gzip/bzip2/xz wrappers; require a plain .xcf suffix.
+   */
   lower = g_ascii_strdown (path, -1);
-  return g_str_has_suffix (lower, ".xcf") ||
-         g_str_has_suffix (lower, ".xcf.gz") ||
-         g_str_has_suffix (lower, ".xcf.bz2") ||
-         g_str_has_suffix (lower, ".xcf.xz") ||
-         g_str_has_suffix (lower, ".xcfgz") ||
-         g_str_has_suffix (lower, ".xcfbz2");
+  return g_str_has_suffix (lower, ".xcf");
 }
 
 static gboolean
@@ -1543,11 +1554,13 @@ gimp_next_export_image_ex (GimpImage    *image,
                            const gchar  *matte_hex,
                            gint          bit_depth,
                            gboolean      allow_overwrite_source,
+                           gboolean      include_metadata,
                            goffset      *bytes,
                            GError      **error)
 {
   GimpNextOutput options = { dest_path, format, quality, matte_hex, bit_depth, 1.0,
-                             gimp_image_get_width (image), gimp_image_get_height (image), 0, TRUE };
+                             gimp_image_get_width (image), gimp_image_get_height (image), 0,
+                             include_metadata };
 
   if (! write_atomic_ex (image, dest_path, &options, NULL, FALSE, allow_overwrite_source, error))
     return FALSE;
@@ -1567,7 +1580,7 @@ gimp_next_export_image (GimpImage    *image,
                         GError      **error)
 {
   return gimp_next_export_image_ex (image, dest_path, format, quality, matte_hex, bit_depth,
-                                    FALSE, bytes, error);
+                                    FALSE, TRUE, bytes, error);
 }
 
 GimpLayer *
@@ -3238,7 +3251,6 @@ gimp_next_export_recipe (GimpImage           *image,
 
       out->width = MAX (1, (gint) llround (gegl_buffer_get_width (source) * out->scale));
       out->height = MAX (1, (gint) llround (gegl_buffer_get_height (source) * out->scale));
-      out->include_metadata = TRUE;
       if (! encoder (out, error))
         return FALSE;
     }

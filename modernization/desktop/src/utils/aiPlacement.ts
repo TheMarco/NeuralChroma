@@ -1,10 +1,6 @@
 import type { PaintCoord } from "../protocol";
 
-/**
- * Computes aspect-preserving placement for an unmasked MCP / Inline AI image
- * inside a target region (either the full canvas or an offset active layer).
- * Never stretches the generated image to fit a mismatched aspect ratio.
- */
+/** Center the actual PNG returned by mcp_fit_candidate_info, including any upscale cap. */
 export function computeUnmaskedPlacement(params: {
   targetX: number;
   targetY: number;
@@ -18,19 +14,12 @@ export function computeUnmaskedPlacement(params: {
   const iw = Math.max(1, Math.round(params.imageWidth));
   const ih = Math.max(1, Math.round(params.imageHeight));
 
-  // Match Rust's 16,384 px fit ceiling BEFORE computing proportional contain scale so
-  // oversized targets (e.g. 20480x3072) never clamp one axis independently or skew centering!
-  // Cap automatic upscale at 4.0x (1536x1024 -> 6000x4000 is 3.91x so standard AI outputs
-  // fill large canvases, while 256x256 outputs never blow up 15x into blurred smears).
-  const MAX_AI_UPSCALE = 4.0;
-  const fitW = Math.min(tw, 16384);
-  const fitH = Math.min(th, 16384);
-  const scale = Math.min(fitW / iw, fitH / ih, MAX_AI_UPSCALE);
-  const outW = Math.max(1, Math.min(16384, Math.round(iw * scale)));
-  const outH = Math.max(1, Math.min(16384, Math.round(ih * scale)));
-  const x = Math.round(params.targetX + (tw - outW) / 2);
-  const y = Math.round(params.targetY + (th - outH) / 2);
-  return { x, y, width: outW, height: outH };
+  return {
+    x: Math.round(params.targetX + (tw - iw) / 2),
+    y: Math.round(params.targetY + (th - ih) / 2),
+    width: iw,
+    height: ih,
+  };
 }
 
 /**

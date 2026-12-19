@@ -493,6 +493,7 @@ export interface DocumentSnapshot {
 }
 
 export interface RecoveryEntry {
+  ownerPid?: number | null;
   docKey: string;
   displayName: string;
   sourcePath: string;
@@ -916,7 +917,7 @@ let skillRecorderHook: ((step: RecordedSkillStep) => void) | null = null;
 // Keyed by `${session}::${document}::${incarnation}::${previewId}` so
 // overlapping live previews across tabs never corrupt each other (M1).
 const activePreviewFilterArgs = new Map<string, Record<string, unknown>>();
-const activeOpacityGestureArgs = new Map<string, { layerId?: string; opacity?: number }>();
+const activeOpacityGestureArgs = new Map<string, { layerId?: string; layerIds?: string[]; opacity?: number }>();
 
 function stripGestureId(args: Record<string, unknown>): Record<string, unknown> {
   const out = { ...args };
@@ -1072,6 +1073,7 @@ export async function docCommand<T = Record<string, unknown>>(
       if (gid) {
         activeOpacityGestureArgs.set(makePreviewKey(opts, gid), {
           layerId: typeof args.layerId === "string" ? args.layerId : undefined,
+          layerIds: Array.isArray(args.layerIds) ? [...args.layerIds] : undefined,
         });
       }
     } else if (command === "opacity.update" && dispatchGestureId) {
@@ -1099,12 +1101,12 @@ export async function docCommand<T = Record<string, unknown>>(
         label: String(cleanArgs.name ?? cleanArgs.operation ?? "Live Filter"),
       });
     } else if (command === "opacity.commit" && commitOpacitySnapshot) {
+      if (typeof commitOpacitySnapshot.opacity !== "number") return env;
       const cleanArgs: Record<string, unknown> = {
         ...stripGestureId(args),
+        ...(commitOpacitySnapshot.layerIds ? { layerIds: commitOpacitySnapshot.layerIds } : {}),
         ...(commitOpacitySnapshot.layerId ? { layerId: commitOpacitySnapshot.layerId } : {}),
-        ...(typeof commitOpacitySnapshot.opacity === "number"
-          ? { opacity: commitOpacitySnapshot.opacity }
-          : {}),
+        opacity: commitOpacitySnapshot.opacity,
       };
       recorderAtDispatch({
         command: "opacity.commit",

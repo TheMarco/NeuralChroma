@@ -134,6 +134,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "quality": "int? (1..100)",
                 "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
                 "matteHex": "'#rrggbb'?",
+                "stripMetadata": "bool? (omit source EXIF, XMP and IPTC)",
                 "allowOverwriteSource": "bool? (default false; explicit overwrite of an imported raster)"
             }),
             "{ destPath, format, width, height, bytes, resolutionX, resolutionY, hasAlpha }",
@@ -141,7 +142,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "document.finalizeImport", "document", false, false, false,
-            "Clear import build steps from the undo stack and mark a freshly assembled multi-layer import clean (interactive desktop only).",
+            "Clear import build steps from the undo stack and mark an import clean. An explicitly empty sourcePath detaches staging and protects the unsaved result.",
             json!({ "sourcePath": "string? (optional original source file path)" }),
             "{ snapshot }",
             json!({}),
@@ -179,7 +180,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "bounds": "{ mode: 'document'|'layer'|'fixed', x?, y?, width?, height? } (default document, layer requires a layer/group source, fixed requires all four integers)",
                 "sampling": "'nearest'|'linear'|'cubic' (default 'cubic')",
                 "trim": "bool? (default false)",
-                "outputs": "1..16 objects { destPath: absolute path, scale: 0.05..16, format?: 'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'png'), quality?: 1..100, matteHex?: '#rrggbb', bitDepth?: 8|16 (PNG/TIFF)|32 (TIFF/HDR) }"
+                "stripMetadata": "bool? (strip source metadata from all outputs)",
+                "outputs": "1..16 objects { destPath: absolute path, stripMetadata?: bool, scale: 0.05..16, format?: 'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'png'), quality?: 1..100, matteHex?: '#rrggbb', bitDepth?: 8|16 (PNG/TIFF)|32 (TIFF/HDR) }"
             }),
             "{ revision, outputs: [{ destPath, format, width, height, bytes, scale }] }",
             json!({ "source": { "kind": "document" }, "outputs": [{ "destPath": "/out/hero@2x.png", "scale": 2.0 }] }),
@@ -661,6 +663,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "layer.pastePng", "layer", true, true, false,
             "Import a PNG or raw RGBA file from disk as a new layer (desktop only; external agents use neuralchroma_add_image_layer).",
             json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?", "parentId": "string?", "position": "int?",
+                "iccPath": "string? (absolute source ICC profile path)",
                 "raw": "bool?", "bitDepth": "8 | 16 | 32 (float), default 8",
                 "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)" }),
             "{ layerId, dirtyRegions, snapshot }",
@@ -1084,7 +1087,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "opacity.commit", "opacity", true, true, true,
             "Commit layer opacity. In neuralchroma_batch_execute, pass { layerId, opacity } directly for one-step atomic opacity update (or { gestureId } to finish a live gesture).",
-            json!({ "layerId": "string? (single-step mode)", "opacity": "number? (0.0..1.0, single-step mode)", "gestureId": "string? (gesture mode)" }),
+            json!({ "layerId": "string? (single-step mode)", "layerIds": "string[]? (single-step multi-layer)", "opacity": "number? (0.0..1.0, single-step mode)", "gestureId": "string? (gesture mode)" }),
             "{ gestureId, committed: bool, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "opacity": 0.75 }),
         ),

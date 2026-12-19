@@ -2,6 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import { Aperture, CloudFog, Sun, X } from "@phosphor-icons/react";
 import { LayerNode, localDepthMapBytes } from "../protocol";
 import {
+  DepthStudioFloatParams,
+  float32ToRgba8,
+  rgba8ToFloat32,
   StudioCommitMeta,
   StudioSourceBuffer,
   createCheckedWebGL2Program,
@@ -11,6 +14,33 @@ import {
   renderWebGL2ToFloat32,
   uploadRgba32FTexture,
 } from "../utils/studioPixelPipeline";
+
+function imagePixels(img: HTMLImageElement, width = img.width, height = img.height) {
+  const cv = document.createElement("canvas");
+  cv.width = width;
+  cv.height = height;
+  const ctx = cv.getContext("2d");
+  if (!ctx) throw new Error("Cannot read depth studio pixels");
+  ctx.drawImage(img, 0, 0, width, height);
+  return ctx.getImageData(0, 0, width, height).data;
+}
+
+export function renderDepthU8(
+  gpu: () => Uint8Array | null,
+  source: () => Uint8ClampedArray, width: number, height: number,
+  depth: () => Uint8ClampedArray, dw: number, dh: number,
+  params: DepthStudioFloatParams
+): Uint8Array {
+  try {
+    const pixels = gpu();
+    if (pixels?.length === width * height * 4) return pixels;
+  } catch {
+    // Initialization, texture allocation and readback can all fail independently.
+  }
+  const rendered = renderDepthStudioFloat32(rgba8ToFloat32(source()), width, height,
+    depth(), dw, dh, params);
+  return new Uint8Array(float32ToRgba8(rendered).buffer);
+}
 
 interface DepthStudioDialogProps {
   open: boolean;
@@ -175,6 +205,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const [lightY, setLightY] = useState(0.22);
   const [lightColor, setLightColor] = useState("#FFD6A5");
   const [showDepth, setShowDepth] = useState(false);
+  const params = { focusDepth, aperture, fogDensity, fogColor, lightIntensity, lightX, lightY, lightColor };
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -402,12 +433,17 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           const cv = canvasRef.current;
           if (cv) {
             const s = Math.min(680 / Math.max(1, sImg.width), 440 / Math.max(1, sImg.height), 1);
-            cv.width = Math.max(120, Math.round(sImg.width * s));
-            cv.height = Math.max(120, Math.round(sImg.height * s));
-            disposeDepthGl(previewGlRef.current, false);
-            previewGlRef.current = initDepthGl(cv, sImg, dImg);
-            if (previewGlRef.current) {
-              drawDepthGl(previewGlRef.current, cv, sImg, false);
+            cv.width = Math.max(1, Math.round(sImg.width * s));
+            cv.height = Math.max(1, Math.round(sImg.height * s));
+            // Keep the visible canvas usable for a 2D fallback after context loss.
+            const off = document.createElement("canvas");
+            off.width = cv.width;
+            off.height = cv.height;
+            disposeDepthGl(previewGlRef.current, true);
+            try {
+              previewGlRef.current = initDepthGl(off, sImg, dImg);
+            } catch {
+              previewGlRef.current = null;
             }
           }
           setLoadedKey(targetKey);
@@ -452,9 +488,43 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   }, [open, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey]);
 
   useEffect(() => {
-    if (!open || !canvasRef.current || !srcImgRef.current || !previewGlRef.current) return;
-    drawDepthGl(previewGlRef.current, canvasRef.current, srcImgRef.current, false);
-  }, [open, focusDepth, aperture, fogDensity, fogColor, lightIntensity, lightX, lightY, lightColor, showDepth]);
+    const cv = canvasRef.current;
+    const src = srcImgRef.current;
+    const depth = depthImgRef.current;
+    if (!open || !loadedKey || !cv || !src || !depth) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const preview = previewGlRef.current;
+    const cpuPreview = () => {
+      try {
+        const { width: w, height: h } = cv;
+        const pixels = showDepth ? imagePixels(depth, w, h) : renderDepthU8(
+          () => null, () => imagePixels(src, w, h), w, h,
+          () => imagePixels(depth), depth.width, depth.height,
+          { ...params, aperture: aperture * w / src.width }
+        );
+        const frame = ctx.createImageData(w, h);
+        frame.data.set(pixels);
+        ctx.putImageData(frame, 0, 0);
+      } catch (error) {
+        setLoadError(`Depth preview failed: ${error}`);
+      }
+    };
+    if (preview && !preview.gl.isContextLost()) {
+      try {
+        const gl = drawDepthGl(preview, cv, src, false);
+        if (!gl.isContextLost() && drainGlErrors(gl) === gl.NO_ERROR) {
+          ctx.clearRect(0, 0, cv.width, cv.height);
+          ctx.drawImage(gl.canvas, 0, 0);
+          gl.canvas.addEventListener("webglcontextlost", cpuPreview);
+          return () => gl.canvas.removeEventListener("webglcontextlost", cpuPreview);
+        }
+      } catch {
+        // Fall through to the same depth renderer used for CPU commits.
+      }
+    }
+    cpuPreview();
+  }, [open, loadedKey, focusDepth, aperture, fogDensity, fogColor, lightIntensity, lightX, lightY, lightColor, showDepth]);
 
   if (!open || !layer) return null;
 
@@ -585,22 +655,8 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         }
         let outF32 = gpuF32;
         if (!outF32) {
-          const dc = document.createElement("canvas");
-          dc.width = dImg.width;
-          dc.height = dImg.height;
-          const dctx = dc.getContext("2d")!;
-          dctx.drawImage(dImg, 0, 0);
-          const dPixels = dctx.getImageData(0, 0, dImg.width, dImg.height).data;
-          outF32 = renderDepthStudioFloat32(studioBuf.rgbaF32, sw, sh, dPixels, dImg.width, dImg.height, {
-            focusDepth,
-            aperture,
-            fogDensity,
-            fogColor,
-            lightIntensity,
-            lightX,
-            lightY,
-            lightColor,
-          });
+          outF32 = renderDepthStudioFloat32(studioBuf.rgbaF32, sw, sh,
+            imagePixels(dImg), dImg.width, dImg.height, params);
         }
         await onCommit(outF32, sw, sh, `${layer.name} · 3D Depth FX`, commitMeta);
         onClose();
@@ -618,45 +674,39 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         onClose();
         return;
       }
-      const off = document.createElement("canvas");
-      off.width = sImg.width;
-      off.height = sImg.height;
-      const ctx = initDepthGl(off, sImg, dImg);
-      let out: Uint8Array | null = null;
-      if (ctx) {
+      const w = studioBuf?.w ?? sImg.width;
+      const h = studioBuf?.h ?? sImg.height;
+      const out = renderDepthU8(() => {
+        if (sImg.width !== w || sImg.height !== h) return null;
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const ctx = initDepthGl(off, sImg, dImg);
+        if (!ctx) return null;
+        const { gl } = ctx;
         try {
-          if (!ctx.gl.isContextLost()) {
-            drainGlErrors(ctx.gl);
-            drawDepthGl(ctx, off, sImg, true);
-            if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-              const pixels = new Uint8Array(sImg.width * sImg.height * 4);
-              ctx.gl.readPixels(0, 0, sImg.width, sImg.height, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, pixels);
-              if (!ctx.gl.isContextLost() && drainGlErrors(ctx.gl) === ctx.gl.NO_ERROR) {
-                const stride = sImg.width * 4;
-                const rowTmp = new Uint8Array(stride);
-                const halfH = Math.floor(sImg.height / 2);
-                for (let y = 0; y < halfH; y++) {
-                  const topOff = y * stride;
-                  const botOff = (sImg.height - 1 - y) * stride;
-                  rowTmp.set(pixels.subarray(topOff, topOff + stride));
-                  pixels.copyWithin(topOff, botOff, botOff + stride);
-                  pixels.set(rowTmp, botOff);
-                }
-                out = pixels;
-              }
-            }
+          if (gl.isContextLost() || gl.drawingBufferWidth !== w || gl.drawingBufferHeight !== h) return null;
+          drawDepthGl(ctx, off, sImg, true);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return null;
+          const pixels = new Uint8Array(w * h * 4);
+          gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+          if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return null;
+          const stride = w * 4;
+          const row = new Uint8Array(stride);
+          for (let y = 0; y < Math.floor(h / 2); y++) {
+            const top = y * stride;
+            const bottom = (h - 1 - y) * stride;
+            row.set(pixels.subarray(top, top + stride));
+            pixels.copyWithin(top, bottom, bottom + stride);
+            pixels.set(row, bottom);
           }
-        } catch {
-          out = null;
+          return pixels;
         } finally {
           disposeDepthGl(ctx, true);
         }
-      }
-      if (!out) {
-        setLoadError("WebGL2 depth render failed (context lost or out of GPU memory).");
-        return;
-      }
-      await onCommit(out, sImg.width, sImg.height, `${layer.name} · 3D Depth FX`, commitMeta);
+      }, () => studioBuf?.rgba8 ?? imagePixels(sImg), w, h,
+      () => imagePixels(dImg), dImg.width, dImg.height, params);
+      await onCommit(out, w, h, `${layer.name} · 3D Depth FX`, commitMeta);
       onClose();
     } catch (err) {
       setLoadError(

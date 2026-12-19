@@ -252,6 +252,8 @@ struct McpToolOutput {
     text_output: String,
     warnings: Vec<String>,
     image_expected: bool,
+    #[cfg(test)]
+    download_attempts: usize,
 }
 
 impl McpRunJob {
@@ -3558,7 +3560,7 @@ fn extract_result_assets(
         // Some tools return a bare output object. Only fetch explicit image
         // fields from that form, leaving unrelated result metadata alone.
         collect_urls_from_json(structured.unwrap_or(result), false, &mut |uri, image| {
-            if image || structured.is_some() {
+            if image {
                 collect_uri_asset(uri, image, job_dir, server, &mut seen_urls, output);
             }
         });
@@ -3595,7 +3597,9 @@ fn extract_assets_from_text(
     // 2. If text is JSON, extract URL/path fields cleanly
     if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
         collect_urls_from_json(&val, false, &mut |uri, image| {
-            collect_uri_asset(uri, image, job_dir, server, seen_urls, output);
+            if image {
+                collect_uri_asset(uri, true, job_dir, server, seen_urls, output);
+            }
         });
         return;
     }
@@ -3673,7 +3677,7 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                     | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
                     | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
                     | "portalurl" | "accounturl" | "profileurl" | "docsurl" => continue,
-                    "image" | "images" | "asset" | "assets" | "output" | "outputs"
+                    "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs"
                     | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
                     | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
                     | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
@@ -3738,6 +3742,8 @@ fn collect_uri_asset(
         if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext)) {
             output.image_expected = true;
         }
+        #[cfg(test)]
+        { output.download_attempts += 1; }
         let result = download_image_bytes(uri, server).and_then(|bytes| {
             save_verified_image(&bytes, "", "Remote image URL", job_dir, output.assets.len())
                 .ok_or_else(|| "invalid, unsupported or unwritable image".to_owned())
@@ -4863,6 +4869,31 @@ for line in sys.stdin:
             http.join().unwrap();
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn metadata_links_in_structured_and_json_text_results_never_fetch_or_warn() {
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        // This destination fails validation without making a network connection.
+        // Count calls at the download boundary, including rejected attempts.
+        let uri = "http://example.com/meta.png";
+        let meta = json!({"type":"image","custom_metadata_link":uri});
+        for result in [
+            json!({"structuredContent":meta}),
+            json!({"content":[{"type":"text","text":meta.to_string()}]}),
+        ] {
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&result, &std::env::temp_dir(), &server, &mut output);
+            assert_eq!(output.download_attempts, 0);
+            assert!(output.warnings.is_empty() && output.assets.is_empty() && !output.image_expected);
+        }
+        let mut control = McpToolOutput::default();
+        extract_result_assets(&json!({"structuredContent":{"image_url":uri}}),
+                              &std::env::temp_dir(), &server, &mut control);
+        assert_eq!(control.download_attempts, 1);
+        assert_eq!(control.warnings.len(), 1);
     }
 
     #[test]

@@ -94,11 +94,7 @@ fn worker_active_request() -> Option<worker::ActiveRequestInfo> {
 
 #[tauri::command]
 fn cancel_worker_request() -> bool {
-    let had_pid = worker::active_worker_pid().is_some();
-    if had_pid {
-        worker::force_kill_active_worker();
-    }
-    had_pid
+    worker::force_kill_active_worker()
 }
 
 #[tauri::command]
@@ -2254,6 +2250,7 @@ fn resolve_mcp_bindings(
                                     None,
                                     json!({
                                         "destPath": dest.display().to_string(),
+                                        "stripMetadata": true,
                                         "format": "png",
                                         "bitDepth": 8
                                     }),
@@ -2295,6 +2292,7 @@ fn resolve_mcp_bindings(
                                     Some(inc),
                                     None,
                                     json!({
+                                        "stripMetadata": true,
                                         "source": { "kind": kind, "layerId": lid },
                                         "bounds": { "mode": "layer" },
                                         "sampling": "linear",
@@ -4189,25 +4187,30 @@ pub(crate) fn resolve_vision_conflict_core(
             }
             // Detach the internal vision-work/conflicts staging path so Overwrite Source / Restart
             // never points at the deleted staging file.
-            if let (Some(new_doc), Some(new_inc)) = (
-                env["data"]["document"].as_str().map(str::to_string),
-                env["data"]["incarnation"].as_u64(),
-            ) {
-                if let Ok((fin, _, _)) = host.request_bound(
-                    "document.finalizeImport",
-                    expected_session,
-                    Some(&new_doc),
-                    Some(new_inc),
-                    None,
-                    json!({ "sourcePath": "" }),
-                ) {
-                    if fin["ok"] == true {
-                        if let Some(snap) = fin["data"].get("snapshot").cloned() {
-                            env["data"]["snapshot"] = snap;
-                        }
-                    }
+            let new_doc = env["data"]["document"].as_str().ok_or("Missing conflict document")?.to_owned();
+            let new_inc = env["data"]["incarnation"].as_u64().ok_or("Missing conflict incarnation")?;
+            let finalized = host.request_bound(
+                "document.finalizeImport", expected_session, Some(&new_doc), Some(new_inc),
+                None, json!({ "sourcePath": "" }),
+            ).map_err(host_error).and_then(|(fin, _, _)| {
+                let snap = &fin["data"]["snapshot"];
+                if fin["ok"] != true {
+                    Err(worker_step_error(&fin))
+                } else if snap["dirty"] != true || snap["importedPath"] != "" {
+                    Err("Could not detach and protect the unsaved AI result".into())
+                } else {
+                    Ok(snap.clone())
                 }
-            }
+            });
+            env["data"]["snapshot"] = match finalized {
+                Ok(snap) => snap,
+                Err(error) => {
+                    // Keep the staged candidate available for retry.
+                    let _ = host.request_bound("document.close", expected_session, Some(&new_doc),
+                                               Some(new_inc), None, json!({}));
+                    return Err(error);
+                }
+            };
             let cleanup_warning = std::fs::remove_file(&path)
                 .err()
                 .map(|e| format!("Failed removing conflict file: {e}"));
@@ -5740,6 +5743,7 @@ fn capture_document_rgba_bound(
                 expected_revision,
                 json!({
                     "destPath": tmp_png.to_string_lossy(),
+                    "stripMetadata": true,
                     "format": "png",
                     "quality": 100,
                     "bitDepth": 8
@@ -10648,6 +10652,8 @@ mod unit_tests {
             assert_eq!(info["height"], expected.1);
         }
         let mut temps = TempFileGuard::default();
+        let capped = fit_candidate_in_jobs(&root, src.to_str().unwrap(), 6000, 4000, Some("contain")).unwrap();
+        assert_eq!(image::image_dimensions(capped["path"].as_str().unwrap()).unwrap(), (16, 12));
         let outside = temps.path(&std::env::temp_dir(), "outside-mcp-jobs", "png");
         std::fs::copy(&src, &outside).unwrap();
         assert!(fit_candidate_in_jobs(&root, outside.to_str().unwrap(), 16, 9, None)
@@ -12095,6 +12101,7 @@ mod real_worker_tests {
                     snap["incarnation"].as_u64().unwrap(), layer.as_str().unwrap()).unwrap();
                 let end = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
                 let meta: Value = serde_json::from_slice(&frame[4..end]).unwrap();
+                assert_eq!(end % 4, 0, "studio frame pixels must permit a Float32Array view");
                 assert_eq!(meta["width"], 2000);
                 assert_eq!(meta["height"], 1);
                 assert_eq!(meta["offsetX"], 0);
@@ -13747,6 +13754,76 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn real_worker_rejects_recipe_project_overwrite_and_compressed_xcf_names() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":8}));
+        let dir = std::env::temp_dir().join(unique_work_stem("export-guards"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("unrelated.xcf");
+        protected_test_request(&worker, &snap, "document.saveCopy", json!({"destPath":project}));
+        let original = std::fs::read(&project).unwrap();
+        let reject = |cmd, args| {
+            let env = worker.lock().unwrap().request(cmd, snap["document"].as_str(),
+                snap["incarnation"].as_u64(), None, args).unwrap().0;
+            assert_eq!(env["ok"], false, "{env}");
+            assert_eq!(env["error"]["code"], "INVALID_ARGUMENT", "{env}");
+        };
+        let first = dir.join("first.png");
+        for path in [project.clone(), dir.join("unknown"), dir.join("wrong.jpg")] {
+            reject("export.recipeRun", json!({"source":{"kind":"document"}, "outputs":[
+                {"destPath":first,"scale":1.0}, {"destPath":path,"format":"png","scale":1.0}
+            ]}));
+            assert!(!first.exists());
+            assert_eq!(std::fs::read(&project).unwrap(), original);
+        }
+        for ext in ["xcf.gz", "xcf.bz2", "xcf.xz", "xcfgz", "xcfbz2", "xcfxz"] {
+            let path = dir.join(format!("wrong.{ext}"));
+            for cmd in ["document.saveCopy", "document.save"] {
+                reject(cmd, json!({"destPath":path}));
+                assert!(!path.exists());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_worker_hover_restores_clipping_mixed_modes_and_rejected_group_commit() {
+        let (worker, snap) = wave2_document(json!({"width":16,"height":16}));
+        let call = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let base = &snap["layers"][0]["id"];
+        let top = call("layer.create", json!({"fill":"white"}))["layerId"].clone();
+        call("layer.setMode", json!({"layerId":top,"mode":"screen"}));
+        let before = call("layer.setClipping", json!({"layerId":top,"clipped":true}));
+        let undo = &before["snapshot"]["history"]["undoDepth"];
+        for mode in ["overlay", "screen"] {
+            let hovered = call("layer.setMode", json!({"layerId":top,"mode":mode,"preview":true}));
+            assert_eq!(hovered["snapshot"]["layers"][0]["clipped"], true);
+            assert_eq!(hovered["snapshot"]["history"]["undoDepth"], *undo);
+        }
+        call("layer.setMode", json!({"layerIds":[base,top],"mode":"overlay","preview":true}));
+        let commit = call("layer.setMode", json!({"layerIds":[base,top],"mode":"multiply","baselineMode":"normal"}));
+        assert_eq!(commit["snapshot"]["history"]["undoDepth"], undo.as_u64().unwrap() + 1);
+        assert_eq!(commit["snapshot"]["layers"][0]["clipped"], true);
+        let restored = call("history.undo", json!({}));
+        let layers = &restored["snapshot"]["layers"];
+        assert_eq!(layers[0]["mode"], "screen");
+        assert_eq!(layers[0]["clipped"], true);
+        assert_eq!(layers[1]["mode"], "normal");
+        let group = call("layer.create", json!({"kind":"group","name":"Group"}))["layerId"].clone();
+        call("layer.setMode", json!({"layerId":group,"mode":"normal"}));
+        for preview in [None, Some(false)] {
+            call("layer.setMode", json!({"layerId":group,"mode":"multiply","preview":true}));
+            let mut args = json!({"layerId":group,"layerIds":[group,top],"mode":"pass-through"});
+            if let Some(value) = preview { args["preview"] = json!(value); }
+            let rejected = worker.lock().unwrap().request("layer.setMode", snap["document"].as_str(),
+                snap["incarnation"].as_u64(), None, args).unwrap().0;
+            assert_eq!(rejected["error"]["code"], "INVALID_ARGUMENT", "{rejected}");
+            let after = call("document.snapshot", json!({}));
+            assert_eq!(after["snapshot"]["layers"][0]["id"], group);
+            assert_eq!(after["snapshot"]["layers"][0]["mode"], "normal");
+        }
+    }
+
+    #[test]
     fn real_worker_wave5_metadata_icc_dpi_overwrite_float_and_finalize() {
         let mut host = WorkerHost::new();
         if host.restart().is_err() {
@@ -13766,15 +13843,14 @@ mod real_worker_tests {
             let mut raw = Vec::new();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 95);
             enc.encode_image(&image::DynamicImage::ImageRgba8(img)).expect("encode jpeg");
-            // Build minimal TIFF-little-endian EXIF APP1 payload with Make="NeuralCam", XRes=144/1, YRes=144/1, Unit=2 (inch)
+            // Rotate 90 degrees and use unequal resolutions to verify the axes swap.
             let mut tiff = Vec::new();
             tiff.extend_from_slice(b"II");
             tiff.extend_from_slice(&42u16.to_le_bytes());
             tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
-            tiff.extend_from_slice(&4u16.to_le_bytes()); // 4 entries
-            // Entry offsets: IFD0 starts at 8, 2 + 4*12 + 4 = 54 -> data starts at 62
+            tiff.extend_from_slice(&5u16.to_le_bytes()); // 5 entries
             let make_bytes = b"NeuralCam\0";
-            let make_off = 62u32;
+            let make_off = 74u32;
             let xres_off = make_off + make_bytes.len() as u32;
             let yres_off = xres_off + 8;
             // Tag 0x010F Make (ASCII=2)
@@ -13782,6 +13858,10 @@ mod real_worker_tests {
             tiff.extend_from_slice(&2u16.to_le_bytes());
             tiff.extend_from_slice(&(make_bytes.len() as u32).to_le_bytes());
             tiff.extend_from_slice(&make_off.to_le_bytes());
+            tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&6u32.to_le_bytes());
             // Tag 0x011A XResolution (RATIONAL=5)
             tiff.extend_from_slice(&0x011Au16.to_le_bytes());
             tiff.extend_from_slice(&5u16.to_le_bytes());
@@ -13801,7 +13881,7 @@ mod real_worker_tests {
             tiff.extend_from_slice(&0u32.to_le_bytes());
             assert_eq!(tiff.len(), make_off as usize);
             tiff.extend_from_slice(make_bytes);
-            tiff.extend_from_slice(&144u32.to_le_bytes());
+            tiff.extend_from_slice(&72u32.to_le_bytes());
             tiff.extend_from_slice(&1u32.to_le_bytes());
             tiff.extend_from_slice(&144u32.to_le_bytes());
             tiff.extend_from_slice(&1u32.to_le_bytes());
@@ -13840,7 +13920,29 @@ mod real_worker_tests {
         assert_eq!(snap["path"], json!(""));
         assert_eq!(snap["importedPath"], json!(base_jpg.to_string_lossy()));
         assert!((snap["resolutionX"].as_f64().unwrap() - 144.0).abs() < 0.5, "DPI lost on import: {snap}");
-        assert!((snap["resolutionY"].as_f64().unwrap() - 144.0).abs() < 0.5);
+        assert!((snap["resolutionY"].as_f64().unwrap() - 72.0).abs() < 0.5);
+        assert_eq!((&snap["width"], &snap["height"]), (&json!(24), &json!(32)));
+
+        // Exercise the actual remote binding path, including the recipe used for a layer.
+        let worker = Mutex::new(host);
+        let bindings = ["canvas", "active-layer"].into_iter().map(|source| (
+            source.to_string(), McpCanvasBinding {
+                source: source.to_string(), format: "scenario-asset".into(), disk_path: None,
+            }
+        )).collect();
+        let (_, uploads) = resolve_mcp_bindings(McpBindingContext {
+            worker: &worker, session: snap["session"].as_str(), document: Some(&doc_id),
+            incarnation: inc, active_layer_id: snap["layers"][0]["id"].as_str(), scope: None,
+        }, &dir, Some(bindings), &mut json!({})).unwrap();
+        assert_eq!(uploads.len(), 2);
+        for upload in uploads {
+            let bytes = std::fs::read(upload.file_path).unwrap();
+            assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 24);
+            for tag in ["NeuralCam", "NeuralCreator"] {
+                assert!(!bytes.windows(tag.len()).any(|w| w == tag.as_bytes()), "leaked {tag}");
+            }
+        }
+        let mut host = worker.into_inner().unwrap();
 
         // Assign Adobe RGB ICC profile so we verify ICC + EXIF + XMP + DPI all survive export!
         let (cp, _, _) = host
@@ -13902,6 +14004,31 @@ mod real_worker_tests {
             let rid = reimp["data"]["document"].as_str().unwrap().to_string();
             let rinc = reimp["data"]["incarnation"].as_u64().unwrap();
             let _ = host.request("document.close", Some(&rid), Some(rinc), None, json!({}));
+        }
+
+        // Extract the worker-exported Adobe RGB profile, then paste identical
+        // untagged PNG samples with and without that profile into an sRGB image.
+        {
+            use image::ImageDecoder;
+            let mut decoder = image::ImageReader::open(dir.join("out.jpg")).unwrap().into_decoder().unwrap();
+            let profile = dir.join("adobe.icc");
+            std::fs::write(&profile, decoder.icc_profile().unwrap().unwrap()).unwrap();
+            let png = dir.join("layer.png");
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([160, 80, 50, 255])).save(&png).unwrap();
+            let target = host.request("document.create", None, None, None,
+                json!({"width":8,"height":8})).unwrap().0;
+            let id = target["data"]["document"].as_str();
+            let epoch = target["data"]["incarnation"].as_u64();
+            let mut sample = |args| {
+                let paste = host.request("layer.pastePng", id, epoch, None, args).unwrap().0;
+                assert_eq!(paste["ok"], true, "{paste}");
+                let pixel = host.request("color.sample", id, epoch, None, json!({"x":3,"y":3})).unwrap().0;
+                pixel["data"]["documentRgba"][0].as_f64().unwrap()
+            };
+            let plain = sample(json!({"path":png}));
+            let converted = sample(json!({"path":png,"iccPath":profile}));
+            assert!(converted > plain + 0.04, "expected Adobe RGB conversion, {plain} -> {converted}");
+            let _ = host.request("document.close", id, epoch, None, json!({}));
         }
 
         // 4. Extension vs encoder mismatch MUST fail with INVALID_ARGUMENT
@@ -14264,6 +14391,18 @@ mod real_worker_tests {
             "expected blurred mask boundary alpha ~0.5, got {alpha_after}"
         );
 
+        for locked in [true, false] {
+            let changed = host.request("layer.setLockContent", Some(&doc), Some(inc), None,
+                json!({"layerId":l2,"component":"layer","locked":locked})).unwrap().0;
+            assert_eq!(changed["ok"], true, "{changed}");
+            if locked {
+                let blocked = host.request("filter.previewBegin", Some(&doc), Some(inc), None,
+                    json!({"component":"mask","layerId":l2,"operation":"gegl:gaussian-blur",
+                           "properties":{"stdDevX":2.0,"stdDevY":2.0}})).unwrap().0;
+                assert_eq!(blocked["error"]["code"], "TARGET_LOCKED", "{blocked}");
+            }
+        }
+
         // Locked mask rejects filter.previewBegin with TARGET_LOCKED
         let _ = host.request(
             "layer.setLockContent",
@@ -14352,12 +14491,23 @@ mod real_worker_tests {
         .expect("open-as-document conflict resolution");
         assert_eq!(opened["ok"], true);
         assert_eq!(opened["envelope"]["ok"], true);
+        assert_eq!(opened["envelope"]["data"]["snapshot"]["dirty"], true);
         assert_eq!(opened["envelope"]["data"]["snapshot"]["imported"], false);
         assert_eq!(opened["envelope"]["data"]["snapshot"]["importedPath"], "");
         assert!(!cand.exists(), "conflict staging file should be removed after opening as document");
         let new_doc = opened["envelope"]["data"]["document"].as_str().unwrap().to_string();
         let new_inc = opened["envelope"]["data"]["incarnation"].as_u64().unwrap();
-        let _ = worker_mutex.lock().unwrap().request("document.close", Some(&new_doc), Some(new_inc), None, json!({}));
+        let mut worker = worker_mutex.lock().unwrap();
+        let checkpoint = dir.join("conflict-copy.xcf");
+        let copy = worker.request("document.saveCopy", Some(&new_doc), Some(new_inc), None,
+            json!({"destPath": checkpoint})).unwrap().0;
+        assert_eq!(copy["ok"], true, "{copy}");
+        assert_eq!(copy["data"]["snapshot"]["dirty"], true);
+        assert!(checkpoint.is_file());
+        let saved = worker.request("document.save", Some(&new_doc), Some(new_inc), None,
+            json!({"destPath": dir.join("vision.xcf")})).unwrap().0;
+        assert_eq!(saved["data"]["snapshot"]["dirty"], false, "{saved}");
+        let _ = worker.request("document.close", Some(&new_doc), Some(new_inc), None, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

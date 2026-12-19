@@ -136,6 +136,7 @@ typedef struct
   gdouble             baseline;
   gboolean            opacity_updated;
   GArray             *opacity_targets; /* extra OpacityTarget entries for multi-select */
+  GHashTable         *mode_preview_baselines; /* item id -> ModeBaseline */
   GimpNextPaint      *paint;
   GimpDrawable       *paint_drawable;
   GimpNextPaintTool   paint_tool;
@@ -1807,9 +1808,74 @@ clear_opacity_targets (Document *doc,
     gimp_image_flush (doc->image);
 }
 
+typedef struct
+{
+  GimpLayerMode          mode;
+  GimpLayerColorSpace    blend_space;
+  GimpLayerColorSpace    composite_space;
+  GimpLayerCompositeMode composite_mode;
+} ModeBaseline;
+
+/* Changing mode resets all three compositing properties to AUTO. */
+static void
+restore_mode_baseline (GimpLayer          *layer,
+                       const ModeBaseline *base)
+{
+  gimp_layer_set_mode (layer, base->mode, FALSE);
+  gimp_layer_set_blend_space (layer, base->blend_space, FALSE);
+  gimp_layer_set_composite_space (layer, base->composite_space, FALSE);
+  gimp_layer_set_composite_mode (layer, base->composite_mode, FALSE);
+}
+
+static void
+set_layer_mode_preserving_clip (GimpLayer     *layer,
+                                GimpLayerMode  mode,
+                                gboolean       push_undo,
+                                gboolean       already_grouped)
+{
+  GimpLayerCompositeMode prev_comp = gimp_layer_get_composite_mode (layer);
+  gboolean               restore_clip = (prev_comp == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
+  GimpImage             *image = gimp_item_get_image (GIMP_ITEM (layer));
+
+  if (push_undo && restore_clip && ! already_grouped && image)
+    gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_PROPERTIES, "Set layer blend mode");
+  gimp_layer_set_mode (layer, mode, push_undo);
+  if (restore_clip && gimp_layer_get_composite_mode (layer) != prev_comp)
+    gimp_layer_set_composite_mode (layer, prev_comp, push_undo);
+  if (push_undo && restore_clip && ! already_grouped && image)
+    gimp_image_undo_group_end (image);
+}
+
+static void
+clear_mode_preview_baselines (Document *doc,
+                              gboolean  restore)
+{
+  if (! doc->mode_preview_baselines)
+    return;
+  if (restore && doc->image)
+    {
+      GHashTableIter iter;
+      gpointer       key, val;
+
+      g_hash_table_iter_init (&iter, doc->mode_preview_baselines);
+      while (g_hash_table_iter_next (&iter, &key, &val))
+        {
+          gint      id = GPOINTER_TO_INT (key);
+          GimpItem *item = id ? gimp_item_get_by_id (doc->image->gimp, id) : NULL;
+
+          if (GIMP_IS_LAYER (item) &&
+              gimp_item_get_image (item) == doc->image &&
+              gimp_item_is_attached (item))
+            restore_mode_baseline (GIMP_LAYER (item), val);
+        }
+    }
+  g_hash_table_remove_all (doc->mode_preview_baselines);
+}
+
 static void
 cancel_interaction (Document *doc)
 {
+  clear_mode_preview_baselines (doc, TRUE);
   clear_opacity_targets (doc, TRUE);
   g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
   doc->opacity_layer = NULL;
@@ -1839,6 +1905,8 @@ free_document (gpointer data)
 {
   Document *doc = data;
 
+  clear_mode_preview_baselines (doc, FALSE);
+  g_clear_pointer (&doc->mode_preview_baselines, g_hash_table_unref);
   cancel_interaction (doc);
   g_signal_handler_disconnect (doc->image, doc->mask_changed_handler);
   g_clear_pointer (&doc->sel_contours, json_array_unref);
@@ -2033,9 +2101,9 @@ parse_output (Request        *r,
     return invalid (r, "format");
   {
     const gchar *ext_fmt = gimp_next_raster_format (path);
-    if (ext_fmt && ! str_eq (ext_fmt, format))
+    if (! ext_fmt || ! str_eq (ext_fmt, format))
       return fail (r, "INVALID_ARGUMENT",
-                   "Destination file extension does not match export format", "destPath");
+                   "Destination file extension must match export format", "destPath");
   }
   if (json_object_has_member (args, "quality") &&
       (! get_int (args, "quality", &quality) || quality < 1 || quality > 100))
@@ -2048,6 +2116,13 @@ parse_output (Request        *r,
        (depth == 16 && ! str_eq (format, "png") && ! str_eq (format, "tiff")) ||
        (depth == 32 && ! str_eq (format, "tiff") && ! str_eq (format, "hdr"))))
     return invalid (r, "bitDepth");
+  {
+    gboolean strip_meta = FALSE;
+    if (json_object_has_member (args, "stripMetadata") &&
+        ! get_bool (args, "stripMetadata", &strip_meta))
+      return invalid (r, "stripMetadata");
+    out->include_metadata = ! strip_meta;
+  }
   out->dest_path = path;
   out->format = format;
   out->matte_hex = matte;
@@ -2124,13 +2199,13 @@ finalize_import_document (Request *r)
     }
   else if (has_source)
     {
-      /* Explicitly detaching an internal staging path creates a clean untitled document. */
+      /* A detached result has no durable source. Protect it until the first save. */
       gimp_image_set_imported_file (image, NULL);
       doc->imported = FALSE;
     }
   gimp_image_undo_free (image);
   gimp_image_clean_all (image);
-  doc->metadata_dirty = FALSE;
+  doc->metadata_dirty = has_source && ! *source_path;
   snapshot (r);
   return TRUE;
 }
@@ -2150,7 +2225,8 @@ export_image (Request *r)
       ! get_bool (r->args, "allowOverwriteSource", &allow_overwrite_source))
     return invalid (r, "allowOverwriteSource");
   if (! gimp_next_export_image_ex (image, out.dest_path, out.format, out.quality, out.matte_hex,
-                                   out.bit_depth, allow_overwrite_source, &out.bytes, &error))
+                                   out.bit_depth, allow_overwrite_source, out.include_metadata,
+                                   &out.bytes, &error))
     return native_error (r, error, "destPath");
 
   gimp_image_get_resolution (image, &x, &y);
@@ -2335,17 +2411,25 @@ export_recipe (Request *r)
   count = json_array_get_length (entries);
   if (! count || count > G_N_ELEMENTS (outputs))
     return invalid (r, "outputs");
-  for (i = 0; i < count; i++)
-    {
-      node = json_array_get_element (entries, i);
-      if (! JSON_NODE_HOLDS_OBJECT (node))
-        return invalid (r, "outputs");
-      if (! parse_output (r, json_node_get_object (node), "png", &outputs[i]))
-        return FALSE;
-      if (! get_number (json_node_get_object (node), "scale", &outputs[i].scale) ||
-          outputs[i].scale < 0.05 || outputs[i].scale > 16)
-        return invalid (r, "scale");
-    }
+  {
+    gboolean strip_all_meta = FALSE;
+    if (json_object_has_member (r->args, "stripMetadata") &&
+        ! get_bool (r->args, "stripMetadata", &strip_all_meta))
+      return invalid (r, "stripMetadata");
+    for (i = 0; i < count; i++)
+      {
+        node = json_array_get_element (entries, i);
+        if (! JSON_NODE_HOLDS_OBJECT (node))
+          return invalid (r, "outputs");
+        if (! parse_output (r, json_node_get_object (node), "png", &outputs[i]))
+          return FALSE;
+        if (strip_all_meta)
+          outputs[i].include_metadata = FALSE;
+        if (! get_number (json_node_get_object (node), "scale", &outputs[i].scale) ||
+            outputs[i].scale < 0.05 || outputs[i].scale > 16)
+          return invalid (r, "scale");
+      }
+  }
   if (! gimp_next_export_recipe (image, layer, &bounds, trim, sampler, outputs, count, &error))
     return native_error (r, error, "destPath");
 
@@ -2933,7 +3017,6 @@ change_layer (Request   *r,
       GPtrArray *targets = resolve_target_layers (r, layer, FALSE);
       gint       mode;
       gboolean   preview_only = FALSE;
-      gboolean   has_baseline = FALSE;
       gint       baseline = 0;
       guint      i;
 
@@ -2992,18 +3075,40 @@ change_layer (Request   *r,
                     }
                 }
             }
-          has_baseline = TRUE;
         }
 
       if (preview_only)
         {
           gboolean any_changed = FALSE;
+          if (! r->doc->mode_preview_baselines)
+            r->doc->mode_preview_baselines = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
           for (i = 0; i < targets->len; i++)
             {
               GimpLayer *l = g_ptr_array_index (targets, i);
+              gint       lid = gimp_item_get_id (GIMP_ITEM (l));
+              gpointer   key = GINT_TO_POINTER (lid);
+
+              ModeBaseline *base = g_hash_table_lookup (r->doc->mode_preview_baselines, key);
+
+              if (base && base->mode == mode)
+                {
+                  restore_mode_baseline (l, base);
+                  g_hash_table_remove (r->doc->mode_preview_baselines, key);
+                  any_changed = TRUE;
+                  continue;
+                }
+              if (! base && gimp_layer_get_mode (l) != mode)
+                {
+                  base = g_new (ModeBaseline, 1);
+                  base->mode = gimp_layer_get_mode (l);
+                  base->blend_space = gimp_layer_get_blend_space (l);
+                  base->composite_space = gimp_layer_get_composite_space (l);
+                  base->composite_mode = gimp_layer_get_composite_mode (l);
+                  g_hash_table_insert (r->doc->mode_preview_baselines, key, base);
+                }
               if (gimp_layer_get_mode (l) != mode)
                 {
-                  gimp_layer_set_mode (l, mode, FALSE);
+                  set_layer_mode_preserving_clip (l, (GimpLayerMode) mode, FALSE, FALSE);
                   any_changed = TRUE;
                 }
             }
@@ -3015,32 +3120,9 @@ change_layer (Request   *r,
         {
           guint changed_count = 0;
 
-          if (has_baseline)
-            {
-              if (layer)
-                {
-                  gboolean in_targets = FALSE;
-                  for (i = 0; i < targets->len; i++)
-                    {
-                      if (g_ptr_array_index (targets, i) == layer)
-                        {
-                          in_targets = TRUE;
-                          break;
-                        }
-                    }
-                  if (in_targets && gimp_layer_get_mode (layer) != baseline)
-                    gimp_layer_set_mode (layer, baseline, FALSE);
-                }
-              else
-                {
-                  for (i = 0; i < targets->len; i++)
-                    {
-                      GimpLayer *l = g_ptr_array_index (targets, i);
-                      if (gimp_layer_get_mode (l) != baseline)
-                        gimp_layer_set_mode (l, baseline, FALSE);
-                    }
-                }
-            }
+          /* The worker restored each actual baseline before validation. Never
+           * apply a caller's single baselineMode to a heterogeneous selection.
+           */
           for (i = 0; i < targets->len; i++)
             {
               GimpLayer *l = g_ptr_array_index (targets, i);
@@ -3060,7 +3142,7 @@ change_layer (Request   *r,
             {
               GimpLayer *l = g_ptr_array_index (targets, i);
               if (gimp_layer_get_mode (l) != mode)
-                gimp_layer_set_mode (l, mode, TRUE);
+                set_layer_mode_preserving_clip (l, (GimpLayerMode) mode, TRUE, changed_count > 1);
             }
           if (changed_count > 1)
             gimp_image_undo_group_end (r->doc->image);
@@ -10420,6 +10502,8 @@ paste_png_layer_cmd (Request *r)
   GimpImage   *image = r->doc->image;
   const gchar *path = get_string (r->args, "path");
   const gchar *name = optional_string (r->args, "name", "Pasted Layer");
+  const gchar *icc_path = optional_string (r->args, "iccPath", NULL);
+  g_autoptr (GimpColorProfile) src_profile = NULL;
   GdkPixbuf   *pixbuf;
   GimpLayer   *layer;
   GimpLayer   *parent = NULL;
@@ -10432,13 +10516,24 @@ paste_png_layer_cmd (Request *r)
     return invalid (r, "path");
   if (! valid_name (name))
     return invalid (r, "name");
+  if (json_object_has_member (r->args, "iccPath"))
+    {
+      if (! icc_path || ! g_path_is_absolute (icc_path))
+        return invalid (r, "iccPath");
+      {
+        g_autoptr (GFile) icc_file = g_file_new_for_path (icc_path);
+        src_profile = gimp_color_profile_new_from_file (icc_file, &error);
+        if (! src_profile)
+          return native_error (r, error, "iccPath");
+      }
+    }
   if ((json_object_has_member (r->args, "parentId") || json_object_has_member (r->args, "position")) &&
       ! layer_destination (r, NULL, &parent, &position))
     return FALSE;
 
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
-  if (raw || is_deep_png (path))
+  if (raw || src_profile != NULL || is_deep_png (path))
     {
       g_autoptr (GeglBuffer) decoded = NULL;
 
@@ -10462,10 +10557,13 @@ paste_png_layer_cmd (Request *r)
           if (! decoded)
             return native_error (r, error, "path");
         }
-      layer = gimp_layer_new_from_gegl_buffer (decoded, image,
-                                               gimp_image_get_layer_format (image, TRUE),
-                                               name, 1.0, GIMP_LAYER_MODE_NORMAL,
-                                               raw ? gimp_color_managed_get_color_profile (GIMP_COLOR_MANAGED (image)) : NULL);
+      layer = gimp_layer_new_from_gegl_buffer (
+                decoded, image,
+                gimp_image_get_layer_format (image, TRUE),
+                name, 1.0, GIMP_LAYER_MODE_NORMAL,
+                src_profile
+                  ? src_profile
+                  : (raw ? gimp_color_managed_get_color_profile (GIMP_COLOR_MANAGED (image)) : NULL));
     }
   else
     {
@@ -10578,6 +10676,16 @@ layer_command (Request *r)
   const gchar *cmd = r->command;
   GimpLayer   *layer;
 
+  /* Restore the complete hover selection before resolving a commit, including
+   * commits with invalid targets, an explicit preview:false, or a new selection.
+   */
+  if (str_eq (cmd, "layer.setMode"))
+    {
+      gboolean preview = FALSE;
+
+      if (! get_bool (r->args, "preview", &preview) || ! preview)
+        clear_mode_preview_baselines (doc, TRUE);
+    }
   if (str_eq (cmd, "layer.placeLinked"))
     return link_asset (r, NULL);
   if (str_eq (cmd, "layer.create"))
@@ -10704,8 +10812,9 @@ layer_command (Request *r)
           GimpLayerMask *mask = gimp_layer_get_mask (layer);
           if (! mask)
             return fail (r, "INVALID_TARGET", "Layer has no mask", "component");
-          if (gimp_item_get_lock_content (GIMP_ITEM (mask)))
-            return fail (r, "TARGET_LOCKED", "Mask content is locked", "layerId");
+          if (gimp_item_get_lock_content (GIMP_ITEM (mask)) ||
+              gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+            return fail (r, "TARGET_LOCKED", "Mask or owning layer content is locked", "layerId");
           target_drawable = GIMP_DRAWABLE (mask);
         }
       return preview_begin (r, target_drawable);

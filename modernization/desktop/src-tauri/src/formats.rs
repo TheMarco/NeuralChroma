@@ -1622,6 +1622,8 @@ fn read_psd_layers(
             pos = pos.saturating_add(padded).min(extra_end);
         }
 
+        // Both Pascal and Unicode names must fit the worker's UTF-8 byte limit.
+        name.truncate(name.floor_char_boundary(240));
         pos = extra_end;
         recs.push(RawLayerRec {
             top,
@@ -3772,6 +3774,30 @@ mod tests {
         assert!(read_psd_multilayer(&deep_path, &dir.join("dec3")).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn psd_pascal_and_unicode_layer_names_fit_worker_byte_limit() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("psd-names"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("names.psd");
+        let pixels = vec![255; 16];
+        let prefix = "a".repeat(239);
+        let layer = PsdExportLayer {
+            kind: PsdLayerKind::Pixel, name: format!("{prefix}🦊{}", "b".repeat(30)),
+            x: 0, y: 0, width: 2, height: 2, opacity: 1.0, visible: true,
+            mode: "normal".into(), clipped: false, rgba: pixels.clone(), rgba16: None, mask: None,
+        };
+        write_psd_multilayer_with_dpi(&path, 2, 2, 72.0, 72.0, &[layer], &pixels).unwrap();
+        let (_, _, layers) = read_psd_multilayer(&path, &dir).unwrap();
+        assert_eq!(layers[0].name, prefix);
+        let mut raw = fs::read(&path).unwrap();
+        let tag = raw.windows(8).position(|w| w == b"8BIMluni").unwrap();
+        raw[tag + 4..tag + 8].copy_from_slice(b"skip");
+        fs::write(&path, raw).unwrap();
+        let (_, _, layers) = read_psd_multilayer(&path, &dir).unwrap();
+        assert_eq!(layers[0].name, format!("{prefix}_"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

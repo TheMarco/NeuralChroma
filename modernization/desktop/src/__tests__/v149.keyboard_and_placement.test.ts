@@ -68,15 +68,15 @@ describe("Round 2 Blocking #5: Escape works in <select>, number, and color input
 });
 
 describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placement & curvature-preserving stroke compaction", () => {
-  it("scales smaller AI results UP proportionally (contain) without stretching or postage-stamping", () => {
+  it("centers the dimensions returned by the Rust fitter without a second upscale", () => {
     // Round 3 Blocking #1: 1536x1024 on 6000x4000 Full Canvas fills the entire 6000x4000 canvas!
     const full = computeUnmaskedPlacement({
       targetX: 0,
       targetY: 0,
       targetWidth: 6000,
       targetHeight: 4000,
-      imageWidth: 1536,
-      imageHeight: 1024,
+      imageWidth: 6000,
+      imageHeight: 4000,
     });
     expect(full).toEqual({ x: 0, y: 0, width: 6000, height: 4000 });
 
@@ -86,8 +86,8 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
       targetY: 0,
       targetWidth: 1920,
       targetHeight: 1080,
-      imageWidth: 1024,
-      imageHeight: 1024,
+      imageWidth: 1080,
+      imageHeight: 1080,
     });
     expect(square).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
 
@@ -109,20 +109,20 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
       targetY: 0,
       targetWidth: 6000,
       targetHeight: 4000,
-      imageWidth: 256,
-      imageHeight: 256,
+      imageWidth: 1024,
+      imageHeight: 1024,
     });
     expect(tiny).toEqual({ x: 2488, y: 1488, width: 1024, height: 1024 });
   });
 
-  it("scales oversized images proportionally (contain) without aspect distortion and respects non-zero Active Layer offsets", () => {
+  it("centers a fitted square at non-zero Active Layer offsets", () => {
     const res = computeUnmaskedPlacement({
       targetX: 320,
       targetY: 140,
       targetWidth: 600,
       targetHeight: 300,
-      imageWidth: 1200,
-      imageHeight: 1200,
+      imageWidth: 300,
+      imageHeight: 300,
     });
     // Must fit inside 600x300 as 300x300 (1:1 aspect preserved!), centered at x = 320 + 150 = 470, y = 140
     expect(res.width).toBe(300);

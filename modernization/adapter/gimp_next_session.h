@@ -120,6 +120,7 @@ gboolean    gimp_next_export_image_ex    (GimpImage        *image,
                                           const gchar      *matte_hex,
                                           gint              bit_depth,
                                           gboolean          allow_overwrite_source,
+                                          gboolean          include_metadata,
                                           goffset          *bytes,
                                           GError          **error);
 gboolean    gimp_next_estimate_export_size (GimpImage      *image,

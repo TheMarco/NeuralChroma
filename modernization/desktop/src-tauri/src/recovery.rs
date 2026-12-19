@@ -129,6 +129,8 @@ impl Drop for CheckpointWriteLease {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryEntry {
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
     pub doc_key: String,
     pub display_name: String,
     pub source_path: String,
@@ -224,6 +226,22 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+impl RecoveryEntry {
+    fn owned_elsewhere(&self) -> bool {
+        match self.owner_pid {
+            Some(pid) => pid != std::process::id() && crate::worker::process_is_alive(pid),
+            None => is_secondary_instance(), // Legacy manifests predate ownership stamps.
+        }
+    }
+}
+
+fn ensure_writable(manifest: &RecoveryManifest, key: &str) -> Result<(), String> {
+    if manifest.entries.iter().any(|e| e.doc_key == key && e.owned_elsewhere()) {
+        return Err("Another running instance owns this document's recovery checkpoint".into());
+    }
+    Ok(())
+}
+
 /// Atomically allocates a unique, non-colliding checkpoint destination under
 /// `MANIFEST_LOCK`, avoiding open source paths, currently registered manifest
 /// paths, and any concurrent in-flight checkpoint writes.
@@ -237,6 +255,7 @@ pub fn begin_checkpoint_write(
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
     let _lock = ManifestLock::acquire(&root)?;
     let manifest = load_manifest_raw(&root);
+    ensure_writable(&manifest, doc_key)?;
     let prev_gen = manifest
         .entries
         .iter()
@@ -427,6 +446,7 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     };
     let mut manifest = load_manifest_raw(&root);
     let mut valid = Vec::new();
+    let mut protected = Vec::new();
     let mut changed = false;
 
     let in_flight_snapshot: HashSet<PathBuf> = in_flight_checkpoints()
@@ -435,6 +455,10 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
         .clone();
 
     for mut entry in manifest.entries.drain(..) {
+        if entry.owned_elsewhere() {
+            protected.push(entry);
+            continue;
+        }
         let cp = PathBuf::from(&entry.checkpoint_path);
         if in_flight_snapshot.iter().any(|p| same_file_path(&cp, p)) {
             // Never quarantine a checkpoint path currently being written concurrently.
@@ -455,7 +479,7 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
     if changed {
         let updated = RecoveryManifest {
             schema: 1,
-            entries: valid.clone(),
+            entries: valid.iter().cloned().chain(protected).collect(),
         };
         let _ = save_manifest_atomic(&root, &updated);
     }
@@ -474,6 +498,13 @@ pub fn record_checkpoint(
 ) -> Result<RecoveryEntry, String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
+    // Recheck under the cross-process manifest lock after the worker write.
+    let _lock = ManifestLock::acquire(&root)?;
+    let mut manifest = load_manifest_raw(&root);
+    ensure_writable(&manifest, &doc_key)?;
+    if manifest.entries.iter().any(|e| same_file_path(Path::new(&e.checkpoint_path), checkpoint_path) && e.owned_elsewhere()) {
+        return Err("Another running instance owns this checkpoint file".into());
+    }
     let bytes = fs::read(checkpoint_path)
         .map_err(|e| format!("Cannot read checkpoint file for verification: {e}"))?;
     if !bytes.starts_with(b"gimp xcf") {
@@ -482,8 +513,6 @@ pub fn record_checkpoint(
     }
     let digest = sha256_hex(&bytes);
 
-    let _lock = ManifestLock::acquire(&root)?;
-    let mut manifest = load_manifest_raw(&root);
     let prev_gen = manifest
         .entries
         .iter()
@@ -498,6 +527,7 @@ pub fn record_checkpoint(
     };
 
     let mut entry = RecoveryEntry {
+        owner_pid: Some(std::process::id()),
         doc_key: doc_key.clone(),
         display_name,
         source_path,
@@ -531,6 +561,7 @@ pub fn discard_doc(config_dir: &Path, doc_key: &str) -> Result<(), String> {
     }
     let _lock = ManifestLock::acquire(&root)?;
     let mut manifest = load_manifest_raw(&root);
+    ensure_writable(&manifest, doc_key)?;
     let to_remove: Vec<String> = manifest
         .entries
         .iter()
@@ -597,6 +628,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn live_foreign_checkpoint_survives_discard_and_replacement_until_owner_exits() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("foreign-recovery"));
+        let root = recovery_root(&dir);
+        let cp = next_checkpoint_path(&dir, "project", 0).unwrap();
+        fs::write(&cp, b"gimp xcf v014 original").unwrap();
+        let record = |path: &Path| record_checkpoint(&dir, "project".into(), "a".into(), String::new(), 1, 2, 2, path);
+        let mut entry = record(&cp).unwrap();
+        assert_eq!(entry.owner_pid, Some(std::process::id()));
+        let mut legacy = serde_json::to_value(&entry).unwrap();
+        legacy.as_object_mut().unwrap().remove("ownerPid");
+        assert!(serde_json::from_value::<RecoveryEntry>(legacy).unwrap().owner_pid.is_none());
+        let mut owner = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        entry.owner_pid = Some(owner.id());
+        save_manifest_atomic(&root, &RecoveryManifest { schema: 1, entries: vec![entry] }).unwrap();
+        let other = root.join("replacement.xcf");
+        fs::write(&other, b"gimp xcf v014 new").unwrap();
+        assert!(begin_checkpoint_write(&dir, "project", &[]).is_err());
+        assert!(record(&other).is_err());
+        assert!(discard_doc(&dir, "project").is_err());
+        assert!(list_recoverable(&dir).is_empty());
+        assert_eq!(load_manifest_raw(&root).entries[0].owner_pid, Some(owner.id()));
+        assert_eq!(fs::read(&cp).unwrap(), b"gimp xcf v014 original");
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        assert_eq!(list_recoverable(&dir).len(), 1);
+        discard_doc(&dir, "project").unwrap();
+        assert!(!cp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sha256_matches_standard_vector() {
