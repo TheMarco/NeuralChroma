@@ -9,6 +9,9 @@ import {
   importXmpPresets,
 } from "../protocol";
 import {
+  StudioCommitMeta,
+  extendedLinearToSrgb,
+  extendedSrgbToLinear,
   loadStudioSourceBuffer,
   processDevelopFloat32,
 } from "../utils/studioPixelPipeline";
@@ -81,7 +84,13 @@ interface DevelopStudioDialogProps {
   initialXmpPreset?: ImportedXmpPreset | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    w: number,
+    h: number,
+    asNewLayerName?: string,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
@@ -99,6 +108,8 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const srcImageRef = useRef<{
     w: number;
     h: number;
+    revision?: number;
+    session?: string;
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     previewW: number;
@@ -330,6 +341,8 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         srcImageRef.current = {
           w: buf.w,
           h: buf.h,
+          revision: buf.revision,
+          session: buf.session,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           previewW: buf.pw,
@@ -348,7 +361,10 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
 
   const processBuffer = (src: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(src.length);
-    const evMult = Math.pow(2, exposure);
+    const hasExposure = Math.abs(exposure) > 1e-6;
+    const evMult = hasExposure ? Math.pow(2, exposure) : 1;
+    const applyExposure = (v: number) =>
+      hasExposure ? extendedLinearToSrgb(extendedSrgbToLinear(v) * evMult) : v;
     const conFactor = 1 + contrast * 0.9;
     const [shR, shG, shB] = hexToRgb(splitShadowHex);
     const [hiR, hiG, hiB] = hexToRgb(splitHighHex);
@@ -369,7 +385,10 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       localLumBlur = new Float32Array(w * h);
       for (let i = 0; i < w * h; i++) {
         const o = i * 4;
-        lum[i] = (0.2126 * src[o] + 0.7152 * src[o + 1] + 0.0722 * src[o + 2]) / 255;
+        const lr = applyExposure(src[o] / 255);
+        const lg = applyExposure(src[o + 1] / 255);
+        const lb = applyExposure(src[o + 2] / 255);
+        lum[i] = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
       }
       const rad = Math.max(2, Math.min(10, Math.round(Math.min(w, h) * 0.012)));
       const win = rad * 2 + 1;
@@ -396,12 +415,15 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       const o = i * 4;
       const a = src[o + 3];
       if (a === 0) {
+        out[o] = src[o];
+        out[o + 1] = src[o + 1];
+        out[o + 2] = src[o + 2];
         out[o + 3] = 0;
         continue;
       }
-      let r = (src[o] / 255) * evMult;
-      let g = (src[o + 1] / 255) * evMult;
-      let b = (src[o + 2] / 255) * evMult;
+      let r = applyExposure(src[o] / 255);
+      let g = applyExposure(src[o + 1] / 255);
+      let b = applyExposure(src[o + 2] / 255);
 
       // Temp & Tint
       if (temp !== 0 || tint !== 0) {
@@ -433,7 +455,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         const curLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         const clampedL = Math.max(0, Math.min(1, curLum));
         const midMask = 4 * clampedL * (1 - clampedL); // peaks at 0.5, tapers cleanly to 0 at blacks/whites
-        const detail = (curLum - localLumBlur[i] * evMult) * clarity * midMask * 1.15;
+        const detail = (curLum - localLumBlur[i]) * clarity * midMask * 1.15;
         r += detail;
         g += detail;
         b += detail;
@@ -579,6 +601,10 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const handleCommit = async (asNewLayer: boolean) => {
     const src = srcImageRef.current;
     if (!src) return;
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+    };
     if (src.rgbaF32) {
       const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {
         exposure,
@@ -602,12 +628,18 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         hdrGain,
         hdrComp,
       });
-      await onCommit(finalF32, src.w, src.h, asNewLayer ? "Develop Grade" : undefined);
+      await onCommit(finalF32, src.w, src.h, asNewLayer ? "Develop Grade" : undefined, commitMeta);
       onClose();
       return;
     }
     const finalBuf = processBuffer(src.rgba, src.w, src.h);
-    await onCommit(new Uint8Array(finalBuf.buffer), src.w, src.h, asNewLayer ? "Develop Grade" : undefined);
+    await onCommit(
+      new Uint8Array(finalBuf.buffer),
+      src.w,
+      src.h,
+      asNewLayer ? "Develop Grade" : undefined,
+      commitMeta
+    );
     onClose();
   };
 

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Aperture, Eye, Sparkle, Stack, X } from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
 import {
+  StudioCommitMeta,
   extractChannelPlateFloat32,
   loadStudioSourceBuffer,
   processBlendIfFloat32,
@@ -17,7 +18,13 @@ interface ChannelsStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onApplyRgbaToLayer: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onApplyRgbaToLayer: (
+    rgba: Uint8Array | Float32Array,
+    w: number,
+    h: number,
+    asNewLayerName?: string,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
@@ -35,6 +42,8 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const srcRef = useRef<{
     w: number;
     h: number;
+    revision?: number;
+    session?: string;
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -77,6 +86,8 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
         srcRef.current = {
           w: buf.w,
           h: buf.h,
+          revision: buf.revision,
+          session: buf.session,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -237,23 +248,25 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const handleApplyBlendIf = async () => {
     const src = srcRef.current;
     if (!src) return;
+    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
     if (src.rgbaF32) {
       const fullF32 = processBlendIfFloat32(src.rgbaF32, blackLo, blackHi, whiteLo, whiteHi);
-      await onApplyRgbaToLayer(fullF32, src.w, src.h);
+      await onApplyRgbaToLayer(fullF32, src.w, src.h, undefined, commitMeta);
       onClose();
       return;
     }
     const full = computeBlendIfRgba(src.rgba);
-    await onApplyRgbaToLayer(new Uint8Array(full.buffer), src.w, src.h);
+    await onApplyRgbaToLayer(new Uint8Array(full.buffer), src.w, src.h, undefined, commitMeta);
     onClose();
   };
 
   const handleExtractChannelLayer = async () => {
     const src = srcRef.current;
     if (!src) return;
+    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
     if (src.rgbaF32) {
       const outF32 = extractChannelPlateFloat32(src.rgbaF32, channel);
-      await onApplyRgbaToLayer(outF32, src.w, src.h, `Plate · ${channel.toUpperCase()}`);
+      await onApplyRgbaToLayer(outF32, src.w, src.h, `Plate · ${channel.toUpperCase()}`, commitMeta);
       onClose();
       return;
     }
@@ -286,7 +299,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
       out[o + 2] = v;
       out[o + 3] = 255;
     }
-    await onApplyRgbaToLayer(out, src.w, src.h, `Plate · ${channel.toUpperCase()}`);
+    await onApplyRgbaToLayer(out, src.w, src.h, `Plate · ${channel.toUpperCase()}`, commitMeta);
     onClose();
   };
 

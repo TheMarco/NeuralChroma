@@ -2041,6 +2041,7 @@ async fn mcp_run_tool(
     document: Option<String>,
     incarnation: Option<u64>,
     active_layer_id: Option<String>,
+    scope: Option<String>,
 ) -> Result<McpRunJob, String> {
     tauri::async_runtime::spawn_blocking(move || {
         mcp_run_tool_sync(
@@ -2052,6 +2053,7 @@ async fn mcp_run_tool(
             document,
             incarnation,
             active_layer_id,
+            scope,
         )
     })
     .await
@@ -2086,6 +2088,7 @@ fn mcp_run_tool_sync(
     document: Option<String>,
     incarnation: Option<u64>,
     active_layer_id: Option<String>,
+    scope: Option<String>,
 ) -> Result<McpRunJob, String> {
     let state = app.state::<AppState>();
     let session = state.worker.lock().ok().and_then(|h| h.session_id().map(str::to_owned));
@@ -2095,12 +2098,78 @@ fn mcp_run_tool_sync(
         .find(|s| s.id == server_id)
         .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
 
+    let context = McpBindingContext {
+        worker: &state.worker,
+        session: session.as_deref(),
+        document: document.as_deref(),
+        incarnation: incarnation.unwrap_or(1),
+        active_layer_id: active_layer_id.as_deref(),
+        scope: scope.as_deref(),
+    };
+    let (captured_region, deferred_uploads) = resolve_mcp_bindings(context, &dir, bindings, &mut arguments)?;
+
+    // If inline edit requested aspect-matched dimensions (e.g. GPT Image 2 width/height in multiples of 16),
+    // automatically match the captured selection's exact aspect ratio so there is zero stretching!
+    if let (Some(region), Some(params_obj)) = (
+        captured_region.as_ref(),
+        arguments
+            .get_mut("parameters")
+            .and_then(Value::as_object_mut),
+    ) {
+        if params_obj.remove("__nc_match_aspect__").is_some() {
+            let rw = (region.width.max(1)) as f64;
+            let rh = (region.height.max(1)) as f64;
+            let min_side = rw.min(rh);
+            let max_side = rw.max(rh);
+            let scale = if min_side < 512.0 {
+                (512.0 / min_side).min(1536.0 / max_side)
+            } else if max_side > 1536.0 {
+                1536.0 / max_side
+            } else {
+                1.0
+            };
+            let w16 = ((((rw * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
+            let h16 = ((((rh * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
+            params_obj.insert("width".to_string(), json!(w16));
+            params_obj.insert("height".to_string(), json!(h16));
+        }
+    }
+
+    state.mcp.start_tool_call(
+        &dir,
+        server,
+        tool_name,
+        arguments,
+        deferred_uploads,
+        document,
+        session,
+        incarnation,
+        captured_region,
+    )
+}
+
+struct McpBindingContext<'a> {
+    worker: &'a Mutex<WorkerHost>,
+    session: Option<&'a str>,
+    document: Option<&'a str>,
+    incarnation: u64,
+    active_layer_id: Option<&'a str>,
+    scope: Option<&'a str>,
+}
+
+fn resolve_mcp_bindings(
+    context: McpBindingContext<'_>,
+    dir: &Path,
+    bindings: Option<std::collections::HashMap<String, McpCanvasBinding>>,
+    arguments: &mut Value,
+) -> Result<(Option<McpCapturedRegion>, Vec<McpDeferredUpload>), String> {
+    let McpBindingContext { worker, session, document, incarnation: inc, active_layer_id, scope } = context;
     let mut captured_region: Option<McpCapturedRegion> = None;
     let mut deferred_uploads: Vec<McpDeferredUpload> = Vec::new();
 
     if let Some(bind_map) = bindings {
         if !bind_map.is_empty() {
-            let stage_dir = McpManager::jobs_root(&dir).join(format!(
+            let stage_dir = McpManager::jobs_root(dir).join(format!(
                 "inputs-{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2119,7 +2188,13 @@ fn mcp_run_tool_sync(
                 .as_object_mut()
                 .ok_or_else(|| "MCP tool arguments must be a JSON object".to_string())?;
 
-            for (param_name, binding) in bind_map {
+            // Parameter order controls staging and uploads, never placement.
+            // A selection wins over the active layer, which wins over canvas.
+            let has_selection = bind_map.values().any(|b| matches!(b.source.as_str(), "selection-crop" | "selection-mask"));
+            let has_layer = bind_map.values().any(|b| b.source == "active-layer");
+            let mut ordered: Vec<_> = bind_map.into_iter().collect();
+            ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (param_name, binding) in ordered {
                 let png_path: PathBuf = match binding.source.as_str() {
                     "disk-file" => {
                         let p = binding
@@ -2134,22 +2209,18 @@ fn mcp_run_tool_sync(
                             p.clone()
                         } else {
                             let doc_id = document
-                                .as_deref()
                                 .ok_or_else(|| "Open a document before binding Full Canvas".to_string())?;
-                            let inc = incarnation.unwrap_or(1);
                             let dest = stage_dir.join("canvas.png");
-                            let mut host = state
-                                .worker
-                                .lock()
+                            let mut host = worker.lock()
                                 .map_err(|_| "Worker host lock poisoned".to_string())?;
-                            if captured_region.is_none() {
-                                let snap = fetch_snapshot_locked(&mut host, session.as_deref(), doc_id, inc)?;
-                                captured_region = Some(mcp_region_from_snapshot(&snap, active_layer_id.as_deref(), false)?);
+                            if !has_selection && !has_layer {
+                                let snap = fetch_snapshot_locked(&mut host, session, doc_id, inc)?;
+                                captured_region = Some(mcp_region_from_snapshot(&snap, active_layer_id, false)?);
                             }
                             let (resp, _, _) = host
                                 .request_bound(
                                     "document.exportImage",
-                                    session.as_deref(),
+                                    session,
                                     Some(doc_id),
                                     Some(inc),
                                     None,
@@ -2176,30 +2247,27 @@ fn mcp_run_tool_sync(
                             p.clone()
                         } else {
                             let doc_id = document
-                                .as_deref()
                                 .ok_or_else(|| "Open a document before binding Active Layer".to_string())?;
-                            let inc = incarnation.unwrap_or(1);
                             let lid = active_layer_id
-                                .as_deref()
                                 .ok_or_else(|| "Select a layer before binding Active Layer".to_string())?;
                             let dest = stage_dir.join("layer.png");
-                            let mut host = state
-                                .worker
-                                .lock()
+                            let mut host = worker.lock()
                                 .map_err(|_| "Worker host lock poisoned".to_string())?;
-                            if captured_region.is_none() {
-                                let snap = fetch_snapshot_locked(&mut host, session.as_deref(), doc_id, inc)?;
+                            let snap = fetch_snapshot_locked(&mut host, session, doc_id, inc)?;
+                            let layer = find_layer_in_snapshot(&snap, lid).ok_or("Active layer no longer exists")?;
+                            let kind = if layer["kind"] == "group" { "group" } else { "layer" };
+                            if !has_selection {
                                 captured_region = Some(mcp_region_from_snapshot(&snap, Some(lid), true)?);
                             }
                             let (resp, _, _) = host
                                 .request_bound(
                                     "export.recipeRun",
-                                    session.as_deref(),
+                                    session,
                                     Some(doc_id),
                                     Some(inc),
                                     None,
                                     json!({
-                                        "source": { "kind": "layer", "layerId": lid },
+                                        "source": { "kind": kind, "layerId": lid },
                                         "bounds": { "mode": "layer" },
                                         "sampling": "linear",
                                         "trim": false,
@@ -2226,19 +2294,15 @@ fn mcp_run_tool_sync(
                     "selection-crop" | "selection-mask" => {
                         if cached_sel_crop.is_none() {
                             let doc_id = document
-                                .as_deref()
                                 .ok_or_else(|| "Open a document with a selection first".to_string())?;
-                            let inc = incarnation.unwrap_or(1);
                             let crop_dest = stage_dir.join("selection_crop.png");
                             let mask_dest = stage_dir.join("selection_mask.png");
-                            let mut host = state
-                                .worker
-                                .lock()
+                            let mut host = worker.lock()
                                 .map_err(|_| "Worker host lock poisoned".to_string())?;
                             let (resp, _, _) = host
                                 .request_bound(
                                     "assist.capturePatch",
-                                    session.as_deref(),
+                                    session,
                                     Some(doc_id),
                                     Some(inc),
                                     None,
@@ -2265,7 +2329,7 @@ fn mcp_run_tool_sync(
                                 height: data["bounds"]["height"].as_i64().unwrap_or(1) as i32,
                                 mask_path: Some(mask_dest.display().to_string()),
                                 source_revision: data["revision"].as_u64(),
-                                source_layer_id: active_layer_id.clone(),
+                                source_layer_id: active_layer_id.map(str::to_owned),
                             });
                             cached_sel_crop = Some(crop_dest);
                             cached_sel_mask = Some(mask_dest);
@@ -2322,44 +2386,15 @@ fn mcp_run_tool_sync(
         }
     }
 
-    // If inline edit requested aspect-matched dimensions (e.g. GPT Image 2 width/height in multiples of 16),
-    // automatically match the captured selection's exact aspect ratio so there is zero stretching!
-    if let (Some(region), Some(params_obj)) = (
-        captured_region.as_ref(),
-        arguments
-            .get_mut("parameters")
-            .and_then(Value::as_object_mut),
-    ) {
-        if params_obj.remove("__nc_match_aspect__").is_some() {
-            let rw = (region.width.max(1)) as f64;
-            let rh = (region.height.max(1)) as f64;
-            let min_side = rw.min(rh);
-            let max_side = rw.max(rh);
-            let scale = if min_side < 512.0 {
-                (512.0 / min_side).min(1536.0 / max_side)
-            } else if max_side > 1536.0 {
-                1536.0 / max_side
-            } else {
-                1.0
-            };
-            let w16 = ((((rw * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
-            let h16 = ((((rh * scale) / 16.0).round() as u32) * 16).clamp(64, 2048);
-            params_obj.insert("width".to_string(), json!(w16));
-            params_obj.insert("height".to_string(), json!(h16));
+    // Prompt-only tools may have no input images to establish placement.
+    if captured_region.is_none() && scope == Some("layer") {
+        if let (Some(doc_id), Some(lid)) = (document, active_layer_id) {
+            let mut host = worker.lock().map_err(|_| "Worker host lock poisoned")?;
+            let snap = fetch_snapshot_locked(&mut host, session, doc_id, inc)?;
+            captured_region = Some(mcp_region_from_snapshot(&snap, Some(lid), true)?);
         }
     }
-
-    state.mcp.start_tool_call(
-        &dir,
-        server,
-        tool_name,
-        arguments,
-        deferred_uploads,
-        document,
-        session,
-        incarnation,
-        captured_region,
-    )
+    Ok((captured_region, deferred_uploads))
 }
 
 #[tauri::command]
@@ -4842,16 +4877,22 @@ fn export_studio_frame(
 ) -> Result<Vec<u8>, String> {
     let mut temps = TempFileGuard::default();
     let path = temps.path(dir, "studio", "rgba");
-    let (env, _, _) = worker.lock().map_err(|_| "Worker lock poisoned")?
-        .request("layer.exportPng", Some(document), Some(incarnation), None,
+    let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+    let session = host.session_id().map(str::to_owned);
+    let (env, _, _) = host
+        .request_bound("layer.exportPng", session.as_deref(), Some(document), Some(incarnation), None,
             json!({"layerId":layer_id, "path":path, "raw":true, "preserveDepth":true}))
         .map_err(host_error)?;
     if env["ok"] != true {
         return Err(worker_step_error(&env));
     }
     let data = &env["data"];
+    let session = session.or_else(|| host.session_id().map(str::to_owned)).ok_or("Missing worker session")?;
+    let revision = export_revision_locked(&mut host, data, &session, document, incarnation)?;
+    drop(host);
     let meta = json!({"width":data["width"], "height":data["height"],
-        "offsetX":data["x"], "offsetY":data["y"], "bitDepth":data["bitDepth"]});
+        "offsetX":data["x"], "offsetY":data["y"], "bitDepth":data["bitDepth"],
+        "revision":revision, "session":session, "linear":data["linear"]});
     let bytes = std::fs::read(path).map_err(|e| format!("Reading studio pixels: {e}"))?;
     worker::pack_binary_frame(&meta, &bytes).map_err(host_error)
 }
@@ -4861,6 +4902,10 @@ fn export_studio_frame(
 struct StudioCommit {
     document: String,
     incarnation: u64,
+    #[serde(default)]
+    expected_session: Option<String>,
+    #[serde(default)]
+    base_revision: Option<u64>,
     layer_id: Option<String>,
     width: u32,
     height: u32,
@@ -4936,7 +4981,10 @@ fn commit_studio_pixels(
 ) -> Result<Value, String> {
     let depth = validate_studio_pixels(&meta, &rgba)?;
     let StudioCommit {document, incarnation, layer_id, width, height, as_new_layer_name,
-        offset_x, offset_y, place_at_origin, ..} = meta;
+        offset_x, offset_y, place_at_origin, expected_session, base_revision, ..} = meta;
+    // The protocol uses signed revisions, with -1 reserved for an unbound edit.
+    let base_revision = base_revision.map(i64::try_from).transpose()
+        .map_err(|_| "Studio baseRevision exceeds the worker's revision range")?;
     let mut temps = TempFileGuard::default();
     let layer_id = layer_id.unwrap_or_default();
     let path = temps.path(dir, "commit", "rgba");
@@ -4947,7 +4995,7 @@ fn commit_studio_pixels(
             || layer_id.is_empty() {
             (offset_x.unwrap_or(0), offset_y.unwrap_or(0))
         } else {
-            let snap = fetch_snapshot_locked(&mut host, None, &document, incarnation)?;
+            let snap = fetch_snapshot_locked(&mut host, expected_session.as_deref(), &document, incarnation)?;
             find_layer_bounds(&snap, &layer_id).map(|(x, y, _, _)| (x as i32, y as i32)).unwrap_or_default()
         };
         ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y, "raw":true,
@@ -4956,7 +5004,7 @@ fn commit_studio_pixels(
         ("layer.replacePixels", json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
             "width":width, "height":height}))
     };
-    host.request(cmd, Some(&document), Some(incarnation), None, args)
+    host.request_bound(cmd, expected_session.as_deref(), Some(&document), Some(incarnation), base_revision, args)
         .map(|(env, _, _)| env).map_err(host_error)
 }
 
@@ -6186,28 +6234,31 @@ fn find_layer_position(snapshot: &Value, target_id: &str) -> Option<(Option<Stri
     find_layer_position_in_tree(layers, target_id, None)
 }
 
-fn find_layer_bounds_in_tree(nodes: &[Value], target_id: &str) -> Option<(f64, f64, f64, f64)> {
-    for n in nodes {
-        let nid = n.get("id").and_then(Value::as_str).unwrap_or("");
-        if nid == target_id {
-            let ox = n.get("offsetX").and_then(Value::as_f64).unwrap_or(0.0);
-            let oy = n.get("offsetY").and_then(Value::as_f64).unwrap_or(0.0);
-            let w = n.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-            let h = n.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-            return Some((ox, oy, w, h));
-        }
-        if let Some(children) = n.get("children").and_then(Value::as_array) {
-            if let Some(found) = find_layer_bounds_in_tree(children, target_id) {
-                return Some(found);
+fn find_layer_in_snapshot<'a>(snapshot: &'a Value, target_id: &str) -> Option<&'a Value> {
+    fn visit<'a>(nodes: &'a [Value], target_id: &str) -> Option<&'a Value> {
+        for node in nodes {
+            if node["id"] == target_id {
+                return Some(node);
+            }
+            if let Some(children) = node["children"].as_array() {
+                if let Some(found) = visit(children, target_id) {
+                    return Some(found);
+                }
             }
         }
+        None
     }
-    None
+    visit(snapshot["layers"].as_array()?, target_id)
 }
 
 fn find_layer_bounds(snapshot: &Value, target_id: &str) -> Option<(f64, f64, f64, f64)> {
-    let layers = snapshot.get("layers").and_then(Value::as_array)?;
-    find_layer_bounds_in_tree(layers, target_id)
+    let layer = find_layer_in_snapshot(snapshot, target_id)?;
+    Some((
+        layer["offsetX"].as_f64().unwrap_or(0.0),
+        layer["offsetY"].as_f64().unwrap_or(0.0),
+        layer["width"].as_f64().unwrap_or(0.0),
+        layer["height"].as_f64().unwrap_or(0.0),
+    ))
 }
 
 fn strip_snapshot_from_step_data(data: &Value) -> Value {
@@ -11520,6 +11571,61 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn wave3b_mcp_binding_priority_group_export_and_prompt_only_layer_scope() {
+        let (worker, snap) = wave2_document(json!({"width":160, "height":128}));
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let group = request("layer.create", json!({"kind":"group","name":"Group"}));
+        let child = request("layer.create", json!({"parentId":group["layerId"],"name":"Subject","fill":"white"}));
+        request("layer.translate", json!({"layerId":child["layerId"],"dx":-7,"dy":12}));
+        let selected = request("select.rect", json!({"x":50,"y":40,"width":12,"height":16,"mode":"replace"}));
+        let dir = std::env::temp_dir().join(unique_work_stem("mcp-bindings"));
+        let context = || McpBindingContext {
+            worker: &worker, session: snap["session"].as_str(), document: snap["document"].as_str(),
+            incarnation: snap["incarnation"].as_u64().unwrap(), active_layer_id: group["layerId"].as_str(),
+            scope: Some("layer"),
+        };
+        let bindings = |pairs: &[(&str, &str)]| pairs.iter().map(|&(key, source)| {
+            (key.to_owned(), McpCanvasBinding {
+                source: source.to_owned(), format: "scenario-asset".into(), disk_path: None,
+            })
+        }).collect::<std::collections::HashMap<_, _>>();
+        let resolve = |map| {
+            let (region, uploads) = resolve_mcp_bindings(context(), &dir, map, &mut json!({})).unwrap();
+            let region = region.unwrap();
+            assert_eq!(region.source_revision, selected["snapshot"]["revision"].as_u64());
+            assert_eq!(region.source_layer_id.as_deref(), group["layerId"].as_str());
+            assert!(uploads.windows(2).all(|p| p[0].param_name < p[1].param_name));
+            ((region.x, region.y, region.width, region.height), region.mask_path, uploads)
+        };
+        for map in [None, Some(bindings(&[]))] {
+            let (bounds, mask, uploads) = resolve(map);
+            assert_eq!(bounds, (-7, 12, 160, 128));
+            assert!(mask.is_none() && uploads.is_empty());
+        }
+        for pairs in [
+            [("a", "canvas"), ("z", "active-layer")],
+            [("z", "full-canvas"), ("a", "active-layer")],
+        ] {
+            let (bounds, mask, uploads) = resolve(Some(bindings(&pairs)));
+            assert_eq!(bounds, (-7, 12, 160, 128));
+            assert!(mask.is_none());
+            assert_eq!(uploads.len(), 2);
+            let group_png = uploads.iter().find(|up| up.file_path.ends_with("layer.png")).unwrap();
+            let pixels = image::open(&group_png.file_path).unwrap().into_rgba8();
+            assert_eq!(pixels.dimensions(), (160, 128));
+            assert_eq!(pixels.get_pixel(0, 0).0, [255; 4]);
+        }
+        for (key, source) in [("a","selection-crop"), ("z","selection-mask")] {
+            let map = bindings(&[("c","canvas"), (key,source), ("b","active-layer")]);
+            let (bounds, mask, uploads) = resolve(Some(map));
+            assert_eq!(bounds, (18, 8, 76, 80));
+            assert_eq!(image::image_dimensions(mask.unwrap()).unwrap(), (76, 80));
+            assert_eq!(uploads.len(), 3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave3_duplicated_group_has_independent_fx_companion() {
         let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
         let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
@@ -11547,6 +11653,73 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn wave3b_legacy_colliding_uid_retags_sibling_fx_without_stacking_or_touching_original() {
+        let (worker, snap) = wave2_document(json!({"width":64, "height":48}));
+        let request = |cmd, args| protected_test_request(&worker, &snap, cmd, args);
+        let group = request("layer.create", json!({"kind":"group","name":"Original"}));
+        let child = request("layer.create", json!({"parentId":group["layerId"],"name":"Subject","fill":"white"}));
+        request("layer.applyStyle", json!({"layerId":child["layerId"],
+            "styles":{"dropShadow":{"enabled":true,"blur":2}}}));
+        let copy = request("layer.duplicate", json!({"layerId":group["layerId"]}));
+        request("layer.rename", json!({"layerId":copy["layerId"],"name":"Duplicate"}));
+        let mut temps = TempFileGuard::default();
+        let path = temps.path(&std::env::temp_dir(), "legacy-fx", "xcf");
+        request("document.saveCopy", json!({"destPath":path}));
+        request("document.close", json!({}));
+
+        // Reproduce an old duplicate without adding a test-only worker command.
+        // XCF stores a NUL-terminated parasite name, flags, size, then payload.
+        // Replace only the fixed-size UUIDs so all XCF offsets stay intact.
+        let mut xcf = std::fs::read(&path).unwrap();
+        for key in [b"nc-layer-uid\0".as_slice(), b"nc-fx-owner-uid\0"] {
+            let offsets: Vec<_> = xcf.windows(key.len()).enumerate()
+                .filter_map(|(i, name)| (name == key).then_some(i + key.len() + 8)).collect();
+            assert_eq!(offsets.len(), 2);
+            for offset in offsets {
+                assert_eq!(&xcf[offset - 4..offset], &37u32.to_be_bytes());
+                xcf[offset..offset + 36].copy_from_slice(b"12345678-1234-4123-8123-123456789abc");
+            }
+        }
+        std::fs::write(&path, xcf).unwrap();
+        let reopened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
+        let next = &reopened["snapshot"];
+        let children = |snapshot: &Value, name: &str| {
+            snapshot["layers"].as_array().unwrap().iter().find(|l| l["name"] == name)
+                .unwrap()["children"].as_array().unwrap().clone()
+        };
+        let original = children(next, "Original");
+        let duplicate = children(next, "Duplicate");
+        assert_eq!((original.len(), duplicate.len()), (2, 2));
+        let id = &duplicate[1]["id"];
+        let restyle = |styles| protected_test_request(&worker, next, "layer.applyStyle",
+            json!({"layerId":id, "styles":styles}));
+        let edited = restyle(json!({"dropShadow":{"enabled":true,"blur":7}}));
+        let updated = children(&edited["snapshot"], "Duplicate");
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["id"], edited["fxLayerId"]);
+        assert_ne!(updated[0]["id"], duplicate[0]["id"]);
+        assert_eq!(updated[1]["id"], *id);
+        assert_eq!(children(&edited["snapshot"], "Original"), original);
+        let disabled = restyle(json!({}));
+        let remaining = children(&disabled["snapshot"], "Duplicate");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], *id);
+        assert_eq!(children(&disabled["snapshot"], "Original"), original);
+
+        // With the duplicate's sibling missing, the original is the only
+        // matching FX in the document. Disabling must leave it alone.
+        let reopened = protected_test_request(&worker, &Value::Null, "document.open", json!({"path":path}));
+        let next = &reopened["snapshot"];
+        let original = children(next, "Original");
+        let duplicate = children(next, "Duplicate");
+        protected_test_request(&worker, next, "layer.delete", json!({"layerId":duplicate[0]["id"]}));
+        let disabled = protected_test_request(&worker, next, "layer.applyStyle",
+            json!({"layerId":duplicate[1]["id"],"styles":{}}));
+        assert_eq!(children(&disabled["snapshot"], "Original"), original);
+        assert_eq!(children(&disabled["snapshot"], "Duplicate").len(), 1);
+    }
+
+    #[test]
     fn wave3_raw_paste_rejects_invalid_buffers_before_editing() {
         let (worker, snap) = wave2_document(json!({"width":4, "height":2}));
         let mut temps = TempFileGuard::default();
@@ -11561,6 +11734,44 @@ mod real_worker_tests {
         let after = protected_test_request(&worker, &snap, "document.snapshot", json!({}));
         assert_eq!(after["snapshot"]["revision"], snap["revision"]);
         assert_eq!(after["snapshot"]["history"], snap["history"]);
+    }
+
+    #[test]
+    fn wave3b_studio_commit_rejects_stale_revision_after_intervening_edit() {
+        let (worker, snap) = wave2_document(json!({"width":4,"height":2,"background":"#000000"}));
+        let dir = std::env::temp_dir();
+        let id = snap["layers"][0]["id"].as_str().unwrap();
+        let export = || export_studio_frame(&worker, &dir, snap["document"].as_str().unwrap(),
+            snap["incarnation"].as_u64().unwrap(), id).unwrap();
+        let before = export();
+        let end = 4 + u32::from_le_bytes(before[..4].try_into().unwrap()) as usize;
+        let meta: Value = serde_json::from_slice(&before[4..end]).unwrap();
+        assert_eq!(meta["session"], snap["session"]);
+        assert_eq!(meta["revision"], snap["revision"]);
+        assert_eq!(meta["linear"], false);
+        let edit = protected_test_request(&worker, &snap, "layer.fill", json!({"layerId":id,"colorHex":"#ff0000"}));
+        let intervening = export();
+        assert!(intervening.ends_with(&[255, 0, 0, 255].repeat(8)));
+        assert_ne!(intervening, before);
+        for name in [None, Some("Stale paste")] {
+            let header = json!({"document":snap["document"], "incarnation":snap["incarnation"],
+                "layerId":id, "width":meta["width"], "height":meta["height"], "bitDepth":meta["bitDepth"],
+                "expectedSession":meta["session"], "baseRevision":meta["revision"], "asNewLayerName":name});
+            let frame = worker::pack_binary_frame(&header, &before[end..]).unwrap();
+            let (args, pixels) = unpack_studio_frame(&frame).unwrap();
+            let env = commit_studio_pixels(&worker, &dir, args, pixels).unwrap();
+            assert_eq!(env["ok"], false, "{env}");
+            assert_eq!(env["error"]["code"], "STALE_REVISION");
+            let (mut stale_session, pixels) = unpack_studio_frame(&frame).unwrap();
+            stale_session.expected_session = Some("previous-worker".into());
+            stale_session.base_revision = edit["snapshot"]["revision"].as_u64();
+            let error = commit_studio_pixels(&worker, &dir, stale_session, pixels).unwrap_err();
+            assert!(error.starts_with("STALE_SESSION"), "{error}");
+            assert_eq!(export(), intervening);
+        }
+        let after = protected_test_request(&worker, &snap, "document.snapshot", json!({}));
+        assert_eq!(after["snapshot"]["layers"], edit["snapshot"]["layers"]);
+        assert_eq!(after["snapshot"]["history"], edit["snapshot"]["history"]);
     }
 
     #[test]
@@ -11590,7 +11801,14 @@ mod real_worker_tests {
                     snap["incarnation"].as_u64().unwrap(), layer.as_str().unwrap()).unwrap();
                 let end = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
                 let meta: Value = serde_json::from_slice(&frame[4..end]).unwrap();
-                assert_eq!(meta, json!({"width":2000,"height":1,"offsetX":0,"offsetY":0,"bitDepth":32}));
+                assert_eq!(meta["width"], 2000);
+                assert_eq!(meta["height"], 1);
+                assert_eq!(meta["offsetX"], 0);
+                assert_eq!(meta["offsetY"], 0);
+                assert_eq!(meta["bitDepth"], 32);
+                assert_eq!(meta["linear"], precision == "float-linear");
+                assert_eq!(meta["session"], snap["session"]);
+                assert!(meta["revision"].is_u64());
                 frame[end..].to_vec()
             };
             commit(depth, &input, None);

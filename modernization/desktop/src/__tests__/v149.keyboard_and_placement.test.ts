@@ -11,6 +11,7 @@ import {
   computeUnmaskedPlacement,
   simplifyStrokeDouglasPeucker,
 } from "../utils/aiPlacement";
+import { resolveInlineSourceLayerId } from "../utils/inlineMcp";
 import type { PaintCoord } from "../protocol";
 
 describe("Round 2 Blocking #5: Escape works in <select>, number, and color inputs while text inputs own Escape", () => {
@@ -112,5 +113,36 @@ describe("Round 2 Blocking #3 & Minor #3: Aspect-preserving unmasked AI placemen
     expect(simplified[0]).toMatchObject({ x: 0, y: 0 });
     expect(simplified[simplified.length - 1]).toMatchObject({ x: 100, y: 100 });
     expect(simplified.some((p) => p.x === 100 && p.y === 0)).toBe(true);
+  });
+
+  it("Wave 3b #7: preserves intermediate pressure peaks on straight over-budget strokes", () => {
+    const pts: PaintCoord[] = [];
+    for (let i = 0; i <= 200; i++) {
+      // Perfectly straight horizontal line, flat 0.1 pressure except a sharp 1.0 peak at x=100
+      const dist = Math.abs(i - 100);
+      const pressure = dist < 10 ? 0.1 + 0.9 * (1 - dist / 10) : 0.1;
+      pts.push({ x: i, y: 50, pressure });
+    }
+    const simplified = simplifyStrokeDouglasPeucker(pts, 12);
+    expect(simplified.length).toBeLessThanOrEqual(12);
+    expect(simplified.some((p) => p.x === 100 && p.pressure >= 0.95)).toBe(true);
+  });
+
+  it("Wave 3b #3: Inline AI Regenerate preserves the original source layer instead of submitting the deleted preview layer ID", () => {
+    // 1. Fresh run with original layer selected
+    const first = resolveInlineSourceLayerId("layer-photo", null, null);
+    expect(first).toBe("layer-photo");
+
+    // 2. Preview inserted & auto-selected: Regenerate MUST still target "layer-photo"
+    const regen1 = resolveInlineSourceLayerId("layer-preview-1", "layer-preview-1", first);
+    expect(regen1).toBe("layer-photo");
+
+    // 3. Second preview inserted & auto-selected: second Regenerate STILL targets "layer-photo"
+    const regen2 = resolveInlineSourceLayerId("layer-preview-2", "layer-preview-2", regen1);
+    expect(regen2).toBe("layer-photo");
+
+    // 4. User manually selects a different layer before regenerating: switches to new layer
+    const switched = resolveInlineSourceLayerId("layer-other", "layer-preview-2", regen2);
+    expect(switched).toBe("layer-other");
   });
 });

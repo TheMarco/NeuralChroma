@@ -4,6 +4,7 @@ import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { LayerNode } from "../protocol";
 import { LutPresetId } from "./LutAndRangePopover";
 import {
+  StudioCommitMeta,
   StudioSourceBuffer,
   loadStudioSourceBuffer,
   processColorWheelsFloat32,
@@ -27,7 +28,13 @@ interface ColorWheelsAndPresetsDialogProps {
   onAutoEnhance: () => Promise<void>;
   onSuperResolution: (scale: 2 | 4, denoise: number) => Promise<void>;
   onMatchColor: (referencePath: string, strength: number) => Promise<void>;
-  onApplyColorWheels: (rgba: Uint8Array | Float32Array, width: number, height: number, asNewLayer: boolean) => Promise<void>;
+  onApplyColorWheels: (
+    rgba: Uint8Array | Float32Array,
+    width: number,
+    height: number,
+    asNewLayer: boolean,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 const VISUAL_LOOKS: Array<{ id: LutPresetId; label: string; cssFilter: string }> = [
@@ -197,6 +204,10 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
 
   const commitWheels = async () => {
     if (!rawImage) return;
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: rawImage.session,
+      baseRevision: rawImage.revision,
+    };
     const w = rawImage.w;
     const h = rawImage.h;
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
@@ -211,7 +222,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
         gamma: wheels.midtones.gamma,
         gain: wheels.highlights.gain,
       });
-      await onApplyColorWheels(outF32, w, h, asNewLayer);
+      await onApplyColorWheels(outF32, w, h, asNewLayer, commitMeta);
       onClose();
       return;
     }
@@ -236,7 +247,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
       d[i + 1] = Math.round(g * 255);
       d[i + 2] = Math.round(b * 255);
     }
-    await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer);
+    await onApplyColorWheels(new Uint8Array(d.buffer), w, h, asNewLayer, commitMeta);
     onClose();
   };
 

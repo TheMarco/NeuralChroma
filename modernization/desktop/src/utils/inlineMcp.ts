@@ -404,6 +404,23 @@ export function buildDirectInlineTargets(servers: McpServerConfig[]): InlineAiTa
   return targets;
 }
 
+/**
+ * Resolves the true source layer ID for Inline AI Generate / Regenerate so deleting an
+ * active preview layer never submits the deleted preview's own ID as the Active Layer source.
+ */
+export function resolveInlineSourceLayerId(
+  activeLayerId: string | null,
+  previewLayerId: string | null,
+  originLayerId: string | null
+): string | null {
+  if (previewLayerId) {
+    if (activeLayerId && activeLayerId !== previewLayerId) return activeLayerId;
+    if (originLayerId && originLayerId !== previewLayerId) return originLayerId;
+    return null;
+  }
+  return activeLayerId ?? originLayerId ?? null;
+}
+
 /** Dispatches an inline prompt + live canvas context to ANY selected MCP target (Scenario model or direct tool). */
 export async function executeInlineAiTarget(params: {
   target: InlineAiTarget;
@@ -482,6 +499,7 @@ export async function executeInlineAiTarget(params: {
       document: documentId,
       incarnation,
       activeLayerId,
+      scope,
     });
   }
 
@@ -515,5 +533,6 @@ export async function executeInlineAiTarget(params: {
     document: documentId,
     incarnation,
     activeLayerId,
+    scope,
   });
 }

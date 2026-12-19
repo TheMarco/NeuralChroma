@@ -28,6 +28,7 @@ import {
 } from "../protocol";
 import { compilePixelKernel } from "../utils/safeKernel";
 import {
+  StudioCommitMeta,
   loadStudioSourceBuffer,
   processCreativeFxFloat32,
   processCustomKernelFloat32,
@@ -495,7 +496,13 @@ interface CreativeFxPluginDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    w: number,
+    h: number,
+    asNewLayerName?: string,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
   onRunPipelineSteps?: (
     name: string,
     steps: RecordedSkillStep[],
@@ -520,6 +527,8 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
   const srcRef = useRef<{
     w: number;
     h: number;
+    revision?: number;
+    session?: string;
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -605,6 +614,8 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
         srcRef.current = {
           w: buf.w,
           h: buf.h,
+          revision: buf.revision,
+          session: buf.session,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -864,6 +875,7 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }
     const src = srcRef.current;
     if (!src) return;
+    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
     const label =
       tab === "fx"
         ? PRO_FX_LIST.find((f) => f.id === activeFx)?.name ?? "Creative FX"
@@ -889,13 +901,13 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
           return;
         }
       }
-      await onCommit(outF32, src.w, src.h, asNewLayer ? label : undefined);
+      await onCommit(outF32, src.w, src.h, asNewLayer ? label : undefined, commitMeta);
       onClose();
       return;
     }
     const out = tab === "fx" ? applyProFx(src.rgba, src.w, src.h, activeFx, strength) : runCustomKernel(src.rgba, src.w, src.h);
     if (!out) return;
-    await onCommit(new Uint8Array(out.buffer), src.w, src.h, asNewLayer ? label : undefined);
+    await onCommit(new Uint8Array(out.buffer), src.w, src.h, asNewLayer ? label : undefined, commitMeta);
     onClose();
   };
 

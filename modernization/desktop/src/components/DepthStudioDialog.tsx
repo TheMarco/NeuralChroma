@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from "react";
 import { Aperture, CloudFog, Sun, X } from "@phosphor-icons/react";
 import { LayerNode, localDepthMapBytes } from "../protocol";
 import {
+  StudioCommitMeta,
   StudioSourceBuffer,
   loadStudioSourceBuffer,
+  premultiplyRgbaF32,
   renderDepthStudioFloat32,
   renderWebGL2ToFloat32,
 } from "../utils/studioPixelPipeline";
@@ -12,10 +14,17 @@ interface DepthStudioDialogProps {
   open: boolean;
   documentId: string | null;
   incarnation: number;
+  precision?: string;
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number, layerName: string) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    width: number,
+    height: number,
+    layerName: string,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 const VERT_SRC = `#version 300 es
@@ -42,6 +51,8 @@ uniform float u_lightIntensity;
 uniform vec3 u_lightPos;
 uniform vec3 u_lightColor;
 uniform int u_showDepth;
+uniform int u_premultiplied;
+uniform int u_preserveHdr;
 out vec4 outColor;
 
 void main() {
@@ -68,7 +79,14 @@ void main() {
       wsum += wt;
     }
   }
-  vec4 col = acc / wsum;
+  vec4 col;
+  if (u_premultiplied == 1) {
+    float outA = acc.a / wsum;
+    vec3 rgb = acc.a > 1e-6 ? acc.rgb / acc.a : vec3(0.0);
+    col = vec4(rgb, outA);
+  } else {
+    col = acc / wsum;
+  }
 
   // 2. Interactive 3D Depth-Normal Relighting
   if (u_lightIntensity > 0.01) {
@@ -93,7 +111,11 @@ void main() {
     col.rgb = mix(col.rgb, u_fogColor, fogAmt);
   }
 
-  outColor = vec4(clamp(col.rgb, 0.0, 1.0), col.a);
+  if (u_preserveHdr == 1) {
+    outColor = vec4(col.rgb, clamp(col.a, 0.0, 1.0));
+  } else {
+    outColor = vec4(clamp(col.rgb, 0.0, 1.0), clamp(col.a, 0.0, 1.0));
+  }
 }`;
 
 function hexToRgb01(hex: string): [number, number, number] {
@@ -109,6 +131,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   open,
   documentId,
   incarnation,
+  precision,
   layer,
   busy,
   onClose,
@@ -132,7 +155,9 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   } | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const requiresDeepBuffer = Boolean(precision && precision !== "u8-non-linear");
   const targetKey = documentId && layer ? `${documentId}:${incarnation}:${layer.id}` : null;
   const [focusDepth, setFocusDepth] = useState(0.82);
   const [focusPt, setFocusPt] = useState<{ u: number; v: number }>({ u: 0.5, v: 0.45 });
@@ -209,18 +234,20 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    const mkTex = (img: HTMLImageElement) => {
+    const mkTex = (img: HTMLImageElement, premultiply: boolean) => {
       const t = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      if (premultiply) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       return t;
     };
-    const tImg = mkTex(srcImg);
-    const tDepth = mkTex(depthImg);
+    const tImg = mkTex(srcImg, true);
+    const tDepth = mkTex(depthImg, false);
     return { gl, prog, vsh, fsh, vao, buf, tImg, tDepth };
   };
 
@@ -258,6 +285,8 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     const [lr, lg, lb] = hexToRgb01(lightColor);
     gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
     gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), !forceFinal && showDepth ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_preserveHdr"), 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
     return gl;
@@ -269,6 +298,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     depthImgRef.current = null;
     depthDataRef.current = null;
     setLoadedKey(null);
+    setLoadError(null);
     if (!open || !documentId || !layer || !targetKey) return;
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
@@ -281,14 +311,25 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         incarnation,
         layerId: layer.id,
       }),
-      loadStudioSourceBuffer(documentId, incarnation, layer.id, 680).catch(() => null),
+      loadStudioSourceBuffer(documentId, incarnation, layer.id, 680)
+        .then((buf) => ({ buf, err: null as string | null }))
+        .catch((err) => ({ buf: null as StudioSourceBuffer | null, err: String(err) })),
     ])
-      .then(([res, studioBuf]) => {
+      .then(([res, studioRes]) => {
         if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) {
           if (alive) setLoading(false);
           return;
         }
-        srcStudioRef.current = studioBuf;
+        if (requiresDeepBuffer && (!studioRes.buf || !studioRes.buf.rgbaF32)) {
+          setLoadError(
+            studioRes.err ||
+              `Could not load high-bit-depth buffer for ${precision} document; refusing silent 8-bit downgrade.`
+          );
+          setLoadedKey(null);
+          setLoading(false);
+          return;
+        }
+        srcStudioRef.current = studioRes.buf;
         const sArr = res.sourcePng;
         const dArr = res.depthPng;
         const sUrl = URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
@@ -365,7 +406,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       disposeDepthGl(previewGlRef.current, true);
       previewGlRef.current = null;
     };
-  }, [open, documentId, incarnation, layer?.id, targetKey]);
+  }, [open, documentId, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey]);
 
   useEffect(() => {
     if (!open || !canvasRef.current || !srcImgRef.current || !previewGlRef.current) return;
@@ -394,9 +435,17 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     const dImg = depthImgRef.current;
     if (!sImg || !dImg) return;
     const studioBuf = srcStudioRef.current;
+    if (requiresDeepBuffer && !studioBuf?.rgbaF32) {
+      setLoadError(`High-bit-depth buffer unavailable for ${precision} document; commit blocked.`);
+      return;
+    }
+    const commitMeta = studioBuf
+      ? { expectedSession: studioBuf.session, baseRevision: studioBuf.revision }
+      : undefined;
     if (studioBuf?.rgbaF32) {
       const sw = studioBuf.w;
       const sh = studioBuf.h;
+      const premulF32 = premultiplyRgbaF32(studioBuf.rgbaF32);
       const gpuF32 = renderWebGL2ToFloat32(sw, sh, (gl) => {
         if (!gl.getExtension("OES_texture_float_linear")) return false;
         const mk = (type: number, s: string) => {
@@ -425,7 +474,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, studioBuf.rgbaF32);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, premulF32);
 
         const tDepth = gl.createTexture()!;
         gl.bindTexture(gl.TEXTURE_2D, tDepth);
@@ -453,6 +502,8 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const [lr, lg, lb] = hexToRgb01(lightColor);
         gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
         gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), 0);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_preserveHdr"), 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         gl.deleteTexture(tImg);
@@ -483,7 +534,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           lightColor,
         });
       }
-      await onCommit(outF32, sw, sh, `${layer.name} · 3D Depth FX`);
+      await onCommit(outF32, sw, sh, `${layer.name} · 3D Depth FX`, commitMeta);
       onClose();
       return;
     }
@@ -501,7 +552,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     for (let y = 0; y < sImg.height; y++) {
       out.set(flipped.subarray((sImg.height - 1 - y) * stride, (sImg.height - y) * stride), y * stride);
     }
-    await onCommit(out, sImg.width, sImg.height, `${layer.name} · 3D Depth FX`);
+    await onCommit(out, sImg.width, sImg.height, `${layer.name} · 3D Depth FX`, commitMeta);
     onClose();
   };
 
@@ -543,6 +594,11 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           {loading && (
             <div style={{ position: "absolute", fontSize: 12, color: "var(--ink-secondary)" }}>
               Estimating local depth map on Apple Neural Engine…
+            </div>
+          )}
+          {!loading && loadError && (
+            <div style={{ position: "absolute", padding: 14, maxWidth: 420, textAlign: "center", fontSize: 12, color: "#fca5a5" }}>
+              {loadError}
             </div>
           )}
           <canvas

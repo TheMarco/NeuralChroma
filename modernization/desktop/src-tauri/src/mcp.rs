@@ -237,7 +237,37 @@ pub struct McpRunJob {
     pub captured_region: Option<McpCapturedRegion>,
     pub assets: Vec<McpOutputAsset>,
     pub text_output: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct McpToolOutput {
+    assets: Vec<McpOutputAsset>,
+    text_output: String,
+    warnings: Vec<String>,
+    image_expected: bool,
+}
+
+impl McpRunJob {
+    fn finish_tool(&mut self, output: McpToolOutput) {
+        self.assets = output.assets;
+        self.text_output = output.text_output;
+        self.warnings = output.warnings;
+        // Text tools can include incidental links. Only fail the whole job
+        // when an expected image was lost and there is no usable alternative.
+        if output.image_expected && self.assets.is_empty() && !self.warnings.is_empty() {
+            self.state = "failed".into();
+            self.stage = "Failed".into();
+            self.error = Some(self.warnings[0].clone());
+        } else {
+            self.state = "completed".into();
+            self.stage_step = self.stage_total;
+            self.stage = "Done".into();
+            self.error = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +394,7 @@ impl McpManager {
             captured_region,
             assets: Vec::new(),
             text_output: String::new(),
+            warnings: Vec::new(),
             error: None,
         };
 
@@ -521,14 +552,7 @@ impl McpManager {
                     job.finished_at_ms = Some(done_ms);
                     job.duration_ms = Some(elapsed);
                     match outcome {
-                        Ok((assets, text_output)) => {
-                            job.state = "completed".to_string();
-                            job.stage_step = stage_total;
-                            job.stage = "Done".to_string();
-                            job.assets = assets;
-                            job.text_output = text_output;
-                            job.error = None;
-                        }
+                        Ok(output) => job.finish_tool(output),
                         Err(err) => {
                             job.state = "failed".to_string();
                             job.stage = "Failed".to_string();
@@ -2173,6 +2197,7 @@ fn invoke_mcp_tool(
 ) -> Result<(Vec<McpOutputAsset>, String), String> {
     let cancel = AtomicBool::new(false);
     invoke_mcp_tool_with_progress(server, tool_name, arguments, job_dir, &cancel, |_| {})
+        .map(|output| (output.assets, output.text_output))
 }
 
 fn invoke_mcp_tool_with_progress<F>(
@@ -2182,7 +2207,7 @@ fn invoke_mcp_tool_with_progress<F>(
     job_dir: &Path,
     cancel_flag: &AtomicBool,
     mut on_stage: F,
-) -> Result<(Vec<McpOutputAsset>, String), String>
+) -> Result<McpToolOutput, String>
 where
     F: FnMut(String),
 {
@@ -2209,15 +2234,8 @@ where
         });
     }
 
-    let allow_local_files = server.transport == "stdio";
-    let download_server = (!allow_local_files).then_some(server.url.as_str());
-    let mut assets = extract_result_assets(
-        &result,
-        job_dir,
-        server.timeout_seconds,
-        allow_local_files,
-        download_server,
-    )?;
+    let mut output = McpToolOutput::default();
+    extract_result_assets(&result, job_dir, server, &mut output);
     let mut text_output = extract_plain_text(&result);
 
     let mut asset_ids = Vec::new();
@@ -2232,7 +2250,7 @@ where
     let team_id = arguments.get("team_id").and_then(Value::as_str);
     let project_id = arguments.get("project_id").and_then(Value::as_str);
 
-    if assets.is_empty()
+    if output.assets.is_empty()
         && asset_ids.is_empty()
         && server.cached_tools.iter().any(|t| t.name == "jobs_wait")
     {
@@ -2368,14 +2386,14 @@ where
 
     // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
     // automatically resolve & download them via `asset_download` so they appear right in the gallery!
-    if assets.is_empty()
+    if output.assets.is_empty()
         && !asset_ids.is_empty()
         && server
             .cached_tools
             .iter()
             .any(|t| t.name == "asset_download")
     {
-        let mut seen_urls = Vec::new();
+        output.image_expected = true;
         on_stage("Downloading generated image…".to_string());
 
         for aid in asset_ids.into_iter().take(4) {
@@ -2394,39 +2412,26 @@ where
                 "arguments": Value::Object(dl_args)
             });
             let dl_res = if server.transport == "stdio" {
-                run_stdio_exchange(server, "tools/call", dl_params).ok()
+                run_stdio_exchange(server, "tools/call", dl_params)
             } else {
-                run_http_exchange_detailed(server, "tools/call", dl_params).ok()
+                run_http_exchange_detailed(server, "tools/call", dl_params).map_err(|e| e.into_message())
             };
-            if let Some((_, dl_val)) = dl_res {
-                if let Ok(dl_assets) = extract_result_assets(
-                    &dl_val,
-                    job_dir,
-                    server.timeout_seconds,
-                    allow_local_files,
-                    download_server,
-                ) {
-                    for mut a in dl_assets {
-                        a.index = assets.len();
-                        assets.push(a);
+            match dl_res {
+                Ok((_, dl_val)) if dl_val["isError"] != true => {
+                    let before = (output.assets.len(), output.warnings.len());
+                    extract_result_assets(&dl_val, job_dir, server, &mut output);
+                    if before == (output.assets.len(), output.warnings.len()) {
+                        output.warnings.push("Image download failed: asset_download returned no image".into());
                     }
-                } else {
-                    let dl_txt = extract_plain_text(&dl_val);
-                    extract_assets_from_text(
-                        &dl_txt,
-                        job_dir,
-                        server.timeout_seconds,
-                        allow_local_files,
-                        download_server,
-                        &mut seen_urls,
-                        &mut assets,
-                    );
                 }
+                Ok(_) => output.warnings.push("Image download failed: asset_download reported an error".into()),
+                Err(e) => output.warnings.push(format!("Image download failed: asset_download: {e}")),
             }
         }
     }
 
-    Ok((assets, text_output))
+    output.text_output = text_output;
+    Ok(output)
 }
 
 /// Builds an augmented PATH using platform-native separators (`;` on Windows, `:` on Unix)
@@ -3344,11 +3349,9 @@ fn extract_plain_text(result: &Value) -> String {
 fn extract_result_assets(
     result: &Value,
     job_dir: &Path,
-    timeout_secs: u64,
-    allow_local_files: bool,
-    download_server: Option<&str>,
-) -> Result<Vec<McpOutputAsset>, String> {
-    let mut assets = Vec::new();
+    server: &McpServerConfig,
+    output: &mut McpToolOutput,
+) {
     let mut seen_urls = Vec::<String>::new();
 
     if let Some(arr) = result.get("content").and_then(Value::as_array) {
@@ -3362,9 +3365,9 @@ fn extract_result_assets(
                         .unwrap_or("image/png");
                     if let Ok(bytes) = base64_decode(b64) {
                         if let Some(asset) =
-                            save_verified_image(&bytes, mime, "MCP image block", job_dir, assets.len())
+                            save_verified_image(&bytes, mime, "MCP image block", job_dir, output.assets.len())
                         {
-                            assets.push(asset);
+                            output.assets.push(asset);
                         }
                     }
                 }
@@ -3377,34 +3380,21 @@ fn extract_result_assets(
                             .unwrap_or("image/png");
                         if let Ok(bytes) = base64_decode(b64) {
                             if let Some(asset) =
-                                save_verified_image(&bytes, mime, "MCP resource", job_dir, assets.len())
+                                save_verified_image(&bytes, mime, "MCP resource", job_dir, output.assets.len())
                             {
-                                assets.push(asset);
+                                output.assets.push(asset);
                             }
                         }
                     } else if let Some(uri) = res.get("uri").and_then(Value::as_str) {
-                        collect_uri_asset(
-                            uri,
-                            job_dir,
-                            timeout_secs,
-                            allow_local_files,
-                            download_server,
-                            &mut seen_urls,
-                            &mut assets,
-                        );
+                        if res["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/")) {
+                            output.image_expected = true;
+                        }
+                        collect_uri_asset(uri, job_dir, server, &mut seen_urls, output);
                     }
                 }
             } else if kind == "text" {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    extract_assets_from_text(
-                        text,
-                        job_dir,
-                        timeout_secs,
-                        allow_local_files,
-                        download_server,
-                        &mut seen_urls,
-                        &mut assets,
-                    );
+                    extract_assets_from_text(text, job_dir, server, &mut seen_urls, output);
                 }
             }
         }
@@ -3414,29 +3404,17 @@ fn extract_result_assets(
         let mut urls = Vec::new();
         collect_urls_from_json(structured, &mut urls);
         for u in urls {
-            collect_uri_asset(
-                &u,
-                job_dir,
-                timeout_secs,
-                allow_local_files,
-                download_server,
-                &mut seen_urls,
-                &mut assets,
-            );
+            collect_uri_asset(&u, job_dir, server, &mut seen_urls, output);
         }
     }
-
-    Ok(assets)
 }
 
 fn extract_assets_from_text(
     text: &str,
     job_dir: &Path,
-    timeout_secs: u64,
-    allow_local_files: bool,
-    download_server: Option<&str>,
+    server: &McpServerConfig,
     seen_urls: &mut Vec<String>,
-    assets: &mut Vec<McpOutputAsset>,
+    output: &mut McpToolOutput,
 ) {
     // 1. Embedded data:image/...;base64,... URI
     if let Some(pos) = text.find("data:image/") {
@@ -3450,9 +3428,9 @@ fn extract_assets_from_text(
                 .collect();
             if let Ok(bytes) = base64_decode(&b64) {
                 if let Some(asset) =
-                    save_verified_image(&bytes, mime, "Data URI", job_dir, assets.len())
+                    save_verified_image(&bytes, mime, "Data URI", job_dir, output.assets.len())
                 {
-                    assets.push(asset);
+                    output.assets.push(asset);
                 }
             }
         }
@@ -3463,15 +3441,7 @@ fn extract_assets_from_text(
         let mut urls = Vec::new();
         collect_urls_from_json(&val, &mut urls);
         for u in urls {
-            collect_uri_asset(
-                &u,
-                job_dir,
-                timeout_secs,
-                allow_local_files,
-                download_server,
-                seen_urls,
-                assets,
-            );
+            collect_uri_asset(&u, job_dir, server, seen_urls, output);
         }
         return;
     }
@@ -3493,32 +3463,16 @@ fn extract_assets_from_text(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_asset(
-                    tok,
-                    job_dir,
-                    timeout_secs,
-                    allow_local_files,
-                    download_server,
-                    seen_urls,
-                    assets,
-                );
+                collect_uri_asset(tok, job_dir, server, seen_urls, output);
             }
-        } else if allow_local_files && tok.starts_with('/') {
+        } else if server.transport == "stdio" && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
             if lower.ends_with(".png")
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_asset(
-                    tok,
-                    job_dir,
-                    timeout_secs,
-                    allow_local_files,
-                    download_server,
-                    seen_urls,
-                    assets,
-                );
+                collect_uri_asset(tok, job_dir, server, seen_urls, output);
             }
         }
     }
@@ -3568,13 +3522,11 @@ fn collect_urls_from_json(val: &Value, out: &mut Vec<String>) {
 fn collect_uri_asset(
     uri: &str,
     job_dir: &Path,
-    timeout_secs: u64,
-    allow_local_files: bool,
-    download_server: Option<&str>,
+    server: &McpServerConfig,
     seen: &mut Vec<String>,
-    assets: &mut Vec<McpOutputAsset>,
+    output: &mut McpToolOutput,
 ) {
-    if assets.len() >= 8 || seen.iter().any(|u| u == uri) {
+    if output.assets.len() >= 8 || seen.iter().any(|u| u == uri) {
         return;
     }
     seen.push(uri.to_string());
@@ -3592,72 +3544,87 @@ fn collect_uri_asset(
         }
     }) {
         // Security: remote HTTP MCP servers must NEVER be able to read arbitrary local image files!
-        if !allow_local_files {
+        if server.transport != "stdio" {
             return;
         }
         if let Ok(bytes) = fs::read(local_path) {
             if let Some(asset) =
-                save_verified_image(&bytes, "", "Local file output", job_dir, assets.len())
+                save_verified_image(&bytes, "", "Local file output", job_dir, output.assets.len())
             {
-                assets.push(asset);
+                output.assets.push(asset);
             }
         }
         return;
     }
 
     if uri.starts_with("https://") || uri.starts_with("http://") {
-        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60), download_server)
-        {
-            if let Some(asset) =
-                save_verified_image(&bytes, "", "Remote image URL", job_dir, assets.len())
-            {
-                assets.push(asset);
-            }
+        let path = uri.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| path.ends_with(ext)) {
+            output.image_expected = true;
+        }
+        let result = download_image_bytes(uri, server).and_then(|bytes| {
+            save_verified_image(&bytes, "", "Remote image URL", job_dir, output.assets.len())
+                .ok_or_else(|| "invalid, unsupported or unwritable image".to_owned())
+        });
+        match result {
+            Ok(asset) => output.assets.push(asset),
+            Err(e) => output.warnings.push(format!("Image download failed: {e}")),
         }
     }
 }
 
-fn download_image_bytes(
-    url: &str,
-    timeout_secs: u64,
-    server: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let mut cur_url = url.to_string();
+// Once a request leaves the configured origin, no subsequent hop in this
+// chain may regain the server's OAuth token or any of its custom headers.
+fn image_download_request(
+    agent: &ureq::Agent,
+    credentials: &mut Option<&McpServerConfig>,
+    target: &tauri::Url,
+) -> ureq::Request {
+    *credentials = credentials.filter(|server| {
+        server.transport != "stdio" && tauri::Url::parse(server.url.trim())
+            .is_ok_and(|configured| configured.origin() == target.origin())
+    });
+    let mut request = agent.get(target.as_str());
+    if let Some(server) = credentials {
+        for (name, value) in effective_headers(server) {
+            let (name, value) = (name.trim(), value.trim());
+            if !name.is_empty() && !name.chars().any(char::is_control) && !value.chars().any(char::is_control) {
+                request = request.set(name, value);
+            }
+        }
+    }
+    request
+}
+
+fn download_image_bytes(url: &str, server: &McpServerConfig) -> Result<Vec<u8>, String> {
+    validate_http_url(url, true)?;
+    let mut target = tauri::Url::parse(url).map_err(|e| format!("Invalid image URL: {e}"))?;
+    let mut credentials = Some(server);
+    let configured = (server.transport != "stdio").then_some(server.url.as_str());
     let mut hops = 0usize;
     let resp = loop {
-        let agent = outbound_agent(&cur_url, server, hops)?
-            .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
+        let agent = outbound_agent(target.as_str(), configured, hops)?
+            .timeout(Duration::from_secs(server.timeout_seconds.clamp(5, 60)))
             .build();
-        match agent.get(&cur_url).call() {
-            Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+        let request = image_download_request(&agent, &mut credentials, &target);
+        // Do not put signed URLs, query parameters or response bodies into job warnings.
+        let response = match request.call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(e)) => return Err(format!("Network error ({:?})", e.kind())),
+        };
+        match response.status() {
+            200..=299 => break response,
+            301 | 302 | 303 | 307 | 308 => {
                 if hops >= 5 {
-                    return Err("Too many image download redirects".to_string());
+                    return Err("Too many image download redirects".into());
                 }
-                let loc = r
-                    .header("location")
-                    .ok_or_else(|| "Redirect missing Location header".to_string())?;
-                cur_url = resolve_relative_url(&cur_url, loc);
+                let location = response.header("location").ok_or("Redirect missing Location header")?;
+                target = target.join(location.trim()).map_err(|e| format!("Invalid redirect URL: {e}"))?;
                 hops += 1;
             }
-            Ok(r) => break r,
-            Err(ureq::Error::Status(code, r))
-                if matches!(code, 301 | 302 | 303 | 307 | 308) =>
-            {
-                if hops >= 5 {
-                    return Err("Too many image download redirects".to_string());
-                }
-                let loc = r
-                    .header("location")
-                    .ok_or_else(|| "Redirect missing Location header".to_string())?;
-                cur_url = resolve_relative_url(&cur_url, loc);
-                hops += 1;
-            }
-            Err(e) => return Err(format!("Download failed: {e}")),
+            status => return Err(format!("HTTP {status}")),
         }
     };
-    if !(200..300).contains(&resp.status()) {
-        return Err("Download returned non-2xx status".to_string());
-    }
     let mut out = Vec::new();
     resp.into_reader()
         .take((MAX_DOWNLOAD_BYTES + 1) as u64)
@@ -3918,6 +3885,9 @@ for line in sys.stdin:
                 let first_line = req_str.lines().next().unwrap_or("");
 
                 if first_line.starts_with("GET /rendered.png") {
+                    let headers = req_str.to_ascii_lowercase();
+                    assert!(headers.contains("authorization: bearer secret\r\n"));
+                    assert!(headers.contains("x-studio: project-a\r\n"));
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         png_bytes.len()
@@ -4005,7 +3975,10 @@ for line in sys.stdin:
             args: Vec::new(),
             env: HashMap::new(),
             url: format!("http://{addr}/mcp"),
-            headers: HashMap::from([("Authorization".to_string(), "Bearer secret".to_string())]),
+            headers: HashMap::from([
+                ("Authorization".to_string(), "Bearer secret".to_string()),
+                ("X-Studio".to_string(), "project-a".to_string()),
+            ]),
             oauth: None,
             timeout_seconds: 15,
             cached_tools: Vec::new(),
@@ -4033,7 +4006,7 @@ for line in sys.stdin:
         let saved = fs::read(&assets[0].path).unwrap();
         assert_eq!(&saved[..8], PNG_MAGIC);
 
-        let _ = server_thread.join();
+        server_thread.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -4472,6 +4445,81 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave3b_mcp_image_headers_follow_only_unbroken_same_origin_redirects() {
+        let mut server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://STUDIO.example:443/mcp",
+            "headers":{"X-Studio":"project-a"}, "oauth":{"accessToken":"private-token"}
+        })).unwrap();
+        let url = |s| tauri::Url::parse(s).unwrap();
+        let same = url("https://studio.example/assets/42.png");
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let assert_uncredentialed = |request: ureq::Request| {
+            assert_eq!(request.header("Authorization"), None);
+            assert_eq!(request.header("X-Studio"), None);
+        };
+        for target in [
+            "https://cdn.example/image.png",
+            "https://studio.example.other.example/image.png",
+            "http://studio.example/image.png",
+            "https://studio.example:8443/image.png",
+        ] {
+            let mut allowed = Some(&server);
+            for hop in [&same, &url("https://studio.example:443/second")] {
+                let request = image_download_request(&agent, &mut allowed, hop);
+                assert_eq!(request.header("Authorization"), Some("Bearer private-token"));
+                assert_eq!(request.header("X-Studio"), Some("project-a"));
+            }
+            assert_uncredentialed(image_download_request(&agent, &mut allowed, &url(target)));
+            assert_uncredentialed(image_download_request(&agent, &mut allowed, &same));
+            assert_uncredentialed(image_download_request(&agent, &mut Some(&server), &url(target)));
+        }
+        server.transport = "stdio".into();
+        assert_uncredentialed(image_download_request(&agent, &mut Some(&server), &same));
+    }
+
+    #[test]
+    fn wave3b_mcp_failed_download_reaches_job_and_preserves_partial_results() {
+        let server: McpServerConfig = serde_json::from_value(json!({
+            "id":"image", "name":"Image", "url":"https://studio.example/mcp"
+        })).unwrap();
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-download-error"));
+        fs::create_dir_all(&dir).unwrap();
+        // This URL is rejected during outbound validation, before any socket is opened.
+        let uri = "http://127.0.0.1:8111/missing.png?signature=private";
+        for partial in [false, true] {
+            let mut result = json!({"content":[{"type":"resource","resource":{"uri":uri,"mimeType":"image/png"}}],
+                "structuredContent":{"image_url":uri}});
+            if partial {
+                result["content"].as_array_mut().unwrap().push(json!({
+                    "type":"image", "data":SAMPLE_PNG_B64, "mimeType":"image/png"
+                }));
+            }
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&result, &dir, &server, &mut output);
+            let mut job: McpRunJob = serde_json::from_value(json!({
+                "jobId":"job", "serverId":"image", "serverName":"Image", "toolName":"generate",
+                "state":"running", "createdAtMs":0, "assets":[], "textOutput":""
+            })).unwrap();
+            assert!(job.warnings.is_empty());
+            job.finish_tool(output);
+            assert_eq!(job.warnings.len(), 1);
+            assert!(job.warnings[0].contains("Image download failed"));
+            assert!(job.warnings[0].contains("configured local service"));
+            assert!(!job.warnings[0].contains("private"));
+            assert_eq!(serde_json::to_value(&job).unwrap()["warnings"][0], job.warnings[0]);
+            if partial {
+                assert_eq!(job.state, "completed");
+                assert_eq!(job.assets.len(), 1);
+                assert!(job.error.is_none());
+            } else {
+                assert_eq!(job.state, "failed");
+                assert_eq!(job.error.as_ref(), job.warnings.first());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave3_mcp_redirects_and_cross_host_urls_block_internal_ips() {
         use ureq::Resolver;
         for host in [
@@ -4601,13 +4649,19 @@ for line in sys.stdin:
                 }
             ]
         });
-        let remote_assets = extract_result_assets(&result_val, &job_remote, 10, false, None).unwrap();
+        let mut server: McpServerConfig = serde_json::from_value(json!({
+            "id":"test", "name":"Test", "url":"https://studio.example/mcp"
+        })).unwrap();
+        let mut remote = McpToolOutput::default();
+        extract_result_assets(&result_val, &job_remote, &server, &mut remote);
         assert!(
-            remote_assets.is_empty(),
-            "remote HTTP MCP server must not read local files, got {remote_assets:?}"
+            remote.assets.is_empty(),
+            "remote HTTP MCP server must not read local files, got {:?}", remote.assets
         );
-        let stdio_assets = extract_result_assets(&result_val, &job_stdio, 10, true, None).unwrap();
-        assert_eq!(stdio_assets.len(), 2, "local stdio MCP server should still read local image outputs");
+        server.transport = "stdio".into();
+        let mut stdio = McpToolOutput::default();
+        extract_result_assets(&result_val, &job_stdio, &server, &mut stdio);
+        assert_eq!(stdio.assets.len(), 2, "local stdio MCP server should still read local image outputs");
 
         // 4. Chunked keychain roundtrip for >2,560-byte OAuth JWT bundles (Windows Credential Manager cap)
         let big_oauth_blob = format!("{{\"accessToken\":\"{}\",\"refreshToken\":\"{}\"}}", "x".repeat(2400), "y".repeat(2400));

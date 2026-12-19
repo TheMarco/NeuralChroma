@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { compilePixelKernel } from "../utils/safeKernel";
 import {
+  extendedLinearToSrgb,
+  extendedSrgbToLinear,
   extractChannelPlateFloat32,
+  premultiplyRgba8,
+  premultiplyRgbaF32,
   processBlendIfFloat32,
   processColorWheelsFloat32,
   processCreativeFxFloat32,
@@ -190,5 +194,176 @@ describe("Round 2 Blocking #6: All 8 pixel studios preserve >8-bit (16-bit & 32-
       lightColor: "#ffd6a5",
     });
     expect(countDistinctU16Levels(out, W)).toBeGreaterThan(1500);
+  });
+
+  it("Wave 3b #6: Develop +1 EV doubles 18% linear gray to 36% linear (not ~83%) and scales HDR linearly", () => {
+    const gray18Srgb = extendedLinearToSrgb(0.18);
+    const hdr175Srgb = extendedLinearToSrgb(1.75);
+    const src = new Float32Array([
+      gray18Srgb, gray18Srgb, gray18Srgb, 1.0,
+      hdr175Srgb, hdr175Srgb, hdr175Srgb, 1.0,
+    ]);
+    const out = processDevelopFloat32(src, 2, 1, {
+      exposure: 1.0,
+      contrast: 0,
+      dehaze: 0,
+      clarity: 0,
+      vibrance: 0,
+      temp: 0,
+      tint: 0,
+      hslBands: [],
+      hslAdj: {},
+      splitShadowHex: "#000000",
+      splitHighHex: "#ffffff",
+      splitStrength: 0,
+      gradMapEnabled: false,
+      gradShadowHex: "#000000",
+      gradMidHex: "#808080",
+      gradHighHex: "#ffffff",
+      gradMix: 0,
+      toneMode: "none",
+      hdrGain: 1,
+      hdrComp: 0.5,
+    });
+    expect(extendedSrgbToLinear(out[0])).toBeCloseTo(0.36, 4);
+    expect(extendedSrgbToLinear(out[4])).toBeCloseTo(3.5, 3);
+  });
+
+  it("Wave 3b #6: Premultiplied filtering in Liquify, Mesh Warp, and Depth Studio produces zero dark or colored edge fringes", () => {
+    // 8x2 image: left 4 cols opaque white (1,1,1,1), right 4 cols transparent bright green (0,1,0,0)
+    const w = 8;
+    const h = 2;
+    const src = new Float32Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        if (x < 4) {
+          src[o] = 1; src[o + 1] = 1; src[o + 2] = 1; src[o + 3] = 1;
+        } else {
+          // Hostile transparent color (green with alpha=0) — MUST NOT bleed into white!
+          src[o] = 0; src[o + 1] = 1; src[o + 2] = 0; src[o + 3] = 0;
+        }
+      }
+    }
+
+    // 1. Liquify shifted by +0.5 px horizontally so x=3 samples halfway between white (a=1) and transparent green (a=0)
+    const field = new Float32Array(4 * 4 * 4);
+    for (let i = 0; i < field.length; i += 4) field[i] = 0.5 / w;
+    const liq = warpLiquifyFloat32(src, w, h, field, 4, 4);
+    const lo = 3 * 4;
+    expect(liq[lo + 3]).toBeCloseTo(0.5, 2);
+    expect(liq[lo]).toBeCloseTo(1.0, 4);
+    expect(liq[lo + 1]).toBeCloseTo(1.0, 4);
+    expect(liq[lo + 2]).toBeCloseTo(1.0, 4);
+
+    // 2. Mesh Warp shifted by half a pixel
+    const shiftU = 0.5 / w;
+    const verts = new Float32Array([
+      0, 0, shiftU, 0,
+      1, 0, 1 + shiftU, 0,
+      1, 1, 1 + shiftU, 1,
+      0, 0, shiftU, 0,
+      1, 1, 1 + shiftU, 1,
+      0, 1, shiftU, 1,
+    ]);
+    const mesh = rasterizeWarpTrianglesFloat32(src, w, h, verts);
+    expect(mesh[lo + 3]).toBeCloseTo(0.5, 2);
+    expect(mesh[lo]).toBeCloseTo(1.0, 4);
+    expect(mesh[lo + 1]).toBeCloseTo(1.0, 4);
+    expect(mesh[lo + 2]).toBeCloseTo(1.0, 4);
+
+    // 3. Depth Studio bokeh blur across transparent boundary
+    const depth = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < depth.length; i += 4) {
+      depth[i] = 0; depth[i + 1] = 0; depth[i + 2] = 0; depth[i + 3] = 255;
+    }
+    const bokeh = renderDepthStudioFloat32(src, w, h, depth, w, h, {
+      focusDepth: 1.0,
+      aperture: 3.0,
+      fogDensity: 0,
+      fogColor: "#000000",
+      lightIntensity: 0,
+      lightX: 0.5,
+      lightY: 0.5,
+      lightColor: "#ffffff",
+    });
+    // Boundary pixel x=4 gets blurred alpha > 0 from left white region, and MUST remain pure white (1,1,1), never green/gray!
+    const bo = 4 * 4;
+    expect(bokeh[bo + 3]).toBeGreaterThan(0.05);
+    expect(bokeh[bo]).toBeCloseTo(1.0, 4);
+    expect(bokeh[bo + 1]).toBeCloseTo(1.0, 4);
+    expect(bokeh[bo + 2]).toBeCloseTo(1.0, 4);
+
+    // 4. Premultiply upload helpers zero transparent pixel RGB cleanly
+    const pf32 = premultiplyRgbaF32(new Float32Array([0, 1, 0, 0, 1, 0.5, 0.25, 0.5]));
+    expect(Array.from(pf32)).toEqual([0, 0, 0, 0, 0.5, 0.25, 0.125, 0.5]);
+    const p8 = premultiplyRgba8(new Uint8ClampedArray([0, 255, 0, 0, 200, 100, 50, 128]));
+    expect(Array.from(p8.slice(0, 4))).toEqual([0, 0, 0, 0]);
+    expect(p8[4]).toBeGreaterThan(95);
+    expect(p8[4]).toBeLessThan(105);
+  });
+
+  it("Wave 3b #6: Neutral Develop, Color Wheels, and Depth Studio preserve negative signed floats, HDR > 1, and hidden RGB", () => {
+    const src = new Float32Array([
+      -0.25, 0.5, 1.75, 1.0, // signed wide-gamut + HDR opaque pixel
+      0.8, 0.4, 0.2, 0.0,    // transparent pixel with hidden RGB
+    ]);
+
+    const devOut = processDevelopFloat32(src, 2, 1, {
+      exposure: 0,
+      contrast: 0,
+      dehaze: 0,
+      clarity: 0,
+      vibrance: 0,
+      temp: 0,
+      tint: 0,
+      hslBands: [],
+      hslAdj: {},
+      splitShadowHex: "#000000",
+      splitHighHex: "#ffffff",
+      splitStrength: 0,
+      gradMapEnabled: false,
+      gradShadowHex: "#000000",
+      gradMidHex: "#808080",
+      gradHighHex: "#ffffff",
+      gradMix: 0,
+      toneMode: "none",
+      hdrGain: 1,
+      hdrComp: 0.5,
+    });
+    expect(devOut[0]).toBeCloseTo(-0.25, 5);
+    expect(devOut[2]).toBeCloseTo(1.75, 5);
+    expect(devOut[4]).toBeCloseTo(0.8, 5);
+    expect(devOut[5]).toBeCloseTo(0.4, 5);
+    expect(devOut[6]).toBeCloseTo(0.2, 5);
+    expect(devOut[7]).toBe(0);
+
+    const cwOut = processColorWheelsFloat32(src, {
+      shadowShift: [0, 0, 0],
+      midShift: [0, 0, 0],
+      highShift: [0, 0, 0],
+      lift: 0,
+      gamma: 0,
+      gain: 0,
+    });
+    expect(cwOut[0]).toBeCloseTo(-0.25, 5);
+    expect(cwOut[2]).toBeCloseTo(1.75, 5);
+    expect(cwOut[4]).toBeCloseTo(0.8, 5);
+    expect(cwOut[7]).toBe(0);
+
+    const depth = new Uint8ClampedArray([128, 128, 128, 255, 128, 128, 128, 255]);
+    const depthOut = renderDepthStudioFloat32(src, 2, 1, depth, 2, 1, {
+      focusDepth: 0.5,
+      aperture: 0,
+      fogDensity: 0,
+      fogColor: "#000000",
+      lightIntensity: 0,
+      lightX: 0.5,
+      lightY: 0.5,
+      lightColor: "#ffffff",
+    });
+    expect(depthOut[0]).toBeCloseTo(-0.25, 5);
+    expect(depthOut[2]).toBeCloseTo(1.75, 5);
+    expect(depthOut[4]).toBeCloseTo(0.8, 5);
   });
 });

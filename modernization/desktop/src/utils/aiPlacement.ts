@@ -80,27 +80,36 @@ export function simplifyStrokeDouglasPeucker(
       if (b <= a + 1) continue;
       const ax = pts[a].x;
       const ay = pts[a].y;
+      const ap = pts[a].pressure;
       const bx = pts[b].x;
       const by = pts[b].y;
+      const bp = pts[b].pressure;
       const dx = bx - ax;
       const dy = by - ay;
+      const dpSpan = bp - ap;
       const lenSq = dx * dx + dy * dy;
+      const PRESSURE_WEIGHT = 40;
       let maxDistSq = -1;
       let maxIdx = -1;
       for (let i = a + 1; i < b; i++) {
         let dSq: number;
+        let t: number;
         if (lenSq < 1e-9) {
+          t = (i - a) / (b - a);
           const ex = pts[i].x - ax;
           const ey = pts[i].y - ay;
           dSq = ex * ex + ey * ey;
         } else {
-          const t = Math.max(0, Math.min(1, ((pts[i].x - ax) * dx + (pts[i].y - ay) * dy) / lenSq));
+          t = Math.max(0, Math.min(1, ((pts[i].x - ax) * dx + (pts[i].y - ay) * dy) / lenSq));
           const px = ax + t * dx;
           const py = ay + t * dy;
           const ex = pts[i].x - px;
           const ey = pts[i].y - py;
           dSq = ex * ex + ey * ey;
         }
+        const expectedP = ap + t * dpSpan;
+        const ep = (pts[i].pressure - expectedP) * PRESSURE_WEIGHT;
+        dSq += ep * ep;
         if (dSq > maxDistSq) {
           maxDistSq = dSq;
           maxIdx = i;
@@ -122,7 +131,7 @@ export function simplifyStrokeDouglasPeucker(
   let lo = 0.05;
   let hi = 0.25;
   let best = simplifyTol(hi);
-  while (best.length > maxPoints && hi < 64) {
+  while (best.length > maxPoints && hi < 512) {
     lo = hi;
     hi *= 2;
     best = simplifyTol(hi);

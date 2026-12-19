@@ -306,6 +306,7 @@ import {
   saveAiLayerRecipe,
 } from "./utils/mcpIntelligence";
 import { InlineAiScope } from "./utils/inlineMcp";
+import type { StudioCommitMeta } from "./utils/studioPixelPipeline";
 import { AutomationDialog } from "./components/AutomationDialog";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
 import { ManualDialog } from "./components/ManualDialog";
@@ -2720,10 +2721,14 @@ export const App: React.FC = () => {
         if (paintTool === "smudge") {
           strokeArgs.rate = st.smudgeRate;
         }
-        if ((paintTool === "clone" || paintTool === "heal") && st.cloneSource) {
-          strokeArgs.sourceX = st.cloneSource.x;
-          strokeArgs.sourceY = st.cloneSource.y;
-          strokeArgs.aligned = st.cloneAligned;
+        const effectiveCloneSource =
+          opts?.cloneSource !== undefined ? opts.cloneSource : st.cloneSource;
+        const effectiveCloneAligned =
+          opts?.cloneAligned !== undefined ? opts.cloneAligned : st.cloneAligned;
+        if ((paintTool === "clone" || paintTool === "heal") && effectiveCloneSource) {
+          strokeArgs.sourceX = effectiveCloneSource.x;
+          strokeArgs.sourceY = effectiveCloneSource.y;
+          strokeArgs.aligned = effectiveCloneAligned;
           strokeArgs.sampleMerged = false;
         }
         lastStrokeArgsRef.current = strokeArgs;
@@ -7514,13 +7519,21 @@ export const App: React.FC = () => {
   );
 
   const handleCommitColorWheels = useCallback(
-    async (rgba: Uint8Array | Float32Array, width: number, height: number, asNewLayer: boolean) => {
+    async (
+      rgba: Uint8Array | Float32Array,
+      width: number,
+      height: number,
+      asNewLayer: boolean,
+      meta?: StudioCommitMeta
+    ) => {
       if (!doc || !activeLayer) return;
       setBusyCmd(true);
       try {
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: meta?.expectedSession ?? doc.session,
+          baseRevision: meta?.baseRevision,
           layerId: activeLayer.id,
           width,
           height,
@@ -7756,7 +7769,14 @@ export const App: React.FC = () => {
       height: number,
       label: string,
       asNewLayerName?: string,
-      opts?: { placeAtOrigin?: boolean; offsetX?: number; offsetY?: number; blendMode?: string }
+      opts?: {
+        placeAtOrigin?: boolean;
+        offsetX?: number;
+        offsetY?: number;
+        blendMode?: string;
+        expectedSession?: string;
+        baseRevision?: number;
+      }
     ) => {
       if (!doc) return;
       if (!asNewLayerName && !activeLayer) return;
@@ -7766,6 +7786,8 @@ export const App: React.FC = () => {
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
+          expectedSession: opts?.expectedSession ?? doc.session,
+          baseRevision: opts?.baseRevision,
           layerId: activeLayer?.id,
           width,
           height,
@@ -12561,7 +12583,7 @@ export const App: React.FC = () => {
           void handleSelectAction("select.clear");
           return;
         }
-        if (activeTarget && !isEditableField(e.target)) {
+        if (activeTarget) {
           e.preventDefault();
           handleClearLayerSelection();
           return;
@@ -17228,7 +17250,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setLiquifyOpen(false)}
-          onCommit={(rgba, w, h) => handleCommitWebglLayerPixels(rgba, w, h, "Liquify")}
+          onCommit={(rgba, w, h, meta) => handleCommitWebglLayerPixels(rgba, w, h, "Liquify", undefined, meta)}
         />
       )}
 
@@ -17240,7 +17262,9 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setMeshWarpOpen(false)}
-          onCommit={(rgba, w, h) => handleCommitWebglLayerPixels(rgba, w, h, "Perspective / Mesh Warp")}
+          onCommit={(rgba, w, h, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "Perspective / Mesh Warp", undefined, meta)
+          }
         />
       )}
 
@@ -17347,11 +17371,12 @@ export const App: React.FC = () => {
           open={depthStudioOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
+          precision={doc.precision}
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setDepthStudioOpen(false)}
-          onCommit={(rgba, w, h, name) =>
-            handleCommitWebglLayerPixels(rgba, w, h, "3D Depth FX", name)
+          onCommit={(rgba, w, h, name, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "3D Depth FX", name, meta)
           }
         />
       )}
@@ -17368,8 +17393,8 @@ export const App: React.FC = () => {
             setDevelopStudioOpen(false);
             setPendingXmpPreset(null);
           }}
-          onCommit={(rgba, w, h, asNewLayerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, "Develop Studio", asNewLayerName)
+          onCommit={(rgba, w, h, asNewLayerName, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "Develop Studio", asNewLayerName, meta)
           }
         />
       )}
@@ -17479,8 +17504,8 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setChannelsStudioOpen(false)}
-          onApplyRgbaToLayer={(rgba, w, h, asNewLayerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, "Channels / Blend-If", asNewLayerName)
+          onApplyRgbaToLayer={(rgba, w, h, asNewLayerName, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "Channels / Blend-If", asNewLayerName, meta)
           }
         />
       )}
@@ -17537,8 +17562,8 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setRelightOpen(false)}
-          onCommit={(rgba, w, h, asNewLayerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, "3D Relight Rig", asNewLayerName)
+          onCommit={(rgba, w, h, asNewLayerName, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, "3D Relight Rig", asNewLayerName, meta)
           }
         />
       )}
@@ -17660,8 +17685,8 @@ export const App: React.FC = () => {
           layer={activeLayer}
           busy={busyCmd}
           onClose={() => setCreativeFxOpen(false)}
-          onCommit={(rgba, w, h, asNewLayerName) =>
-            handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName)
+          onCommit={(rgba, w, h, asNewLayerName, meta) =>
+            handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName, meta)
           }
           onRunPipelineSteps={async (name, steps, permissions, pluginId, paramValues) => {
             if (!doc || !activeLayer) return;

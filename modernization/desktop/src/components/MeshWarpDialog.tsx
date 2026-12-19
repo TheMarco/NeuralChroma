@@ -2,8 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { CornersOut, GridFour, X } from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
 import {
+  StudioCommitMeta,
   StudioSourceBuffer,
   loadStudioSourceBuffer,
+  premultiplyRgba8,
+  premultiplyRgbaF32,
   rasterizeWarpTrianglesFloat32,
   renderWebGL2ToFloat32,
 } from "../utils/studioPixelPipeline";
@@ -17,7 +20,12 @@ interface MeshWarpDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    width: number,
+    height: number,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 // 4x4 grid (16 points) normalized in [0..1]x[0..1]
@@ -129,7 +137,10 @@ function initCachedWarpGl(
   in vec2 v_uv;
   uniform sampler2D u_tex;
   out vec4 outColor;
-  void main() { outColor = texture(u_tex, v_uv); }`;
+  void main() {
+    vec4 c = texture(u_tex, v_uv);
+    outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
+  }`;
 
   const mk = (type: number, src: string) => {
     const sh = gl.createShader(type)!;
@@ -161,9 +172,12 @@ function initCachedWarpGl(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   if ("rgba8" in img) {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, img.width, img.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, img.rgba8);
+    const premul8 = premultiplyRgba8(img.rgba8);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, img.width, img.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
   } else {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   }
 
   return { gl, prog, vsh, fsh, vao, buf, tex, texLoc: gl.getUniformLocation(prog, "u_tex") };
@@ -331,8 +345,13 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   const handleCommit = async () => {
     const src = srcBufRef.current;
     if (!src || dims.w < 1 || dims.h < 1) return;
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+    };
     if (src.rgbaF32) {
       const verts = buildWarpVerts(mode, corners, mesh);
+      const premulF32 = premultiplyRgbaF32(src.rgbaF32);
       const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
         if (!gl.getExtension("OES_texture_float_linear")) return false;
         const vs = `#version 300 es
@@ -349,7 +368,10 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         in vec2 v_uv;
         uniform sampler2D u_tex;
         out vec4 outColor;
-        void main() { outColor = texture(u_tex, v_uv); }`;
+        void main() {
+          vec4 c = texture(u_tex, v_uv);
+          outColor = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
+        }`;
         const mk = (type: number, s: string) => {
           const sh = gl.createShader(type)!;
           gl.shaderSource(sh, s);
@@ -377,7 +399,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, src.rgbaF32);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.disable(gl.BLEND);
@@ -395,7 +417,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         return true;
       });
       const outF32 = gpuF32 ?? rasterizeWarpTrianglesFloat32(src.rgbaF32, src.w, src.h, verts);
-      await onCommit(outF32, src.w, src.h);
+      await onCommit(outF32, src.w, src.h, commitMeta);
       onClose();
       return;
     }
@@ -413,7 +435,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     for (let y = 0; y < src.h; y++) {
       out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
     }
-    await onCommit(out, src.w, src.h);
+    await onCommit(out, src.w, src.h, commitMeta);
     onClose();
   };
 

@@ -18,6 +18,7 @@
 #include "libgimpmath/gimpmath.h"
 #include "libgimpconfig/gimpconfig.h"
 #include "config/gimpcoreconfig.h"
+#include "gegl/gimp-babl.h"
 #include "operations/operations-types.h"
 #include "operations/gimpcurvesconfig.h"
 #include "operations/gimpcolorbalanceconfig.h"
@@ -6778,6 +6779,8 @@ export_layer_png_cmd (Request   *r,
 
   json_object_set_int_member (r->data, "revision", r->doc->revision);
   json_object_set_int_member (r->data, "bitDepth", bit_depth);
+  json_object_set_boolean_member (r->data, "linear",
+                                  gimp_babl_trc (gimp_image_get_precision (r->doc->image)) == GIMP_TRC_LINEAR);
   json_object_set_int_member (r->data, "canvasWidth", gimp_image_get_width (r->doc->image));
   json_object_set_int_member (r->data, "canvasHeight", gimp_image_get_height (r->doc->image));
   if (raw || bit_depth == 16)
@@ -8635,13 +8638,24 @@ apply_style_cmd (Request   *r,
   attach_parasite_json (GIMP_ITEM (layer), STYLES_PARASITE_NAME, styles, TRUE);
   if (! uid || uid_used_by_other_layer (layers, uid, layer))
     {
+      const gchar *old_uid = uid;
+
+      /* Legacy group copies shared their owner's UID. Only the sibling
+       * companion belongs to this copy. Resolve it before replacing the
+       * parasite that owns old_uid. */
+      existing_fx = find_fx_companion (siblings, old_uid, host_id_str, FALSE);
       new_uid = g_uuid_string_random ();
       uid = new_uid;
       attach_uid (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, uid, TRUE);
+      if (existing_fx)
+        attach_uid (GIMP_ITEM (existing_fx), FX_OWNER_PARASITE_NAME, uid, TRUE);
     }
-  existing_fx = find_fx_companion (siblings, uid, new_uid ? host_id_str : NULL, FALSE);
-  if (! existing_fx)
-    existing_fx = find_fx_companion (layers, uid, new_uid ? host_id_str : NULL, TRUE);
+  else
+    {
+      existing_fx = find_fx_companion (siblings, uid, NULL, FALSE);
+      if (! existing_fx)
+        existing_fx = find_fx_companion (layers, uid, NULL, TRUE);
+    }
 
   if (! any_enabled)
     {
@@ -10328,6 +10342,9 @@ dispatch (Request    *r,
     worker->session_id = session && *session ? g_strdup (session) : g_uuid_string_random ();
   if (session && *session && ! str_eq (session, worker->session_id))
     return fail (r, "STALE_SESSION", "Session does not match this worker", "session");
+  if (json_object_has_member (envelope, "expectedSession") &&
+      ! str_eq (get_string (envelope, "expectedSession"), worker->session_id))
+    return fail (r, "STALE_SESSION", "Session does not match this worker", "expectedSession");
 
   for (i = 0; i < G_N_ELEMENTS (commands); i++)
     if (str_eq (r->command, commands[i].id))

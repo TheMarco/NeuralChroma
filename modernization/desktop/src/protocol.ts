@@ -1416,6 +1416,7 @@ export interface McpRunJob {
   capturedRegion?: McpCapturedRegion | null;
   assets: McpOutputAsset[];
   textOutput: string;
+  warnings?: string[];
   error?: string | null;
 }
 
@@ -1455,6 +1456,7 @@ export async function runMcpTool(params: {
   document?: string | null;
   incarnation?: number | null;
   activeLayerId?: string | null;
+  scope?: "selection" | "layer" | "canvas" | "generate" | null;
 }): Promise<McpRunJob> {
   return invoke<McpRunJob>("mcp_run_tool", {
     serverId: params.serverId,
@@ -1464,6 +1466,7 @@ export async function runMcpTool(params: {
     document: params.document ?? null,
     incarnation: params.incarnation ?? null,
     activeLayerId: params.activeLayerId ?? null,
+    scope: params.scope ?? null,
   });
 }
 
@@ -1828,6 +1831,9 @@ export async function layerExportStudioBuffer(
   offsetX: number;
   offsetY: number;
   bitDepth: 8 | 16 | 32;
+  revision?: number;
+  session?: string;
+  linear?: boolean;
   data: Uint8Array;
 }> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_studio_buffer", {
@@ -1841,6 +1847,9 @@ export async function layerExportStudioBuffer(
     offsetX: number;
     offsetY: number;
     bitDepth?: number;
+    revision?: number;
+    session?: string | null;
+    linear?: boolean;
   }>(raw);
   const bitDepth: 8 | 16 | 32 =
     meta.bitDepth === 32 ? 32 : meta.bitDepth === 16 ? 16 : 8;
@@ -1850,6 +1859,9 @@ export async function layerExportStudioBuffer(
     offsetX: meta.offsetX,
     offsetY: meta.offsetY,
     bitDepth,
+    revision: typeof meta.revision === "number" ? meta.revision : undefined,
+    session: typeof meta.session === "string" && meta.session ? meta.session : undefined,
+    linear: typeof meta.linear === "boolean" ? meta.linear : undefined,
     data: pixels,
   };
 }
@@ -1857,6 +1869,8 @@ export async function layerExportStudioBuffer(
 export async function layerCommitRgbaBytes(params: {
   document: string;
   incarnation: number;
+  expectedSession?: string;
+  baseRevision?: number;
   layerId?: string;
   width: number;
   height: number;
@@ -1877,6 +1891,8 @@ export async function layerCommitRgbaBytes(params: {
     {
       document: params.document,
       incarnation: params.incarnation,
+      expectedSession: params.expectedSession,
+      baseRevision: params.baseRevision,
       layerId: params.layerId,
       width: params.width,
       height: params.height,

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { LightbulbFilament, Sparkle, Sun, X } from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
 import {
+  StudioCommitMeta,
   loadStudioSourceBuffer,
   processRelightFloat32,
 } from "../utils/studioPixelPipeline";
@@ -284,7 +285,13 @@ interface RelightStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    w: number,
+    h: number,
+    asNewLayerName?: string,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
@@ -301,6 +308,8 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const srcRef = useRef<{
     w: number;
     h: number;
+    revision?: number;
+    session?: string;
     rgba: Uint8ClampedArray;
     rgbaF32: Float32Array | null;
     pw: number;
@@ -337,6 +346,8 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
         srcRef.current = {
           w: buf.w,
           h: buf.h,
+          revision: buf.revision,
+          session: buf.session,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -384,6 +395,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const handleCommit = async (asNewLayer: boolean) => {
     const src = srcRef.current;
     if (!src) return;
+    const commitMeta: StudioCommitMeta = { expectedSession: src.session, baseRevision: src.revision };
     if (src.rgbaF32) {
       const relitF32 = processRelightFloat32(src.rgbaF32, src.w, src.h, {
         ambient,
@@ -392,7 +404,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
         relief,
         lights,
       });
-      await onCommit(relitF32, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined);
+      await onCommit(relitF32, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined, commitMeta);
       onClose();
       return;
     }
@@ -406,7 +418,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
       lights,
     });
     if (!relit) return;
-    await onCommit(relit, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined);
+    await onCommit(relit, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined, commitMeta);
     onClose();
   };
 

@@ -11,8 +11,11 @@ import {
 } from "@phosphor-icons/react";
 import { LayerNode } from "../protocol";
 import {
+  StudioCommitMeta,
   StudioSourceBuffer,
   loadStudioSourceBuffer,
+  premultiplyRgba8,
+  premultiplyRgbaF32,
   renderWebGL2ToFloat32,
   warpLiquifyFloat32,
 } from "../utils/studioPixelPipeline";
@@ -26,7 +29,12 @@ interface LiquifyStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number) => Promise<void>;
+  onCommit: (
+    rgba: Uint8Array | Float32Array,
+    width: number,
+    height: number,
+    meta?: StudioCommitMeta
+  ) => Promise<void>;
 }
 
 const VERT_SRC = `#version 300 es
@@ -46,11 +54,15 @@ uniform sampler2D u_img;
 uniform sampler2D u_disp; // RG = (dx, dy) normalized displacement, B = freeze mask [0..1]
 uniform int u_showMask;
 uniform int u_showMesh;
+uniform int u_premultiplied;
 out vec4 outColor;
 void main() {
   vec4 d = texture(u_disp, v_uv);
   vec2 uv = clamp(v_uv + d.rg, 0.0, 1.0);
   vec4 c = texture(u_img, uv);
+  if (u_premultiplied == 1) {
+    c = vec4(c.a > 1e-6 ? c.rgb / c.a : vec3(0.0), c.a);
+  }
   if (u_showMesh == 1) {
     vec2 g = abs(fract(uv * 24.0) - 0.5);
     float line = step(0.46, max(g.x, g.y));
@@ -155,6 +167,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
 
     gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), showFreeze ? 1 : 0);
     gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), showMesh ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
   };
@@ -213,7 +226,9 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buf.previewCanvas);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
       const dispTex = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, dispTex);
@@ -310,8 +325,13 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   const handleCommit = async () => {
     const src = srcBufRef.current;
     if (!src || dims.w < 1 || dims.h < 1) return;
+    const commitMeta: StudioCommitMeta = {
+      expectedSession: src.session,
+      baseRevision: src.revision,
+    };
     if (src.rgbaF32) {
-      // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — zero 8-bit quantization!
+      // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — premultiplied filtering, zero 8-bit quantization!
+      const premulF32 = premultiplyRgbaF32(src.rgbaF32);
       const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
         const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
         if (!hasLin) return false;
@@ -341,7 +361,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, src.rgbaF32);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
 
         const dispTex = gl.createTexture()!;
         gl.bindTexture(gl.TEXTURE_2D, dispTex);
@@ -360,6 +380,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
         gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
         gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         gl.deleteTexture(imgTex);
@@ -373,7 +394,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       });
       const outF32 =
         gpuF32 ?? warpLiquifyFloat32(src.rgbaF32, src.w, src.h, fieldRef.current, GRID_W, GRID_H);
-      await onCommit(outF32, src.w, src.h);
+      await onCommit(outF32, src.w, src.h, commitMeta);
       onClose();
       return;
     }
@@ -408,7 +429,8 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, src.rgba8);
+    const premul8 = premultiplyRgba8(src.rgba8);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
 
     const dispTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, dispTex);
@@ -428,6 +450,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
     gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
     gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "u_premultiplied"), 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // WebGL readPixels is bottom-to-top; flip rows cleanly into top-to-bottom RGBA8
@@ -444,7 +467,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     for (let y = 0; y < src.h; y++) {
       out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
     }
-    await onCommit(out, src.w, src.h);
+    await onCommit(out, src.w, src.h, commitMeta);
     onClose();
   };
 

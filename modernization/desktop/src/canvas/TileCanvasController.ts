@@ -140,7 +140,14 @@ export interface CanvasCallbacks {
   onInvalidated: (dirtyRects: number, invalidatedTiles: number) => void;
   onStrokeBegin: (
     coord: PaintCoord,
-    opts?: { altInverted?: boolean; brushSize?: number; colorHex?: string; paintTool?: ActiveTool }
+    opts?: {
+      altInverted?: boolean;
+      brushSize?: number;
+      colorHex?: string;
+      paintTool?: ActiveTool;
+      cloneSource?: { x: number; y: number } | null;
+      cloneAligned?: boolean;
+    }
   ) => Promise<boolean>;
   onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
   onStrokeCommit: (recordedPoints?: PaintCoord[]) => Promise<void>;
@@ -601,6 +608,7 @@ export class TileCanvasController {
   private cloneStrokeStartDoc: { x: number; y: number } | null = null;
   private cloneAlignedOffset: { x: number; y: number } | null = null;
   private lastPaintDoc: { x: number; y: number; layerId: string | null; tool: ActiveTool } | null = null;
+  private activeStrokeTool: ActiveTool | null = null;
   private paintAxisStartDoc: { x: number; y: number } | null = null;
   private paintAxisLocked: "x" | "y" | null = null;
   private lastStabTimeMs = 0;
@@ -611,6 +619,8 @@ export class TileCanvasController {
     pointerId: number;
     tool: ActiveTool;
     colorHex: string;
+    cloneSource: { x: number; y: number } | null;
+    cloneAligned: boolean;
     startCoord: PaintCoord;
     altInverted: boolean;
     brushSize: number;
@@ -3112,6 +3122,8 @@ export class TileCanvasController {
           pointerId: ev.pointerId,
           tool: this.tool,
           colorHex: this.samplePrevColor,
+          cloneSource: this.cloneSource ? { ...this.cloneSource } : null,
+          cloneAligned: this.cloneAligned,
           startCoord: qCoord,
           altInverted,
           brushSize: this.brushSize,
@@ -3205,8 +3217,15 @@ export class TileCanvasController {
       }
       this.scheduleDraw();
 
+      this.activeStrokeTool = this.tool;
       this.paintBeginPromise = this.callbacks
-        .onStrokeBegin(coord, { altInverted, brushSize: this.brushSize })
+        .onStrokeBegin(coord, {
+          altInverted,
+          brushSize: this.brushSize,
+          paintTool: this.tool,
+          cloneSource: this.cloneSource ? { ...this.cloneSource } : null,
+          cloneAligned: this.cloneAligned,
+        })
         .then((accepted) => {
           this.paintBeginPromise = null;
           if (!this.paintStarting) {
@@ -4550,6 +4569,7 @@ export class TileCanvasController {
     }
     this.wrapStrokeOffsetX = next.wrapOffsetX;
     this.wrapStrokeOffsetY = next.wrapOffsetY;
+    this.activeStrokeTool = next.tool;
     this.paintStarting = true;
     this.paintPointerId = next.finished ? null : next.pointerId;
     this.pendingPaintPoints = next.points.slice();
@@ -4571,6 +4591,8 @@ export class TileCanvasController {
         brushSize: next.brushSize,
         colorHex: next.colorHex,
         paintTool: next.tool,
+        cloneSource: next.cloneSource,
+        cloneAligned: next.cloneAligned,
       })
       .then((accepted) => {
         this.paintBeginPromise = null;
@@ -4665,15 +4687,17 @@ export class TileCanvasController {
       }
 
       const recorded = this.recordedStrokePoints.slice();
+      const finishedTool = this.activeStrokeTool ?? this.tool;
       if (recorded.length > 0) {
         const tail = recorded[recorded.length - 1];
         this.lastPaintDoc = {
           x: tail.x,
           y: tail.y,
           layerId: this.activeLayerId,
-          tool: this.tool,
+          tool: finishedTool,
         };
       }
+      this.activeStrokeTool = null;
       this.recordedStrokePoints = [];
       this.cloneStrokeStartDoc = null;
       this.paintAxisStartDoc = null;

@@ -15,6 +15,8 @@ const MAX_PSD_GROUP_DEPTH: usize = 64;
 const MAX_PSD_PIXEL_BUDGET: usize = 256_000_000; // 256 MP safety cap against malformed DoS files
 
 const MAX_PSD_TOTAL_PIXELS: usize = 1_536_000_000;
+const MAX_PSD_NO_PAYLOAD_PIXELS: usize = 16_000_000;
+const MAX_PSD_TINY_FILE_PIXELS: usize = 32_000_000;
 static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // Only cumulative work may fall back to a bounded merged preview.
@@ -1155,7 +1157,9 @@ fn channels_to_rgba(
 
 // The signed layer count also indicates whether the merged image has transparency.
 // High-depth Photoshop documents can put that count in a tagged layer-info block.
-fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, u16)>, String> {
+fn psd_layer_info(
+    lm: &[u8], is_psb: bool, depth: u16,
+) -> Result<Option<(std::ops::Range<usize>, u16)>, String> {
     if lm.is_empty() {
         return Ok(None);
     }
@@ -1165,7 +1169,7 @@ fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, 
         if len < 2 || len > lm.len() - pos {
             return Err("Invalid PSD layer info length".into());
         }
-        return Ok(Some((pos, depth)));
+        return Ok(Some((pos..pos + len, depth)));
     }
     if pos == lm.len() {
         return Ok(None);
@@ -1186,7 +1190,7 @@ fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, 
             _ => 0,
         };
         if bits != 0 && len >= 2 {
-            return Ok(Some((pos, bits)));
+            return Ok(Some((pos..pos + len, bits)));
         }
         pos += (len + 3) & !3;
     }
@@ -1260,10 +1264,11 @@ fn read_psd_layers(
     let lm_len = read_len_ver(&data, &mut pos, is_psb)?;
     let lm_end = pos.checked_add(lm_len).ok_or("PSD layer section overflow")?;
     let lm = data.get(pos..lm_end).ok_or("PSD layer section truncated")?;
-    let Some((offset, effective_depth)) = psd_layer_info(lm, is_psb, depth)? else {
+    let Some((info, effective_depth)) = psd_layer_info(lm, is_psb, depth)? else {
         return Ok((doc_width, doc_height, depth, Vec::new()));
     };
-    pos += offset;
+    let info_end = pos + info.end;
+    pos += info.start;
     let raw_count = read_i16_be(&data, &mut pos)?;
     let count = raw_count.unsigned_abs() as usize;
     if count > MAX_PSD_LAYERS {
@@ -1342,27 +1347,12 @@ fn read_psd_layers(
         let mask_info = if mask_len >= 20 {
             let mask = &data[pos..mask_end];
             let rendered = channels.iter().any(|&(id, _)| id == -2);
+            // As in psd-load.c, the optional real mask immediately follows the
+            // 18-byte header. Parameter data and padding are trailing bytes,
+            // skipped at mask_end whether the header is 18 or 36 bytes long.
             let real = !rendered && mask_len >= 36 && channels.iter().any(|&(id, _)| id == -3);
             let (mut mp, flags, default_color) = if real {
-                let mut real_flags = 18;
-                let mut rect = 20;
-                if mask[17] & 0x10 != 0 {
-                    let param_len = |bits: u8| {
-                        // One selector byte, then user/vector density and feather.
-                        1 + (bits & 0x05).count_ones() as usize
-                            + 8 * (bits & 0x0a).count_ones() as usize
-                    };
-                    let len = param_len(mask[20]);
-                    // Also accept the parameters preceding the real flags when
-                    // that layout alone accounts for the mask record length.
-                    if 36 + len != mask_len && 36 + param_len(mask[18]) == mask_len {
-                        real_flags = mask_len - 18;
-                        rect = real_flags + 2;
-                    } else {
-                        rect += len;
-                    }
-                }
-                (rect, mask[real_flags], mask[real_flags + 1])
+                (20, mask[18], mask[19])
             } else {
                 (0, mask[17], mask[16])
             };
@@ -1507,7 +1497,7 @@ fn read_psd_layers(
     // Preflight every record before decoding even the first layer. A group with
     // empty bounds still needs a document-sized projection for its mask.
     let mut total = 0usize;
-    let mut empty_mask_pixels = 0usize;
+    let mut channel_pos = pos;
     let mut sizes = Vec::with_capacity(recs.len());
     for rec in &recs {
         let lw = rec.right.saturating_sub(rec.left).max(0) as usize;
@@ -1516,6 +1506,21 @@ fn read_psd_layers(
             return Err(PsdLayerError::HostileLimit("PSD layer dimensions exceed format limit"));
         }
         let npix = checked_psd_pixels(lw, lh)?;
+        // Neither the compression word nor an RLE row-length table carries
+        // pixels. Never count bytes from a following block or merged preview.
+        let mut has_pixels = false;
+        for &(id, len) in &rec.channels {
+            let end = channel_pos.saturating_add(len);
+            if matches!(id, -1..=3) && len > 2 && end <= info_end {
+                let row_size = if is_psb { 4 } else { 2 };
+                let rle = data[channel_pos..channel_pos + 2] == [0, 1];
+                has_pixels |= !rle || len > 2 + lh * row_size;
+            }
+            channel_pos = end;
+        }
+        if npix > MAX_PSD_NO_PAYLOAD_PIXELS && !has_pixels {
+            return Err(PsdLayerError::HostileLimit("PSD layer without pixel data exceeds pixel budget"));
+        }
         total = total.saturating_add(npix);
         let tw = if lw == 0 { doc_width as usize } else { lw };
         let th = if lh == 0 { doc_height as usize } else { lh };
@@ -1534,20 +1539,20 @@ fn read_psd_layers(
             }
             if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == mi.channel_id) {
                 projected = checked_psd_pixels(tw, th)?;
-                if npix == 0 && data.len() < 4096 {
-                    empty_mask_pixels = empty_mask_pixels.saturating_add(projected);
-                    if empty_mask_pixels > 32_000_000 {
-                        return Err(PsdLayerError::HostileLimit("PSD empty mask projection exceeds pixel budget"));
-                    }
-                }
                 total = total.saturating_add(projected);
             }
+        }
+        if data.len() < 4096 && total > MAX_PSD_TINY_FILE_PIXELS {
+            return Err(PsdLayerError::HostileLimit("Tiny PSD exceeds layer and mask pixel budget"));
         }
         sizes.push((lw, lh, npix, tw, th, projected));
     }
 
     // Finish all single-item checks first. A hostile late layer must never be
     // hidden by an earlier cumulative overrun.
+    if channel_pos > info_end {
+        return Err("PSD channel data extends beyond layer information".into());
+    }
     if total > MAX_PSD_TOTAL_PIXELS {
         return Err(PsdLayerError::CumulativeLimit(
             "PSD exceeded layered import pixel budget; opened merged composite instead.",
@@ -1837,7 +1842,7 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
     }
     let lm = &data[start..pos];
     let transparency = psd_layer_info(lm, is_psb, depth).ok().flatten()
-        .is_some_and(|(offset, _)| lm[offset] & 0x80 != 0);
+        .is_some_and(|(info, _)| lm[info.start] & 0x80 != 0);
     let comp = read_u16_be(&data, &mut pos)?;
     let bps = (depth / 8) as usize;
     let w = width as usize;
@@ -2529,7 +2534,7 @@ mod tests {
             data[14..22].copy_from_slice(&6000u32.to_be_bytes().repeat(2));
             fs::write(&path, &data).unwrap();
             let err = prepare_external_import(&path, &dir).unwrap_err();
-            assert!(err.contains("empty mask projection"), "{err}");
+            assert!(err.contains("layer and mask pixel budget"), "{err}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2582,6 +2587,78 @@ mod tests {
     }
 
     #[test]
+    fn wave3b_psd_nonempty_layers_preflight_before_allocating_or_flattening() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-preflight"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.psd");
+        // A valid one-pixel merged image would make an accidental fallback succeed.
+        let mut rle_table = vec![0, 1];
+        rle_table.resize(2 + 4100 * 2, 0);
+        for (side, count, channel, mask, expected) in [
+            (16000u32, 1u16, vec![], false, "without pixel data"),
+            (4100, 1, vec![0, 0], false, "without pixel data"),
+            (4100, 1, rle_table, false, "without pixel data"),
+            (4000, 3, vec![], false, "layer and mask"),
+            (3000, 2, vec![], true, "layer and mask"),
+        ] {
+            let mut record = [0, 0, side, side].map(u32::to_be_bytes).concat();
+            record.extend_from_slice(&u16::from(!channel.is_empty()).to_be_bytes());
+            if !channel.is_empty() {
+                record.extend_from_slice(&0i16.to_be_bytes());
+                push_len_ver(&mut record, channel.len(), false);
+            }
+            record.extend_from_slice(b"8BIMnorm");
+            record.extend_from_slice(&[255, 0, 0, 0]);
+            let mask_len = if mask { 20 } else { 0 };
+            push_len_ver(&mut record, 12 + mask_len, false);
+            push_len_ver(&mut record, mask_len, false);
+            record.resize(record.len() + mask_len + 8, 0);
+            let mut info = count.to_be_bytes().to_vec();
+            info.extend_from_slice(&record.repeat(count as usize));
+            info.extend_from_slice(&channel);
+            let mut data = solid_psd(1, 1, 1, None);
+            data.truncate(34); // header, color mode data and resources
+            push_len_ver(&mut data, info.len() + 8, false);
+            push_len_ver(&mut data, info.len(), false);
+            data.extend_from_slice(&info);
+            data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 73]);
+            if side == 16000 {
+                assert!(data.len() < 512);
+            }
+            fs::write(&path, data).unwrap();
+            assert!(matches!(read_psd_layers(&path, &dir, &mut Vec::new()),
+                Err(PsdLayerError::HostileLimit(reason)) if reason.contains(expected)));
+            assert!(!dir.join("psd-layer-000.png").exists());
+            assert!(prepare_external_import(&path, &dir).unwrap_err().contains(expected));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave3b_psd_short_mask_uses_enclosing_rect_with_padding_or_parameters() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-short-mask"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mask.psd");
+        for params in [false, true] {
+            let mut mask = [0i32, 1, 1, 3].map(i32::to_be_bytes).concat();
+            mask.extend_from_slice(&[27, if params { 0x12 } else { 2 }]);
+            if params {
+                mask.extend_from_slice(&[3, 167]);
+                mask.extend_from_slice(&1.5f64.to_be_bytes());
+            } else {
+                mask.extend_from_slice(&[0, 0]);
+            }
+            fs::write(&path, solid_psd(4, 1, 1, Some((&mask, &[37, 197])))).unwrap();
+            let result = prepare_external_import(&path, &dir).unwrap();
+            let layer = &result.layers[0];
+            assert!(layer.mask_disabled);
+            let pixels = image::open(layer.mask_png_path.as_ref().unwrap()).unwrap().into_luma8();
+            assert_eq!(pixels.into_raw(), [27, 37, 197, 27]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave3_psd_large_layers_and_cumulative_composite_fallback() {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-large"));
         fs::create_dir_all(&dir).unwrap();
@@ -2608,24 +2685,24 @@ mod tests {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-real-mask"));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mask.psd");
-        for params in [None, Some(false), Some(true)] {
+        for params in [false, true] {
             let mut mask = [0i32, 0, 2, 4].map(i32::to_be_bytes).concat();
-            mask.extend_from_slice(&[255, if params.is_some() { 0x10 } else { 0 }, 2, 0]);
-            if let Some(before_flags) = params {
-                mask.push(15);
-                mask.extend_from_slice(&[0; 18]);
-                if before_flags {
-                    mask[18..].rotate_left(2);
-                }
-            }
+            mask.extend_from_slice(&[255, if params { 0x10 } else { 0 }, 2, 51]);
             mask.extend_from_slice(&[1i32, 1, 2, 3].map(i32::to_be_bytes).concat());
+            assert_eq!(mask.len(), 36);
+            if params {
+                mask.extend_from_slice(&[0x0f, 145]);
+                mask.extend_from_slice(&1.5f64.to_be_bytes());
+                mask.push(220);
+                mask.extend_from_slice(&2.5f64.to_be_bytes());
+            }
             fs::write(&path, solid_psd(4, 2, 1, Some((&mask, &[37, 197])))).unwrap();
             let result = prepare_external_import(&path, &dir).unwrap();
             assert_eq!(result.kind, "psd-layers", "{:?}", result.warnings);
             let layer = &result.layers[0];
             assert!(layer.mask_disabled);
             let pixels = image::open(layer.mask_png_path.as_ref().unwrap()).unwrap().into_luma8();
-            assert_eq!(pixels.into_raw(), [0, 0, 0, 0, 0, 37, 197, 0]);
+            assert_eq!(pixels.into_raw(), [51, 51, 51, 51, 51, 37, 197, 51]);
         }
         fs::remove_dir_all(dir).unwrap();
     }

@@ -32,6 +32,7 @@ import {
   executeInlineAiTarget,
   isCatalogModelServer,
   loadScenarioInlineCatalog,
+  resolveInlineSourceLayerId,
 } from "../utils/inlineMcp";
 import { estimateToolCost, recordSessionSpend } from "../utils/mcpIntelligence";
 
@@ -180,6 +181,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const mountedRef = useRef(true);
   const runGenRef = useRef(0);
   const autoAppliedJobIdRef = useRef<string | null>(null);
+  const originLayerIdRef = useRef<string | null>(null);
   const onInsertRef = useRef(onInsertAssetAsLayer);
   onInsertRef.current = onInsertAssetAsLayer;
   const lastRunRecipeRef = useRef<{
@@ -354,7 +356,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           } else if (fresh.state === "completed" && fresh.assets.length === 0) {
             setStartedAtMs(null);
             setInlineError(
-              fresh.textOutput
+              fresh.warnings && fresh.warnings.length > 0
+                ? fresh.warnings.join(" · ").slice(0, 220)
+                : fresh.textOutput
                 ? fresh.textOutput.slice(0, 180)
                 : "Tool finished but returned no image output."
             );
@@ -456,6 +460,15 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setStartedAtMs(Date.now());
     setElapsedSec(0);
     try {
+      // Preserve the original source layer ID BEFORE deleting any previous preview layer,
+      // because inserting a preview layer auto-selects it as activeLayer!
+      const sourceLayerId = resolveInlineSourceLayerId(
+        activeLayer?.id ?? null,
+        previewLayerId,
+        originLayerIdRef.current
+      );
+      originLayerIdRef.current = sourceLayerId;
+
       // Remove any unkept preview layer before regenerating so the layer stack stays clean
       if (previewLayerId) {
         const oldId = previewLayerId;
@@ -482,7 +495,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         scope,
         documentId: doc.document,
         incarnation: doc.incarnation,
-        activeLayerId: activeLayer?.id ?? null,
+        activeLayerId: sourceLayerId,
         hasSelection,
       });
       // If user clicked Cancel during "Preparing…" or switched tabs before executeInlineAiTarget
@@ -551,6 +564,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setComparingOriginal(false);
     setEditingPrompt(false);
     setPreviewLayerId(null);
+    originLayerIdRef.current = null;
     setActiveJob(null);
     setPrompt("");
     onToggleOpen(false);
@@ -559,6 +573,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   const handleDiscard = useCallback(async () => {
     setComparingOriginal(false);
     setEditingPrompt(false);
+    originLayerIdRef.current = null;
     if (previewLayerId) {
       const id = previewLayerId;
       setPreviewLayerId(null);

@@ -2698,6 +2698,11 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                             </div>
                           )}
                           {job.error && <p className="mcp-job-error">{job.error}</p>}
+{job.warnings && job.warnings.length > 0 && (
+  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
+    {job.warnings.join(" · ")}
+  </p>
+)}
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
                               {job.assets.map((asset) => (
@@ -3260,6 +3265,11 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                             </div>
                           )}
                           {job.error && <p className="mcp-job-error">{job.error}</p>}
+{job.warnings && job.warnings.length > 0 && (
+  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
+    {job.warnings.join(" · ")}
+  </p>
+)}
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
                               {job.assets.map((asset) => (
@@ -3460,6 +3470,11 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                     </div>
                   </div>
                   {job.error && <p className="mcp-job-error">{job.error}</p>}
+{job.warnings && job.warnings.length > 0 && (
+  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
+    {job.warnings.join(" · ")}
+  </p>
+)}
                   {job.assets.length > 0 && (
                     <div className="mcp-asset-grid">
                       {job.assets.map((asset) => (

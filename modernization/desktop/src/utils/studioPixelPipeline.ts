@@ -1,12 +1,23 @@
 import { layerExportStudioBuffer } from "../protocol";
 import type { CompiledPixelKernel } from "./safeKernel";
 
+export interface StudioCommitMeta {
+  expectedSession?: string;
+  baseRevision?: number;
+}
+
 export interface StudioSourceBuffer {
   w: number;
   h: number;
   offsetX: number;
   offsetY: number;
   bitDepth: 8 | 32;
+  /** Document revision captured when this studio buffer was exported (prevents stale overwrites). */
+  revision?: number;
+  /** Worker session captured when this studio buffer was exported. */
+  session?: string;
+  /** True when the underlying document precision is linear light. */
+  linear?: boolean;
   /** Display-clamped 8-bit full-resolution RGBA (always available for fast UI/preview). */
   rgba8: Uint8ClampedArray;
   /** Full-precision 32-bit float RGBA (present on 16-bit and 32-bit float documents; preserves HDR > 1.0). */
@@ -16,6 +27,46 @@ export interface StudioSourceBuffer {
   previewRgba: Uint8ClampedArray;
   /** 8-bit preview canvas ready for drawImage / WebGL2 preview textures. */
   previewCanvas: HTMLCanvasElement;
+}
+
+/** Extended sRGB transfer function (matches babl R'G'B' <-> linear RGB, preserving HDR > 1 and signed < 0). */
+export function extendedSrgbToLinear(u: number): number {
+  const sign = u < 0 ? -1 : 1;
+  const a = Math.abs(u);
+  return sign * (a <= 0.04045 ? a / 12.92 : Math.pow((a + 0.055) / 1.055, 2.4));
+}
+
+export function extendedLinearToSrgb(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const a = Math.abs(x);
+  return sign * (a <= 0.0031308 ? a * 12.92 : 1.055 * Math.pow(a, 1 / 2.4) - 0.055);
+}
+
+/** Premultiply straight RGBA32F into (R*A, G*A, B*A, A) before GPU/CPU bilinear filtering to prevent alpha fringes. */
+export function premultiplyRgbaF32(src: Float32Array): Float32Array {
+  const out = new Float32Array(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    const a = Math.max(0, Math.min(1, src[i + 3]));
+    out[i] = src[i] * a;
+    out[i + 1] = src[i + 1] * a;
+    out[i + 2] = src[i + 2] * a;
+    out[i + 3] = a;
+  }
+  return out;
+}
+
+/** Premultiply straight RGBA8 before GPU bilinear filtering to prevent dark/colored alpha fringes. */
+export function premultiplyRgba8(src: Uint8ClampedArray | Uint8Array): Uint8Array {
+  const out = new Uint8Array(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    const a = src[i + 3];
+    const af = a / 255;
+    out[i] = Math.round(src[i] * af);
+    out[i + 1] = Math.round(src[i + 1] * af);
+    out[i + 2] = Math.round(src[i + 2] * af);
+    out[i + 3] = a;
+  }
+  return out;
 }
 
 function bytesToFloat32Copy(bytes: Uint8Array): Float32Array {
@@ -99,6 +150,9 @@ export async function loadStudioSourceBuffer(
     offsetX,
     offsetY,
     bitDepth,
+    revision: res.revision,
+    session: res.session,
+    linear: res.linear,
     rgba8,
     rgbaF32,
     pw,
@@ -248,7 +302,10 @@ export function processDevelopFloat32(
   p: DevelopFloatParams
 ): Float32Array {
   const out = new Float32Array(src.length);
-  const evMult = Math.pow(2, p.exposure);
+  const hasExposure = Math.abs(p.exposure) > 1e-6;
+  const evMult = hasExposure ? Math.pow(2, p.exposure) : 1;
+  const applyExposure = (v: number) =>
+    hasExposure ? extendedLinearToSrgb(extendedSrgbToLinear(v) * evMult) : v;
   const conFactor = 1 + p.contrast * 0.9;
   const [shR, shG, shB] = hexToRgb01(p.splitShadowHex);
   const [hiR, hiG, hiB] = hexToRgb01(p.splitHighHex);
@@ -268,7 +325,10 @@ export function processDevelopFloat32(
     localLumBlur = new Float32Array(w * h);
     for (let i = 0; i < w * h; i++) {
       const o = i * 4;
-      lum[i] = 0.2126 * src[o] + 0.7152 * src[o + 1] + 0.0722 * src[o + 2];
+      const lr = applyExposure(src[o]);
+      const lg = applyExposure(src[o + 1]);
+      const lb = applyExposure(src[o + 2]);
+      lum[i] = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
     }
     const rad = Math.max(2, Math.min(10, Math.round(Math.min(w, h) * 0.012)));
     const win = rad * 2 + 1;
@@ -295,12 +355,15 @@ export function processDevelopFloat32(
     const o = i * 4;
     const a = src[o + 3];
     if (a <= 0) {
-      out[o + 3] = 0;
+      out[o] = src[o];
+      out[o + 1] = src[o + 1];
+      out[o + 2] = src[o + 2];
+      out[o + 3] = a;
       continue;
     }
-    let r = src[o] * evMult;
-    let g = src[o + 1] * evMult;
-    let b = src[o + 2] * evMult;
+    let r = applyExposure(src[o]);
+    let g = applyExposure(src[o + 1]);
+    let b = applyExposure(src[o + 2]);
 
     if (p.temp !== 0 || p.tint !== 0) {
       r *= 1 + p.temp * 0.22;
@@ -325,7 +388,7 @@ export function processDevelopFloat32(
       const curLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const clampedL = Math.max(0, Math.min(1, curLum));
       const midMask = 4 * clampedL * (1 - clampedL);
-      const detail = (curLum - localLumBlur[i] * evMult) * p.clarity * midMask * 1.15;
+      const detail = (curLum - localLumBlur[i]) * p.clarity * midMask * 1.15;
       r += detail;
       g += detail;
       b += detail;
@@ -346,22 +409,23 @@ export function processDevelopFloat32(
       b = mapVal(b);
     }
 
-    // Preserve HDR highlights (> 1.0) when only non-SDR-bounded ops ran!
-    r = Math.max(0, r);
-    g = Math.max(0, g);
-    b = Math.max(0, b);
-
     if (Math.abs(p.vibrance) > 0.005) {
-      const maxC = Math.max(r, g, b);
-      const avg = (r + g + b) / 3;
+      const pr = Math.max(0, r);
+      const pg = Math.max(0, g);
+      const pb = Math.max(0, b);
+      const maxC = Math.max(pr, pg, pb);
+      const avg = (pr + pg + pb) / 3;
       const amt = p.vibrance * (1 - Math.min(1, maxC - avg)) * 1.3;
-      r = Math.max(0, r + (maxC - r) * -amt);
-      g = Math.max(0, g + (maxC - g) * -amt);
-      b = Math.max(0, b + (maxC - b) * -amt);
+      r = Math.max(0, pr + (maxC - pr) * -amt);
+      g = Math.max(0, pg + (maxC - pg) * -amt);
+      b = Math.max(0, pb + (maxC - pb) * -amt);
     }
     if (anyHsl) {
-      const peak = Math.max(1, r, g, b);
-      let [hDeg, s, l] = rgbToHsl(r / peak, g / peak, b / peak);
+      const pr = Math.max(0, r);
+      const pg = Math.max(0, g);
+      const pb = Math.max(0, b);
+      const peak = Math.max(1, pr, pg, pb);
+      let [hDeg, s, l] = rgbToHsl(pr / peak, pg / peak, pb / peak);
       if (s > 0.04) {
         let dh = 0, ds = 0, dl = 0;
         for (const band of p.hslBands) {
@@ -451,7 +515,7 @@ export function processColorWheelsFloat32(
       out[i] = src[i];
       out[i + 1] = src[i + 1];
       out[i + 2] = src[i + 2];
-      out[i + 3] = 0;
+      out[i + 3] = a;
       continue;
     }
     const r = src[i];
@@ -462,8 +526,9 @@ export function processColorWheelsFloat32(
     const wHi = Math.pow(Math.max(0, lum * 1.6 - 0.6), 1.4);
     const wMid = Math.max(0, 1 - wSh - wHi);
     const apply = (v: number, sh: number, md: number, hi: number) => {
-      const shifted = Math.max(0, v * gainMult + p.lift + sh * wSh + md * wMid + hi * wHi);
-      return gammaPow === 1 ? shifted : Math.pow(shifted, gammaPow);
+      const shifted = v * gainMult + p.lift + sh * wSh + md * wMid + hi * wHi;
+      if (gammaPow === 1) return shifted;
+      return shifted < 0 ? -Math.pow(-shifted, gammaPow) : Math.pow(shifted, gammaPow);
     };
     out[i] = apply(r, sr, mr, hr);
     out[i + 1] = apply(g, sg, mg, hg);
@@ -975,10 +1040,28 @@ function sampleBilinearF32(
   const w10 = tx * (1 - ty);
   const w01 = (1 - tx) * ty;
   const w11 = tx * ty;
-  out[outOffset] = src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11;
-  out[outOffset + 1] = src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11;
-  out[outOffset + 2] = src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11;
-  out[outOffset + 3] = src[i00 + 3] * w00 + src[i10 + 3] * w10 + src[i01 + 3] * w01 + src[i11 + 3] * w11;
+  // Premultiplied bilinear filtering: prevents transparent pixels' RGB from creating dark/colored edge fringes!
+  const a00 = Math.max(0, Math.min(1, src[i00 + 3]));
+  const a10 = Math.max(0, Math.min(1, src[i10 + 3]));
+  const a01 = Math.max(0, Math.min(1, src[i01 + 3]));
+  const a11 = Math.max(0, Math.min(1, src[i11 + 3]));
+  const p00 = w00 * a00;
+  const p10 = w10 * a10;
+  const p01 = w01 * a01;
+  const p11 = w11 * a11;
+  const a = p00 + p10 + p01 + p11;
+  if (a > 1e-6) {
+    const invA = 1 / a;
+    out[outOffset] = (src[i00] * p00 + src[i10] * p10 + src[i01] * p01 + src[i11] * p11) * invA;
+    out[outOffset + 1] = (src[i00 + 1] * p00 + src[i10 + 1] * p10 + src[i01 + 1] * p01 + src[i11 + 1] * p11) * invA;
+    out[outOffset + 2] = (src[i00 + 2] * p00 + src[i10 + 2] * p10 + src[i01 + 2] * p01 + src[i11 + 2] * p11) * invA;
+    out[outOffset + 3] = a;
+  } else {
+    out[outOffset] = 0;
+    out[outOffset + 1] = 0;
+    out[outOffset + 2] = 0;
+    out[outOffset + 3] = 0;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,10 +1216,11 @@ export function renderDepthStudioFloat32(
       const o = (y * w + x) * 4;
       const d = sampleDepth(u, v);
       const coc = Math.abs(d - p.focusDepth) * p.aperture;
-      let ar = src[o];
-      let ag = src[o + 1];
-      let ab = src[o + 2];
-      let aa = src[o + 3];
+      const a0 = Math.max(0, Math.min(1, src[o + 3]));
+      let pr = src[o] * a0;
+      let pg = src[o + 1] * a0;
+      let pb = src[o + 2] * a0;
+      let pa = a0;
       let wsum = 1.0;
 
       if (coc > 0.35) {
@@ -1148,17 +1232,18 @@ export function renderDepthStudioFloat32(
           const sd = sampleDepth(su, sv);
           const wt = sd >= d - 0.12 ? 1.0 : 0.35;
           sampleBilinearF32(src, w, h, su, sv, tmpPx, 0);
-          ar += tmpPx[0] * wt;
-          ag += tmpPx[1] * wt;
-          ab += tmpPx[2] * wt;
-          aa += tmpPx[3] * wt;
+          const wa = wt * tmpPx[3];
+          pr += tmpPx[0] * wa;
+          pg += tmpPx[1] * wa;
+          pb += tmpPx[2] * wa;
+          pa += wa;
           wsum += wt;
         }
       }
-      let cr = ar / wsum;
-      let cg = ag / wsum;
-      let cb = ab / wsum;
-      const ca = aa / wsum;
+      const ca = pa / wsum;
+      let cr = pa > 1e-6 ? pr / pa : coc <= 0.35 ? src[o] : 0;
+      let cg = pa > 1e-6 ? pg / pa : coc <= 0.35 ? src[o + 1] : 0;
+      let cb = pa > 1e-6 ? pb / pa : coc <= 0.35 ? src[o + 2] : 0;
 
       if (p.lightIntensity > 0.01) {
         const dx = sampleDepth(u + texelX * 3, v) - sampleDepth(u - texelX * 3, v);
@@ -1192,9 +1277,9 @@ export function renderDepthStudioFloat32(
         cb = cb * (1 - fogAmt) + fb * fogAmt;
       }
 
-      out[o] = Math.max(0, cr);
-      out[o + 1] = Math.max(0, cg);
-      out[o + 2] = Math.max(0, cb);
+      out[o] = cr;
+      out[o + 1] = cg;
+      out[o + 2] = cb;
       out[o + 3] = Math.max(0, Math.min(1, ca));
     }
   }
