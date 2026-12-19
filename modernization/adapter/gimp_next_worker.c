@@ -1357,6 +1357,13 @@ snapshot (Request *r)
   json_object_set_int_member (state, "revision", doc->revision);
   json_object_set_string_member (state, "path", doc->path);
   json_object_set_boolean_member (state, "imported", doc->imported);
+  {
+    GFile *imp_file = gimp_image_get_imported_file (image);
+    json_object_set_string_member (state, "importedPath",
+                                   imp_file && g_file_peek_path (imp_file)
+                                     ? g_file_peek_path (imp_file)
+                                     : "");
+  }
   if (! empty)
     gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h);
   json_object_set_boolean_member (selection, "empty", empty);
@@ -1890,6 +1897,12 @@ parse_output (Request        *r,
                    ! str_eq (format, "webp") && ! str_eq (format, "tiff") &&
                    ! str_eq (format, "hdr")))
     return invalid (r, "format");
+  {
+    const gchar *ext_fmt = gimp_next_raster_format (path);
+    if (ext_fmt && ! str_eq (ext_fmt, format))
+      return fail (r, "INVALID_ARGUMENT",
+                   "Destination file extension does not match export format", "destPath");
+  }
   if (json_object_has_member (args, "quality") &&
       (! get_int (args, "quality", &quality) || quality < 1 || quality > 100))
     return invalid (r, "quality");
@@ -1927,7 +1940,6 @@ export_estimate_size (Request *r)
   const gchar    *format = optional_string (r->args, "format", "jpeg");
   const gchar    *matte = optional_string (r->args, "matteHex", "#ffffff");
   gint64          quality = 90, depth = 8;
-  g_autofree gchar *tmp_path = NULL;
   goffset         bytes = 0;
   GError         *error = NULL;
   gboolean        ok;
@@ -1948,13 +1960,8 @@ export_estimate_size (Request *r)
        (depth == 32 && ! str_eq (format, "tiff") && ! str_eq (format, "hdr"))))
     return invalid (r, "bitDepth");
 
-  tmp_path = g_strdup_printf ("%s%cgimp-next-est-%" G_GINT64_FORMAT ".%s",
-                              g_get_tmp_dir (), G_DIR_SEPARATOR,
-                              g_get_monotonic_time (),
-                              str_eq (format, "jpeg") ? "jpg" : format);
-  ok = gimp_next_export_image (image, tmp_path, format, (gint) quality, matte, (gint) depth,
-                               &bytes, &error);
-  g_unlink (tmp_path);
+  ok = gimp_next_estimate_export_size (image, format, (gint) quality, matte, (gint) depth,
+                                       &bytes, &error);
   if (! ok)
     return native_error (r, error, "format");
 
@@ -1966,17 +1973,41 @@ export_estimate_size (Request *r)
 }
 
 static gboolean
+finalize_import_document (Request *r)
+{
+  Document    *doc = r->doc;
+  GimpImage   *image = doc->image;
+  const gchar *source_path = optional_string (r->args, "sourcePath", NULL);
+
+  if (source_path && *source_path)
+    {
+      g_autoptr (GFile) src = g_file_new_for_path (source_path);
+      gimp_image_set_imported_file (image, src);
+      doc->imported = TRUE;
+    }
+  gimp_image_undo_free (image);
+  gimp_image_clean_all (image);
+  doc->metadata_dirty = FALSE;
+  snapshot (r);
+  return TRUE;
+}
+
+static gboolean
 export_image (Request *r)
 {
   GimpImage      *image = r->doc->image;
   GimpNextOutput  out = { 0 };
+  gboolean        allow_overwrite_source = FALSE;
   gdouble         x, y;
   GError         *error = NULL;
 
   if (! parse_output (r, r->args, NULL, &out))
     return FALSE;
-  if (! gimp_next_export_image (image, out.dest_path, out.format, out.quality, out.matte_hex,
-                                out.bit_depth, &out.bytes, &error))
+  if (json_object_has_member (r->args, "allowOverwriteSource") &&
+      ! get_bool (r->args, "allowOverwriteSource", &allow_overwrite_source))
+    return invalid (r, "allowOverwriteSource");
+  if (! gimp_next_export_image_ex (image, out.dest_path, out.format, out.quality, out.matte_hex,
+                                   out.bit_depth, allow_overwrite_source, &out.bytes, &error))
     return native_error (r, error, "destPath");
 
   gimp_image_get_resolution (image, &x, &y);
@@ -10266,6 +10297,7 @@ static const CommandSpec commands[] =
   { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
   { "document.saveCopy",      RUN_IDLE,    save_copy,           0,        { "read:document", "write:destination" } },
   { "document.exportImage",   RUN_IDLE,    export_image,        0,        { "read:document", "write:destination" } },
+  { "document.finalizeImport",RUN_IDLE,    finalize_import_document, 0,   { "edit:document" } },
   { "document.close",         RUN_ACTIVE,  close_document,      0,        { "edit:document" } },
   { "export.recipeRun",       RUN_IDLE,    export_recipe,       0,        { "read:document", "write:destination" } },
   { "export.estimateSize",    RUN_IDLE,    export_estimate_size,0,        { "read:document" } },

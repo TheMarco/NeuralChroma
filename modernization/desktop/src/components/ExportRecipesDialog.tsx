@@ -373,7 +373,12 @@ export const ExportRecipesDialog: React.FC<ExportRecipesDialogProps> = ({
                 ...p,
                 outputs: [
                   ...p.outputs,
-                  { scale: 2, filename: `export@${p.outputs.length + 1}x.${p.format}` },
+                  {
+                    scale: 2,
+                    filename: `export@${p.outputs.length + 1}x.${
+                      p.format === "jpeg" ? "jpg" : p.format === "tiff" ? "tif" : p.format
+                    }`,
+                  },
                 ],
               }))
             }

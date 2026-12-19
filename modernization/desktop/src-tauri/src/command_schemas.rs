@@ -133,10 +133,18 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (required)",
                 "quality": "int? (1..100)",
                 "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
-                "matteHex": "'#rrggbb'?"
+                "matteHex": "'#rrggbb'?",
+                "allowOverwriteSource": "bool? (default false; explicit overwrite of an imported raster)"
             }),
             "{ destPath, format, width, height, bytes, resolutionX, resolutionY, hasAlpha }",
             json!({ "destPath": "/path/to/output.png", "format": "png" }),
+        ),
+        cmd_entry(
+            "document.finalizeImport", "document", false, false, false,
+            "Clear import build steps from the undo stack and mark a freshly assembled multi-layer import clean (interactive desktop only).",
+            json!({ "sourcePath": "string? (optional original source file path)" }),
+            "{ snapshot }",
+            json!({}),
         ),
         cmd_entry(
             "document.close", "document", false, false, true,

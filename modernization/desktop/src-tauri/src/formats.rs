@@ -91,6 +91,12 @@ pub struct ExternalImportResult {
     pub format_label: String,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1246,9 +1252,99 @@ fn psd_layer_info(
     Ok(None)
 }
 
+#[derive(Default)]
+struct PsdResourceMeta {
+    dpi_x: Option<f64>,
+    dpi_y: Option<f64>,
+    icc_path: Option<String>,
+}
+
+/// Parses Photoshop Image Resources (`8BIM`) for ResolutionInfo (0x03ED) and Embedded ICC Profile (0x040F).
+fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
+    let mut meta = PsdResourceMeta::default();
+    let mut pos = 0usize;
+    const MAX_ICC_BYTES: usize = 16 * 1024 * 1024;
+
+    while pos + 12 <= res.len() {
+        if &res[pos..pos + 4] != b"8BIM" {
+            break;
+        }
+        pos += 4;
+        let res_id = u16::from_be_bytes([res[pos], res[pos + 1]]);
+        pos += 2;
+        if pos >= res.len() {
+            break;
+        }
+        let name_len = res[pos] as usize;
+        // Pascal string padded to even total length (including the 1-byte length prefix).
+        let name_total = (1 + name_len + 1) & !1;
+        pos = match pos.checked_add(name_total) {
+            Some(p) if p + 4 <= res.len() => p,
+            _ => break,
+        };
+        let data_len = u32::from_be_bytes([res[pos], res[pos + 1], res[pos + 2], res[pos + 3]]) as usize;
+        pos += 4;
+        let data_end = match pos.checked_add(data_len) {
+            Some(end) if end <= res.len() => end,
+            _ => break,
+        };
+        let payload = &res[pos..data_end];
+        if res_id == 0x03ED && payload.len() >= 16 {
+            let h_fixed = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as f64 / 65536.0;
+            let h_unit = u16::from_be_bytes([payload[4], payload[5]]);
+            let v_fixed = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]) as f64 / 65536.0;
+            let v_unit = u16::from_be_bytes([payload[12], payload[13]]);
+            let dx = if h_unit == 2 { h_fixed * 2.54 } else { h_fixed };
+            let dy = if v_unit == 2 { v_fixed * 2.54 } else { v_fixed };
+            if dx.is_finite() && dy.is_finite() && (1.0..=2400.0).contains(&dx) && (1.0..=2400.0).contains(&dy) {
+                meta.dpi_x = Some(dx);
+                meta.dpi_y = Some(dy);
+            }
+        } else if res_id == 0x040F && !payload.is_empty() && payload.len() <= MAX_ICC_BYTES && meta.icc_path.is_none() {
+            let icc_file = out_dir.join("psd-embedded.icc");
+            if fs::write(&icc_file, payload).is_ok() {
+                meta.icc_path = Some(icc_file.to_string_lossy().into_owned());
+            }
+        }
+        let padded = (data_len + 1) & !1;
+        pos = match pos.checked_add(padded) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    meta
+}
+
+fn extract_psd_resource_meta_from_file(psd_path: &Path, out_dir: &Path) -> PsdResourceMeta {
+    let Ok(data) = fs::read(psd_path) else {
+        return PsdResourceMeta::default();
+    };
+    if data.len() < 34 || &data[0..4] != b"8BPS" {
+        return PsdResourceMeta::default();
+    }
+    let mut pos = 26usize;
+    let Ok(color_len) = read_u32_be(&data, &mut pos) else {
+        return PsdResourceMeta::default();
+    };
+    let Some(res_len_pos) = pos.checked_add(color_len as usize) else {
+        return PsdResourceMeta::default();
+    };
+    pos = res_len_pos;
+    let Ok(res_len) = read_u32_be(&data, &mut pos) else {
+        return PsdResourceMeta::default();
+    };
+    let Some(res_end) = pos.checked_add(res_len as usize) else {
+        return PsdResourceMeta::default();
+    };
+    let Some(slice) = data.get(pos..res_end) else {
+        return PsdResourceMeta::default();
+    };
+    parse_psd_image_resources(slice, out_dir)
+}
+
 #[cfg(test)]
 fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
-    read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers)| (w, h, layers))
+    read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers, _)| (w, h, layers))
         .map_err(PsdLayerError::into_message)
 }
 
@@ -1264,7 +1360,7 @@ fn read_psd_layers(
     psd_path: &Path,
     out_dir: &Path,
     warnings: &mut Vec<String>,
-) -> Result<(u32, u32, u16, Vec<ImportedPsdLayer>), PsdLayerError> {
+) -> Result<(u32, u32, u16, Vec<ImportedPsdLayer>, PsdResourceMeta), PsdLayerError> {
     let data = fs::read(psd_path).map_err(|e| format!("Failed to read PSD: {e}"))?;
     if data.len() < 26 || &data[0..4] != b"8BPS" {
         return Err("Not a valid PSD/PSB file (missing 8BPS header)".into());
@@ -1304,15 +1400,20 @@ fn read_psd_layers(
     // Skip Color Mode Data
     let color_len = read_u32_be(&data, &mut pos)? as usize;
     pos = pos.checked_add(color_len).ok_or("PSD color mode overflow")?;
-    // Skip Image Resources
+    // Parse Image Resources (DPI 0x03ED + ICC profile 0x040F)
     let res_len = read_u32_be(&data, &mut pos)? as usize;
-    pos = pos.checked_add(res_len).ok_or("PSD resource overflow")?;
+    let res_end = pos.checked_add(res_len).ok_or("PSD resource overflow")?;
+    let res_meta = data
+        .get(pos..res_end)
+        .map(|slice| parse_psd_image_resources(slice, out_dir))
+        .unwrap_or_default();
+    pos = res_end;
     // Layer and Mask Information Section
     let lm_len = read_len_ver(&data, &mut pos, is_psb)?;
     let lm_end = pos.checked_add(lm_len).ok_or("PSD layer section overflow")?;
     let lm = data.get(pos..lm_end).ok_or("PSD layer section truncated")?;
     let Some((info, effective_depth)) = psd_layer_info(lm, is_psb, depth)? else {
-        return Ok((doc_width, doc_height, depth, Vec::new()));
+        return Ok((doc_width, doc_height, depth, Vec::new(), res_meta));
     };
     let info_end = pos + info.end;
     pos += info.start;
@@ -1926,7 +2027,7 @@ fn read_psd_layers(
     if count != 0 && ordered.is_empty() {
         return Err("PSD had no usable layer previews".into());
     }
-    Ok((doc_width, doc_height, if effective_depth == 16 { 16 } else { 8 }, ordered))
+    Ok((doc_width, doc_height, if effective_depth == 16 { 16 } else { 8 }, ordered, res_meta))
 }
 
 /// Pure-Rust decoder for Section 5 (Merged Composite Image Data) of flattened `.psd`/`.psb` files.
@@ -2108,6 +2209,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             kind: "raster".into(), name: stem, width: 0, height: 0, bit_depth: 32,
             raster_path: Some(src.to_string_lossy().into_owned()), layers: Vec::new(),
             warnings: Vec::new(), format_label: "Radiance HDR".into(),
+            dpi_x: None, dpi_y: None, icc_path: None,
         });
     }
     let ts = std::time::SystemTime::now()
@@ -2120,8 +2222,9 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
     fs::create_dir_all(&job_dir).map_err(|e| format!("Failed creating import dir: {e}"))?;
 
     if ext == "psd" || ext == "psb" {
+        let mut fallback_meta: Option<PsdResourceMeta> = None;
         match read_psd_layers(src, &job_dir, &mut warnings) {
-            Ok((w, h, bit_depth, layers)) if !layers.is_empty() => {
+            Ok((w, h, bit_depth, layers, res_meta)) if !layers.is_empty() => {
                 let label = if ext == "psb" {
                     "Photoshop PSB (Multi-Layer)"
                 } else {
@@ -2137,13 +2240,19 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     layers,
                     warnings,
                     format_label: label.into(),
+                    dpi_x: res_meta.dpi_x,
+                    dpi_y: res_meta.dpi_y,
+                    icc_path: res_meta.icc_path,
                 });
             }
-            Ok(_) => {}
+            Ok((_, _, _, _, res_meta)) => {
+                fallback_meta = Some(res_meta);
+            }
             Err(PsdLayerError::HostileLimit(reason)) => return Err(reason.into()),
             Err(PsdLayerError::CumulativeLimit(warning)) => warnings.push(warning.into()),
             Err(PsdLayerError::Decode(err)) => warnings.push(format!("PSD layers could not be imported. Using the flat composite. {err}")),
         }
+        let res_meta = fallback_meta.unwrap_or_else(|| extract_psd_resource_meta_from_file(src, &job_dir));
         // Pure-Rust merged composite fallback for flattened PSD/PSB (works on macOS, Linux, Windows!)
         let out_png = job_dir.join(format!("{stem}.png"));
         if decode_psd_composite_to_png(src, &out_png).is_err() {
@@ -2166,6 +2275,9 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             } else {
                 "Photoshop PSD (Composite)".into()
             },
+            dpi_x: res_meta.dpi_x,
+            dpi_y: res_meta.dpi_y,
+            icc_path: res_meta.icc_path,
         });
     }
 
@@ -2201,6 +2313,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     layers: Vec::new(),
                     warnings,
                     format_label: "SVG Vector (2048px)".into(),
+                    dpi_x: None, dpi_y: None, icc_path: None,
                 });
             }
         }
@@ -2215,6 +2328,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             layers: Vec::new(),
             warnings,
             format_label: "SVG Vector".into(),
+            dpi_x: None, dpi_y: None, icc_path: None,
         });
     }
 
@@ -2255,6 +2369,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                     layers: Vec::new(),
                     warnings,
                     format_label: "PDF Page 1 (300 DPI)".into(),
+                    dpi_x: Some(300.0), dpi_y: Some(300.0), icc_path: None,
                 });
             }
         }
@@ -2269,6 +2384,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             layers: Vec::new(),
             warnings,
             format_label: "PDF Document".into(),
+            dpi_x: None, dpi_y: None, icc_path: None,
         });
     }
 
@@ -2288,6 +2404,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         layers: Vec::new(),
         warnings,
         format_label: ext.to_uppercase(),
+        dpi_x: None, dpi_y: None, icc_path: None,
     })
 }
 
@@ -3655,6 +3772,62 @@ mod tests {
         write_psd_or_psb_multilayer(&deep_path, 4, 4, PsdWriteOptions { is_psb: false, bit_depth: 8, dpi_x: 72.0, dpi_y: 72.0 }, &deep_layers, &comp, None).unwrap();
         assert!(read_psd_multilayer(&deep_path, &dir.join("dec3")).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5_psd_resource_dpi_and_icc() {
+        let dir = std::env::temp_dir().join(format!("nc-wave5-psd-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let psd_path = dir.join("tagged.psd");
+        let comp = vec![200u8; 4 * 4 * 4];
+        let fake_icc = b"MOCK_ICC_PROFILE_BYTES_1234";
+        let layers = vec![PsdExportLayer {
+            kind: PsdLayerKind::Pixel,
+            name: "Base".into(),
+            x: 0, y: 0, width: 4, height: 4,
+            opacity: 1.0, visible: true, mode: "normal".into(), clipped: false,
+            rgba: comp.clone(), rgba16: None, mask: None,
+        }];
+        write_psd_or_psb_multilayer(
+            &psd_path,
+            4,
+            4,
+            PsdWriteOptions { is_psb: false, bit_depth: 8, dpi_x: 144.0, dpi_y: 144.0 },
+            &layers,
+            &comp,
+            None,
+        )
+        .unwrap();
+        // Splice a Photoshop 0x040F Embedded ICC Profile block into Section 3 (Image Resources)
+        let mut raw = fs::read(&psd_path).unwrap();
+        let color_len = u32::from_be_bytes([raw[26], raw[27], raw[28], raw[29]]) as usize;
+        let res_len_off = 30 + color_len;
+        let orig_res_len = u32::from_be_bytes([
+            raw[res_len_off], raw[res_len_off + 1], raw[res_len_off + 2], raw[res_len_off + 3],
+        ]) as usize;
+        let mut icc_block = Vec::new();
+        icc_block.extend_from_slice(b"8BIM");
+        icc_block.extend_from_slice(&0x040Fu16.to_be_bytes());
+        icc_block.extend_from_slice(&[0u8, 0u8]); // empty padded pascal name
+        icc_block.extend_from_slice(&(fake_icc.len() as u32).to_be_bytes());
+        icc_block.extend_from_slice(fake_icc);
+        if fake_icc.len() % 2 == 1 {
+            icc_block.push(0);
+        }
+        let new_res_len = (orig_res_len + icc_block.len()) as u32;
+        raw[res_len_off..res_len_off + 4].copy_from_slice(&new_res_len.to_be_bytes());
+        let insert_at = res_len_off + 4 + orig_res_len;
+        raw.splice(insert_at..insert_at, icc_block);
+        fs::write(&psd_path, &raw).unwrap();
+
+        let res = prepare_external_import(&psd_path, &dir.join("work")).unwrap();
+        assert_eq!(res.kind, "psd-layers");
+        assert!((res.dpi_x.expect("dpi_x") - 144.0).abs() < 0.01);
+        assert!((res.dpi_y.expect("dpi_y") - 144.0).abs() < 0.01);
+        let icc_path = res.icc_path.expect("icc_path");
+        assert_eq!(fs::read(&icc_path).unwrap(), fake_icc);
         let _ = fs::remove_dir_all(&dir);
     }
 }

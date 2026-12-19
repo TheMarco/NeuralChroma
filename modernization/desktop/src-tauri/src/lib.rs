@@ -13616,4 +13616,292 @@ mod real_worker_tests {
         assert_eq!(sel5["width"], json!(60));
         assert_eq!(sel5["contours"].as_array().unwrap().len(), 1);
     }
+
+    #[test]
+    fn real_worker_wave5_metadata_icc_dpi_overwrite_float_and_finalize() {
+        let mut host = WorkerHost::new();
+        if host.restart().is_err() {
+            if std::env::var_os("GIMP_NEXT_REQUIRE_WORKER").is_some() {
+                panic!("GIMP_NEXT_REQUIRE_WORKER set but worker failed to spawn");
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nc-wave5-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir wave5");
+
+        // 1. Build a real baseline JPEG carrying EXIF Make="NeuralCam", 144 DPI, and XMP creator="NeuralCreator"
+        let base_jpg = dir.join("seed.jpg");
+        {
+            let img = image::RgbaImage::from_pixel(32, 24, image::Rgba([180, 90, 40, 255]));
+            let mut raw = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 95);
+            enc.encode_image(&image::DynamicImage::ImageRgba8(img)).expect("encode jpeg");
+            // Build minimal TIFF-little-endian EXIF APP1 payload with Make="NeuralCam", XRes=144/1, YRes=144/1, Unit=2 (inch)
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42u16.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+            tiff.extend_from_slice(&4u16.to_le_bytes()); // 4 entries
+            // Entry offsets: IFD0 starts at 8, 2 + 4*12 + 4 = 54 -> data starts at 62
+            let make_bytes = b"NeuralCam\0";
+            let make_off = 62u32;
+            let xres_off = make_off + make_bytes.len() as u32;
+            let yres_off = xres_off + 8;
+            // Tag 0x010F Make (ASCII=2)
+            tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+            tiff.extend_from_slice(&2u16.to_le_bytes());
+            tiff.extend_from_slice(&(make_bytes.len() as u32).to_le_bytes());
+            tiff.extend_from_slice(&make_off.to_le_bytes());
+            // Tag 0x011A XResolution (RATIONAL=5)
+            tiff.extend_from_slice(&0x011Au16.to_le_bytes());
+            tiff.extend_from_slice(&5u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&xres_off.to_le_bytes());
+            // Tag 0x011B YResolution (RATIONAL=5)
+            tiff.extend_from_slice(&0x011Bu16.to_le_bytes());
+            tiff.extend_from_slice(&5u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&yres_off.to_le_bytes());
+            // Tag 0x0128 ResolutionUnit (SHORT=3, value=2 inch)
+            tiff.extend_from_slice(&0x0128u16.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&2u32.to_le_bytes());
+            // Next IFD = 0
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(tiff.len(), make_off as usize);
+            tiff.extend_from_slice(make_bytes);
+            tiff.extend_from_slice(&144u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&144u32.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+
+            let mut exif_payload = b"Exif\0\0".to_vec();
+            exif_payload.extend_from_slice(&tiff);
+            let xmp_xml = concat!(
+                "http://ns.adobe.com/xap/1.0/\0",
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+                "<rdf:Description xmlns:dc=\"http://purl.org/dc/elements/1.1/\">",
+                "<dc:creator><rdf:Seq><rdf:li>NeuralCreator</rdf:li></rdf:Seq></dc:creator>",
+                "</rdf:Description></rdf:RDF></x:xmpmeta>"
+            );
+            let mut stitched = Vec::with_capacity(raw.len() + exif_payload.len() + xmp_xml.len() + 16);
+            stitched.extend_from_slice(&raw[0..2]); // SOI
+            stitched.extend_from_slice(&[0xFF, 0xE1]);
+            stitched.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+            stitched.extend_from_slice(&exif_payload);
+            stitched.extend_from_slice(&[0xFF, 0xE1]);
+            stitched.extend_from_slice(&((xmp_xml.len() + 2) as u16).to_be_bytes());
+            stitched.extend_from_slice(xmp_xml.as_bytes());
+            stitched.extend_from_slice(&raw[2..]);
+            std::fs::write(&base_jpg, stitched).expect("write seed jpg");
+        }
+
+        // 2. Import seed JPEG -> verify DPI=144, imported=true, path="", importedPath=base_jpg
+        let (imp, _, _) = host
+            .request("document.importImage", None, None, None, json!({ "path": base_jpg.to_string_lossy() }))
+            .expect("import seed jpg");
+        assert_eq!(imp["ok"], true, "import failed: {imp}");
+        let doc_id = imp["data"]["document"].as_str().unwrap().to_string();
+        let inc = imp["data"]["incarnation"].as_u64().unwrap();
+        let snap = &imp["data"]["snapshot"];
+        assert_eq!(snap["imported"], json!(true));
+        assert_eq!(snap["path"], json!(""));
+        assert_eq!(snap["importedPath"], json!(base_jpg.to_string_lossy()));
+        assert!((snap["resolutionX"].as_f64().unwrap() - 144.0).abs() < 0.5, "DPI lost on import: {snap}");
+        assert!((snap["resolutionY"].as_f64().unwrap() - 144.0).abs() < 0.5);
+
+        // Assign Adobe RGB ICC profile so we verify ICC + EXIF + XMP + DPI all survive export!
+        let (cp, _, _) = host
+            .request(
+                "image.colorProfile",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "action": "assign", "preset": "adobe-rgb" }),
+            )
+            .expect("assign adobe rgb");
+        assert_eq!(cp["ok"], true, "assign adobe-rgb failed: {cp}");
+
+        // 3. Export to JPEG, PNG, TIFF, and WebP -> verify EXIF, XMP, DPI, and ICC survive across ALL FOUR!
+        for (fmt, fname) in [("jpeg", "out.jpg"), ("png", "out.png"), ("tiff", "out.tif"), ("webp", "out.webp")] {
+            let out_path = dir.join(fname);
+            let (exp, _, _) = host
+                .request(
+                    "document.exportImage",
+                    Some(&doc_id),
+                    Some(inc),
+                    None,
+                    json!({ "destPath": out_path.to_string_lossy(), "format": fmt, "quality": 95 }),
+                )
+                .expect("export");
+            assert_eq!(exp["ok"], true, "export {fmt} failed: {exp}");
+            let bytes = std::fs::read(&out_path).expect("read exported file");
+            assert!(
+                bytes.windows(b"NeuralCam".len()).any(|w| w == b"NeuralCam"),
+                "{fmt} export dropped EXIF Make=NeuralCam!"
+            );
+            assert!(
+                bytes.windows(b"NeuralCreator".len()).any(|w| w == b"NeuralCreator"),
+                "{fmt} export dropped XMP dc:creator=NeuralCreator!"
+            );
+            if fmt == "webp" {
+                assert!(
+                    bytes.windows(4).any(|w| w == b"ICCP"),
+                    "WebP export did not embed ICCP chunk!"
+                );
+            }
+            // Re-import exported file and verify DPI=144 AND non-sRGB ICC profile survived!
+            let (reimp, _, _) = host
+                .request("document.importImage", None, None, None, json!({ "path": out_path.to_string_lossy() }))
+                .expect("reimport");
+            assert_eq!(reimp["ok"], true, "reimport {fmt} failed: {reimp}");
+            let rs = &reimp["data"]["snapshot"];
+            assert!(
+                (rs["resolutionX"].as_f64().unwrap() - 144.0).abs() < 1.0,
+                "{fmt} round-trip lost DPI 144: got {}",
+                rs["resolutionX"]
+            );
+            assert_eq!(
+                rs["colorProfile"]["isBuiltin"],
+                json!(false),
+                "{fmt} round-trip lost embedded ICC profile: {}",
+                rs["colorProfile"]
+            );
+            let rid = reimp["data"]["document"].as_str().unwrap().to_string();
+            let rinc = reimp["data"]["incarnation"].as_u64().unwrap();
+            let _ = host.request("document.close", Some(&rid), Some(rinc), None, json!({}));
+        }
+
+        // 4. Extension vs encoder mismatch MUST fail with INVALID_ARGUMENT
+        let mismatch = dir.join("wrong.png");
+        let (bad_ext, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": mismatch.to_string_lossy(), "format": "jpeg" }),
+            )
+            .expect("mismatch request");
+        assert_eq!(bad_ext["ok"], false);
+        assert_eq!(bad_ext["error"]["code"], json!("INVALID_ARGUMENT"));
+        assert!(!mismatch.exists());
+
+        // 5. Overwrite Source: default MUST fail; explicit allowOverwriteSource=true MUST succeed!
+        let (blocked_ow, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "destPath": base_jpg.to_string_lossy(), "format": "jpeg", "quality": 90 }),
+            )
+            .expect("default overwrite blocked");
+        assert_eq!(blocked_ow["ok"], false);
+        let (allowed_ow, _, _) = host
+            .request(
+                "document.exportImage",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({
+                    "destPath": base_jpg.to_string_lossy(),
+                    "format": "jpeg",
+                    "quality": 90,
+                    "allowOverwriteSource": true
+                }),
+            )
+            .expect("explicit overwrite allowed");
+        assert_eq!(allowed_ow["ok"], true, "allowOverwriteSource failed: {allowed_ow}");
+
+        // 6. document.finalizeImport clears undo stack + dirty state
+        let (fin, _, _) = host
+            .request(
+                "document.finalizeImport",
+                Some(&doc_id),
+                Some(inc),
+                None,
+                json!({ "sourcePath": base_jpg.to_string_lossy() }),
+            )
+            .expect("finalizeImport");
+        assert_eq!(fin["ok"], true, "finalizeImport failed: {fin}");
+        assert_eq!(fin["data"]["snapshot"]["dirty"], json!(false));
+        assert_eq!(fin["data"]["snapshot"]["history"]["undoCount"], json!(0));
+        let _ = host.request("document.close", Some(&doc_id), Some(inc), None, json!({}));
+
+        // 7. 32-bit float linear HDR document -> export 32-bit float TIFF + .hdr -> re-import preserves HDR > 2.0!
+        let (fdoc, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "name": "hdr-export.xcf", "width": 16, "height": 16, "precision": "float-linear" }),
+            )
+            .expect("create float doc");
+        let fdid = fdoc["data"]["document"].as_str().unwrap().to_string();
+        let finc = fdoc["data"]["incarnation"].as_u64().unwrap();
+        let flid = fdoc["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+        let raw_hdr = dir.join("hdr_2_5.raw");
+        let mut floats = Vec::with_capacity(16 * 16 * 4 * 4);
+        for _ in 0..(16 * 16) {
+            for v in [2.5f32, 1.5f32, 0.5f32, 1.0f32] {
+                floats.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(&raw_hdr, &floats).expect("write raw hdr");
+        let (rep, _, _) = host
+            .request(
+                "layer.replacePixels",
+                Some(&fdid),
+                Some(finc),
+                None,
+                json!({ "layerId": flid, "path": raw_hdr.to_string_lossy(), "raw": true, "bitDepth": 32, "width": 16, "height": 16 }),
+            )
+            .expect("replacePixels hdr");
+        assert_eq!(rep["ok"], true);
+        for (fmt, fname) in [("tiff", "hdr32.tif"), ("hdr", "hdr32.hdr")] {
+            let p = dir.join(fname);
+            let (exp, _, _) = host
+                .request(
+                    "document.exportImage",
+                    Some(&fdid),
+                    Some(finc),
+                    None,
+                    json!({ "destPath": p.to_string_lossy(), "format": fmt, "bitDepth": 32 }),
+                )
+                .expect("export hdr");
+            assert_eq!(exp["ok"], true, "export {fmt} 32-bit failed: {exp}");
+            let (reimp, _, _) = host
+                .request("document.importImage", None, None, None, json!({ "path": p.to_string_lossy() }))
+                .expect("reimport hdr");
+            assert_eq!(reimp["ok"], true);
+            let rprec = reimp["data"]["snapshot"]["precision"].as_str().unwrap_or("");
+            assert!(
+                rprec.starts_with("float-"),
+                "{fmt} lost 32-bit float precision: got {rprec}"
+            );
+            let rid = reimp["data"]["document"].as_str().unwrap().to_string();
+            let rinc = reimp["data"]["incarnation"].as_u64().unwrap();
+            let (smp, _, _) = host
+                .request("color.sample", Some(&rid), Some(rinc), None, json!({ "x": 8, "y": 8 }))
+                .expect("sample hdr");
+            let r_val = smp["data"]["documentRgba"][0].as_f64().unwrap();
+            eprintln!("HDR round-trip {fmt}: precision={rprec}, r={r_val}");
+            assert!(r_val > 2.0, "{fmt} clipped HDR value 2.5 down to {r_val}");
+            let _ = host.request("document.close", Some(&rid), Some(rinc), None, json!({}));
+        }
+
+        // 8. Fast export.estimateSize on large canvas (>1MP)
+        let (est, _, _) = host
+            .request("export.estimateSize", Some(&fdid), Some(finc), None, json!({ "format": "png", "bitDepth": 16 }))
+            .expect("estimateSize");
+        assert_eq!(est["ok"], true);
+        assert!(est["data"]["bytes"].as_u64().unwrap_or(0) > 0);
+        let _ = host.request("document.close", Some(&fdid), Some(finc), None, json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

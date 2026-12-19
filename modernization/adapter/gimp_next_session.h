@@ -82,6 +82,7 @@ typedef struct
   gdouble      scale;
   gint         width, height;
   goffset      bytes;
+  gboolean     include_metadata;
 } GimpNextOutput;
 
 /* Check for aliases before opening the input, including for a dry run. */
@@ -112,6 +113,22 @@ gboolean    gimp_next_export_image       (GimpImage        *image,
                                           gint              bit_depth,
                                           goffset          *bytes,
                                           GError          **error);
+gboolean    gimp_next_export_image_ex    (GimpImage        *image,
+                                          const gchar      *dest_path,
+                                          const gchar      *format,
+                                          gint              quality,
+                                          const gchar      *matte_hex,
+                                          gint              bit_depth,
+                                          gboolean          allow_overwrite_source,
+                                          goffset          *bytes,
+                                          GError          **error);
+gboolean    gimp_next_estimate_export_size (GimpImage      *image,
+                                            const gchar    *format,
+                                            gint            quality,
+                                            const gchar    *matte_hex,
+                                            gint            bit_depth,
+                                            goffset        *bytes,
+                                            GError        **error);
 gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GimpImage        *image,
                                           const gchar      *dest_path,

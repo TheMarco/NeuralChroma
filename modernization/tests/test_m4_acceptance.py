@@ -105,7 +105,12 @@ def check_exports(client, directory, x, y):
             assert path.read_bytes()[24] == 16 and exported["precision"] == "u16-non-linear"
             if before["colorProfile"]["isBuiltin"]:
                 assert abs(exported["documentRgba"][0] - 12345 / 65535) < 1e-5
-        assert exported["profile"]["isBuiltin"] and exported["srgb8"][3] == 255
+        assert (
+            exported["profile"]["isBuiltin"] == before["colorProfile"]["isBuiltin"]
+            and exported["srgb8"][3] == 255
+        )
+        if not before["colorProfile"]["isBuiltin"]:
+            assert exported["profile"]["name"] == before["colorProfile"]["name"]
         tolerance = 1 if fmt == "png" else 4
         assert max(abs(a - b) for a, b in zip(exported["srgb8"], sample["srgb8"])) <= tolerance, (
             fmt, exported, sample)

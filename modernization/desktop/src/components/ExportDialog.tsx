@@ -96,7 +96,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             setEstimating(false);
           }
         });
-    }, 180);
+    }, 350);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -107,10 +107,11 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const resY = doc.resolutionY ?? 300;
   const inchesW = (doc.width / resX).toFixed(2);
   const inchesH = (doc.height / resY).toFixed(2);
+  const sourcePath = doc.importedPath || (doc.imported ? doc.path : "");
   const canOverwriteSource = Boolean(
     doc.imported &&
-      doc.path &&
-      /\.(png|jpe?g|webp|tiff?)$/i.test(doc.path) &&
+      sourcePath &&
+      /\.(png|jpe?g|webp|tiff?)$/i.test(sourcePath) &&
       onOverwriteOriginal
   );
 
@@ -261,7 +262,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 ? `${doc.colorProfile?.name ?? "sRGB"} → 4-Channel CMYK (Generic CMYK ICC · Opaque)`
                 : format === "hdr" || (format === "tiff" && bitDepth === 32)
                 ? `${doc.colorProfile?.name ?? "Linear"} → 32-bit Scene-Referred Linear Float HDR`
-                : `${doc.colorProfile?.name ?? "sRGB"} → sRGB · ${
+                : `${doc.colorProfile?.name ?? "sRGB"} (ICC + EXIF/XMP/DPI preserved) · ${
                     format === "jpeg"
                       ? "Opaque (matted)"
                       : "Transparent alpha preserved (inspection backdrops excluded)"
@@ -298,7 +299,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   setConfirmOverwrite(false);
                 }
               }}
-              title={`Overwrite ${doc.path}`}
+              title={`Overwrite ${sourcePath}`}
             >
               {confirmOverwrite ? "Confirm Overwrite Source?" : "Overwrite Source"}
             </button>

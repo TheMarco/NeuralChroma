@@ -90,6 +90,7 @@ import {
   EMPTY_TELEMETRY,
   Envelope,
   ExportRecipe,
+  ExternalImportResult,
   FilterNode,
   FilterProperties,
   HistogramResult,
@@ -3822,29 +3823,38 @@ export const App: React.FC = () => {
         let importPath = path;
         let importedFormatLabel = "";
         let externalWarnings: string[] = [];
+        let extResForRaster: ExternalImportResult | null = null;
 
         if (isExternal) {
           const extRes = await importExternalImage(path);
+          extResForRaster = extRes;
           importedFormatLabel = extRes.formatLabel;
           externalWarnings = extRes.warnings ?? [];
           if (extRes.kind === "psd-layers" && extRes.layers.length > 0) {
+            const createArgs: Record<string, unknown> = {
+              name: extRes.name,
+              width: Math.max(1, extRes.width),
+              height: Math.max(1, extRes.height),
+              background: "transparent",
+              precision:
+                extRes.bitDepth === 16
+                  ? "u16-non-linear"
+                  : extRes.bitDepth === 32
+                  ? "float-linear"
+                  : "u8-non-linear",
+            };
+            if (typeof extRes.dpiX === "number" && extRes.dpiX >= 1 && extRes.dpiX <= 2400) {
+              createArgs.resolutionX = extRes.dpiX;
+            }
+            if (typeof extRes.dpiY === "number" && extRes.dpiY >= 1 && extRes.dpiY <= 2400) {
+              createArgs.resolutionY = extRes.dpiY;
+            }
             const created = await docCommand<{
               document: string;
               incarnation: number;
               snapshot: DocumentSnapshot;
             }>("document.create", {
-              arguments: {
-                name: extRes.name,
-                width: Math.max(1, extRes.width),
-                height: Math.max(1, extRes.height),
-                background: "transparent",
-                precision:
-                  extRes.bitDepth === 16
-                    ? "u16-non-linear"
-                    : extRes.bitDepth === 32
-                    ? "float-linear"
-                    : "u8-non-linear",
-              },
+              arguments: createArgs,
             });
             if (!created.ok || !created.data?.snapshot) {
               handleProtocolFailure("document.create", created);
@@ -4018,12 +4028,30 @@ export const App: React.FC = () => {
               });
               if (del.ok && del.data?.snapshot) latestSnap = del.data.snapshot;
             }
-            // Clean up staged PSD layer & mask PNGs now that the worker holds them in memory
+            // Assign embedded PSD ICC profile without converting imported sample values
+            if (extRes.iccPath) {
+              const iccRes = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
+                document: docId,
+                incarnation: inc,
+                arguments: { action: "assign", iccPath: extRes.iccPath },
+              });
+              if (iccRes.ok && iccRes.data?.snapshot) latestSnap = iccRes.data.snapshot;
+            }
+            // Clear PSD build steps from the undo stack and mark clean so Cmd+Z never reverts to Background
+            const fin = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
+              document: docId,
+              incarnation: inc,
+              arguments: { sourcePath: path },
+            });
+            if (fin.ok && fin.data?.snapshot) latestSnap = fin.data.snapshot;
+
+            // Clean up staged PSD layer, mask, and ICC files now that the worker holds them in memory
             const stagedPaths: string[] = [];
             for (const pl of extRes.layers) {
               if (pl.pngPath) stagedPaths.push(pl.pngPath);
               if (pl.maskPngPath) stagedPaths.push(pl.maskPngPath);
             }
+            if (extRes.iccPath) stagedPaths.push(extRes.iccPath);
             void cleanupExternalImportFiles(stagedPaths);
 
             const defaultLayer = pickDefaultLayer(latestSnap.layers);
@@ -4075,7 +4103,52 @@ export const App: React.FC = () => {
           handleProtocolFailure(cmd, env);
           return;
         }
-        const snap = env.data.snapshot;
+        let snap = env.data.snapshot;
+        if (extResForRaster) {
+          if (
+            typeof extResForRaster.dpiX === "number" &&
+            typeof extResForRaster.dpiY === "number" &&
+            extResForRaster.dpiX >= 1 &&
+            extResForRaster.dpiX <= 2400 &&
+            extResForRaster.dpiY >= 1 &&
+            extResForRaster.dpiY <= 2400
+          ) {
+            const resEnv = await docCommand<{ snapshot: DocumentSnapshot }>("image.setResolution", {
+              document: snap.document,
+              incarnation: snap.incarnation,
+              arguments: {
+                resolutionX: extResForRaster.dpiX,
+                resolutionY: extResForRaster.dpiY,
+              },
+            });
+            if (resEnv.ok && resEnv.data?.snapshot) snap = resEnv.data.snapshot;
+          }
+          if (extResForRaster.iccPath) {
+            const iccEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
+              document: snap.document,
+              incarnation: snap.incarnation,
+              arguments: { action: "assign", iccPath: extResForRaster.iccPath },
+            });
+            if (iccEnv.ok && iccEnv.data?.snapshot) snap = iccEnv.data.snapshot;
+          }
+          const finEnv = await docCommand<{ snapshot: DocumentSnapshot }>("document.finalizeImport", {
+            document: snap.document,
+            incarnation: snap.incarnation,
+            arguments: { sourcePath: path },
+          });
+          if (finEnv.ok && finEnv.data?.snapshot) snap = finEnv.data.snapshot;
+
+          const stagedRasterCleanup: string[] = [];
+          if (extResForRaster.rasterPath && extResForRaster.rasterPath !== path) {
+            stagedRasterCleanup.push(extResForRaster.rasterPath);
+          }
+          if (extResForRaster.iccPath) {
+            stagedRasterCleanup.push(extResForRaster.iccPath);
+          }
+          if (stagedRasterCleanup.length > 0) {
+            void cleanupExternalImportFiles(stagedRasterCleanup);
+          }
+        }
         const defaultLayer = pickDefaultLayer(snap.layers);
         const initialTarget: ActiveTarget | null = defaultLayer
           ? { layerId: defaultLayer.id, component: "layer" }
@@ -4584,10 +4657,11 @@ export const App: React.FC = () => {
 
   const handleOverwriteOriginal = useCallback(
     async (req: ExportRequest): Promise<boolean> => {
-      if (!doc || !doc.path) return false;
+      const sourcePath = doc?.importedPath || (doc?.imported ? doc.path : "");
+      if (!doc || !sourcePath) return false;
       setBusyCmd(true);
       try {
-        const lower = doc.path.toLowerCase();
+        const lower = sourcePath.toLowerCase();
         const inferredFormat = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
           ? "jpeg"
           : lower.endsWith(".webp")
@@ -4596,10 +4670,11 @@ export const App: React.FC = () => {
           ? "tiff"
           : "png";
         const exportArgs: Record<string, unknown> = {
-          destPath: doc.path,
+          destPath: sourcePath,
           format: inferredFormat,
           quality: req.quality,
           matteHex: req.matteHex,
+          allowOverwriteSource: true,
         };
         if (inferredFormat === "png" || inferredFormat === "tiff") {
           exportArgs.bitDepth = req.bitDepth;
@@ -7633,24 +7708,188 @@ export const App: React.FC = () => {
 
   const handlePlacePathAsLayer = useCallback(
     async (filePath: string) => {
-      if (!doc) return;
+      const currentDoc = tabsRef.current.find((t) => t.snapshot.document === activeDocIdRef.current)?.snapshot ?? doc;
+      if (!currentDoc) return;
       setBusyCmd(true);
       try {
-        let placeTarget = filePath;
-        if (/\.(heic|heif|psd)$/i.test(filePath)) {
+        const isExternal = /\.(psd|psb|hdr|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
+        if (isExternal) {
           const imp = await importExternalImage(filePath);
-          if (imp.rasterPath) placeTarget = imp.rasterPath;
-          else if (imp.layers[0]?.pngPath) placeTarget = imp.layers[0].pngPath;
+          const stagedPaths: string[] = [];
+          if (imp.rasterPath && imp.rasterPath !== filePath) stagedPaths.push(imp.rasterPath);
+          if (imp.iccPath) stagedPaths.push(imp.iccPath);
+          for (const pl of imp.layers) {
+            if (pl.pngPath) stagedPaths.push(pl.pngPath);
+            if (pl.maskPngPath) stagedPaths.push(pl.maskPngPath);
+          }
+          try {
+            if (imp.kind === "psd-layers" && imp.layers.length > 0) {
+              const docId = currentDoc.document;
+              const inc = currentDoc.incarnation;
+              let latestSnap = currentDoc;
+              const rootGrp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
+                "layer.create",
+                {
+                  document: docId,
+                  incarnation: inc,
+                  arguments: { kind: "group", name: imp.name || "Imported PSD", position: 0 },
+                }
+              );
+              if (!rootGrp.ok || !rootGrp.data?.snapshot || !rootGrp.data.layerId) {
+                handleProtocolFailure("layer.create", rootGrp);
+                return;
+              }
+              latestSnap = rootGrp.data.snapshot;
+              const rootGroupId = rootGrp.data.layerId;
+              const idMap = new Map<string, string>();
+              const pendingGroupMasks: Array<{ layerId: string; maskPngPath: string; maskDisabled: boolean }> = [];
+              for (const pl of imp.layers) {
+                const parentId = pl.parentId ? idMap.get(pl.parentId) ?? rootGroupId : rootGroupId;
+                let lid: string | undefined;
+                if (pl.kind === "group") {
+                  const grp = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
+                    "layer.create",
+                    {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: { kind: "group", name: pl.name || "Group", parentId, position: 0 },
+                    }
+                  );
+                  if (grp.ok && grp.data?.snapshot) {
+                    latestSnap = grp.data.snapshot;
+                    lid = grp.data.layerId;
+                  }
+                } else {
+                  const pasted = await docCommand<{ layerId?: string; snapshot: DocumentSnapshot }>(
+                    "layer.pastePng",
+                    {
+                      document: docId,
+                      incarnation: inc,
+                      arguments: {
+                        path: pl.pngPath,
+                        x: pl.x,
+                        y: pl.y,
+                        name: pl.name || "Layer",
+                        parentId,
+                        position: 0,
+                      },
+                    }
+                  );
+                  if (pasted.ok && pasted.data?.snapshot) {
+                    latestSnap = pasted.data.snapshot;
+                    lid = pasted.data.layerId;
+                  }
+                }
+                if (lid) {
+                  if (pl.id) idMap.set(pl.id, lid);
+                  if (pl.mode && pl.mode !== "normal") {
+                    const m = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setMode", {
+                      document: docId, incarnation: inc, arguments: { layerId: lid, mode: pl.mode },
+                    });
+                    if (m.ok && m.data?.snapshot) latestSnap = m.data.snapshot;
+                  }
+                  if (pl.opacity < 0.995) {
+                    const ob = await docCommand<{ gestureId: string }>("opacity.begin", {
+                      document: docId, incarnation: inc, arguments: { layerId: lid },
+                    });
+                    if (ob.ok && ob.data?.gestureId) {
+                      await docCommand("opacity.update", {
+                        document: docId, incarnation: inc, arguments: { gestureId: ob.data.gestureId, opacity: pl.opacity },
+                      });
+                      const oc = await docCommand<{ snapshot: DocumentSnapshot }>("opacity.commit", {
+                        document: docId, incarnation: inc, arguments: { gestureId: ob.data.gestureId },
+                      });
+                      if (oc.ok && oc.data?.snapshot) latestSnap = oc.data.snapshot;
+                    }
+                  }
+                  if (!pl.visible) {
+                    const v = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setVisibility", {
+                      document: docId, incarnation: inc, arguments: { layerId: lid, visible: false },
+                    });
+                    if (v.ok && v.data?.snapshot) latestSnap = v.data.snapshot;
+                  }
+                  if (pl.clipped) {
+                    const cl = await docCommand<{ snapshot: DocumentSnapshot }>("layer.setClipping", {
+                      document: docId, incarnation: inc, arguments: { layerId: lid, clipped: true },
+                    });
+                    if (cl.ok && cl.data?.snapshot) latestSnap = cl.data.snapshot;
+                  }
+                  if (pl.maskPngPath) {
+                    if (pl.kind === "group") {
+                      pendingGroupMasks.push({ layerId: lid, maskPngPath: pl.maskPngPath, maskDisabled: pl.maskDisabled });
+                    } else {
+                      const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
+                        document: docId, incarnation: inc, arguments: { layerId: lid, path: pl.maskPngPath, cropToLayer: false },
+                      });
+                      if (mk.ok && mk.data?.snapshot) {
+                        latestSnap = mk.data.snapshot;
+                        if (pl.maskDisabled) {
+                          const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
+                            document: docId, incarnation: inc, arguments: { layerId: lid, disabled: true },
+                          });
+                          if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              for (const gm of pendingGroupMasks) {
+                const mk = await docCommand<{ snapshot: DocumentSnapshot }>("mask.fromPng", {
+                  document: docId, incarnation: inc, arguments: { layerId: gm.layerId, path: gm.maskPngPath, cropToLayer: true },
+                });
+                if (mk.ok && mk.data?.snapshot) {
+                  latestSnap = mk.data.snapshot;
+                  if (gm.maskDisabled) {
+                    const md = await docCommand<{ snapshot: DocumentSnapshot }>("mask.setDisabled", {
+                      document: docId, incarnation: inc, arguments: { layerId: gm.layerId, disabled: true },
+                    });
+                    if (md.ok && md.data?.snapshot) latestSnap = md.data.snapshot;
+                  }
+                }
+              }
+              applySnapshot(latestSnap, undefined, { layerId: rootGroupId, component: "layer" });
+              announce(`Placed PSD "${imp.name}" (${imp.layers.length} layers) as group`);
+              return;
+            }
+            const embedPath = imp.rasterPath ?? imp.layers[0]?.pngPath;
+            if (!embedPath) {
+              setBanner({ severity: "error", message: `Could not decode dropped file ${filePath}` });
+              return;
+            }
+            const pasted = await docCommand<{
+              layerId: string;
+              snapshot: DocumentSnapshot;
+              dirtyRegions?: DirtyRect[];
+            }>("layer.pastePng", {
+              document: currentDoc.document,
+              incarnation: currentDoc.incarnation,
+              arguments: { path: embedPath, x: 0, y: 0, name: imp.name || "Dropped Layer", position: 0 },
+            });
+            recordCommandTiming("layer.pastePng", pasted);
+            if (pasted.ok && pasted.data?.snapshot) {
+              applySnapshot(pasted.data.snapshot, pasted.data.dirtyRegions, {
+                layerId: pasted.data.layerId,
+                component: "layer",
+              });
+              announce(`Placed ${imp.name || "dropped image"} as new layer`);
+            } else {
+              handleProtocolFailure("layer.pastePng", pasted);
+            }
+          } finally {
+            if (stagedPaths.length > 0) void cleanupExternalImportFiles(stagedPaths);
+          }
+          return;
         }
         const env = await docCommand<{
           layerId: string;
           snapshot: DocumentSnapshot;
           dirtyRegions?: DirtyRect[];
         }>("layer.placeLinked", {
-          document: doc.document,
-          incarnation: doc.incarnation,
-          baseRevision: doc.revision,
-          arguments: { path: placeTarget, x: 0, y: 0 },
+          document: currentDoc.document,
+          incarnation: currentDoc.incarnation,
+          baseRevision: currentDoc.revision,
+          arguments: { path: filePath, x: 0, y: 0 },
         });
         recordCommandTiming("layer.placeLinked", env);
         if (env.ok && env.data?.snapshot) {
@@ -13678,9 +13917,11 @@ export const App: React.FC = () => {
           if (supported.length === 0) return;
           const allProjects = supported.every((p) => /\.(xcf|psd|psb)$/i.test(p));
           if (!doc || allProjects) {
-            for (const path of supported) {
-              void openAnyPath(path);
-            }
+            void (async () => {
+              for (const path of supported) {
+                await openAnyPath(path);
+              }
+            })();
           } else {
             setPendingDropPaths(supported);
           }
@@ -17867,7 +18108,9 @@ export const App: React.FC = () => {
               onClick={() => {
                 const paths = pendingDropPaths;
                 setPendingDropPaths(null);
-                for (const p of paths) void handlePlacePathAsLayer(p);
+                void (async () => {
+                  for (const p of paths) await handlePlacePathAsLayer(p);
+                })();
               }}
             >
               Place as New Layer
@@ -17879,7 +18122,9 @@ export const App: React.FC = () => {
               onClick={() => {
                 const paths = pendingDropPaths;
                 setPendingDropPaths(null);
-                for (const p of paths) void openAnyPath(p);
+                void (async () => {
+                  for (const p of paths) await openAnyPath(p);
+                })();
               }}
             >
               Open as New Tab

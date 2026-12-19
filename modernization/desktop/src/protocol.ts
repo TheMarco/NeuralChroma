@@ -475,6 +475,7 @@ export interface DocumentSnapshot {
   path: string;
   name: string;
   imported?: boolean;
+  importedPath?: string;
   width: number;
   height: number;
   resolutionX?: number;
@@ -1621,6 +1622,9 @@ export interface ExternalImportResult {
   formatLabel: string;
   bitDepth?: number;
   warnings?: string[];
+  dpiX?: number;
+  dpiY?: number;
+  iccPath?: string;
 }
 
 export async function importExternalImage(path: string): Promise<ExternalImportResult> {
