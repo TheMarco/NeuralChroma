@@ -62,7 +62,7 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
 
   it("H12: MeshWarpDialog disables WebGL blending during commit bake so straight RGBA alpha is never squared", () => {
     expect(meshWarpSrc).toContain("gl.disable(gl.BLEND)");
-    expect(meshWarpSrc).toContain("drawCachedWarp(ctx, dims.w, dims.h, mode, corners, mesh, false)");
+    expect(meshWarpSrc).toContain("drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false)");
   });
 
   it("H16: NodeGraphDialog uses filter.previewBegin + filter.commitLive(previewId) and checks failures", () => {

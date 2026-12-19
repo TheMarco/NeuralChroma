@@ -3,9 +3,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1833,17 +1833,12 @@ pub fn upload_scenario_asset(
         if cancel_flag.load(Ordering::SeqCst) {
             return Err("Upload canceled by user".to_string());
         }
-        // S1 + SSRF fix: strictly require https:// (or loopback only if MCP server itself is loopback)
-        // and reject private/link-local/metadata IP ranges!
-        let allow_loopback = is_loopback_url(&server.url);
-        validate_outbound_fetch_url(put_url, allow_loopback)?;
-
         let start = idx * part_size;
         let end = ((idx + 1) * part_size).min(bytes.len());
         if start >= bytes.len() {
             break;
         }
-        let agent = outbound_agent(allow_loopback)
+        let agent = outbound_agent(put_url, (server.transport != "stdio").then_some(server.url.as_str()), 0)?
             .timeout(Duration::from_secs(120))
             .build();
         let resp = agent
@@ -1941,88 +1936,70 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
     is_loopback_authority(authority)
 }
 
+fn is_private_lan(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || matches!(v4.octets(), [100, 64..=127, _, _]),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    }
+}
+
 pub(crate) fn is_blocked_ssrf_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    let v4 = match ip {
-        IpAddr::V4(v4) => Some(v4),
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return !allow_loopback;
+    }
+    if ip.is_unspecified() || ip.is_multicast() || is_private_lan(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || matches!(v4.octets()[0], 0 | 224..=255),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                Some(mapped)
-            } else {
-                if v6.is_loopback() {
-                    return !allow_loopback;
-                }
-                if v6.is_unspecified() || v6.is_multicast() {
-                    return true;
-                }
-                let seg0 = v6.segments()[0];
-                // fc00::/7 (Unique Local Address) or fe80::/10 (Link-Local)
-                if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
-                    return true;
-                }
-                return false;
-            }
-        }
-    };
-    if let Some(addr) = v4 {
-        let [a, b, _, _] = addr.octets();
-        if addr == Ipv4Addr::UNSPECIFIED || a == 0 {
-            return true;
-        }
-        if a == 127 {
-            return !allow_loopback;
-        }
-        // RFC1918 private, CGNAT (100.64.0.0/10), Link-local / Cloud metadata (169.254.0.0/16),
-        // Multicast (224/4), Reserved/Broadcast (240/4)
-        if a == 10
-            || (a == 100 && (64..=127).contains(&b))
-            || (a == 169 && b == 254)
-            || (a == 172 && (16..=31).contains(&b))
-            || (a == 192 && b == 168)
-            || a >= 224
-        {
-            return true;
+            let seg = v6.segments();
+            // Deny transition addresses outright, including any embedded metadata
+            // or loopback targets. IPv4-mapped addresses were canonicalized above.
+            seg[0] & 0xffc0 == 0xfe80
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] // NAT64 well-known
+                || seg[..3] == [0x64, 0xff9b, 1]          // NAT64 local use
+                || seg[0] == 0x2002                        // 6to4
+                || seg[..6] == [0; 6]                      // IPv4-compatible
         }
     }
-    false
 }
 
-/// Check schemes and normalized literals here. DNS belongs exclusively to the socket resolver.
-pub(crate) fn validate_outbound_fetch_url(url: &str, allow_loopback: bool) -> Result<tauri::Url, String> {
-    validate_http_url(url, false)?;
-    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Outbound URL must not contain credentials".into());
-    }
-    let host = parsed.host_str().ok_or("Missing outbound host")?;
-    let local = allow_loopback && is_loopback_url(url);
-    if !local && (parsed.scheme() == "http" || host == "localhost") {
-        return Err("Only explicitly local services may use HTTP or localhost".into());
-    }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if is_blocked_ssrf_ip(ip, local) {
-            return Err(format!("Blocked SSRF fetch to private/internal IP {ip}"));
-        }
-    }
-    Ok(parsed)
+fn normalized_authority(url: &tauri::Url) -> Result<String, String> {
+    let host = url.host_str().ok_or("Missing outbound host")?;
+    let port = url.port_or_known_default().ok_or("Missing outbound port")?;
+    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
-struct McpResolver {
-    allow_loopback: bool,
+#[derive(Default)]
+pub(crate) struct McpResolver {
+    allowed_server_authority: Option<String>,
+    require_lan: bool,
 }
 
 impl McpResolver {
+    fn check_ip(&self, netloc: &str, ip: IpAddr) -> io::Result<()> {
+        let configured = self.allowed_server_authority.as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(netloc));
+        let ip = ip.to_canonical();
+        let lan = is_private_lan(ip);
+        if (is_blocked_ssrf_ip(ip, configured) && !(configured && lan))
+            || (self.require_lan && !(configured && (lan || ip.is_loopback())))
+            || (is_loopback_authority(netloc) && !ip.is_loopback())
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                format!("Blocked SSRF destination {netloc} at {ip}")));
+        }
+        Ok(())
+    }
+
     fn checked_addrs(&self, netloc: &str, addrs: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
         if addrs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "No destination addresses"));
         }
-        // A local server may also link to public services. Never grant their DNS names
-        // access to loopback, even if only one of several answers points there.
-        let local = self.allow_loopback && is_loopback_authority(netloc);
         for addr in &addrs {
-            if is_blocked_ssrf_ip(addr.ip(), local) || (local && !addr.ip().to_canonical().is_loopback()) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                    format!("Blocked SSRF destination {netloc} at {}", addr.ip())));
-            }
+            self.check_ip(netloc, addr.ip())?;
         }
         Ok(addrs)
     }
@@ -2034,22 +2011,47 @@ impl ureq::Resolver for McpResolver {
     }
 }
 
-fn outbound_agent(allow_loopback: bool) -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new()
-        .try_proxy_from_env(false)
-        .resolver(McpResolver { allow_loopback })
-        .redirects(0)
+/// Only the original configuration confers trust. Pass None on every redirect
+/// and for stdio output. Check DNS at connect time to avoid a second lookup.
+pub(crate) fn validate_outbound_fetch_url(
+    url: &str, server: Option<&str>,
+) -> Result<(tauri::Url, McpResolver), String> {
+    validate_http_url(url, true)?;
+    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid outbound URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Outbound URL must not contain credentials".into());
+    }
+    let host = parsed.host_str().ok_or("Missing outbound host")?;
+    let authority = normalized_authority(&parsed)?;
+    let configured = server.and_then(|s| tauri::Url::parse(s.trim()).ok())
+        .is_some_and(|s| s.origin() == parsed.origin());
+    let require_lan = parsed.scheme() == "http";
+    if !configured && (require_lan || host == "localhost") {
+        return Err("Only the configured local service may use HTTP or localhost".into());
+    }
+    let resolver = McpResolver {
+        allowed_server_authority: configured.then(|| authority.clone()),
+        require_lan,
+    };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        resolver.check_ip(&authority, ip).map_err(|e| e.to_string())?;
+    }
+    Ok((parsed, resolver))
 }
 
-// The browser opens the authorization page itself. Retain a DNS check for this
-// handoff only, as it never goes through our HTTP agent.
-pub(crate) fn validate_browser_destination(url: &str, allow_loopback: bool) -> Result<(), String> {
+fn outbound_agent(url: &str, server: Option<&str>, hops: usize) -> Result<ureq::AgentBuilder, String> {
+    let (_, resolver) = validate_outbound_fetch_url(url, server.filter(|_| hops == 0))?;
+    Ok(ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .resolver(resolver)
+        .redirects(0))
+}
+
+// The browser opens the authorization page itself, outside the HTTP agent.
+pub(crate) fn validate_browser_destination(url: &str, server: &str) -> Result<(), String> {
     use ureq::Resolver;
-    let parsed = validate_outbound_fetch_url(url, allow_loopback)?;
-    let host = parsed.host_str().ok_or("Missing authorization host")?;
-    let port = parsed.port_or_known_default().ok_or("Missing authorization port")?;
-    McpResolver { allow_loopback }.resolve(&format!("{host}:{port}"))
-        .map(|_| ()).map_err(|e| e.to_string())
+    let (parsed, resolver) = validate_outbound_fetch_url(url, Some(server))?;
+    resolver.resolve(&normalized_authority(&parsed)?).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Converts a white-on-black selection mask PNG (white = edit, black = preserve)
@@ -2118,40 +2120,48 @@ pub fn fit_image_to_png_dimensions(
     target_w: u32,
     target_h: u32,
 ) -> Result<(), String> {
-    let w = target_w.clamp(1, 16384);
-    let h = target_h.clamp(1, 16384);
-    if let Ok(img) = image::open(src) {
-        let resized = img
-            .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
-            .to_rgba8();
-        return crate::formats::write_rgba_png(dst, w, h, resized.as_raw());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = Command::new("/usr/bin/sips")
-            .arg("-s")
-            .arg("format")
-            .arg("png")
-            .arg("-z")
-            .arg(h.to_string())
-            .arg(w.to_string())
-            .arg(src)
-            .arg("--out")
-            .arg(dst)
-            .output()
-            .map_err(|e| format!("Failed resizing generated image via sips: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Image resize failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+    fit_image_to_png_dimensions_with_mode(src, dst, target_w, target_h, false).map(|_| ())
+}
+
+pub fn fit_image_to_png_dimensions_with_mode(
+    src: &Path, dst: &Path, target_w: u32, target_h: u32, contain: bool,
+) -> Result<(u32, u32), String> {
+    let mut w = target_w.max(1);
+    let mut h = target_h.max(1);
+    let img = match image::open(src) {
+        Ok(img) => img,
+        #[cfg(target_os = "macos")]
+        Err(_) => {
+            // Decode platform-only formats first so they follow the same fit rules.
+            let mut temps = crate::TempFileGuard::default();
+            let png = temps.path(&std::env::temp_dir(), "mcp-convert", "png");
+            let out = crate::cli_command("/usr/bin/sips")
+                .args(["-s", "format", "png"]).arg(src).arg("--out").arg(&png)
+                .output().map_err(|e| format!("Failed converting generated image: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("Image conversion failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            image::open(&png).map_err(|e| format!("Failed decoding converted image: {e}"))?
         }
-        return Ok(());
+        #[cfg(not(target_os = "macos"))]
+        Err(e) => return Err(format!("Failed decoding image for resize: {e}")),
+    };
+    let (sw, sh) = (img.width(), img.height());
+    if contain {
+        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64).min(1.0);
+        w = (sw as f64 * scale).round().max(1.0) as u32;
+        h = (sh as f64 * scale).round().max(1.0) as u32;
+    } else {
+        w = w.min(16384);
+        h = h.min(16384);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(format!("Failed decoding image for resize: {}", src.display()))
-    }
+    let pixels = if (sw, sh) == (w, h) {
+        img.into_rgba8()
+    } else {
+        img.resize_exact(w, h, image::imageops::FilterType::Lanczos3).into_rgba8()
+    };
+    crate::formats::write_rgba_png(dst, w, h, pixels.as_raw())?;
+    Ok((w, h))
 }
 
 #[cfg(test)]
@@ -2200,13 +2210,13 @@ where
     }
 
     let allow_local_files = server.transport == "stdio";
-    let allow_loopback_downloads = allow_local_files || is_loopback_url(&server.url);
+    let download_server = (!allow_local_files).then_some(server.url.as_str());
     let mut assets = extract_result_assets(
         &result,
         job_dir,
         server.timeout_seconds,
         allow_local_files,
-        allow_loopback_downloads,
+        download_server,
     )?;
     let mut text_output = extract_plain_text(&result);
 
@@ -2394,7 +2404,7 @@ where
                     job_dir,
                     server.timeout_seconds,
                     allow_local_files,
-                    allow_loopback_downloads,
+                    download_server,
                 ) {
                     for mut a in dl_assets {
                         a.index = assets.len();
@@ -2407,7 +2417,7 @@ where
                         job_dir,
                         server.timeout_seconds,
                         allow_local_files,
-                        allow_loopback_downloads,
+                        download_server,
                         &mut seen_urls,
                         &mut assets,
                     );
@@ -2519,10 +2529,10 @@ fn run_stdio_exchange(
         let search = server.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
             .map(|(_, v)| std::ffi::OsStr::new(v)).unwrap_or(path.as_os_str());
         // Give Command the actual extension so Rust handles batch argument escaping.
-        Command::new(resolve_stdio_program(&server.command, search))
+        crate::cli_command(resolve_stdio_program(&server.command, search))
     };
     #[cfg(not(windows))]
-    let mut cmd = Command::new(&server.command);
+    let mut cmd = crate::cli_command(&server.command);
     cmd.env_clear();
     for key in STDIO_SAFE_ENV_KEYS {
         if let Some(val) = std::env::var_os(key) {
@@ -2772,7 +2782,7 @@ fn run_http_exchange_detailed(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_raw(url, &headers, session_id.as_deref(), &notif.to_string(), 15);
+    let _ = http_post_for_server(url, Some(url), &headers, session_id.as_deref(), &notif.to_string(), 15);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -2799,8 +2809,7 @@ fn run_legacy_sse_exchange(
     params: Value,
     timeout_secs: u64,
 ) -> Result<(String, Value), HttpExchangeError> {
-    validate_http_url(sse_url, true).map_err(HttpExchangeError::Other)?;
-    let agent = outbound_agent(is_loopback_url(sse_url))
+    let agent = outbound_agent(sse_url, Some(sse_url), 0).map_err(HttpExchangeError::Other)?
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(timeout_secs.clamp(15, 600)))
         .build();
@@ -2945,7 +2954,7 @@ fn run_legacy_sse_exchange(
 
     let send_and_read = |body: &Value, id: u64| -> Result<Value, HttpExchangeError> {
         let (status, resp_hdrs, resp_body) =
-            http_post_raw(&post_url, headers, None, &body.to_string(), timeout_secs)
+            http_post_for_server(&post_url, Some(sse_url), headers, None, &body.to_string(), timeout_secs)
                 .map_err(HttpExchangeError::Other)?;
         if status == 401 || status == 403 {
             return Err(HttpExchangeError::Unauthorized {
@@ -2992,7 +3001,7 @@ fn run_legacy_sse_exchange(
         "method": "notifications/initialized",
         "params": {}
     });
-    let _ = http_post_raw(&post_url, headers, None, &notif.to_string(), 15);
+    let _ = http_post_for_server(&post_url, Some(sse_url), headers, None, &notif.to_string(), 15);
 
     let call_req = json!({
         "jsonrpc": "2.0",
@@ -3006,15 +3015,10 @@ fn run_legacy_sse_exchange(
 }
 
 pub(crate) fn validate_sse_post_endpoint(sse_url: &str, resolved_post_url: &str) -> Result<(), String> {
-    validate_http_url(resolved_post_url, is_loopback_url(sse_url))?;
-    let expected_origin = url_origin(sse_url)
-        .ok_or_else(|| "Invalid SSE base URL origin".to_string())?;
-    let actual_origin = url_origin(resolved_post_url)
-        .ok_or_else(|| "Invalid SSE endpoint URL origin".to_string())?;
-    if !expected_origin.eq_ignore_ascii_case(&actual_origin) {
-        return Err(format!(
-            "Blocked cross-origin legacy SSE endpoint '{resolved_post_url}' (expected origin '{expected_origin}')"
-        ));
+    let (target, _) = validate_outbound_fetch_url(resolved_post_url, Some(sse_url))?;
+    let source = tauri::Url::parse(sse_url).map_err(|e| format!("Invalid SSE URL: {e}"))?;
+    if target.origin() != source.origin() {
+        return Err("Blocked cross-origin legacy SSE endpoint".into());
     }
     Ok(())
 }
@@ -3027,17 +3031,8 @@ pub(crate) fn url_origin(url: &str) -> Option<String> {
 }
 
 fn resolve_relative_url(base_url: &str, relative: &str) -> String {
-    let rel = relative.trim();
-    if rel.starts_with("https://") || rel.starts_with("http://") {
-        return rel.to_string();
-    }
-    if let Some(origin) = url_origin(base_url) {
-        if rel.starts_with('/') {
-            return format!("{origin}{rel}");
-        }
-        return format!("{origin}/{rel}");
-    }
-    rel.to_string()
+    tauri::Url::parse(base_url).and_then(|base| base.join(relative.trim()))
+        .map(|url| url.to_string()).unwrap_or_default()
 }
 
 fn http_post_jsonrpc_detailed(
@@ -3049,7 +3044,7 @@ fn http_post_jsonrpc_detailed(
     timeout_secs: u64,
 ) -> Result<(Value, Option<String>), HttpExchangeError> {
     let (status, resp_headers, resp_body) =
-        http_post_raw(url, headers, session_id, &body.to_string(), timeout_secs)
+        http_post_for_server(url, Some(url), headers, session_id, &body.to_string(), timeout_secs)
             .map_err(HttpExchangeError::Other)?;
     if status == 401 || status == 403 {
         return Err(HttpExchangeError::Unauthorized {
@@ -3070,10 +3065,20 @@ fn http_post_jsonrpc_detailed(
     Ok((parsed, next_session))
 }
 
-/// Sends an HTTP POST via system `curl` passing auth headers strictly over stdin (`--config -`)
-/// so secret tokens never appear in process argument lists.
+/// The separate LLM client has no configured MCP authority.
 pub(crate) fn http_post_raw(
     url: &str,
+    headers: &HashMap<String, String>,
+    session_id: Option<&str>,
+    body_json: &str,
+    timeout_secs: u64,
+) -> Result<(u16, String, String), String> {
+    http_post_for_server(url, is_loopback_url(url).then_some(url), headers, session_id, body_json, timeout_secs)
+}
+
+pub(crate) fn http_post_for_server(
+    url: &str,
+    server: Option<&str>,
     headers: &HashMap<String, String>,
     session_id: Option<&str>,
     body_json: &str,
@@ -3082,6 +3087,7 @@ pub(crate) fn http_post_raw(
     http_request_raw(
         "POST",
         url,
+        server,
         headers,
         session_id,
         Some(("application/json", body_json.as_bytes())),
@@ -3091,14 +3097,16 @@ pub(crate) fn http_post_raw(
 
 pub(crate) fn http_get_raw(
     url: &str,
+    server: Option<&str>,
     headers: &HashMap<String, String>,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
-    http_request_raw("GET", url, headers, None, None, timeout_secs)
+    http_request_raw("GET", url, server, headers, None, None, timeout_secs)
 }
 
 pub(crate) fn http_post_form_raw(
     url: &str,
+    server: Option<&str>,
     headers: &HashMap<String, String>,
     form_body: &str,
     timeout_secs: u64,
@@ -3106,6 +3114,7 @@ pub(crate) fn http_post_form_raw(
     http_request_raw(
         "POST",
         url,
+        server,
         headers,
         None,
         Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
@@ -3118,12 +3127,12 @@ pub(crate) fn http_post_form_raw(
 fn http_request_raw(
     method: &str,
     url: &str,
+    server: Option<&str>,
     headers: &HashMap<String, String>,
     session_id: Option<&str>,
     body: Option<(&str, &[u8])>,
     timeout_secs: u64,
 ) -> Result<(u16, String, String), String> {
-    validate_http_url(url, true)?;
     if let Some(sid) = session_id {
         if sid.chars().any(|c| c.is_control()) {
             return Err("Invalid control characters in Mcp-Session-Id".to_string());
@@ -3133,11 +3142,6 @@ fn http_request_raw(
     // S8 + SSRF fix: NEVER let ureq auto-follow redirects; for unauthenticated GETs, manually follow
     // up to 5 hops while validating every redirect destination against SSRF!
     let allow_get_redirects = !has_sensitive && method.eq_ignore_ascii_case("GET");
-    let allow_loopback = is_loopback_url(url);
-    let agent = outbound_agent(allow_loopback)
-        .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
-        .build();
-
     let format_headers = |resp: &ureq::Response| -> String {
         let mut raw = format!("HTTP/1.1 {} {}\r\n", resp.status(), resp.status_text());
         for name in resp.headers_names() {
@@ -3151,6 +3155,9 @@ fn http_request_raw(
     let mut cur_url = url.to_string();
     let mut hops = 0usize;
     loop {
+        let agent = outbound_agent(&cur_url, server, hops)?
+            .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
+            .build();
         let mut req = agent
             .request(method, &cur_url)
             .set("Accept", "application/json, text/event-stream");
@@ -3181,9 +3188,7 @@ fn http_request_raw(
                         return Err("Too many HTTP redirects".to_string());
                     }
                     if let Some(loc) = resp.header("location") {
-                        let next = resolve_relative_url(&cur_url, loc);
-                        validate_outbound_fetch_url(&next, allow_loopback)?;
-                        cur_url = next;
+                        cur_url = resolve_relative_url(&cur_url, loc);
                         hops += 1;
                         continue;
                     }
@@ -3198,9 +3203,7 @@ fn http_request_raw(
                         return Err("Too many HTTP redirects".to_string());
                     }
                     if let Some(loc) = resp.header("location") {
-                        let next = resolve_relative_url(&cur_url, loc);
-                        validate_outbound_fetch_url(&next, allow_loopback)?;
-                        cur_url = next;
+                        cur_url = resolve_relative_url(&cur_url, loc);
                         hops += 1;
                         continue;
                     }
@@ -3343,7 +3346,7 @@ fn extract_result_assets(
     job_dir: &Path,
     timeout_secs: u64,
     allow_local_files: bool,
-    allow_loopback_downloads: bool,
+    download_server: Option<&str>,
 ) -> Result<Vec<McpOutputAsset>, String> {
     let mut assets = Vec::new();
     let mut seen_urls = Vec::<String>::new();
@@ -3385,7 +3388,7 @@ fn extract_result_assets(
                             job_dir,
                             timeout_secs,
                             allow_local_files,
-                            allow_loopback_downloads,
+                            download_server,
                             &mut seen_urls,
                             &mut assets,
                         );
@@ -3398,7 +3401,7 @@ fn extract_result_assets(
                         job_dir,
                         timeout_secs,
                         allow_local_files,
-                        allow_loopback_downloads,
+                        download_server,
                         &mut seen_urls,
                         &mut assets,
                     );
@@ -3416,7 +3419,7 @@ fn extract_result_assets(
                 job_dir,
                 timeout_secs,
                 allow_local_files,
-                allow_loopback_downloads,
+                download_server,
                 &mut seen_urls,
                 &mut assets,
             );
@@ -3431,7 +3434,7 @@ fn extract_assets_from_text(
     job_dir: &Path,
     timeout_secs: u64,
     allow_local_files: bool,
-    allow_loopback_downloads: bool,
+    download_server: Option<&str>,
     seen_urls: &mut Vec<String>,
     assets: &mut Vec<McpOutputAsset>,
 ) {
@@ -3465,7 +3468,7 @@ fn extract_assets_from_text(
                 job_dir,
                 timeout_secs,
                 allow_local_files,
-                allow_loopback_downloads,
+                download_server,
                 seen_urls,
                 assets,
             );
@@ -3495,7 +3498,7 @@ fn extract_assets_from_text(
                     job_dir,
                     timeout_secs,
                     allow_local_files,
-                    allow_loopback_downloads,
+                    download_server,
                     seen_urls,
                     assets,
                 );
@@ -3512,7 +3515,7 @@ fn extract_assets_from_text(
                     job_dir,
                     timeout_secs,
                     allow_local_files,
-                    allow_loopback_downloads,
+                    download_server,
                     seen_urls,
                     assets,
                 );
@@ -3567,7 +3570,7 @@ fn collect_uri_asset(
     job_dir: &Path,
     timeout_secs: u64,
     allow_local_files: bool,
-    allow_loopback_downloads: bool,
+    download_server: Option<&str>,
     seen: &mut Vec<String>,
     assets: &mut Vec<McpOutputAsset>,
 ) {
@@ -3603,7 +3606,7 @@ fn collect_uri_asset(
     }
 
     if uri.starts_with("https://") || uri.starts_with("http://") {
-        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60), allow_loopback_downloads)
+        if let Ok(bytes) = download_image_bytes(uri, timeout_secs.min(60), download_server)
         {
             if let Some(asset) =
                 save_verified_image(&bytes, "", "Remote image URL", job_dir, assets.len())
@@ -3617,15 +3620,14 @@ fn collect_uri_asset(
 fn download_image_bytes(
     url: &str,
     timeout_secs: u64,
-    allow_loopback: bool,
+    server: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let agent = outbound_agent(allow_loopback)
-        .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
-        .build();
     let mut cur_url = url.to_string();
     let mut hops = 0usize;
     let resp = loop {
-        validate_outbound_fetch_url(&cur_url, allow_loopback)?;
+        let agent = outbound_agent(&cur_url, server, hops)?
+            .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
+            .build();
         match agent.get(&cur_url).call() {
             Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
                 if hops >= 5 {
@@ -4187,6 +4189,19 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave3_contain_preserves_aspect_without_upscaling() {
+        let mut temps = crate::TempFileGuard::default();
+        let src = temps.path(&std::env::temp_dir(), "contain-input", "jpg");
+        let dst = temps.path(&std::env::temp_dir(), "contain-output", "png");
+        for (w, h, expected) in [(100, 100, (100, 100)), (400, 400, (100, 100)), (301, 100, (200, 66))] {
+            image::RgbImage::new(w, h).save(&src).unwrap();
+            let size = fit_image_to_png_dimensions_with_mode(&src, &dst, 200, 100, true).unwrap();
+            assert_eq!(size, expected);
+            assert_eq!(image::image_dimensions(&dst).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn fits_generated_image_to_exact_selection_png_dimensions() {
         let tmp = std::env::temp_dir().join(format!("neuralchroma-fit-png-test-{}", now_ms()));
         let _ = fs::remove_dir_all(&tmp);
@@ -4401,7 +4416,7 @@ for line in sys.stdin:
         let url = format!("http://127.0.0.1:{port}/mcp");
         let empty_headers = HashMap::new();
         let (status, _hdrs, got_body) =
-            http_request_raw("POST", &url, &empty_headers, None, Some(("application/json", b"{}")), 30)
+            http_request_raw("POST", &url, Some(&url), &empty_headers, None, Some(("application/json", b"{}")), 30)
                 .expect("11 MB MCP HTTP response must succeed");
         server.join().unwrap();
         assert_eq!(status, 200);
@@ -4420,16 +4435,69 @@ for line in sys.stdin:
             }
         });
         let bad_url = format!("http://127.0.0.1:{bad_port}/mcp");
-        let bad_res = http_request_raw("POST", &bad_url, &empty_headers, None, Some(("application/json", b"{}")), 10);
+        let bad_res = http_request_raw("POST", &bad_url, Some(&bad_url), &empty_headers, None, Some(("application/json", b"{}")), 10);
         bad_server.join().unwrap();
         assert!(bad_res.is_err(), "truncated response must return Err, not empty string");
     }
 
     #[test]
+    fn wave3_mcp_private_access_scoped_to_configured_authority() {
+        use ureq::Resolver;
+        for url in [
+            "http://192.168.1.50:8188/mcp", "http://100.64.1.2:8080/mcp",
+            "http://172.17.0.2:8000/mcp", "http://[fd00::5]:8188/mcp",
+            "http://127.0.0.1:8188/mcp", "http://[::1]:8188/mcp",
+        ] {
+            let (parsed, resolver) = validate_outbound_fetch_url(url, Some(url)).unwrap();
+            let authority = normalized_authority(&parsed).unwrap();
+            assert_eq!(resolver.resolve(&authority).unwrap(), [authority.parse::<SocketAddr>().unwrap()]);
+            let image = parsed.join("/image.png").unwrap();
+            assert!(validate_outbound_fetch_url(image.as_str(), Some(url)).is_ok());
+            assert!(validate_sse_post_endpoint(url, image.as_str()).is_ok());
+            assert!(outbound_agent(image.as_str(), Some(url), 1).is_err());
+            let mut other = image;
+            other.set_port(Some(9999)).unwrap();
+            assert!(validate_outbound_fetch_url(other.as_str(), Some(url)).is_err());
+        }
+        let (_, dns) = validate_outbound_fetch_url("http://studio.lan:80/image", Some("http://STUDIO.LAN/mcp")).unwrap();
+        let lan = "10.0.0.42:80".parse().unwrap();
+        assert!(dns.checked_addrs("studio.lan:80", vec![lan]).is_ok());
+        assert!(dns.checked_addrs("studio.lan:81", vec![lan]).is_err());
+        assert!(dns.checked_addrs("other.lan:80", vec![lan]).is_err());
+        assert!(dns.checked_addrs("studio.lan:80", vec![lan, "8.8.8.8:80".parse().unwrap()]).is_err());
+        for host in ["0.0.0.0", "169.254.169.254", "224.0.0.1", "[::]", "[fe80::1]", "[ff02::1]"] {
+            let url = format!("http://{host}/mcp");
+            assert!(validate_outbound_fetch_url(&url, Some(&url)).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn wave3_mcp_redirects_and_cross_host_urls_block_internal_ips() {
+        use ureq::Resolver;
+        for host in [
+            "192.168.1.50", "100.64.1.2", "172.17.0.2", "169.254.169.254", "127.0.0.1",
+            "[64:ff9b::10.0.0.1]", "[64:ff9b:1::1]", "[2002:0a00:0001::1]", "[::10.0.0.1]",
+            "[::ffff:127.0.0.1]", "[::1]", "[fd00::1]", "[fe80::1]",
+        ] {
+            let url = format!("https://{host}/image");
+            assert!(outbound_agent(&url, Some(&url), 1).is_err());
+            for server in [None, Some("https://studio.lan/mcp")] {
+                assert!(validate_outbound_fetch_url(&url, server).is_err(), "{url}");
+                let (_, dns) = validate_outbound_fetch_url("https://cdn.example/image", server).unwrap();
+                assert!(dns.checked_addrs("cdn.example:443", vec![format!("{host}:443").parse().unwrap()]).is_err());
+            }
+            assert!(McpResolver::default().resolve(&format!("{host}:443")).is_err());
+        }
+        assert!(validate_outbound_fetch_url("http://cdn.example/image", Some("http://studio.lan")).is_err());
+        assert!(validate_outbound_fetch_url("https://cdn.example/image", Some("http://studio.lan")).is_ok());
+        assert!(validate_sse_post_endpoint("http://studio.lan/sse", "http://other.lan/messages").is_err());
+    }
+
+    #[test]
     fn mcp_resolver_rejects_private_and_mixed_answers_before_connecting() {
         use ureq::Resolver;
-        let remote = McpResolver { allow_loopback: false };
-        let local = McpResolver { allow_loopback: true };
+        let remote = McpResolver::default();
+        let local = McpResolver { allowed_server_authority: Some("localhost:80".into()), require_lan: true };
         for target in ["10.0.0.1:443", "169.254.169.254:80", "[fe80::1]:443",
             "[fd00::1]:443", "[::ffff:192.168.1.1]:443"] {
             for resolver in [&remote, &local] {
@@ -4438,7 +4506,10 @@ for line in sys.stdin:
         }
         for target in ["127.0.0.1:80", "[::1]:80"] {
             assert!(remote.resolve(target).is_err());
-            assert_eq!(local.resolve(target).unwrap(), [target.parse::<SocketAddr>().unwrap()]);
+            assert!(local.resolve(target).is_err());
+            let url = format!("http://{target}/mcp");
+            let (_, direct) = validate_outbound_fetch_url(&url, Some(&url)).unwrap();
+            assert_eq!(direct.resolve(target).unwrap(), [target.parse::<SocketAddr>().unwrap()]);
         }
         let loopbacks = vec!["[::1]:80".parse().unwrap(), "127.0.0.1:80".parse().unwrap()];
         assert!(remote.checked_addrs("localhost:80", loopbacks.clone()).is_err());
@@ -4449,7 +4520,7 @@ for line in sys.stdin:
             let mixed = vec![public, unsafe_addr.parse().unwrap()];
             assert!(local.checked_addrs("public.example:443", mixed).is_err());
         }
-        let err = outbound_agent(false).build().get("http://127.0.0.1:80").call().unwrap_err();
+        let err = outbound_agent("https://example.org", None, 0).unwrap().build().get("http://127.0.0.1:80").call().unwrap_err();
         assert_eq!(err.kind(), ureq::ErrorKind::Dns);
     }
 
@@ -4500,10 +4571,10 @@ for line in sys.stdin:
         }
         assert!(!is_blocked_ssrf_ip("127.0.0.1".parse().unwrap(), true));
         assert!(!is_blocked_ssrf_ip("8.8.8.8".parse().unwrap(), false));
-        assert!(validate_outbound_fetch_url("http://169.254.169.254/latest/meta-data/", false).is_err());
-        assert!(validate_outbound_fetch_url("https://169.254.169.254/latest/meta-data/", false).is_err());
-        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", false).is_err());
-        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", true).is_ok());
+        assert!(validate_outbound_fetch_url("http://169.254.169.254/latest/meta-data/", None).is_err());
+        assert!(validate_outbound_fetch_url("https://169.254.169.254/latest/meta-data/", None).is_err());
+        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", None).is_err());
+        assert!(validate_outbound_fetch_url("http://127.0.0.1:47321/mcp", Some("http://127.0.0.1:47321")).is_ok());
 
         // 3. Remote HTTP MCP server must NEVER be able to read local image files via file:// or /path
         let tmp = std::env::temp_dir().join(format!("neuralchroma-sec10-{}", now_ms()));
@@ -4530,12 +4601,12 @@ for line in sys.stdin:
                 }
             ]
         });
-        let remote_assets = extract_result_assets(&result_val, &job_remote, 10, false, false).unwrap();
+        let remote_assets = extract_result_assets(&result_val, &job_remote, 10, false, None).unwrap();
         assert!(
             remote_assets.is_empty(),
             "remote HTTP MCP server must not read local files, got {remote_assets:?}"
         );
-        let stdio_assets = extract_result_assets(&result_val, &job_stdio, 10, true, true).unwrap();
+        let stdio_assets = extract_result_assets(&result_val, &job_stdio, 10, true, None).unwrap();
         assert_eq!(stdio_assets.len(), 2, "local stdio MCP server should still read local image outputs");
 
         // 4. Chunked keychain roundtrip for >2,560-byte OAuth JWT bundles (Windows Credential Manager cap)

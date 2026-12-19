@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowsOut, FolderOpen, MagicWand, Palette, Sparkle, X } from "@phosphor-icons/react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { LayerNode } from "../protocol";
 import { LutPresetId } from "./LutAndRangePopover";
+import {
+  StudioSourceBuffer,
+  loadStudioSourceBuffer,
+  processColorWheelsFloat32,
+} from "../utils/studioPixelPipeline";
 
 export interface ColorWheelValues {
   shadows: { x: number; y: number; lift: number };
@@ -22,7 +27,7 @@ interface ColorWheelsAndPresetsDialogProps {
   onAutoEnhance: () => Promise<void>;
   onSuperResolution: (scale: 2 | 4, denoise: number) => Promise<void>;
   onMatchColor: (referencePath: string, strength: number) => Promise<void>;
-  onApplyColorWheels: (rgba: Uint8Array, width: number, height: number, asNewLayer: boolean) => Promise<void>;
+  onApplyColorWheels: (rgba: Uint8Array | Float32Array, width: number, height: number, asNewLayer: boolean) => Promise<void>;
 }
 
 const VISUAL_LOOKS: Array<{ id: LutPresetId; label: string; cssFilter: string }> = [
@@ -146,7 +151,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<"presets" | "wheels" | "enhance">(initialTab);
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-  const [rawImage, setRawImage] = useState<HTMLImageElement | null>(null);
+  const [rawImage, setRawImage] = useState<StudioSourceBuffer | null>(null);
   const [wheels, setWheels] = useState<ColorWheelValues>({
     shadows: { x: 0, y: 0, lift: 0 },
     midtones: { x: 0, y: 0, gamma: 0 },
@@ -176,24 +181,15 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    let url: string | null = null;
-    void layerExportPngBytes(documentId, incarnation, layer.id)
-      .then(({ png }) => {
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 320)
+      .then((buf) => {
         if (!alive) return;
-        const copy = new Uint8Array(png.byteLength);
-        copy.set(png);
-        url = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
-        setThumbUrl(url);
-        const img = new Image();
-        img.onload = () => {
-          if (alive) setRawImage(img);
-        };
-        img.src = url;
+        setRawImage(buf);
+        setThumbUrl(buf.previewCanvas.toDataURL("image/png"));
       })
       .catch(() => {});
     return () => {
       alive = false;
-      if (url) URL.revokeObjectURL(url);
     };
   }, [open, documentId, incarnation, layer?.id]);
 
@@ -201,19 +197,25 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
 
   const commitWheels = async () => {
     if (!rawImage) return;
-    const w = rawImage.width;
-    const h = rawImage.height;
-    const off = document.createElement("canvas");
-    off.width = w;
-    off.height = h;
-    const ctx = off.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(rawImage, 0, 0);
-    const idata = ctx.getImageData(0, 0, w, h);
-    const d = idata.data;
+    const w = rawImage.w;
+    const h = rawImage.h;
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
     const [mr, mg, mb] = wheelVecToRgbShift(wheels.midtones);
     const [hr, hg, hb] = wheelVecToRgbShift(wheels.highlights);
+    if (rawImage.rgbaF32) {
+      const outF32 = processColorWheelsFloat32(rawImage.rgbaF32, {
+        shadowShift: [sr, sg, sb],
+        midShift: [mr, mg, mb],
+        highShift: [hr, hg, hb],
+        lift: wheels.shadows.lift,
+        gamma: wheels.midtones.gamma,
+        gain: wheels.highlights.gain,
+      });
+      await onApplyColorWheels(outF32, w, h, asNewLayer);
+      onClose();
+      return;
+    }
+    const d = new Uint8ClampedArray(rawImage.rgba8);
     const lift = wheels.shadows.lift;
     const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
     const gain = 1 + wheels.highlights.gain;

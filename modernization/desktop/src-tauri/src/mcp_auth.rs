@@ -1,6 +1,6 @@
 use crate::mcp::{
     connect_and_list_tools, detect_provider_hint, extract_header, http_get_raw, http_post_form_raw,
-    http_post_raw, load_mcp_servers, now_ms, parse_mcp_servers_json, title_case, upsert_mcp_server,
+    http_post_for_server, load_mcp_servers, now_ms, parse_mcp_servers_json, title_case, upsert_mcp_server,
     url_origin, validate_http_url, McpConnectResult, McpOAuthState, McpServerConfig,
 };
 use crate::recovery::sha256_bytes;
@@ -11,7 +11,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -195,10 +194,15 @@ impl McpOAuthManager {
     }
 }
 
-// Only a deliberately configured local MCP service may discover loopback endpoints.
+// Keep the original MCP authority across every discovery and token request.
 fn validate_oauth_url(url: &str, server: &str) -> Result<(), String> {
     // The shared agent resolves and checks DNS when it opens each connection.
-    crate::mcp::validate_outbound_fetch_url(url, crate::mcp::is_loopback_url(server)).map(|_| ())
+    crate::mcp::validate_outbound_fetch_url(url, Some(server)).map(|_| ())
+}
+
+fn same_http_origin(url: &str, server: &str) -> bool {
+    matches!((tauri::Url::parse(url), tauri::Url::parse(server)),
+        (Ok(a), Ok(b)) if a.origin() == b.origin())
 }
 
 /// Discovers OAuth 2.1 authorization server metadata via RFC 9728 + RFC 8414 + OIDC fallback.
@@ -207,7 +211,6 @@ pub fn discover_oauth_metadata(
     www_authenticate: Option<&str>,
 ) -> Result<OAuthMetadata, String> {
     let url = server_url.trim();
-    // S4 fix: require strict https:// (or exact loopback http://) and zero control chars on MCP server URL
     validate_oauth_url(url, url)?;
     let origin = url_origin(url)
         .ok_or_else(|| "Invalid MCP server URL for OAuth discovery".to_string())?;
@@ -217,11 +220,9 @@ pub fn discover_oauth_metadata(
     let mut prm_candidates: Vec<String> = Vec::new();
     if let Some(wa) = www_authenticate {
         if let Some(rm) = extract_www_auth_param(wa, "resource_metadata") {
-            // S4 fix: only accept resource_metadata on HTTPS/loopback and matching server origin
+            // S4 fix: only accept resource_metadata on the matching server origin
             if validate_oauth_url(&rm, url).is_ok()
-                && url_origin(&rm)
-                    .map(|o| o.eq_ignore_ascii_case(&origin))
-                    .unwrap_or(false)
+                && same_http_origin(&rm, url)
             {
                 prm_candidates.push(rm);
             }
@@ -240,15 +241,13 @@ pub fn discover_oauth_metadata(
 
     for cand in &prm_candidates {
         validate_oauth_url(cand, url)?;
-        if let Ok((status, _, body)) = http_get_raw(cand, &empty_hdrs, 10) {
+        if let Ok((status, _, body)) = http_get_raw(cand, Some(url), &empty_hdrs, 10) {
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
                     if let Some(res) = val.get("resource").and_then(Value::as_str) {
                         // S4 fix: advertised RFC 9728 `resource` MUST match configured server origin!
                         if validate_oauth_url(res, url).is_err()
-                            || !url_origin(res)
-                                .map(|o| o.eq_ignore_ascii_case(&origin))
-                                .unwrap_or(false)
+                            || !same_http_origin(res, url)
                         {
                             return Err(format!(
                                 "OAuth security error: server advertised mismatched resource '{res}' (expected origin '{origin}')"
@@ -306,16 +305,14 @@ pub fn discover_oauth_metadata(
 
         for as_url in as_urls {
             validate_oauth_url(&as_url, url)?;
-            if let Ok((status, _, body)) = http_get_raw(&as_url, &empty_hdrs, 10) {
+            if let Ok((status, _, body)) = http_get_raw(&as_url, Some(url), &empty_hdrs, 10) {
                 if (200..300).contains(&status) {
                     if let Ok(val) = serde_json::from_str::<Value>(&body) {
                         // S4 fix: validate RFC 8414 `issuer` matches the queried authorization server!
                         if let Some(issuer) = val.get("issuer").and_then(Value::as_str) {
                             let clean_iss = issuer.trim().trim_end_matches('/');
                             if !clean_iss.eq_ignore_ascii_case(base)
-                                && !url_origin(clean_iss)
-                                    .map(|o| o.eq_ignore_ascii_case(&base_origin))
-                                    .unwrap_or(false)
+                                && !same_http_origin(clean_iss, base)
                             {
                                 continue;
                             }
@@ -324,9 +321,7 @@ pub fn discover_oauth_metadata(
                             .get("authorization_endpoint")
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_string())
-                            .filter(|u| crate::mcp::validate_browser_destination(
-                                u, crate::mcp::is_loopback_url(url),
-                            ).is_ok());
+                            .filter(|u| crate::mcp::validate_browser_destination(u, url).is_ok());
                         let tok_ep = val
                             .get("token_endpoint")
                             .and_then(Value::as_str)
@@ -381,7 +376,7 @@ where
     // 1. Lightweight probe to harvest any WWW-Authenticate header
     let empty_hdrs = HashMap::new();
     let probe_wa = if server.url.trim_end_matches('/').ends_with("/sse") {
-        http_get_raw(&server.url, &empty_hdrs, 8)
+        http_get_raw(&server.url, Some(&server.url), &empty_hdrs, 8)
             .ok()
             .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
     } else {
@@ -395,7 +390,7 @@ where
                 "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        http_post_raw(&server.url, &empty_hdrs, None, &init_probe.to_string(), 8)
+        http_post_for_server(&server.url, Some(&server.url), &empty_hdrs, None, &init_probe.to_string(), 8)
             .ok()
             .and_then(|(_, h, _)| extract_header(&h, "www-authenticate"))
     };
@@ -436,7 +431,7 @@ where
             "token_endpoint_auth_method": "none"
         });
         if let Ok((status, _, body)) =
-            http_post_raw(reg_ep, &empty_hdrs, None, &reg_body.to_string(), 15)
+            http_post_for_server(reg_ep, Some(&server.url), &empty_hdrs, None, &reg_body.to_string(), 15)
         {
             if (200..300).contains(&status) {
                 if let Ok(val) = serde_json::from_str::<Value>(&body) {
@@ -603,7 +598,7 @@ where
     }
 
     validate_oauth_url(&meta.token_endpoint, &server.url)?;
-    let (status, _, body) = http_post_form_raw(&meta.token_endpoint, &empty_hdrs, &form, 20)?;
+    let (status, _, body) = http_post_form_raw(&meta.token_endpoint, Some(&server.url), &empty_hdrs, &form, 20)?;
     if !(200..300).contains(&status) {
         let preview: String = body.chars().take(260).collect();
         return Err(format!("Token exchange failed (HTTP {status}): {preview}"));
@@ -691,7 +686,7 @@ pub fn maybe_refresh_oauth_token(
     if validate_oauth_url(&tok_ep, &server.url).is_err() {
         return false;
     }
-    let Ok((status, _, body)) = http_post_form_raw(&tok_ep, &empty, &form, 15) else {
+    let Ok((status, _, body)) = http_post_form_raw(&tok_ep, Some(&server.url), &empty, &form, 15) else {
         return false;
     };
     if !(200..300).contains(&status) {
@@ -1074,7 +1069,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     validate_http_url(trimmed, true)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open")
+        crate::cli_command("/usr/bin/open")
             .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -1083,7 +1078,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         // S8 fix: rundll32 passes URL directly without cmd.exe shell parsing (&, |, ^ safe)
-        Command::new("rundll32")
+        crate::cli_command("rundll32")
             .args(["url.dll,FileProtocolHandler", trimmed])
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -1091,7 +1086,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Command::new("xdg-open")
+        crate::cli_command("xdg-open")
             .arg(trimmed)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -1261,15 +1256,19 @@ mod tests {
     #[test]
     fn wave2_oauth_rejects_private_discovery_and_token_urls() {
         let local = "http://127.0.0.1:8181/mcp";
-        assert!(validate_oauth_url("http://localhost:8181/token", local).is_ok());
+        assert!(validate_oauth_url("http://localhost:8181/token", local).is_err());
+        assert!(validate_oauth_url("http://127.0.0.1:8181/token", local).is_ok());
+        let lan = "http://192.168.1.50:8188/mcp";
+        assert!(validate_oauth_url("http://192.168.1.50:8188/token", lan).is_ok());
+        assert!(validate_oauth_url("http://192.168.1.50:8189/token", lan).is_err());
         assert!(validate_oauth_url(local, "https://example.com").is_err());
         assert!(validate_oauth_url("https://localhost/token", "https://example.com").is_err());
-        assert!(crate::mcp::validate_browser_destination(local, true).is_ok());
-        assert!(crate::mcp::validate_browser_destination(local, false).is_err());
+        assert!(crate::mcp::validate_browser_destination(local, local).is_ok());
+        assert!(crate::mcp::validate_browser_destination(local, "https://example.com").is_err());
         for url in ["https://169.254.169.254/metadata", "https://10.0.0.1/token",
             "https://[::ffff:192.168.1.1]/register", "https://[fd00::1]/oauth", "https://0x0a000001/token"] {
             assert!(validate_oauth_url(url, local).is_err());
-            assert!(discover_oauth_metadata(url, None).is_err());
+            assert!(crate::mcp::validate_browser_destination(url, local).is_err());
         }
     }
 
@@ -1462,9 +1461,12 @@ mod tests {
             thread::sleep(Duration::from_millis(30));
         };
 
-        // Simulate user approving in browser (curl follows 302 redirect to loopback callback!)
-        let (cb_status, _, cb_html) = http_get_raw(&auth_url, &HashMap::new(), 10).unwrap();
-        assert_eq!(cb_status, 200);
+        // The browser follows the callback to its own ephemeral loopback port.
+        // The production discovery client must never follow such a redirect.
+        let browser = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+        let callback = browser.get(&auth_url).call().unwrap();
+        assert_eq!(callback.status(), 200);
+        let cb_html = callback.into_string().unwrap();
         assert!(cb_html.contains("Connected to"));
 
         // Wait for background OAuth thread to complete token exchange + tool discovery

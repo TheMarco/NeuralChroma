@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { LightbulbFilament, Sparkle, Sun, X } from "@phosphor-icons/react";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { LayerNode } from "../protocol";
+import {
+  loadStudioSourceBuffer,
+  processRelightFloat32,
+} from "../utils/studioPixelPipeline";
 
 interface LightSource {
   id: string;
@@ -280,7 +284,7 @@ interface RelightStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
 }
 
 export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
@@ -298,6 +302,7 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     w: number;
     h: number;
     rgba: Uint8ClampedArray;
+    rgbaF32: Float32Array | null;
     pw: number;
     ph: number;
     prgba: Uint8ClampedArray;
@@ -323,37 +328,32 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
     }
     if (!dlg.open) dlg.showModal();
     if (!documentId || incarnation === null || !layer) return;
+    let alive = true;
+    srcRef.current = null;
     setLoading(true);
-    void layerExportPngBytes(documentId, incarnation, layer.id)
-      .then(async (res) => {
-        const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        const fullW = bmp.width;
-        const fullH = bmp.height;
-        const fc = document.createElement("canvas");
-        fc.width = fullW;
-        fc.height = fullH;
-        const fctx = fc.getContext("2d")!;
-        fctx.drawImage(bmp, 0, 0);
-        const full = fctx.getImageData(0, 0, fullW, fullH).data;
-
-        const sc = Math.min(1, 520 / Math.max(fullW, fullH, 1));
-        const pw = Math.max(64, Math.round(fullW * sc));
-        const ph = Math.max(64, Math.round(fullH * sc));
-        const pc = document.createElement("canvas");
-        pc.width = pw;
-        pc.height = ph;
-        const pctx = pc.getContext("2d")!;
-        pctx.drawImage(bmp, 0, 0, pw, ph);
-        const prev = pctx.getImageData(0, 0, pw, ph).data;
-        bmp.close();
-        srcRef.current = { w: fullW, h: fullH, rgba: full, pw, ph, prgba: prev };
-        setPreviewSize({ w: pw, h: ph });
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+      .then((buf) => {
+        if (!alive) return;
+        srcRef.current = {
+          w: buf.w,
+          h: buf.h,
+          rgba: buf.rgba8,
+          rgbaF32: buf.rgbaF32,
+          pw: buf.pw,
+          ph: buf.ph,
+          prgba: buf.previewRgba,
+        };
+        setPreviewSize({ w: buf.pw, h: buf.ph });
       })
       .catch(() => {
-        srcRef.current = null;
+        if (alive) srcRef.current = null;
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [open, documentId, incarnation, layer?.id]);
 
   // Live 60fps WebGL2 Relight Preview
@@ -384,6 +384,18 @@ export const RelightStudioDialog: React.FC<RelightStudioDialogProps> = ({
   const handleCommit = async (asNewLayer: boolean) => {
     const src = srcRef.current;
     if (!src) return;
+    if (src.rgbaF32) {
+      const relitF32 = processRelightFloat32(src.rgbaF32, src.w, src.h, {
+        ambient,
+        specular,
+        shininess,
+        relief,
+        lights,
+      });
+      await onCommit(relitF32, src.w, src.h, asNewLayer ? "3D Relit Layer" : undefined);
+      onClose();
+      return;
+    }
     const normals = buildNormalMapRgba(src.rgba, src.w, src.h, relief);
     const offscreen = document.createElement("canvas");
     const relit = renderRelightWebGL(offscreen, src.w, src.h, src.rgba, normals, {

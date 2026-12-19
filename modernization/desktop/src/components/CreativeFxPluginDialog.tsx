@@ -20,7 +20,6 @@ import {
   PluginParamType,
   RecordedSkillStep,
   UserPluginSpec,
-  layerExportPngBytes,
   pluginsDelete,
   pluginsExportFile,
   pluginsImportFile,
@@ -28,6 +27,11 @@ import {
   pluginsSave,
 } from "../protocol";
 import { compilePixelKernel } from "../utils/safeKernel";
+import {
+  loadStudioSourceBuffer,
+  processCreativeFxFloat32,
+  processCustomKernelFloat32,
+} from "../utils/studioPixelPipeline";
 
 type FxId =
   | "anamorphic-flare"
@@ -491,7 +495,7 @@ interface CreativeFxPluginDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
   onRunPipelineSteps?: (
     name: string,
     steps: RecordedSkillStep[],
@@ -513,7 +517,15 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcRef = useRef<{ w: number; h: number; rgba: Uint8ClampedArray; pw: number; ph: number; prgba: Uint8ClampedArray } | null>(null);
+  const srcRef = useRef<{
+    w: number;
+    h: number;
+    rgba: Uint8ClampedArray;
+    rgbaF32: Float32Array | null;
+    pw: number;
+    ph: number;
+    prgba: Uint8ClampedArray;
+  } | null>(null);
 
   const [tab, setTab] = useState<"fx" | "plugins">("fx");
   const [activeFx, setActiveFx] = useState<FxId>("anamorphic-flare");
@@ -584,35 +596,31 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     if (!dlg.open) dlg.showModal();
     void pluginsList().then(setPlugins).catch(() => {});
     if (!documentId || incarnation === null || !layer) return;
+    let alive = true;
+    srcRef.current = null;
     setLoading(true);
-    void layerExportPngBytes(documentId, incarnation, layer.id)
-      .then(async (res) => {
-        const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        const fullW = bmp.width;
-        const fullH = bmp.height;
-        const fc = document.createElement("canvas");
-        fc.width = fullW;
-        fc.height = fullH;
-        const fctx = fc.getContext("2d")!;
-        fctx.drawImage(bmp, 0, 0);
-        const full = fctx.getImageData(0, 0, fullW, fullH).data;
-        const sc = Math.min(1, 500 / Math.max(fullW, fullH, 1));
-        const pw = Math.max(64, Math.round(fullW * sc));
-        const ph = Math.max(64, Math.round(fullH * sc));
-        const pc = document.createElement("canvas");
-        pc.width = pw;
-        pc.height = ph;
-        const pctx = pc.getContext("2d")!;
-        pctx.drawImage(bmp, 0, 0, pw, ph);
-        const prev = pctx.getImageData(0, 0, pw, ph).data;
-        bmp.close();
-        srcRef.current = { w: fullW, h: fullH, rgba: full, pw, ph, prgba: prev };
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 500)
+      .then((buf) => {
+        if (!alive) return;
+        srcRef.current = {
+          w: buf.w,
+          h: buf.h,
+          rgba: buf.rgba8,
+          rgbaF32: buf.rgbaF32,
+          pw: buf.pw,
+          ph: buf.ph,
+          prgba: buf.previewRgba,
+        };
       })
       .catch(() => {
-        srcRef.current = null;
+        if (alive) srcRef.current = null;
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [open, documentId, incarnation, layer?.id]);
 
   // Flatten typed params into numeric dictionary for safeKernel AST
@@ -856,12 +864,37 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     }
     const src = srcRef.current;
     if (!src) return;
-    const out = tab === "fx" ? applyProFx(src.rgba, src.w, src.h, activeFx, strength) : runCustomKernel(src.rgba, src.w, src.h);
-    if (!out) return;
     const label =
       tab === "fx"
         ? PRO_FX_LIST.find((f) => f.id === activeFx)?.name ?? "Creative FX"
         : `Plugin: ${pluginName}`;
+    if (src.rgbaF32) {
+      let outF32: Float32Array | null = null;
+      if (tab === "fx") {
+        outF32 = processCreativeFxFloat32(src.rgbaF32, src.w, src.h, activeFx, strength);
+      } else {
+        try {
+          const compiled = compilePixelKernel(pluginKernel);
+          outF32 = processCustomKernelFloat32(
+            src.rgbaF32,
+            src.w,
+            src.h,
+            compiled,
+            primarySliderValue,
+            numericKernelParams
+          );
+          setPluginErr(null);
+        } catch (err) {
+          setPluginErr(String(err));
+          return;
+        }
+      }
+      await onCommit(outF32, src.w, src.h, asNewLayer ? label : undefined);
+      onClose();
+      return;
+    }
+    const out = tab === "fx" ? applyProFx(src.rgba, src.w, src.h, activeFx, strength) : runCustomKernel(src.rgba, src.w, src.h);
+    if (!out) return;
     await onCommit(new Uint8Array(out.buffer), src.w, src.h, asNewLayer ? label : undefined);
     onClose();
   };

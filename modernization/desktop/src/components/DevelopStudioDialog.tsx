@@ -7,8 +7,11 @@ import {
   exportXmpPreset,
   importAdobeGradients,
   importXmpPresets,
-  layerExportPngBytes,
 } from "../protocol";
+import {
+  loadStudioSourceBuffer,
+  processDevelopFloat32,
+} from "../utils/studioPixelPipeline";
 
 type DevelopTab = "basic" | "hsl" | "gradmap" | "hdr";
 type HslBand = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
@@ -78,7 +81,7 @@ interface DevelopStudioDialogProps {
   initialXmpPreset?: ImportedXmpPreset | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
 }
 
 export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
@@ -93,7 +96,15 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcImageRef = useRef<{ w: number; h: number; rgba: Uint8ClampedArray; previewW: number; previewH: number; previewRgba: Uint8ClampedArray } | null>(null);
+  const srcImageRef = useRef<{
+    w: number;
+    h: number;
+    rgba: Uint8ClampedArray;
+    rgbaF32: Float32Array | null;
+    previewW: number;
+    previewH: number;
+    previewRgba: Uint8ClampedArray;
+  } | null>(null);
 
   const [tab, setTab] = useState<DevelopTab>("basic");
   const [showBefore, setShowBefore] = useState(false);
@@ -311,44 +322,19 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     if (!documentId || incarnation === null || !layer) return;
 
     let alive = true;
+    srcImageRef.current = null;
     setLoading(true);
-    void layerExportPngBytes(documentId, incarnation, layer.id)
-      .then(async (res) => {
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+      .then((buf) => {
         if (!alive) return;
-        const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        if (!alive) {
-          bmp.close();
-          return;
-        }
-        const fullW = bmp.width;
-        const fullH = bmp.height;
-        const fullC = document.createElement("canvas");
-        fullC.width = fullW;
-        fullC.height = fullH;
-        const fctx = fullC.getContext("2d")!;
-        fctx.drawImage(bmp, 0, 0);
-        const fullData = fctx.getImageData(0, 0, fullW, fullH).data;
-
-        const maxP = 520;
-        const sc = Math.min(1, maxP / Math.max(fullW, fullH, 1));
-        const pw = Math.max(1, Math.round(fullW * sc));
-        const ph = Math.max(1, Math.round(fullH * sc));
-        const prevC = document.createElement("canvas");
-        prevC.width = pw;
-        prevC.height = ph;
-        const pctx = prevC.getContext("2d")!;
-        pctx.drawImage(bmp, 0, 0, pw, ph);
-        const prevData = pctx.getImageData(0, 0, pw, ph).data;
-        bmp.close();
-
         srcImageRef.current = {
-          w: fullW,
-          h: fullH,
-          rgba: fullData,
-          previewW: pw,
-          previewH: ph,
-          previewRgba: prevData,
+          w: buf.w,
+          h: buf.h,
+          rgba: buf.rgba8,
+          rgbaF32: buf.rgbaF32,
+          previewW: buf.pw,
+          previewH: buf.ph,
+          previewRgba: buf.previewRgba,
         };
         setLoading(false);
       })
@@ -593,6 +579,33 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const handleCommit = async (asNewLayer: boolean) => {
     const src = srcImageRef.current;
     if (!src) return;
+    if (src.rgbaF32) {
+      const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {
+        exposure,
+        contrast,
+        dehaze,
+        clarity,
+        vibrance,
+        temp,
+        tint,
+        hslBands: HSL_BANDS,
+        hslAdj,
+        splitShadowHex,
+        splitHighHex,
+        splitStrength,
+        gradMapEnabled,
+        gradShadowHex,
+        gradMidHex,
+        gradHighHex,
+        gradMix,
+        toneMode,
+        hdrGain,
+        hdrComp,
+      });
+      await onCommit(finalF32, src.w, src.h, asNewLayer ? "Develop Grade" : undefined);
+      onClose();
+      return;
+    }
     const finalBuf = processBuffer(src.rgba, src.w, src.h);
     await onCommit(new Uint8Array(finalBuf.buffer), src.w, src.h, asNewLayer ? "Develop Grade" : undefined);
     onClose();

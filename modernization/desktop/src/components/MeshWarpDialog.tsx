@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CornersOut, GridFour, X } from "@phosphor-icons/react";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { LayerNode } from "../protocol";
+import {
+  StudioSourceBuffer,
+  loadStudioSourceBuffer,
+  rasterizeWarpTrianglesFloat32,
+  renderWebGL2ToFloat32,
+} from "../utils/studioPixelPipeline";
 
 type WarpMode = "perspective" | "mesh";
 
@@ -11,7 +17,7 @@ interface MeshWarpDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, width: number, height: number) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number) => Promise<void>;
 }
 
 // 4x4 grid (16 points) normalized in [0..1]x[0..1]
@@ -103,7 +109,10 @@ function buildWarpVerts(
   return verts;
 }
 
-function initCachedWarpGl(canvas: HTMLCanvasElement, img: HTMLImageElement): CachedWarpGl | null {
+function initCachedWarpGl(
+  canvas: HTMLCanvasElement,
+  img: TexImageSource | { width: number; height: number; rgba8: Uint8ClampedArray }
+): CachedWarpGl | null {
   const gl = canvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
   if (!gl) return null;
   const vs = `#version 300 es
@@ -151,7 +160,11 @@ function initCachedWarpGl(canvas: HTMLCanvasElement, img: HTMLImageElement): Cac
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  if ("rgba8" in img) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, img.width, img.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, img.rgba8);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  }
 
   return { gl, prog, vsh, fsh, vao, buf, tex, texLoc: gl.getUniformLocation(prog, "u_tex") };
 }
@@ -221,7 +234,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const srcBufRef = useRef<StudioSourceBuffer | null>(null);
   const glCacheRef = useRef<CachedWarpGl | null>(null);
   const [mode, setMode] = useState<WarpMode>("perspective");
   const [corners, setCorners] = useState<Array<[number, number]>>(() =>
@@ -249,36 +262,28 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    let url: string | null = null;
-    void layerExportPngBytes(documentId, incarnation, layer.id).then(({ png, width, height }) => {
+    srcBufRef.current = null;
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 720).then((buf) => {
       if (!alive) return;
-      setDims({ w: width, h: height });
-      const scale = Math.min(720 / Math.max(1, width), 420 / Math.max(1, height), 1);
-      const pw = Math.max(120, Math.round(width * scale));
-      const ph = Math.max(120, Math.round(height * scale));
+      srcBufRef.current = buf;
+      setDims({ w: buf.w, h: buf.h });
+      const scale = Math.min(720 / Math.max(1, buf.w), 420 / Math.max(1, buf.h), 1);
+      const pw = Math.max(120, Math.round(buf.w * scale));
+      const ph = Math.max(120, Math.round(buf.h * scale));
       setPreviewSize({ w: pw, h: ph });
-      const copy = new Uint8Array(png.byteLength);
-      copy.set(png);
-      url = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
-      const img = new Image();
-      img.onload = () => {
-        if (!alive) return;
-        imgRef.current = img;
-        if (canvasRef.current) {
-          canvasRef.current.width = pw;
-          canvasRef.current.height = ph;
-          disposeCachedWarp(glCacheRef.current, false);
-          glCacheRef.current = initCachedWarpGl(canvasRef.current, img);
-          if (glCacheRef.current) {
-            drawCachedWarp(glCacheRef.current, pw, ph, mode, corners, mesh);
-          }
+      if (canvasRef.current) {
+        canvasRef.current.width = pw;
+        canvasRef.current.height = ph;
+        disposeCachedWarp(glCacheRef.current, false);
+        glCacheRef.current = initCachedWarpGl(canvasRef.current, buf.previewCanvas);
+        if (glCacheRef.current) {
+          drawCachedWarp(glCacheRef.current, pw, ph, mode, corners, mesh);
         }
-      };
-      img.src = url;
-    });
+      }
+    }).catch(() => {});
     return () => {
       alive = false;
-      if (url) URL.revokeObjectURL(url);
+      srcBufRef.current = null;
       disposeCachedWarp(glCacheRef.current, true);
       glCacheRef.current = null;
     };
@@ -324,23 +329,91 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
   };
 
   const handleCommit = async () => {
-    const img = imgRef.current;
-    if (!img || dims.w < 1 || dims.h < 1) return;
-    const off = document.createElement("canvas");
-    off.width = dims.w;
-    off.height = dims.h;
-    const ctx = initCachedWarpGl(off, img);
-    if (!ctx) return;
-    drawCachedWarp(ctx, dims.w, dims.h, mode, corners, mesh, false);
-    const flipped = new Uint8Array(dims.w * dims.h * 4);
-    ctx.gl.readPixels(0, 0, dims.w, dims.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
-    disposeCachedWarp(ctx, true);
-    const out = new Uint8Array(dims.w * dims.h * 4);
-    const stride = dims.w * 4;
-    for (let y = 0; y < dims.h; y++) {
-      out.set(flipped.subarray((dims.h - 1 - y) * stride, (dims.h - y) * stride), y * stride);
+    const src = srcBufRef.current;
+    if (!src || dims.w < 1 || dims.h < 1) return;
+    if (src.rgbaF32) {
+      const verts = buildWarpVerts(mode, corners, mesh);
+      const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
+        if (!gl.getExtension("OES_texture_float_linear")) return false;
+        const vs = `#version 300 es
+        precision highp float;
+        layout(location = 0) in vec2 a_pos;
+        layout(location = 1) in vec2 a_uv;
+        out vec2 v_uv;
+        void main() {
+          v_uv = a_uv;
+          gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);
+        }`;
+        const fs = `#version 300 es
+        precision highp float;
+        in vec2 v_uv;
+        uniform sampler2D u_tex;
+        out vec4 outColor;
+        void main() { outColor = texture(u_tex, v_uv); }`;
+        const mk = (type: number, s: string) => {
+          const sh = gl.createShader(type)!;
+          gl.shaderSource(sh, s);
+          gl.compileShader(sh);
+          return sh;
+        };
+        const vsh = mk(gl.VERTEX_SHADER, vs);
+        const fsh = mk(gl.FRAGMENT_SHADER, fs);
+        const prog = gl.createProgram()!;
+        gl.attachShader(prog, vsh);
+        gl.attachShader(prog, fsh);
+        gl.linkProgram(prog);
+        const vao = gl.createVertexArray()!;
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer()!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        const tex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, src.rgbaF32);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.BLEND);
+        gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_tex"), 0);
+        gl.drawArrays(gl.TRIANGLES, 0, verts.length / 4);
+        gl.deleteTexture(tex);
+        gl.deleteBuffer(buf);
+        gl.deleteVertexArray(vao);
+        gl.deleteShader(vsh);
+        gl.deleteShader(fsh);
+        gl.deleteProgram(prog);
+        return true;
+      });
+      const outF32 = gpuF32 ?? rasterizeWarpTrianglesFloat32(src.rgbaF32, src.w, src.h, verts);
+      await onCommit(outF32, src.w, src.h);
+      onClose();
+      return;
     }
-    await onCommit(out, dims.w, dims.h);
+    const off = document.createElement("canvas");
+    off.width = src.w;
+    off.height = src.h;
+    const ctx = initCachedWarpGl(off, { width: src.w, height: src.h, rgba8: src.rgba8 });
+    if (!ctx) return;
+    drawCachedWarp(ctx, src.w, src.h, mode, corners, mesh, false);
+    const flipped = new Uint8Array(src.w * src.h * 4);
+    ctx.gl.readPixels(0, 0, src.w, src.h, ctx.gl.RGBA, ctx.gl.UNSIGNED_BYTE, flipped);
+    disposeCachedWarp(ctx, true);
+    const out = new Uint8Array(src.w * src.h * 4);
+    const stride = src.w * 4;
+    for (let y = 0; y < src.h; y++) {
+      out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
+    }
+    await onCommit(out, src.w, src.h);
     onClose();
   };
 

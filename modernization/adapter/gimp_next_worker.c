@@ -2378,6 +2378,8 @@ layer_destination (Request    *r,
   return TRUE;
 }
 
+static void remap_duplicated_subtree_uids (GimpItem *root);
+
 static gboolean
 add_layer (Request   *r,
            GimpLayer *original)
@@ -2404,9 +2406,8 @@ add_layer (Request   *r,
       if (has_shift)
         gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Duplicate & move layer");
       layer = gimp_next_duplicate_layer (original);
-      /* A copy must never take ownership of the original's companion. */
-      if (layer && gimp_item_parasite_find (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME))
-        gimp_item_parasite_detach (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, FALSE);
+      if (layer)
+        remap_duplicated_subtree_uids (GIMP_ITEM (layer));
       if (layer && has_shift)
         gimp_item_translate (GIMP_ITEM (layer), (gint) dx, (gint) dy, TRUE);
       if (has_shift)
@@ -6740,6 +6741,13 @@ gboolean gimp_next_save_buffer_png (GimpImage   *image,
                                     const gchar *path,
                                     GError     **error);
 
+static const Babl *
+raw_rgba_format (gint64 depth)
+{
+  return babl_format (depth == 32 ? "R'G'B'A float" :
+                      depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8");
+}
+
 static gboolean
 export_layer_png_cmd (Request   *r,
                       GimpLayer *layer)
@@ -6761,18 +6769,18 @@ export_layer_png_cmd (Request   *r,
       ! get_bool (r->args, "preserveDepth", &preserve))
     return invalid (r, "preserveDepth");
   if (preserve && gimp_image_get_component_type (r->doc->image) != GIMP_COMPONENT_TYPE_U8)
-    bit_depth = 16;
+    bit_depth = raw ? 32 : 16;
   if (json_object_has_member (r->args, "mask") && ! get_bool (r->args, "mask", &want_mask))
     return invalid (r, "mask");
   if (json_object_has_member (r->args, "bitDepth") &&
-      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16)))
+      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16 && ! (raw && bit_depth == 32))))
     return invalid (r, "bitDepth");
 
   json_object_set_int_member (r->data, "revision", r->doc->revision);
   json_object_set_int_member (r->data, "bitDepth", bit_depth);
   json_object_set_int_member (r->data, "canvasWidth", gimp_image_get_width (r->doc->image));
   json_object_set_int_member (r->data, "canvasHeight", gimp_image_get_height (r->doc->image));
-  if (! raw && bit_depth == 16)
+  if (raw || bit_depth == 16)
     {
       GimpLayerMask *mask = want_mask ? gimp_layer_get_mask (layer) : NULL;
       GeglBuffer    *buffer;
@@ -6780,10 +6788,27 @@ export_layer_png_cmd (Request   *r,
       if (want_mask && ! mask)
         return fail (r, "INVALID_TARGET", "Layer does not have a mask", "layerId");
       buffer = gimp_drawable_get_buffer (mask ? GIMP_DRAWABLE (mask) : GIMP_DRAWABLE (layer));
-      if (! gimp_next_save_buffer_png (r->doc->image, buffer, path, &error))
+      w = gegl_buffer_get_width (buffer);
+      h = gegl_buffer_get_height (buffer);
+      if (w < 1 || h < 1)
+        return fail (r, "FAILED", "Layer or mask has zero size", "layerId");
+      if (raw)
+        {
+          const Babl *format = mask ? babl_format (bit_depth == 32 ? "Y float" :
+                                                   bit_depth == 16 ? "Y u16" : "Y u8")
+                                    : raw_rgba_format (bit_depth);
+          gsize       nbytes = (gsize) w * h * babl_format_get_bytes_per_pixel (format);
+          g_autofree gchar *pixels = g_malloc (nbytes);
+
+          gegl_buffer_get (buffer, GEGL_RECTANGLE (0, 0, w, h), 1.0, format,
+                           pixels, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+          if (! g_file_set_contents (path, pixels, nbytes, &error))
+            return native_error (r, error, "path");
+        }
+      else if (! gimp_next_save_buffer_png (r->doc->image, buffer, path, &error))
         return native_error (r, error, "path");
       gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
-      set_rect (r->data, ox, oy, gegl_buffer_get_width (buffer), gegl_buffer_get_height (buffer));
+      set_rect (r->data, ox, oy, w, h);
       if (mask)
         json_object_set_boolean_member (r->data, "disabled", ! gimp_layer_get_apply_mask (layer));
       json_object_set_string_member (r->data, "path", path);
@@ -6802,61 +6827,32 @@ export_layer_png_cmd (Request   *r,
       if (w < 1 || h < 1)
         return fail (r, "FAILED", "Layer mask has zero size", "layerId");
 
-      if (raw && bit_depth == 16)
-        {
-          gsize   nbytes = (gsize) w * (gsize) h * 2u;
-          guchar *gray16 = g_malloc0 (nbytes);
-          GeglRectangle rect = { 0, 0, w, h };
-          GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
-          gboolean      ok;
+      gray = g_malloc ((gsize) w * h);
+      gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)),
+                       GEGL_RECTANGLE (0, 0, w, h), 1.0, babl_format ("Y u8"),
+                       gray, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      {
+        gsize   npix = (gsize) w * (gsize) h;
+        guchar *rgb = g_malloc (npix * 3u);
+        gsize   i;
+        GdkPixbuf *pixbuf;
+        gboolean   saved;
 
-          gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u16"),
-                           gray16, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
-          ok = g_file_set_contents (path, (const gchar *) gray16, (gssize) nbytes, &error);
-          g_free (gray16);
-          if (! ok)
-            return native_error (r, error, "path");
-        }
-      else
-        {
-          gray = g_malloc0 ((gsize) w * (gsize) h);
+        for (i = 0; i < npix; i++)
           {
-            GeglRectangle rect = { 0, 0, w, h };
-            GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (mask));
-            gegl_buffer_get (buf, &rect, 1.0, babl_format ("Y u8"),
-                             gray, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+            rgb[i * 3] = gray[i];
+            rgb[i * 3 + 1] = gray[i];
+            rgb[i * 3 + 2] = gray[i];
           }
-          if (raw)
-            {
-              gboolean ok = g_file_set_contents (path, (const gchar *) gray, (gssize) ((gsize) w * (gsize) h), &error);
-              g_free (gray);
-              if (! ok)
-                return native_error (r, error, "path");
-            }
-          else
-            {
-              gsize   npix = (gsize) w * (gsize) h;
-              guchar *rgb = g_malloc (npix * 3u);
-              gsize   i;
-              GdkPixbuf *pixbuf;
-              gboolean   saved;
-
-              for (i = 0; i < npix; i++)
-                {
-                  rgb[i * 3] = gray[i];
-                  rgb[i * 3 + 1] = gray[i];
-                  rgb[i * 3 + 2] = gray[i];
-                }
-              g_free (gray);
-              pixbuf = gdk_pixbuf_new_from_data (rgb, GDK_COLORSPACE_RGB, FALSE, 8,
-                                                 w, h, w * 3,
-                                                 (GdkPixbufDestroyNotify) g_free, NULL);
-              saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
-              g_object_unref (pixbuf);
-              if (! saved)
-                return native_error (r, error, "path");
-            }
-        }
+        g_free (gray);
+        pixbuf = gdk_pixbuf_new_from_data (rgb, GDK_COLORSPACE_RGB, FALSE, 8,
+                                           w, h, w * 3,
+                                           (GdkPixbufDestroyNotify) g_free, NULL);
+        saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+        g_object_unref (pixbuf);
+        if (! saved)
+          return native_error (r, error, "path");
+      }
 
       set_rect (r->data, ox, oy, w, h);
       json_object_set_boolean_member (r->data, "disabled", ! gimp_layer_get_apply_mask (layer));
@@ -6871,26 +6867,6 @@ export_layer_png_cmd (Request   *r,
   if (w < 1 || h < 1)
     return fail (r, "FAILED", "Layer has zero size", "layerId");
 
-  if (raw && bit_depth == 16)
-    {
-      gsize   nbytes = (gsize) w * (gsize) h * 8u;
-      guchar *rgba16 = g_malloc0 (nbytes);
-      GeglRectangle rect = { 0, 0, w, h };
-      GeglBuffer   *buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
-      gboolean      ok;
-
-      gegl_buffer_get (buf, &rect, 1.0, babl_format ("R'G'B'A u16"),
-                       rgba16, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
-      ok = g_file_set_contents (path, (const gchar *) rgba16, (gssize) nbytes, &error);
-      g_free (rgba16);
-      if (! ok)
-        return native_error (r, error, "path");
-      set_rect (r->data, ox, oy, w, h);
-      json_object_set_int_member (r->data, "bitDepth", 16);
-      json_object_set_string_member (r->data, "path", path);
-      return TRUE;
-    }
-
   rgba = g_malloc0 ((gsize) w * (gsize) h * 4u);
   {
     GeglRectangle rect = { 0, 0, w, h };
@@ -6898,23 +6874,15 @@ export_layer_png_cmd (Request   *r,
     gegl_buffer_get (buf, &rect, 1.0, babl_format ("R'G'B'A u8"),
                      rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
   }
-  if (raw)
-    {
-      gboolean ok = g_file_set_contents (path, (const gchar *) rgba, (gssize) ((gsize) w * (gsize) h * 4u), &error);
-      g_free (rgba);
-      if (! ok)
-        return native_error (r, error, "path");
-    }
-  else
-    {
-      GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data (rgba, GDK_COLORSPACE_RGB, TRUE, 8,
-                                                    w, h, w * 4,
-                                                    (GdkPixbufDestroyNotify) g_free, NULL);
-      gboolean saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
-      g_object_unref (pixbuf);
-      if (! saved)
-        return native_error (r, error, "path");
-    }
+  {
+    GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data (rgba, GDK_COLORSPACE_RGB, TRUE, 8,
+                                                  w, h, w * 4,
+                                                  (GdkPixbufDestroyNotify) g_free, NULL);
+    gboolean saved = gdk_pixbuf_save (pixbuf, path, "png", &error, NULL);
+    g_object_unref (pixbuf);
+    if (! saved)
+      return native_error (r, error, "path");
+  }
 
   set_rect (r->data, ox, oy, w, h);
   json_object_set_string_member (r->data, "path", path);
@@ -7294,13 +7262,45 @@ is_deep_png (const gchar *path)
 }
 
 static gboolean
+read_raw_rgba (Request      *r,
+               const gchar  *path,
+               const Babl  **format,
+               guchar      **pixels,
+               gint         *width,
+               gint         *height)
+{
+  gint64   depth = 8, w, h;
+  gchar   *contents = NULL;
+  gsize    len = 0;
+  GError  *error = NULL;
+
+  if (json_object_has_member (r->args, "bitDepth") &&
+      (! get_int (r->args, "bitDepth", &depth) || (depth != 8 && depth != 16 && depth != 32)))
+    return invalid (r, "bitDepth");
+  if (! get_int (r->args, "width", &w) || w < 1 || w > 32768 ||
+      ! get_int (r->args, "height", &h) || h < 1 || h > 32768)
+    return invalid (r, "width");
+
+  *format = raw_rgba_format (depth);
+  if (! g_file_get_contents (path, &contents, &len, &error))
+    return native_error (r, error, "path");
+  if (len != (guint64) w * h * babl_format_get_bytes_per_pixel (*format))
+    {
+      g_free (contents);
+      return fail (r, "INVALID_ARGUMENT", "Raw RGBA buffer length mismatch", "path");
+    }
+  *pixels = (guchar *) contents;
+  *width = (gint) w;
+  *height = (gint) h;
+  return TRUE;
+}
+
+static gboolean
 replace_layer_pixels_cmd (Request   *r,
                           GimpLayer *layer)
 {
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
-  gint64       req_w = 0, req_h = 0;
-  gint64       depth = 8;
   gboolean     resize_canvas = FALSE;
   const Babl  *format = babl_format ("R'G'B'A u8");
   g_autoptr (GeglBuffer) decoded = NULL;
@@ -7326,29 +7326,8 @@ replace_layer_pixels_cmd (Request   *r,
 
   if (raw)
     {
-      gchar *contents = NULL;
-      gsize  len = 0;
-
-      if (json_object_has_member (r->args, "bitDepth") &&
-          (! get_int (r->args, "bitDepth", &depth) || (depth != 8 && depth != 16 && depth != 32)))
-        return invalid (r, "bitDepth");
-      if (depth == 16)
-        format = babl_format ("R'G'B'A u16");
-      else if (depth == 32)
-        format = babl_format ("R'G'B'A float");
-      if (! get_int (r->args, "width", &req_w) || req_w < 1 || req_w > 32768 ||
-          ! get_int (r->args, "height", &req_h) || req_h < 1 || req_h > 32768)
-        return invalid (r, "width");
-      if (! g_file_get_contents (path, &contents, &len, &error))
-        return native_error (r, error, "path");
-      if (len != (gsize) req_w * (gsize) req_h * babl_format_get_bytes_per_pixel (format))
-        {
-          g_free (contents);
-          return fail (r, "INVALID_ARGUMENT", "Raw RGBA buffer length mismatch", "path");
-        }
-      rgba = (guchar *) contents;
-      w = (gint) req_w;
-      h = (gint) req_h;
+      if (! read_raw_rgba (r, path, &format, &rgba, &w, &h))
+        return FALSE;
     }
   else if (is_deep_png (path))
     {
@@ -8492,25 +8471,87 @@ attach_uid (GimpItem    *item,
   gimp_parasite_free (p);
 }
 
-static GimpLayer *
-find_fx_companion (GimpContainer *layers,
-                   const gchar   *uid,
-                   const gchar   *legacy_id)
+/* Visit owners first, since a companion can precede its owner in the stack. */
+static void
+remap_item_uids (GimpItem   *item,
+                 GHashTable *uids,
+                 gboolean    companions)
+{
+  GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (item));
+  const gchar   *key = companions ? FX_OWNER_PARASITE_NAME : LAYER_UID_PARASITE_NAME;
+  const gchar   *old = parasite_string (item, key);
+  gint           i;
+
+  if (old && ! companions)
+    {
+      gchar *uid = g_uuid_string_random ();
+
+      g_hash_table_replace (uids, g_strdup (old), uid);
+      attach_uid (item, key, uid, FALSE);
+    }
+  else if (old)
+    {
+      const gchar *uid = g_hash_table_lookup (uids, old);
+
+      if (uid)
+        attach_uid (item, key, uid, FALSE);
+      else
+        gimp_item_parasite_detach (item, key, FALSE);
+    }
+
+  for (i = 0; children && i < gimp_container_get_n_children (children); i++)
+    remap_item_uids (GIMP_ITEM (gimp_container_get_child_by_index (children, i)),
+                     uids, companions);
+}
+
+static void
+remap_duplicated_subtree_uids (GimpItem *root)
+{
+  g_autoptr (GHashTable) uids = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+
+  remap_item_uids (root, uids, FALSE);
+  remap_item_uids (root, uids, TRUE);
+}
+
+static gboolean
+uid_used_by_other_layer (GimpContainer *layers,
+                         const gchar   *uid,
+                         GimpLayer     *self)
 {
   gint i;
 
   for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
     {
-      GimpLayer     *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
-      GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
-      const gchar   *owner = parasite_string (GIMP_ITEM (cand), FX_OWNER_PARASITE_NAME);
+      GimpLayer *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+
+      if ((cand != self && str_eq (parasite_string (GIMP_ITEM (cand), LAYER_UID_PARASITE_NAME), uid)) ||
+          uid_used_by_other_layer (gimp_viewable_get_children (GIMP_VIEWABLE (cand)), uid, self))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static GimpLayer *
+find_fx_companion (GimpContainer *layers,
+                   const gchar   *uid,
+                   const gchar   *legacy_id,
+                   gboolean       recursive)
+{
+  gint i;
+
+  for (i = 0; layers && i < gimp_container_get_n_children (layers); i++)
+    {
+      GimpLayer   *cand = GIMP_LAYER (gimp_container_get_child_by_index (layers, i));
+      const gchar *owner = parasite_string (GIMP_ITEM (cand), FX_OWNER_PARASITE_NAME);
 
       if (owner ? str_eq (owner, uid) :
           (legacy_id && str_eq (parasite_string (GIMP_ITEM (cand), FX_HOST_PARASITE_NAME), legacy_id)))
         return cand;
-      if (children)
+      if (recursive)
         {
-          GimpLayer *found = find_fx_companion (children, uid, legacy_id);
+          GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (cand));
+          GimpLayer     *found = find_fx_companion (children, uid, legacy_id, TRUE);
+
           if (found)
             return found;
         }
@@ -8561,6 +8602,9 @@ apply_style_cmd (Request   *r,
   const gchar *uid = parasite_string (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME);
   g_autofree gchar *new_uid = NULL;
   GimpLayer   *existing_fx;
+  GimpLayer   *parent = gimp_layer_get_parent (layer);
+  GimpContainer *layers = gimp_image_get_layers (image);
+  GimpContainer *siblings = parent ? gimp_viewable_get_children (GIMP_VIEWABLE (parent)) : layers;
 
   if (! styles_node || ! JSON_NODE_HOLDS_OBJECT (styles_node))
     return invalid (r, "styles");
@@ -8589,13 +8633,15 @@ apply_style_cmd (Request   *r,
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update Layer Styles");
   attach_parasite_json (GIMP_ITEM (layer), STYLES_PARASITE_NAME, styles, TRUE);
-  if (! uid)
+  if (! uid || uid_used_by_other_layer (layers, uid, layer))
     {
       new_uid = g_uuid_string_random ();
       uid = new_uid;
       attach_uid (GIMP_ITEM (layer), LAYER_UID_PARASITE_NAME, uid, TRUE);
     }
-  existing_fx = find_fx_companion (gimp_image_get_layers (image), uid, new_uid ? host_id_str : NULL);
+  existing_fx = find_fx_companion (siblings, uid, new_uid ? host_id_str : NULL, FALSE);
+  if (! existing_fx)
+    existing_fx = find_fx_companion (layers, uid, new_uid ? host_id_str : NULL, TRUE);
 
   if (! any_enabled)
     {
@@ -8891,8 +8937,6 @@ apply_style_cmd (Request   *r,
     GimpLayer        *fx_layer = gimp_layer_new (image, ow, oh,
                                                  gimp_image_get_layer_format (image, TRUE),
                                                  fx_name, 1.0, GIMP_LAYER_MODE_NORMAL);
-    GimpItem         *pitem = gimp_item_get_parent (GIMP_ITEM (layer));
-    GimpLayer        *parent = (pitem && GIMP_IS_LAYER (pitem)) ? GIMP_LAYER (pitem) : NULL;
     gint              pos = MAX (0, gimp_item_get_index (GIMP_ITEM (layer)));
 
     {
@@ -9843,6 +9887,7 @@ paste_png_layer_cmd (Request *r)
   gint         position = 0;
   GError      *error = NULL;
   gint         x, y;
+  gboolean     raw = FALSE;
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
@@ -9852,15 +9897,36 @@ paste_png_layer_cmd (Request *r)
       ! layer_destination (r, NULL, &parent, &position))
     return FALSE;
 
-  if (is_deep_png (path))
+  if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
+    return invalid (r, "raw");
+  if (raw || is_deep_png (path))
     {
-      g_autoptr (GeglBuffer) decoded = gimp_next_load_patch_png (path, NULL, &error);
+      g_autoptr (GeglBuffer) decoded = NULL;
 
-      if (! decoded)
-        return native_error (r, error, "path");
+      if (raw)
+        {
+          g_autofree guchar *pixels = NULL;
+          const Babl *format;
+          gint        w, h;
+
+          if (! read_raw_rgba (r, path, &format, &pixels, &w, &h))
+            return FALSE;
+          /* Convert with babl just as in replacePixels. A separate perceptual
+           * profile conversion from non-linear float can clip HDR to 1.0. */
+          decoded = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h),
+                                     gimp_image_get_layer_format (image, TRUE));
+          gegl_buffer_set (decoded, NULL, 0, format, pixels, GEGL_AUTO_ROWSTRIDE);
+        }
+      else
+        {
+          decoded = gimp_next_load_patch_png (path, NULL, &error);
+          if (! decoded)
+            return native_error (r, error, "path");
+        }
       layer = gimp_layer_new_from_gegl_buffer (decoded, image,
                                                gimp_image_get_layer_format (image, TRUE),
-                                               name, 1.0, GIMP_LAYER_MODE_NORMAL, NULL);
+                                               name, 1.0, GIMP_LAYER_MODE_NORMAL,
+                                               raw ? gimp_color_managed_get_color_profile (GIMP_COLOR_MANAGED (image)) : NULL);
     }
   else
     {

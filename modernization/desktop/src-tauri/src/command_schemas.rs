@@ -650,24 +650,26 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.pastePng", "layer", true, true, false,
-            "Import a PNG file from disk as a new layer (desktop only; external agents use neuralchroma_add_image_layer).",
-            json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?", "parentId": "string?", "position": "int?" }),
+            "Import a PNG or raw RGBA file from disk as a new layer (desktop only; external agents use neuralchroma_add_image_layer).",
+            json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?", "parentId": "string?", "position": "int?",
+                "raw": "bool?", "bitDepth": "8 | 16 | 32 (float), default 8",
+                "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)" }),
             "{ layerId, dirtyRegions, snapshot }",
             json!({ "path": "/tmp/img.png", "name": "Overlay" }),
         ),
         cmd_entry(
             "layer.exportPng", "layer", false, false, false,
-            "Write a layer or mask to PNG or raw pixels. Mask exports include disabled and bitDepth. Raw 16-bit layer exports also include bitDepth.",
-            json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "bitDepth": "int? (8 or 16, default 8, use raw for 16-bit layer output)" }),
+            "Write a layer or mask to PNG or raw pixels. With preserveDepth, deep images export as 32-bit floats for raw or 16-bit samples for PNG.",
+            json!({ "layerId": "string", "path": "string", "mask": "bool?", "raw": "bool?", "preserveDepth": "bool?", "bitDepth": "8 | 16 | 32 (float, raw only), default 8" }),
             "{ x, y, width, height, path, revision, disabled?, bitDepth? }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/layer.png" }),
         ),
         cmd_entry(
             "layer.replacePixels", "layer", true, true, false,
-            "Replace layer pixels from a PNG or raw RGBA8 file on disk (desktop only).",
+            "Replace layer pixels from a PNG or raw RGBA file on disk (desktop only).",
             json!({
                 "layerId": "string", "path": "string (absolute path)", "raw": "bool? (default false)",
-                "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)"
+                "bitDepth": "8 | 16 | 32 (float), default 8", "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)"
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/updated.png" }),

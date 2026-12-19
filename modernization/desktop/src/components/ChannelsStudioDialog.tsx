@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Aperture, Eye, Sparkle, Stack, X } from "@phosphor-icons/react";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { LayerNode } from "../protocol";
+import {
+  extractChannelPlateFloat32,
+  loadStudioSourceBuffer,
+  processBlendIfFloat32,
+} from "../utils/studioPixelPipeline";
 
 type ChannelView = "composite" | "r" | "g" | "b" | "a" | "c" | "m" | "y" | "k" | "tac" | "gamut";
 
@@ -12,7 +17,7 @@ interface ChannelsStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onApplyRgbaToLayer: (rgba: Uint8Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
+  onApplyRgbaToLayer: (rgba: Uint8Array | Float32Array, w: number, h: number, asNewLayerName?: string) => Promise<void>;
 }
 
 export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
@@ -27,7 +32,15 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const srcRef = useRef<{ w: number; h: number; rgba: Uint8ClampedArray; pw: number; ph: number; prgba: Uint8ClampedArray } | null>(null);
+  const srcRef = useRef<{
+    w: number;
+    h: number;
+    rgba: Uint8ClampedArray;
+    rgbaF32: Float32Array | null;
+    pw: number;
+    ph: number;
+    prgba: Uint8ClampedArray;
+  } | null>(null);
 
   const [tab, setTab] = useState<"channels" | "blendif">(initialTab);
   const [channel, setChannel] = useState<ChannelView>("tac");
@@ -55,35 +68,29 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     setTab(initialTab);
     if (!dlg.open) dlg.showModal();
     if (!documentId || incarnation === null || !layer) return;
+    let alive = true;
+    srcRef.current = null;
     setLoading(true);
-    void layerExportPngBytes(documentId, incarnation, layer.id)
-      .then(async (res) => {
-        const blob = new Blob([res.png.slice().buffer], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        const fullW = bmp.width;
-        const fullH = bmp.height;
-        const fc = document.createElement("canvas");
-        fc.width = fullW;
-        fc.height = fullH;
-        const fctx = fc.getContext("2d")!;
-        fctx.drawImage(bmp, 0, 0);
-        const full = fctx.getImageData(0, 0, fullW, fullH).data;
-
-        const sc = Math.min(1, 520 / Math.max(fullW, fullH, 1));
-        const pw = Math.max(1, Math.round(fullW * sc));
-        const ph = Math.max(1, Math.round(fullH * sc));
-        const pc = document.createElement("canvas");
-        pc.width = pw;
-        pc.height = ph;
-        const pctx = pc.getContext("2d")!;
-        pctx.drawImage(bmp, 0, 0, pw, ph);
-        const prev = pctx.getImageData(0, 0, pw, ph).data;
-        bmp.close();
-
-        srcRef.current = { w: fullW, h: fullH, rgba: full, pw, ph, prgba: prev };
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 520)
+      .then((buf) => {
+        if (!alive) return;
+        srcRef.current = {
+          w: buf.w,
+          h: buf.h,
+          rgba: buf.rgba8,
+          rgbaF32: buf.rgbaF32,
+          pw: buf.pw,
+          ph: buf.ph,
+          prgba: buf.previewRgba,
+        };
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [open, initialTab, documentId, incarnation, layer?.id]);
 
   const computeBlendIfRgba = (src: Uint8ClampedArray): Uint8ClampedArray => {
@@ -230,6 +237,12 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const handleApplyBlendIf = async () => {
     const src = srcRef.current;
     if (!src) return;
+    if (src.rgbaF32) {
+      const fullF32 = processBlendIfFloat32(src.rgbaF32, blackLo, blackHi, whiteLo, whiteHi);
+      await onApplyRgbaToLayer(fullF32, src.w, src.h);
+      onClose();
+      return;
+    }
     const full = computeBlendIfRgba(src.rgba);
     await onApplyRgbaToLayer(new Uint8Array(full.buffer), src.w, src.h);
     onClose();
@@ -238,6 +251,12 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const handleExtractChannelLayer = async () => {
     const src = srcRef.current;
     if (!src) return;
+    if (src.rgbaF32) {
+      const outF32 = extractChannelPlateFloat32(src.rgbaF32, channel);
+      await onApplyRgbaToLayer(outF32, src.w, src.h, `Plate · ${channel.toUpperCase()}`);
+      onClose();
+      return;
+    }
     const out = new Uint8Array(src.w * src.h * 4);
     for (let i = 0; i < src.w * src.h; i++) {
       const o = i * 4;

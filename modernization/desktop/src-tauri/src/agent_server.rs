@@ -211,8 +211,8 @@ pub struct AgentServerManager {
     pub request_count: Arc<Mutex<u64>>,
     pub active_doc: Arc<Mutex<Option<ActiveDocPointer>>>,
     pub session_docs: Mutex<HashMap<String, (String, u64)>>,
-    // Worker session, document, incarnation. IDs survive undo/redo but not a worker restart.
-    agent_undos: Mutex<HashMap<(String, String, u64), HashSet<u64>>>,
+    // Worker session, document, incarnation, MCP session. Never pool different clients' edits.
+    agent_undos: Mutex<HashMap<(String, String, u64, String), HashSet<u64>>>,
     pub active_layer_id: Arc<Mutex<Option<String>>>,
     pub provenance: Arc<Mutex<Vec<ProvenanceEntry>>>,
 }
@@ -376,7 +376,7 @@ impl AgentServerManager {
         self.session_docs.lock().unwrap_or_else(|e| e.into_inner())
             .retain(|_, (id, generation)| id != doc || *generation != inc);
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
-            .retain(|(_, id, generation), _| id != doc || *generation != inc);
+            .retain(|(_, id, generation, _), _| id != doc || *generation != inc);
         let cleared = if let Ok(mut g) = self.active_doc.lock() {
             if g.as_ref().is_some_and(|cur| cur.document == doc && cur.incarnation == inc) {
                 *g = None;
@@ -394,7 +394,8 @@ impl AgentServerManager {
         }
     }
 
-    pub fn record_undo(&self, env: &Value) {
+    pub fn record_undo(&self, client: Option<&str>, env: &Value) {
+        let Some(client) = client else { return };
         let data = &env["data"];
         let snap = &data["snapshot"];
         if let (Some(session), Some(doc), Some(inc), Some(id)) = (
@@ -403,17 +404,20 @@ impl AgentServerManager {
         ) {
             if env["ok"] == true && id != 0 && snap["history"]["undoTopId"] == id {
                 self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
-                    .entry((session.into(), doc.into(), inc)).or_default().insert(id);
+                    .entry((session.into(), doc.into(), inc, client.into())).or_default().insert(id);
             }
         }
     }
 
-    pub fn check_undo(&self, session: &str, doc: &str, inc: u64, entries: &[Value]) -> Result<(), String> {
+    pub fn check_undo(
+        &self, client: Option<&str>, session: &str, doc: &str, inc: u64, entries: &[Value],
+    ) -> Result<(), String> {
+        let client = client.ok_or("Undo requires an MCP session with recorded edits")?;
         let undos = self.agent_undos.lock().map_err(|_| "Agent history unavailable")?;
-        let known = undos.get(&(session.to_owned(), doc.to_owned(), inc));
+        let known = undos.get(&(session.to_owned(), doc.to_owned(), inc, client.to_owned()));
         if !entries.iter().all(|entry| entry["undoId"].as_u64()
             .is_some_and(|id| known.is_some_and(|ids| ids.contains(&id)))) {
-            return Err("Refusing to undo a user edit. Set allowUserUndo: true to include user history.".into());
+            return Err("Refusing to undo a user edit or another session’s edit.".into());
         }
         Ok(())
     }
@@ -1024,7 +1028,7 @@ pub fn resolve_target_layer_id(
 
 pub fn mcp_server_instructions() -> &'static str {
     "NeuralChroma Local MCP Server controls the live NeuralChroma image editor (GNU GIMP 3.2.8 engine, live GUI sync, full undo).\n\
-     Creating or activating a document binds it to your MCP session. Pass document and incarnation to target a specific open document. Undo stops at user edits unless you explicitly pass allowUserUndo.\n\
+     Creating or activating a document binds it to your MCP session. Pass document and incarnation to target a specific open document. Only edits recorded for your MCP session can be undone.\n\
      QUICKSTART FOR AGENTS:\n\
      1. Start with `neuralchroma_scene_graph` (fast JSON), `neuralchroma_list_documents` / `neuralchroma_activate_document`, or `neuralchroma_render_annotated` (Set-of-Mark PNG), OR call `neuralchroma_create_document` if no canvas is open.\n\
      2. Build native layered PSD/XCF artwork (NOT flat PNG cutouts!) using the full Photoshop/Illustrator toolset:\n\
@@ -1670,13 +1674,12 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_undo_redo",
-            "description": "Undoes or redoes 1..20 history steps cleanly on the active document.",
+            "description": "Undoes or redoes 1..20 history steps on the active document. Undo is limited to edits recorded for this MCP session and stops at designer edits.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["undo", "redo"] },
-                    "allowUserUndo": { "type": "boolean", "default": false, "description": "Permit undoing edits made by the designer." },
                     "steps": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
                     "returnPreview": { "type": "boolean", "default": false }
                 }

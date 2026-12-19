@@ -9,7 +9,13 @@ import {
   Sun,
   X,
 } from "@phosphor-icons/react";
-import { LayerNode, layerExportPngBytes } from "../protocol";
+import { LayerNode } from "../protocol";
+import {
+  StudioSourceBuffer,
+  loadStudioSourceBuffer,
+  renderWebGL2ToFloat32,
+  warpLiquifyFloat32,
+} from "../utils/studioPixelPipeline";
 
 type LiquifyTool = "push" | "bloat" | "pucker" | "twirl-cw" | "twirl-ccw" | "reconstruct" | "freeze" | "thaw";
 
@@ -20,7 +26,7 @@ interface LiquifyStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, width: number, height: number) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number) => Promise<void>;
 }
 
 const VERT_SRC = `#version 300 es
@@ -70,7 +76,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const srcBufRef = useRef<StudioSourceBuffer | null>(null);
   const glRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
@@ -162,75 +168,67 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    let url: string | null = null;
-    void layerExportPngBytes(documentId, incarnation, layer.id).then(({ png, width, height }) => {
+    srcBufRef.current = null;
+    void loadStudioSourceBuffer(documentId, incarnation, layer.id, 740).then((buf) => {
       if (!alive) return;
-      setDims({ w: width, h: height });
-      const copy = new Uint8Array(png.byteLength);
-      copy.set(png);
-      url = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
-      const img = new Image();
-      img.onload = () => {
-        if (!alive) return;
-        imgRef.current = img;
-        const cv = canvasRef.current;
-        if (!cv) return;
-        const maxW = 740;
-        const maxH = 480;
-        const s = Math.min(maxW / Math.max(1, img.width), maxH / Math.max(1, img.height), 1);
-        cv.width = Math.max(120, Math.round(img.width * s));
-        cv.height = Math.max(120, Math.round(img.height * s));
-        const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
-        if (!gl) return;
-        gl.getExtension("EXT_color_buffer_float");
-        gl.getExtension("OES_texture_float_linear");
+      srcBufRef.current = buf;
+      setDims({ w: buf.w, h: buf.h });
+      const cv = canvasRef.current;
+      if (!cv) return;
+      const maxW = 740;
+      const maxH = 480;
+      const s = Math.min(maxW / Math.max(1, buf.w), maxH / Math.max(1, buf.h), 1);
+      cv.width = Math.max(120, Math.round(buf.w * s));
+      cv.height = Math.max(120, Math.round(buf.h * s));
+      const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+      if (!gl) return;
+      gl.getExtension("EXT_color_buffer_float");
+      gl.getExtension("OES_texture_float_linear");
 
-        const mkShader = (type: number, src: string) => {
-          const sh = gl.createShader(type)!;
-          gl.shaderSource(sh, src);
-          gl.compileShader(sh);
-          return sh;
-        };
-        const vsh = mkShader(gl.VERTEX_SHADER, VERT_SRC);
-        const fsh = mkShader(gl.FRAGMENT_SHADER, FRAG_SRC);
-        const prog = gl.createProgram()!;
-        gl.attachShader(prog, vsh);
-        gl.attachShader(prog, fsh);
-        gl.linkProgram(prog);
-
-        const vao = gl.createVertexArray()!;
-        gl.bindVertexArray(vao);
-        const buf = gl.createBuffer()!;
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-        gl.bindVertexArray(null);
-
-        const imgTex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, imgTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-
-        const dispTex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, dispTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
-
-        glRef.current = { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao };
-        drawFrame();
+      const mkShader = (type: number, src: string) => {
+        const sh = gl.createShader(type)!;
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        return sh;
       };
-      img.src = url;
-    });
+      const vsh = mkShader(gl.VERTEX_SHADER, VERT_SRC);
+      const fsh = mkShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+      const prog = gl.createProgram()!;
+      gl.attachShader(prog, vsh);
+      gl.attachShader(prog, fsh);
+      gl.linkProgram(prog);
+
+      const vao = gl.createVertexArray()!;
+      gl.bindVertexArray(vao);
+      const vbuf = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+
+      const imgTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, imgTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buf.previewCanvas);
+
+      const dispTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, dispTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+
+      glRef.current = { gl, prog, vsh, fsh, buf: vbuf, imgTex, dispTex, vao };
+      drawFrame();
+    }).catch(() => {});
     return () => {
       alive = false;
-      if (url) URL.revokeObjectURL(url);
+      srcBufRef.current = null;
       if (glRef.current) {
         const { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao } = glRef.current;
         gl.deleteTexture(imgTex);
@@ -310,18 +308,85 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   };
 
   const handleCommit = async () => {
-    const img = imgRef.current;
-    if (!img || dims.w < 1 || dims.h < 1) return;
-    // Render full-resolution baked RGBA offscreen via WebGL2!
+    const src = srcBufRef.current;
+    if (!src || dims.w < 1 || dims.h < 1) return;
+    if (src.rgbaF32) {
+      // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — zero 8-bit quantization!
+      const gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
+        const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
+        if (!hasLin) return false;
+        const mk = (type: number, s: string) => {
+          const sh = gl.createShader(type)!;
+          gl.shaderSource(sh, s);
+          gl.compileShader(sh);
+          return sh;
+        };
+        const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
+        const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
+        const prog = gl.createProgram()!;
+        gl.attachShader(prog, vsh);
+        gl.attachShader(prog, fsh);
+        gl.linkProgram(prog);
+        const vao = gl.createVertexArray()!;
+        gl.bindVertexArray(vao);
+        const vbuf = gl.createBuffer()!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+        const imgTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, imgTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, src.rgbaF32);
+
+        const dispTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, dispTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+
+        gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, imgTex);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, dispTex);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_disp"), 1);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_showMask"), 0);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_showMesh"), 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.deleteTexture(imgTex);
+        gl.deleteTexture(dispTex);
+        gl.deleteBuffer(vbuf);
+        gl.deleteVertexArray(vao);
+        gl.deleteShader(vsh);
+        gl.deleteShader(fsh);
+        gl.deleteProgram(prog);
+        return true;
+      });
+      const outF32 =
+        gpuF32 ?? warpLiquifyFloat32(src.rgbaF32, src.w, src.h, fieldRef.current, GRID_W, GRID_H);
+      await onCommit(outF32, src.w, src.h);
+      onClose();
+      return;
+    }
+    // Render full-resolution baked RGBA8 offscreen via WebGL2!
     const off = document.createElement("canvas");
-    off.width = dims.w;
-    off.height = dims.h;
+    off.width = src.w;
+    off.height = src.h;
     const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
     if (!gl) return;
     gl.getExtension("OES_texture_float_linear");
-    const mk = (type: number, src: string) => {
+    const mk = (type: number, s: string) => {
       const sh = gl.createShader(type)!;
-      gl.shaderSource(sh, src);
+      gl.shaderSource(sh, s);
       gl.compileShader(sh);
       return sh;
     };
@@ -343,7 +408,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, src.rgba8);
 
     const dispTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, dispTex);
@@ -353,7 +418,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
 
-    gl.viewport(0, 0, dims.w, dims.h);
+    gl.viewport(0, 0, src.w, src.h);
     gl.useProgram(prog);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, imgTex);
@@ -366,20 +431,20 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // WebGL readPixels is bottom-to-top; flip rows cleanly into top-to-bottom RGBA8
-    const flipped = new Uint8Array(dims.w * dims.h * 4);
-    gl.readPixels(0, 0, dims.w, dims.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
+    const flipped = new Uint8Array(src.w * src.h * 4);
+    gl.readPixels(0, 0, src.w, src.h, gl.RGBA, gl.UNSIGNED_BYTE, flipped);
     gl.deleteTexture(imgTex);
     gl.deleteTexture(dispTex);
     gl.deleteBuffer(buf);
     gl.deleteVertexArray(vao);
     gl.deleteProgram(prog);
     gl.getExtension("WEBGL_lose_context")?.loseContext();
-    const out = new Uint8Array(dims.w * dims.h * 4);
-    const stride = dims.w * 4;
-    for (let y = 0; y < dims.h; y++) {
-      out.set(flipped.subarray((dims.h - 1 - y) * stride, (dims.h - y) * stride), y * stride);
+    const out = new Uint8Array(src.w * src.h * 4);
+    const stride = src.w * 4;
+    for (let y = 0; y < src.h; y++) {
+      out.set(flipped.subarray((src.h - 1 - y) * stride, (src.h - y) * stride), y * stride);
     }
-    await onCommit(out, dims.w, dims.h);
+    await onCommit(out, src.w, src.h);
     onClose();
   };
 

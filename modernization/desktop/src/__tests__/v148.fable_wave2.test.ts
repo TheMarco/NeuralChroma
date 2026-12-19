@@ -37,12 +37,12 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(smartMockupSrc).toContain('"hardlight"');
     expect(appSrc).toContain("if (!asNewLayerName && !activeLayer) return;");
     expect(appSrc).toContain("placeAtOrigin: true");
-    expect(appSrc).toContain("const fittedUnmaskedPath = await fitMcpCandidate");
+    expect(appSrc).toContain("const fittedInfo = await fitMcpCandidateInfo({");
   });
 
   it("H2 & H6: .hdr imports natively via C worker at 32-bit float, 16-bit PSD uses u16-non-linear, and 8-bit GPU studios disclose conversion on >8-bit docs", () => {
     expect(appSrc).toContain('extRes.bitDepth === 16\n                    ? "u16-non-linear"');
-    expect(appSrc).toContain('if (doc.precision !== "u8-non-linear")');
+    expect(appSrc).toContain('if (!isFloat32 && doc.precision !== "u8-non-linear")');
     // .hdr must NOT be routed through 8-bit external importer
     const isExternalStart = appSrc.indexOf("const isExternal =");
     const isRasterStart = appSrc.indexOf("const isRaster =", isExternalStart);
@@ -110,7 +110,7 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(appSrc).toContain("st.selectedIds.length > 1 && (!explicitLayerId || st.selectedIds.includes(explicitLayerId))");
 
     // H15 wrap+symmetry replica budget caps total points under 4 MiB frame limit & cancels on commit failure
-    expect(appSrc).toContain("MAX_TOTAL_REPLICA_POINTS = 18000");
+    expect(appSrc).toContain("MAX_TOTAL_REPLICA_POINTS = 36000");
 
     // H1 close checks active tab AFTER await; raster external warnings surfaced
     expect(appSrc).toContain("const closingActiveNow = activeDocIdRef.current === targetDocId;");

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -41,13 +41,13 @@ pub fn force_kill_active_worker() {
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
+        let _ = crate::cli_command("kill")
             .args(["-9", &pid.to_string()])
             .status();
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = crate::cli_command("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
             .status();
     }
@@ -537,7 +537,7 @@ impl WorkerHost {
             q.clear();
         }
 
-        let mut cmd = Command::new(&bin_path);
+        let mut cmd = crate::cli_command(&bin_path);
         #[cfg(test)]
         if let Some(limit) = self.max_undo_levels {
             cmd.env("GIMP_NEXT_TEST_MAX_UNDO_LEVELS", limit.to_string());
@@ -592,9 +592,6 @@ impl WorkerHost {
             }
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
                 let prev = env::var("PATH").unwrap_or_default();
                 let next = if prev.is_empty() {
                     worker_dir.display().to_string()
@@ -841,13 +838,13 @@ impl WorkerHost {
                     timed_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     #[cfg(unix)]
                     {
-                        let _ = Command::new("kill")
+                        let _ = crate::cli_command("kill")
                             .args(["-9", &pid.to_string()])
                             .status();
                     }
                     #[cfg(windows)]
                     {
-                        let _ = Command::new("taskkill")
+                        let _ = crate::cli_command("taskkill")
                             .args(["/F", "/PID", &pid.to_string()])
                             .status();
                     }

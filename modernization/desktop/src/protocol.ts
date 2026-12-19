@@ -1483,12 +1483,31 @@ export async function fitMcpCandidate(params: {
   assetPath: string;
   width: number;
   height: number;
+  mode?: "exact" | "contain";
 }): Promise<string> {
   return invoke<string>("mcp_fit_candidate", {
     assetPath: params.assetPath,
     width: params.width,
     height: params.height,
+    mode: params.mode ?? null,
   });
+}
+
+export async function fitMcpCandidateInfo(params: {
+  assetPath: string;
+  width: number;
+  height: number;
+  mode?: "exact" | "contain";
+}): Promise<{ path: string; width: number; height: number }> {
+  return invoke<{ path: string; width: number; height: number }>(
+    "mcp_fit_candidate_info",
+    {
+      assetPath: params.assetPath,
+      width: params.width,
+      height: params.height,
+      mode: params.mode ?? "contain",
+    }
+  );
 }
 
 export async function readMcpAsset(path: string): Promise<Uint8Array> {
@@ -1799,18 +1818,61 @@ export async function layerExportPngBytes(
   return { ...meta, png: pixels };
 }
 
+export async function layerExportStudioBuffer(
+  document: string,
+  incarnation: number,
+  layerId: string
+): Promise<{
+  width: number;
+  height: number;
+  offsetX: number;
+  offsetY: number;
+  bitDepth: 8 | 16 | 32;
+  data: Uint8Array;
+}> {
+  const raw = await invoke<ArrayBuffer | Uint8Array>("layer_export_studio_buffer", {
+    document,
+    incarnation,
+    layerId,
+  });
+  const { meta, pixels } = decodePackedBinary<{
+    width: number;
+    height: number;
+    offsetX: number;
+    offsetY: number;
+    bitDepth?: number;
+  }>(raw);
+  const bitDepth: 8 | 16 | 32 =
+    meta.bitDepth === 32 ? 32 : meta.bitDepth === 16 ? 16 : 8;
+  return {
+    width: meta.width,
+    height: meta.height,
+    offsetX: meta.offsetX,
+    offsetY: meta.offsetY,
+    bitDepth,
+    data: pixels,
+  };
+}
+
 export async function layerCommitRgbaBytes(params: {
   document: string;
   incarnation: number;
   layerId?: string;
   width: number;
   height: number;
-  rgba: Uint8Array;
+  rgba: Uint8Array | Float32Array;
+  bitDepth?: 8 | 16 | 32;
   asNewLayerName?: string;
   offsetX?: number;
   offsetY?: number;
   placeAtOrigin?: boolean;
 }): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; layerId?: string }>> {
+  const bitDepth: 8 | 16 | 32 =
+    params.bitDepth ?? (params.rgba instanceof Float32Array ? 32 : 8);
+  const rawBytes =
+    params.rgba instanceof Float32Array
+      ? new Uint8Array(params.rgba.buffer, params.rgba.byteOffset, params.rgba.byteLength)
+      : params.rgba;
   const packed = encodePackedBinary(
     {
       document: params.document,
@@ -1818,12 +1880,13 @@ export async function layerCommitRgbaBytes(params: {
       layerId: params.layerId,
       width: params.width,
       height: params.height,
+      bitDepth,
       asNewLayerName: params.asNewLayerName,
       offsetX: params.offsetX,
       offsetY: params.offsetY,
       placeAtOrigin: params.placeAtOrigin,
     },
-    params.rgba
+    rawBytes
   );
   return invoke("layer_commit_rgba_bytes", packed);
 }

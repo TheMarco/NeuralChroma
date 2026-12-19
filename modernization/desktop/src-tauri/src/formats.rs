@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PSD_DIM: u32 = 30_000;
@@ -15,15 +14,15 @@ const MAX_PSD_LAYERS: usize = 4096;
 const MAX_PSD_GROUP_DEPTH: usize = 64;
 const MAX_PSD_PIXEL_BUDGET: usize = 256_000_000; // 256 MP safety cap against malformed DoS files
 
-const MAX_PSD_TOTAL_PIXELS: usize = 256_000_000;
+const MAX_PSD_TOTAL_PIXELS: usize = 1_536_000_000;
 static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-// A resource limit is terminal. Never retry an over-budget document through
-// another decoder just because a composite preview is available.
+// Only cumulative work may fall back to a bounded merged preview.
 #[derive(Debug)]
 enum PsdLayerError {
     Decode(String),
-    Limit(&'static str),
+    HostileLimit(&'static str),
+    CumulativeLimit(&'static str),
 }
 
 impl From<String> for PsdLayerError {
@@ -38,12 +37,9 @@ impl From<&str> for PsdLayerError {
     }
 }
 
-fn charge_psd_pixels(remaining: &mut usize, w: usize, h: usize) -> Result<usize, PsdLayerError> {
-    let pixels = w.checked_mul(h).filter(|&n| n <= MAX_PSD_PIXEL_BUDGET)
-        .ok_or(PsdLayerError::Limit("PSD pixel budget exceeded"))?;
-    *remaining = remaining.checked_sub(pixels)
-        .ok_or(PsdLayerError::Limit("PSD cumulative pixel budget exceeded"))?;
-    Ok(pixels)
+fn checked_psd_pixels(w: usize, h: usize) -> Result<usize, PsdLayerError> {
+    w.checked_mul(h).filter(|&n| n <= MAX_PSD_PIXEL_BUDGET)
+        .ok_or(PsdLayerError::HostileLimit("PSD pixel budget exceeded"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1200,7 +1196,7 @@ fn psd_layer_info(lm: &[u8], is_psb: bool, depth: u16) -> Result<Option<(usize, 
 #[cfg(test)]
 fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<ImportedPsdLayer>), String> {
     read_psd_layers(path, dir, &mut Vec::new()).map(|(w, h, _, layers)| (w, h, layers)).map_err(|err| match err {
-        PsdLayerError::Limit(reason) => reason.to_owned(),
+        PsdLayerError::HostileLimit(reason) | PsdLayerError::CumulativeLimit(reason) => reason.to_owned(),
         PsdLayerError::Decode(reason) => reason,
     })
 }
@@ -1237,8 +1233,9 @@ fn read_psd_layers(
     let color_mode = read_u16_be(&data, &mut pos)?;
     let max_dim = if is_psb { MAX_PSB_DIM } else { MAX_PSD_DIM };
     if doc_width == 0 || doc_height == 0 || doc_width > max_dim || doc_height > max_dim {
-        return Err(PsdLayerError::Limit("Invalid PSD/PSB document dimensions"));
+        return Err(PsdLayerError::HostileLimit("Invalid PSD/PSB document dimensions"));
     }
+    checked_psd_pixels(doc_width as usize, doc_height as usize)?;
     if depth == 32 {
         warnings.push(format!("{depth}-bit PSD/PSB data is converted to 8 bits per channel on import."));
     }
@@ -1339,23 +1336,44 @@ fn read_psd_layers(
         // Layer Mask Data
         let mask_len = read_u32_be(&data, &mut pos)? as usize;
         let mask_end = pos.checked_add(mask_len).ok_or("PSD mask overflow")?;
-        let mask_info = if mask_len >= 20 && mask_end <= extra_end {
-            let mut mp = pos;
-            let mtop = read_i32_be(&data, &mut mp)?;
-            let mleft = read_i32_be(&data, &mut mp)?;
-            let mbottom = read_i32_be(&data, &mut mp)?;
-            let mright = read_i32_be(&data, &mut mp)?;
-            let default_color = data[mp];
-            let mflags = data[mp + 1];
+        if mask_end > extra_end {
+            return Err("PSD mask data truncated".into());
+        }
+        let mask_info = if mask_len >= 20 {
+            let mask = &data[pos..mask_end];
+            let rendered = channels.iter().any(|&(id, _)| id == -2);
+            let real = !rendered && mask_len >= 36 && channels.iter().any(|&(id, _)| id == -3);
+            let (mut mp, flags, default_color) = if real {
+                let mut real_flags = 18;
+                let mut rect = 20;
+                if mask[17] & 0x10 != 0 {
+                    let param_len = |bits: u8| {
+                        // One selector byte, then user/vector density and feather.
+                        1 + (bits & 0x05).count_ones() as usize
+                            + 8 * (bits & 0x0a).count_ones() as usize
+                    };
+                    let len = param_len(mask[20]);
+                    // Also accept the parameters preceding the real flags when
+                    // that layout alone accounts for the mask record length.
+                    if 36 + len != mask_len && 36 + param_len(mask[18]) == mask_len {
+                        real_flags = mask_len - 18;
+                        rect = real_flags + 2;
+                    } else {
+                        rect += len;
+                    }
+                }
+                (rect, mask[real_flags], mask[real_flags + 1])
+            } else {
+                (0, mask[17], mask[16])
+            };
             Some(RawMaskInfo {
-                // Prefer the rendered mask when both it and the real user mask exist.
-                channel_id: if channels.iter().any(|&(id, _)| id == -2) { -2 } else { -3 },
-                top: mtop,
-                left: mleft,
-                bottom: mbottom,
-                right: mright,
+                channel_id: if rendered { -2 } else { -3 },
+                top: read_i32_be(mask, &mut mp)?,
+                left: read_i32_be(mask, &mut mp)?,
+                bottom: read_i32_be(mask, &mut mp)?,
+                right: read_i32_be(mask, &mut mp)?,
                 default_color,
-                flags: mflags,
+                flags,
             })
         } else {
             None
@@ -1488,31 +1506,52 @@ fn read_psd_layers(
 
     // Preflight every record before decoding even the first layer. A group with
     // empty bounds still needs a document-sized projection for its mask.
-    let mut remaining = MAX_PSD_TOTAL_PIXELS;
+    let mut total = 0usize;
+    let mut empty_mask_pixels = 0usize;
     let mut sizes = Vec::with_capacity(recs.len());
     for rec in &recs {
         let lw = rec.right.saturating_sub(rec.left).max(0) as usize;
         let lh = rec.bottom.saturating_sub(rec.top).max(0) as usize;
         if lw > max_dim as usize || lh > max_dim as usize {
-            return Err(PsdLayerError::Limit("PSD layer dimensions exceed format limit"));
+            return Err(PsdLayerError::HostileLimit("PSD layer dimensions exceed format limit"));
         }
-        let npix = charge_psd_pixels(&mut remaining, lw, lh)?;
+        let npix = checked_psd_pixels(lw, lh)?;
+        total = total.saturating_add(npix);
         let tw = if lw == 0 { doc_width as usize } else { lw };
         let th = if lh == 0 { doc_height as usize } else { lh };
         let mut projected = 0;
         if let Some(mi) = rec.mask_info {
             let mw = mi.right.saturating_sub(mi.left).max(0) as usize;
             let mh = mi.bottom.saturating_sub(mi.top).max(0) as usize;
+            if mw > max_dim as usize || mh > max_dim as usize {
+                return Err(PsdLayerError::HostileLimit("PSD mask dimensions exceed format limit"));
+            }
+            let mask_pixels = checked_psd_pixels(mw, mh)?;
             for &(cid, len) in &rec.channels {
                 if cid == mi.channel_id && len >= 2 {
-                    charge_psd_pixels(&mut remaining, mw, mh)?;
+                    total = total.saturating_add(mask_pixels);
                 }
             }
             if mi.default_color != 255 || rec.channels.iter().any(|&(cid, _)| cid == mi.channel_id) {
-                projected = charge_psd_pixels(&mut remaining, tw, th)?;
+                projected = checked_psd_pixels(tw, th)?;
+                if npix == 0 && data.len() < 4096 {
+                    empty_mask_pixels = empty_mask_pixels.saturating_add(projected);
+                    if empty_mask_pixels > 32_000_000 {
+                        return Err(PsdLayerError::HostileLimit("PSD empty mask projection exceeds pixel budget"));
+                    }
+                }
+                total = total.saturating_add(projected);
             }
         }
         sizes.push((lw, lh, npix, tw, th, projected));
+    }
+
+    // Finish all single-item checks first. A hostile late layer must never be
+    // hidden by an earlier cumulative overrun.
+    if total > MAX_PSD_TOTAL_PIXELS {
+        return Err(PsdLayerError::CumulativeLimit(
+            "PSD exceeded layered import pixel budget; opened merged composite instead.",
+        ));
     }
 
     let mut decoded_recs: Vec<DecodedRec> = Vec::with_capacity(recs.len());
@@ -1873,7 +1912,7 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
 
 #[cfg(target_os = "macos")]
 fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
-    let out = Command::new("/usr/bin/sips")
+    let out = crate::cli_command("/usr/bin/sips")
         .args([
             "-s",
             "format",
@@ -1973,7 +2012,8 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                 });
             }
             Ok(_) => {}
-            Err(PsdLayerError::Limit(reason)) => return Err(reason.into()),
+            Err(PsdLayerError::HostileLimit(reason)) => return Err(reason.into()),
+            Err(PsdLayerError::CumulativeLimit(warning)) => warnings.push(warning.into()),
             Err(PsdLayerError::Decode(err)) => warnings.push(format!("PSD layers could not be imported. Using the flat composite. {err}")),
         }
         // Pure-Rust merged composite fallback for flattened PSD/PSB (works on macOS, Linux, Windows!)
@@ -2011,7 +2051,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         };
         #[cfg(not(target_os = "macos"))]
         let rsvg_bin = "rsvg-convert";
-        let status = Command::new(rsvg_bin)
+        let status = crate::cli_command(rsvg_bin)
             .args([
                 "-w",
                 "2048",
@@ -2061,7 +2101,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         };
         #[cfg(not(target_os = "macos"))]
         let pdftoppm = "pdftoppm";
-        let status = Command::new(pdftoppm)
+        let status = crate::cli_command(pdftoppm)
             .args([
                 "-png",
                 "-r",
@@ -2139,7 +2179,7 @@ pub fn convert_png_to_external_format(
     }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = Command::new("/usr/bin/sips");
+        let mut cmd = crate::cli_command("/usr/bin/sips");
         cmd.args(["-s", "format", format]);
         if format == "heic" {
             cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
@@ -2256,7 +2296,7 @@ pub fn convert_rgb_to_cmyk_format(
                 .unwrap_or("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
             let ext = if target_format == "jpeg" { "jpg" } else { "tif" };
             let tmp = PathBuf::from(format!("{}.tmp.{ext}", dest.display()));
-            let mut cmd = Command::new("/usr/bin/sips");
+            let mut cmd = crate::cli_command("/usr/bin/sips");
             cmd.args(["-s", "format", target_format]);
             if target_format == "jpeg" {
                 cmd.args(["-s", "formatOptions", &quality.clamp(10, 100).to_string()]);
@@ -2483,13 +2523,110 @@ mod tests {
             data.extend_from_slice(&[0; 28]); // black mask, empty blend ranges and name
             assert_eq!(data.len(), if psb { 118 } else { 110 });
             let path = dir.join(if psb { "empty.psb" } else { "empty.psd" });
-            fs::write(&path, data).unwrap();
+            fs::write(&path, &data).unwrap();
             let err = prepare_external_import(&path, &dir).unwrap_err();
             assert!(err.contains("pixel budget"), "{err}");
+            data[14..22].copy_from_slice(&6000u32.to_be_bytes().repeat(2));
+            fs::write(&path, &data).unwrap();
+            let err = prepare_external_import(&path, &dir).unwrap_err();
+            assert!(err.contains("empty mask projection"), "{err}");
         }
-        let mut remaining = MAX_PSD_TOTAL_PIXELS;
-        charge_psd_pixels(&mut remaining, 16_000, 10_000).unwrap();
-        assert!(charge_psd_pixels(&mut remaining, 16_000, 10_000).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A grayscale PSD with identical PackBits-compressed layers and a real merged image.
+    fn solid_psd(w: u32, h: u32, count: u16, mask: Option<(&[u8], &[u8])>) -> Vec<u8> {
+        let row = packbits_encode(&vec![73; w as usize]);
+        let mut plane = 1u16.to_be_bytes().to_vec();
+        plane.extend_from_slice(&(row.len() as u16).to_be_bytes().repeat(h as usize));
+        plane.extend_from_slice(&row.repeat(h as usize));
+        let mut record = [0, 0, h, w].map(u32::to_be_bytes).concat();
+        record.extend_from_slice(&(1 + u16::from(mask.is_some())).to_be_bytes());
+        record.extend_from_slice(&0i16.to_be_bytes());
+        push_len_ver(&mut record, plane.len(), false);
+        if let Some((_, samples)) = mask {
+            record.extend_from_slice(&(-3i16).to_be_bytes());
+            push_len_ver(&mut record, samples.len() + 2, false);
+        }
+        record.extend_from_slice(b"8BIMnorm");
+        record.extend_from_slice(&[255, 0, 0, 0]);
+        let header = mask.map_or(&[][..], |m| m.0);
+        push_len_ver(&mut record, header.len() + 12, false);
+        push_len_ver(&mut record, header.len(), false);
+        record.extend_from_slice(header);
+        record.extend_from_slice(&[0; 8]);
+        let mut info = count.to_be_bytes().to_vec();
+        info.extend_from_slice(&record.repeat(count as usize));
+        for _ in 0..count {
+            info.extend_from_slice(&plane);
+            if let Some((_, samples)) = mask {
+                info.extend_from_slice(&[0, 0]);
+                info.extend_from_slice(samples);
+            }
+        }
+        if info.len() % 2 != 0 {
+            info.push(0);
+        }
+        let mut data = b"8BPS".to_vec();
+        data.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+        data.extend_from_slice(&h.to_be_bytes());
+        data.extend_from_slice(&w.to_be_bytes());
+        data.extend_from_slice(&[0, 8, 0, 1]);
+        data.extend_from_slice(&[0; 8]);
+        push_len_ver(&mut data, info.len() + 8, false);
+        push_len_ver(&mut data, info.len(), false);
+        data.extend_from_slice(&info);
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(&plane);
+        data
+    }
+
+    #[test]
+    fn wave3_psd_large_layers_and_cumulative_composite_fallback() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-psd-large"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("solid.psd");
+        fs::write(&path, solid_psd(6000, 4000, 12, None)).unwrap();
+        let result = prepare_external_import(&path, &dir).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.layers.len(), 12);
+        for layer in result.layers {
+            assert_eq!(image::image_dimensions(&layer.png_path).unwrap(), (6000, 4000));
+        }
+        fs::write(&path, solid_psd(6000, 4000, 65, None)).unwrap();
+        let result = prepare_external_import(&path, &dir).unwrap();
+        assert_eq!(result.kind, "raster");
+        assert_eq!(result.warnings, ["PSD exceeded layered import pixel budget; opened merged composite instead."]);
+        let merged = image::open(result.raster_path.unwrap()).unwrap().into_rgba8();
+        assert_eq!(merged.dimensions(), (6000, 4000));
+        assert_eq!(merged.get_pixel(5999, 3999).0, [73, 73, 73, 255]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave3_psd_real_user_mask_uses_own_rect_flags_and_default() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-real-mask"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mask.psd");
+        for params in [None, Some(false), Some(true)] {
+            let mut mask = [0i32, 0, 2, 4].map(i32::to_be_bytes).concat();
+            mask.extend_from_slice(&[255, if params.is_some() { 0x10 } else { 0 }, 2, 0]);
+            if let Some(before_flags) = params {
+                mask.push(15);
+                mask.extend_from_slice(&[0; 18]);
+                if before_flags {
+                    mask[18..].rotate_left(2);
+                }
+            }
+            mask.extend_from_slice(&[1i32, 1, 2, 3].map(i32::to_be_bytes).concat());
+            fs::write(&path, solid_psd(4, 2, 1, Some((&mask, &[37, 197])))).unwrap();
+            let result = prepare_external_import(&path, &dir).unwrap();
+            assert_eq!(result.kind, "psd-layers", "{:?}", result.warnings);
+            let layer = &result.layers[0];
+            assert!(layer.mask_disabled);
+            let pixels = image::open(layer.mask_png_path.as_ref().unwrap()).unwrap().into_luma8();
+            assert_eq!(pixels.into_raw(), [0, 0, 0, 0, 0, 37, 197, 0]);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2717,7 +2854,7 @@ mod tests {
         // while newer macOS releases parse full dimensions; verify when reported and always verify ColorSync CMYK TIFF.
         #[cfg(target_os = "macos")]
         {
-            let out = Command::new("/usr/bin/sips")
+            let out = crate::cli_command("/usr/bin/sips")
                 .args(["-g", "pixelWidth", "-g", "pixelHeight", psd_path.to_string_lossy().as_ref()])
                 .output()
                 .expect("sips probe");
@@ -2731,7 +2868,7 @@ mod tests {
             // Also verify genuine 4-channel CMYK TIFF export via Apple ColorSync
             let rgb_jpg = dir.join("rgb-src.jpg");
             let cmyk_tif = dir.join("press-cmyk.tif");
-            let s1 = Command::new("/usr/bin/sips")
+            let s1 = crate::cli_command("/usr/bin/sips")
                 .args(["-s", "format", "jpeg", comp_png.to_string_lossy().as_ref(), "--out", rgb_jpg.to_string_lossy().as_ref()])
                 .output()
                 .expect("rgb jpg");
@@ -2739,7 +2876,7 @@ mod tests {
             let bytes = convert_rgb_to_cmyk_format(&rgb_jpg, &cmyk_tif, "tiff", 95, None)
                 .expect("CMYK TIFF export");
             assert!(bytes > 100);
-            let probe = Command::new("/usr/bin/sips")
+            let probe = crate::cli_command("/usr/bin/sips")
                 .args(["-g", "space", "-g", "samplesPerPixel", cmyk_tif.to_string_lossy().as_ref()])
                 .output()
                 .expect("probe cmyk");
@@ -3011,7 +3148,7 @@ mod tests {
             // Validate 16-bit PSD (v1) parses with bitsPerSample: 16 in Apple ImageIO (sips)
             #[cfg(target_os = "macos")]
             if !is_psb {
-                let probe = Command::new("/usr/bin/sips")
+                let probe = crate::cli_command("/usr/bin/sips")
                     .args(["-g", "pixelWidth", "-g", "pixelHeight", "-g", "bitsPerSample", out_path.to_string_lossy().as_ref()])
                     .output()
                     .expect("sips probe 16-bit psd");

@@ -689,6 +689,28 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
           new Uint8Array(fullPngBytes)
         );
       }
+      if (cmd === "layer_export_studio_buffer") {
+        const px = new Uint8Array(
+          baseCanvas.getContext("2d")!.getImageData(0, 0, DOC_W, DOC_H).data.buffer
+        );
+        return packBinaryFrame(
+          {
+            width: DOC_W,
+            height: DOC_H,
+            offsetX: 0,
+            offsetY: 0,
+            bitDepth: 8,
+          },
+          px
+        );
+      }
+      if (cmd === "mcp_fit_candidate_info") {
+        return {
+          path: String(args.assetPath ?? ""),
+          width: Number(args.width ?? DOC_W),
+          height: Number(args.height ?? DOC_H),
+        };
+      }
       if (cmd === "doc_command") {
         const command = String(args.command ?? "");
         if (command === "image.histogram") {

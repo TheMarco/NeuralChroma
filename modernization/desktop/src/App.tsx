@@ -135,6 +135,7 @@ import {
   findLayerById,
   findLayerLocation,
   fitMcpCandidate,
+  fitMcpCandidateInfo,
   flattenLayers,
   getAssistConfig,
   getDefaultFixtures,
@@ -176,6 +177,17 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import { resolveLocale, t } from "./i18n";
+import {
+  classifyEscapeTarget,
+  isEditableField,
+  isRangeInput,
+} from "./canvas/keyboardGuards";
+import {
+  CompactWirePaintPoint,
+  compactPaintPoint,
+  computeUnmaskedPlacement,
+  simplifyStrokeDouglasPeucker,
+} from "./utils/aiPlacement";
 import {
   ActiveTool,
   ArtboardFrame,
@@ -2439,24 +2451,25 @@ export const App: React.FC = () => {
         }
         const layer = st.activeLayer;
         const isMask = st.activeTarget.component === "mask";
+        const activeToolChoice = opts?.paintTool ?? st.tool;
         const paintTool =
-          st.tool === "eraser"
+          activeToolChoice === "eraser"
             ? "eraser"
-            : st.tool === "pencil"
+            : activeToolChoice === "pencil"
             ? "pencil"
-            : st.tool === "clone"
+            : activeToolChoice === "clone"
             ? "clone"
-            : st.tool === "heal"
+            : activeToolChoice === "heal"
             ? "heal"
-            : st.tool === "dodge"
+            : activeToolChoice === "dodge"
             ? opts?.altInverted
               ? "burn"
               : "dodge"
-            : st.tool === "burn"
+            : activeToolChoice === "burn"
             ? opts?.altInverted
               ? "dodge"
               : "burn"
-            : st.tool === "smudge"
+            : activeToolChoice === "smudge"
             ? "smudge"
             : "brush";
 
@@ -2691,7 +2704,7 @@ export const App: React.FC = () => {
           hardness: paintTool === "pencil" ? 1.0 : st.brushHardness,
           opacity: st.brushOpacity,
           pressureToOpacity: paintTool === "pencil" ? false : st.pressureToOpacity,
-          colorHex: st.brushColor,
+          colorHex: opts?.colorHex ?? st.brushColor,
           coords: {
             x: coord.x,
             y: coord.y,
@@ -2833,16 +2846,7 @@ export const App: React.FC = () => {
         // Build composed Symmetry × Wrap-Around replicas to commit in ONE single atomic undo step!
         const sym = st.symmetryMode;
         const wrap = st.wrapAroundMode;
-        const replicas: Array<
-          Array<{
-            x: number;
-            y: number;
-            pressure: number;
-            xtilt: number;
-            ytilt: number;
-            timeMs: number;
-          }>
-        > = [];
+        const replicas: CompactWirePaintPoint[][] = [];
         if (originDoc && recordedPoints && recordedPoints.length > 0 && (sym !== "off" || wrap)) {
           const w = originDoc.width;
           const h = originDoc.height;
@@ -2873,15 +2877,7 @@ export const App: React.FC = () => {
             }
           }
 
-          const toWire = (pts: PaintCoord[]) =>
-            pts.map((p) => ({
-              x: p.x,
-              y: p.y,
-              pressure: p.pressure,
-              xtilt: p.xtilt ?? 0,
-              ytilt: p.ytilt ?? 0,
-              timeMs: p.timeMs ?? 0,
-            }));
+          const toWire = (pts: PaintCoord[]) => pts.map(compactPaintPoint);
 
           const pad = Math.max(40, st.brushSize * 1.5);
           const rawReplicas: PaintCoord[][] = [];
@@ -2915,9 +2911,9 @@ export const App: React.FC = () => {
               }
             }
           }
-          // Bound total serialized replica points well below the 4 MiB worker frame limit
-          // so radial-12 + wrap-around on long strokes can never overflow the IPC frame!
-          const MAX_TOTAL_REPLICA_POINTS = 18000;
+          // Compact wire points allow 36,000+ points cleanly below the 4 MiB worker frame limit,
+          // and curvature-preserving Douglas-Peucker keeps sharp corners & curves smooth if ever capped.
+          const MAX_TOTAL_REPLICA_POINTS = 36000;
           const totalRawPoints = rawReplicas.reduce((sum, r) => sum + r.length, 0);
           if (totalRawPoints <= MAX_TOTAL_REPLICA_POINTS || rawReplicas.length === 0) {
             for (const r of rawReplicas) replicas.push(toWire(r));
@@ -2927,17 +2923,7 @@ export const App: React.FC = () => {
               Math.floor(MAX_TOTAL_REPLICA_POINTS / rawReplicas.length)
             );
             for (const r of rawReplicas) {
-              if (r.length <= maxPerReplica) {
-                replicas.push(toWire(r));
-              } else {
-                const sampled: PaintCoord[] = [];
-                const lastIdx = r.length - 1;
-                for (let i = 0; i < maxPerReplica; i++) {
-                  const idx = Math.round((i * lastIdx) / (maxPerReplica - 1));
-                  sampled.push(r[idx]);
-                }
-                replicas.push(toWire(sampled));
-              }
+              replicas.push(toWire(simplifyStrokeDouglasPeucker(r, maxPerReplica)));
             }
           }
         }
@@ -5581,17 +5567,26 @@ export const App: React.FC = () => {
           }
         }
 
-        // H17: Fit Full Canvas and Active Layer MCP/Inline AI results to exact target bounds
-        // and place at the captured region's offset instead of raw provider dimensions at (0, 0).
-        const placeX = job.capturedRegion ? job.capturedRegion.x : 0;
-        const placeY = job.capturedRegion ? job.capturedRegion.y : 0;
+        // Round 2 Blocking #3: Preserve aspect ratio (contain, NEVER stretch!) for unmasked
+        // Full Canvas and Active Layer MCP/Inline AI inserts, centered at the captured target's offset.
+        const targetX = job.capturedRegion ? job.capturedRegion.x : 0;
+        const targetY = job.capturedRegion ? job.capturedRegion.y : 0;
         const fitW = Math.max(1, job.capturedRegion ? job.capturedRegion.width : targetDoc.width);
         const fitH = Math.max(1, job.capturedRegion ? job.capturedRegion.height : targetDoc.height);
-        const fittedUnmaskedPath = await fitMcpCandidate({
+        const fittedInfo = await fitMcpCandidateInfo({
           assetPath: asset.path,
           width: fitW,
           height: fitH,
-        }).catch(() => asset.path);
+          mode: "contain",
+        }).catch(() => ({ path: asset.path, width: fitW, height: fitH }));
+        const placed = computeUnmaskedPlacement({
+          targetX,
+          targetY,
+          targetWidth: fitW,
+          targetHeight: fitH,
+          imageWidth: fittedInfo.width,
+          imageHeight: fittedInfo.height,
+        });
 
         const env = await docCommand<{
           layerId: string;
@@ -5601,7 +5596,7 @@ export const App: React.FC = () => {
           expectedSession: targetDoc.session,
           document: targetDoc.document,
           incarnation: targetDoc.incarnation,
-          arguments: { path: fittedUnmaskedPath, x: placeX, y: placeY },
+          arguments: { path: fittedInfo.path, x: placed.x, y: placed.y },
         });
         recordCommandTiming("layer.placeLinked", env);
         if (env.ok && env.data?.snapshot) {
@@ -7519,7 +7514,7 @@ export const App: React.FC = () => {
   );
 
   const handleCommitColorWheels = useCallback(
-    async (rgba: Uint8Array, width: number, height: number, asNewLayer: boolean) => {
+    async (rgba: Uint8Array | Float32Array, width: number, height: number, asNewLayer: boolean) => {
       if (!doc || !activeLayer) return;
       setBusyCmd(true);
       try {
@@ -7530,6 +7525,7 @@ export const App: React.FC = () => {
           width,
           height,
           rgba,
+          bitDepth: rgba instanceof Float32Array ? 32 : 8,
           asNewLayerName: asNewLayer ? `${activeLayer.name} · Color Grade` : undefined,
         });
         if (env.ok && env.data?.snapshot) {
@@ -7752,10 +7748,10 @@ export const App: React.FC = () => {
     [activeLayer, announce, applySnapshot, doc]
   );
 
-  // Pillar 3: Commit full-resolution WebGL2 Liquify, Mesh/Perspective Warp, or Generator pixels cleanly back to layer
+  // Pillar 3: Commit full-resolution WebGL2 Liquify, Mesh/Perspective Warp, or Studio pixels cleanly back to layer (8-bit or 32-bit float!)
   const handleCommitWebglLayerPixels = useCallback(
     async (
-      rgba: Uint8Array,
+      rgba: Uint8Array | Float32Array,
       width: number,
       height: number,
       label: string,
@@ -7766,6 +7762,7 @@ export const App: React.FC = () => {
       if (!asNewLayerName && !activeLayer) return;
       setBusyCmd(true);
       try {
+        const isFloat32 = rgba instanceof Float32Array;
         const env = await layerCommitRgbaBytes({
           document: doc.document,
           incarnation: doc.incarnation,
@@ -7773,6 +7770,7 @@ export const App: React.FC = () => {
           width,
           height,
           rgba,
+          bitDepth: isFloat32 ? 32 : 8,
           asNewLayerName,
           offsetX: opts?.offsetX,
           offsetY: opts?.offsetY,
@@ -7805,10 +7803,10 @@ export const App: React.FC = () => {
           }
         }
         applySnapshot(finalSnap, finalDirty);
-        if (doc.precision !== "u8-non-linear") {
+        if (!isFloat32 && doc.precision !== "u8-non-linear") {
           setBanner({
             severity: "info",
-            message: `Committed ${label} via 8-bit GPU studio buffer on ${doc.precision} document.`,
+            message: `Committed ${label} via 8-bit generator buffer on ${doc.precision} document.`,
           });
         }
         announce(`Committed ${label} to layer`);
@@ -12389,20 +12387,6 @@ export const App: React.FC = () => {
 
   // Global keyboard shortcuts (Section 5 scopes)
   useEffect(() => {
-    const isEditableField = (el: EventTarget | null) => {
-      if (!(el instanceof HTMLElement)) return false;
-      const tag = el.tagName;
-      if (tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) return true;
-      if (tag === "INPUT") {
-        const type = (el as HTMLInputElement).type;
-        return type !== "range" && type !== "checkbox" && type !== "button";
-      }
-      return false;
-    };
-
-    const isRangeInput = (el: EventTarget | null) =>
-      el instanceof HTMLInputElement && el.type === "range";
-
     const hasOpenModal = () =>
       paletteOpen ||
       newDocOpen ||
@@ -12422,7 +12406,7 @@ export const App: React.FC = () => {
         controllerRef.current?.setCapsLockPrecision(e.getModifierState("CapsLock"));
       }
 
-      if (mod && e.key.toLowerCase() === "k") {
+      if (mod && matchLetterShortcut(e, "k")) {
         // Don't stack Command Palette over other open modal studios (only toggle palette itself)
         if (!paletteOpen && hasOpenModal()) return;
         e.preventDefault();
@@ -12505,13 +12489,17 @@ export const App: React.FC = () => {
           }
           return true;
         };
-        // Respect active text inputs (e.g. layer rename field) so Escape cancels ONLY
-        // the input instead of deselecting, aborting a preview, or canceling crop!
-        if (isEditableField(e.target)) {
+        // Round 2 Blocking #5: Text inputs own Escape (e.g. layer rename field), whereas
+        // <select>, <input type="number">, and <input type="color"> blur cleanly and still let Escape work!
+        const escDisposition = classifyEscapeTarget(e.target);
+        if (escDisposition === "block-text") {
           if (cancelInlineTextEdit()) {
             e.preventDefault();
           }
           return;
+        }
+        if (escDisposition === "blur-and-continue" && e.target instanceof HTMLElement) {
+          e.target.blur();
         }
         // 1. Always close the top-most floating popover FIRST and STOP — never fall through
         //    to deselect selections, cancel crops, or clear active layer!
@@ -12636,7 +12624,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (mod && e.key.toLowerCase() === "n") {
+      if (mod && matchLetterShortcut(e, "n")) {
         e.preventDefault();
         if (e.shiftKey) {
           void handleCreateLayer("layer");
@@ -12645,17 +12633,17 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === "o") {
+      if (mod && matchLetterShortcut(e, "o")) {
         e.preventDefault();
         void handleBrowseOpen();
         return;
       }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
+      if (mod && !e.shiftKey && matchLetterShortcut(e, "s")) {
         e.preventDefault();
         void handleSaveProject();
         return;
       }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
+      if (mod && e.shiftKey && matchLetterShortcut(e, "s")) {
         e.preventDefault();
         void handleSaveCopy();
         return;
@@ -12670,32 +12658,32 @@ export const App: React.FC = () => {
         if (doc) void handleStampVisible();
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "e")) {
         e.preventDefault();
         if (doc) void handleMergeVisible();
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "e")) {
         e.preventDefault();
         if (doc) void handleMergeSelected();
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "p")) {
         e.preventDefault();
         if (doc) setCopilotOpen(true);
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "a")) {
         e.preventDefault();
         setAgentMode((v) => !v);
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "v")) {
         e.preventDefault();
         handleToggleVoiceStudio();
         return;
       }
-      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "x")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind !== "group") setLiquifyOpen(true);
         return;
@@ -12726,39 +12714,39 @@ export const App: React.FC = () => {
         if (doc) setCanvasSizeOpen(true);
         return;
       }
-      if (mod && !e.altKey && e.key.toLowerCase() === "c") {
+      if (mod && !e.altKey && matchLetterShortcut(e, "c")) {
         e.preventDefault();
         if (doc) void handleCopyPixels(e.shiftKey, false);
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "x") {
+      if (mod && !e.altKey && !e.shiftKey && matchLetterShortcut(e, "x")) {
         e.preventDefault();
         if (doc) void handleCopyPixels(false, true);
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "v") {
+      if (mod && !e.altKey && !e.shiftKey && matchLetterShortcut(e, "v")) {
         e.preventDefault();
         if (doc) void handlePastePixels();
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "p")) {
         e.preventDefault();
         if (doc) void handlePrintDocument();
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "r") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "r")) {
         e.preventDefault();
         if (doc) setShowRulers((v) => !v);
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "l")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
           void handleStartEffectPreview(activeLayer.id, "gegl:levels", "Levels", { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 });
         }
         return;
       }
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "m") {
+      if (mod && !e.shiftKey && !e.altKey && matchLetterShortcut(e, "m")) {
         e.preventDefault();
         if (activeLayer && activeLayer.kind === "layer" && !blurPreview) {
           void handleStartEffectPreview(activeLayer.id, "gimp:curves", "Curves", { channel: "value", points: [[0, 0], [0.5, 0.58], [1, 1]] });

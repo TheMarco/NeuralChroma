@@ -1,0 +1,148 @@
+import type { PaintCoord } from "../protocol";
+
+/**
+ * Computes aspect-preserving placement for an unmasked MCP / Inline AI image
+ * inside a target region (either the full canvas or an offset active layer).
+ * Never stretches the generated image to fit a mismatched aspect ratio.
+ */
+export function computeUnmaskedPlacement(params: {
+  targetX: number;
+  targetY: number;
+  targetWidth: number;
+  targetHeight: number;
+  imageWidth: number;
+  imageHeight: number;
+}): { x: number; y: number; width: number; height: number } {
+  const tw = Math.max(1, Math.round(params.targetWidth));
+  const th = Math.max(1, Math.round(params.targetHeight));
+  const iw = Math.max(1, Math.round(params.imageWidth));
+  const ih = Math.max(1, Math.round(params.imageHeight));
+
+  let outW = iw;
+  let outH = ih;
+  if (iw > tw || ih > th) {
+    const scale = Math.min(tw / iw, th / ih);
+    outW = Math.max(1, Math.round(iw * scale));
+    outH = Math.max(1, Math.round(ih * scale));
+  }
+  const x = Math.round(params.targetX + (tw - outW) / 2);
+  const y = Math.round(params.targetY + (th - outH) / 2);
+  return { x, y, width: outW, height: outH };
+}
+
+export interface CompactWirePaintPoint {
+  x: number;
+  y: number;
+  pressure: number;
+  xtilt?: number;
+  ytilt?: number;
+  timeMs?: number;
+}
+
+/**
+ * Serializes paint coordinates compactly (0.1 px precision, omitting zero tilts/timeMs)
+ * so symmetry/wrap replicas stay 2.5x-3x smaller in JSON without losing smoothness.
+ */
+export function compactPaintPoint(p: PaintCoord): CompactWirePaintPoint {
+  const pt: CompactWirePaintPoint = {
+    x: Math.round(p.x * 10) / 10,
+    y: Math.round(p.y * 10) / 10,
+    pressure: Math.round(p.pressure * 1000) / 1000,
+  };
+  const xt = p.xtilt ?? 0;
+  const yt = p.ytilt ?? 0;
+  if (Math.abs(xt) > 0.001) pt.xtilt = Math.round(xt * 1000) / 1000;
+  if (Math.abs(yt) > 0.001) pt.ytilt = Math.round(yt * 1000) / 1000;
+  if (p.timeMs) pt.timeMs = Math.round(p.timeMs);
+  return pt;
+}
+
+/**
+ * Curvature-preserving Douglas-Peucker simplification (used ONLY when extreme
+ * radial-12 + wrap-around strokes exceed the generous 36,000-point budget),
+ * keeping sharp corners and curves smooth instead of coarse uniform striding.
+ */
+export function simplifyStrokeDouglasPeucker(
+  pts: PaintCoord[],
+  maxPoints: number
+): PaintCoord[] {
+  if (pts.length <= maxPoints || maxPoints < 2) return pts;
+  const n = pts.length;
+
+  const simplifyTol = (tol: number): PaintCoord[] => {
+    const tolSq = tol * tol;
+    const keep = new Uint8Array(n);
+    keep[0] = 1;
+    keep[n - 1] = 1;
+    const stack: Array<[number, number]> = [[0, n - 1]];
+    while (stack.length > 0) {
+      const [a, b] = stack.pop()!;
+      if (b <= a + 1) continue;
+      const ax = pts[a].x;
+      const ay = pts[a].y;
+      const bx = pts[b].x;
+      const by = pts[b].y;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      let maxDistSq = -1;
+      let maxIdx = -1;
+      for (let i = a + 1; i < b; i++) {
+        let dSq: number;
+        if (lenSq < 1e-9) {
+          const ex = pts[i].x - ax;
+          const ey = pts[i].y - ay;
+          dSq = ex * ex + ey * ey;
+        } else {
+          const t = Math.max(0, Math.min(1, ((pts[i].x - ax) * dx + (pts[i].y - ay) * dy) / lenSq));
+          const px = ax + t * dx;
+          const py = ay + t * dy;
+          const ex = pts[i].x - px;
+          const ey = pts[i].y - py;
+          dSq = ex * ex + ey * ey;
+        }
+        if (dSq > maxDistSq) {
+          maxDistSq = dSq;
+          maxIdx = i;
+        }
+      }
+      if (maxIdx !== -1 && maxDistSq > tolSq) {
+        keep[maxIdx] = 1;
+        stack.push([a, maxIdx], [maxIdx, b]);
+      }
+    }
+    const out: PaintCoord[] = [];
+    for (let i = 0; i < n; i++) {
+      if (keep[i]) out.push(pts[i]);
+    }
+    return out;
+  };
+
+  // Binary search for the smallest tolerance (highest fidelity!) that fits <= maxPoints
+  let lo = 0.05;
+  let hi = 0.25;
+  let best = simplifyTol(hi);
+  while (best.length > maxPoints && hi < 64) {
+    lo = hi;
+    hi *= 2;
+    best = simplifyTol(hi);
+  }
+  for (let iter = 0; iter < 8; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const cand = simplifyTol(mid);
+    if (cand.length <= maxPoints) {
+      best = cand;
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  if (best.length <= maxPoints) return best;
+  // Final exact cap only if degenerate coincident points remain
+  const capped: PaintCoord[] = [];
+  const last = best.length - 1;
+  for (let i = 0; i < maxPoints; i++) {
+    capped.push(best[Math.round((i * last) / (maxPoints - 1))]);
+  }
+  return capped;
+}

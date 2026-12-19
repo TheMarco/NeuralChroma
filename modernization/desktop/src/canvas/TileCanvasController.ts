@@ -140,7 +140,7 @@ export interface CanvasCallbacks {
   onInvalidated: (dirtyRects: number, invalidatedTiles: number) => void;
   onStrokeBegin: (
     coord: PaintCoord,
-    opts?: { altInverted?: boolean; brushSize?: number }
+    opts?: { altInverted?: boolean; brushSize?: number; colorHex?: string; paintTool?: ActiveTool }
   ) => Promise<boolean>;
   onStrokeAppend: (points: PaintCoord[]) => Promise<void>;
   onStrokeCommit: (recordedPoints?: PaintCoord[]) => Promise<void>;
@@ -609,6 +609,8 @@ export class TileCanvasController {
   private wrapStrokeOffsetY = 0;
   private queuedStrokes: Array<{
     pointerId: number;
+    tool: ActiveTool;
+    colorHex: string;
     startCoord: PaintCoord;
     altInverted: boolean;
     brushSize: number;
@@ -971,10 +973,20 @@ export class TileCanvasController {
   public setTool(tool: ActiveTool): void {
     const prevTool = this.tool;
     if (prevTool !== tool) {
-      // Cancel any in-flight drag or stroke cleanly on tool switch
+      // Cancel any in-flight drag or UNFINISHED stroke on tool switch, while letting
+      // already-completed (released) queued strokes finish committing with their original tool & color!
       this.cancelActiveGesture();
-      if (this.isPainting || this.paintStarting || this.queuedStrokes.length > 0) {
-        void this.cancelActiveStroke();
+      const keptCompleted: typeof this.queuedStrokes = [];
+      for (const q of this.queuedStrokes) {
+        if (q.finished) {
+          keptCompleted.push(q);
+        } else {
+          this.releaseCaptureSafe(q.pointerId);
+        }
+      }
+      this.queuedStrokes = keptCompleted;
+      if ((this.isPainting || this.paintStarting) && this.paintPointerId !== null) {
+        void this.cancelActiveStroke(false);
       }
       if (prevTool === "poly-lasso" && this.polyLassoPoints.length > 0) {
         this.polyLassoPoints = [];
@@ -2084,13 +2096,23 @@ export class TileCanvasController {
     this.zoomToLevel(this.zoom * factor, anchorCssX, anchorCssY);
   }
 
-  public async cancelActiveStroke(): Promise<boolean> {
+  public async cancelActiveStroke(dropCompletedQueued = true): Promise<boolean> {
     const hadQueued = this.queuedStrokes.length > 0;
     if (hadQueued) {
-      for (const q of this.queuedStrokes) {
-        if (!q.finished) this.releaseCaptureSafe(q.pointerId);
+      if (dropCompletedQueued) {
+        for (const q of this.queuedStrokes) {
+          if (!q.finished) this.releaseCaptureSafe(q.pointerId);
+        }
+        this.queuedStrokes = [];
+      } else {
+        this.queuedStrokes = this.queuedStrokes.filter((q) => {
+          if (!q.finished) {
+            this.releaseCaptureSafe(q.pointerId);
+            return false;
+          }
+          return true;
+        });
       }
-      this.queuedStrokes = [];
     }
     if (!this.isPainting && !this.paintStarting) {
       if (hadQueued) {
@@ -3032,20 +3054,68 @@ export class TileCanvasController {
       if (canQueueNow) {
         const tail = this.queuedStrokes[this.queuedStrokes.length - 1];
         if ((tail && !tail.finished) || this.queuedStrokes.length >= 8) return;
+        // Preserve Shift+click straight-line continuation & clone offset on queued strokes too!
+        let prevEnd: { x: number; y: number } | null = null;
+        if (ev.shiftKey) {
+          if (tail && tail.tool === this.tool) {
+            const lp = tail.points.length > 0 ? tail.points[tail.points.length - 1] : tail.startCoord;
+            prevEnd = { x: lp.x, y: lp.y };
+          } else if (this.recordedStrokePoints.length > 0) {
+            const lp = this.recordedStrokePoints[this.recordedStrokePoints.length - 1];
+            prevEnd = { x: lp.x, y: lp.y };
+          } else if (
+            this.lastPaintDoc !== null &&
+            this.lastPaintDoc.tool === this.tool &&
+            this.lastPaintDoc.layerId === this.activeLayerId
+          ) {
+            prevEnd = { x: this.lastPaintDoc.x, y: this.lastPaintDoc.y };
+          }
+        }
+        const qStart = prevEnd ?? pt;
         const qCoord: PaintCoord = {
-          x: pt.x,
-          y: pt.y,
+          x: qStart.x,
+          y: qStart.y,
           pressure,
           xtilt: (ev.tiltX || 0) / 90,
           ytilt: (ev.tiltY || 0) / 90,
           timeMs,
         };
+        const qPoints: PaintCoord[] = [];
+        const qProvisional: Array<{ x: number; y: number }> = [{ x: qStart.x, y: qStart.y }];
+        if (prevEnd) {
+          const dist = Math.hypot(pt.x - qStart.x, pt.y - qStart.y);
+          const steps = Math.max(2, Math.min(240, Math.ceil(dist / Math.max(1, this.brushSize * 0.25))));
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps;
+            const interp: PaintCoord = {
+              x: qStart.x + (pt.x - qStart.x) * t,
+              y: qStart.y + (pt.y - qStart.y) * t,
+              pressure,
+              xtilt: qCoord.xtilt,
+              ytilt: qCoord.ytilt,
+              timeMs: timeMs + s,
+            };
+            qPoints.push(interp);
+            qProvisional.push({ x: interp.x, y: interp.y });
+          }
+        }
+        if (this.tool === "clone" || this.tool === "heal") {
+          this.cloneStrokeStartDoc = { x: qStart.x, y: qStart.y };
+          if (this.cloneSource && (!this.cloneAligned || !this.cloneAlignedOffset)) {
+            this.cloneAlignedOffset = {
+              x: this.cloneSource.x - qStart.x,
+              y: this.cloneSource.y - qStart.y,
+            };
+          }
+        }
         this.queuedStrokes.push({
           pointerId: ev.pointerId,
+          tool: this.tool,
+          colorHex: this.samplePrevColor,
           startCoord: qCoord,
           altInverted,
           brushSize: this.brushSize,
-          points: [],
+          points: qPoints,
           finished: false,
           axisStart: { x: pt.x, y: pt.y },
           axisLocked: null,
@@ -3055,7 +3125,7 @@ export class TileCanvasController {
           wrapOffsetX: wrapOff.ox,
           wrapOffsetY: wrapOff.oy,
         });
-        this.provisionalStroke = [{ x: pt.x, y: pt.y }];
+        this.provisionalStroke = qProvisional;
         try {
           this.glCanvas.setPointerCapture(ev.pointerId);
         } catch {
@@ -4472,8 +4542,8 @@ export class TileCanvasController {
   };
 
   private startQueuedStroke(next: TileCanvasController["queuedStrokes"][number]): void {
-    if (!this.doc || !this.isPaintTool()) {
-      this.queuedStrokes = [];
+    if (!this.doc || (!this.isPaintTool() && !next.finished)) {
+      this.queuedStrokes = this.queuedStrokes.filter((q) => q.finished);
       this.provisionalStroke = [];
       this.scheduleDraw();
       return;
@@ -4499,6 +4569,8 @@ export class TileCanvasController {
       .onStrokeBegin(next.startCoord, {
         altInverted: next.altInverted,
         brushSize: next.brushSize,
+        colorHex: next.colorHex,
+        paintTool: next.tool,
       })
       .then((accepted) => {
         this.paintBeginPromise = null;

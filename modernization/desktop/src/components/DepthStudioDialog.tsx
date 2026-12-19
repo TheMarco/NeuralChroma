@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Aperture, CloudFog, Sun, X } from "@phosphor-icons/react";
 import { LayerNode, localDepthMapBytes } from "../protocol";
+import {
+  StudioSourceBuffer,
+  loadStudioSourceBuffer,
+  renderDepthStudioFloat32,
+  renderWebGL2ToFloat32,
+} from "../utils/studioPixelPipeline";
 
 interface DepthStudioDialogProps {
   open: boolean;
@@ -9,7 +15,7 @@ interface DepthStudioDialogProps {
   layer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
-  onCommit: (rgba: Uint8Array, width: number, height: number, layerName: string) => Promise<void>;
+  onCommit: (rgba: Uint8Array | Float32Array, width: number, height: number, layerName: string) => Promise<void>;
 }
 
 const VERT_SRC = `#version 300 es
@@ -111,6 +117,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const srcImgRef = useRef<HTMLImageElement | null>(null);
+  const srcStudioRef = useRef<StudioSourceBuffer | null>(null);
   const depthImgRef = useRef<HTMLImageElement | null>(null);
   const depthDataRef = useRef<{ w: number; h: number; data: Uint8ClampedArray } | null>(null);
   const previewGlRef = useRef<{
@@ -258,6 +265,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
 
   useEffect(() => {
     srcImgRef.current = null;
+    srcStudioRef.current = null;
     depthImgRef.current = null;
     depthDataRef.current = null;
     setLoadedKey(null);
@@ -267,16 +275,20 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     let alive = true;
     const urls: string[] = [];
     setLoading(true);
-    void localDepthMapBytes({
-      document: documentId,
-      incarnation,
-      layerId: layer.id,
-    })
-      .then((res) => {
+    void Promise.all([
+      localDepthMapBytes({
+        document: documentId,
+        incarnation,
+        layerId: layer.id,
+      }),
+      loadStudioSourceBuffer(documentId, incarnation, layer.id, 680).catch(() => null),
+    ])
+      .then(([res, studioBuf]) => {
         if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) {
           if (alive) setLoading(false);
           return;
         }
+        srcStudioRef.current = studioBuf;
         const sArr = res.sourcePng;
         const dArr = res.depthPng;
         const sUrl = URL.createObjectURL(new Blob([new Uint8Array(sArr)], { type: "image/png" }));
@@ -320,6 +332,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const fail = () => {
           if (!alive) return;
           srcImgRef.current = null;
+          srcStudioRef.current = null;
           depthImgRef.current = null;
           depthDataRef.current = null;
           setLoadedKey(null);
@@ -335,6 +348,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       .catch(() => {
         if (alive) {
           srcImgRef.current = null;
+          srcStudioRef.current = null;
           depthImgRef.current = null;
           depthDataRef.current = null;
           setLoadedKey(null);
@@ -344,6 +358,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     return () => {
       alive = false;
       srcImgRef.current = null;
+      srcStudioRef.current = null;
       depthImgRef.current = null;
       depthDataRef.current = null;
       for (const u of urls) URL.revokeObjectURL(u);
@@ -378,6 +393,100 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     const sImg = srcImgRef.current;
     const dImg = depthImgRef.current;
     if (!sImg || !dImg) return;
+    const studioBuf = srcStudioRef.current;
+    if (studioBuf?.rgbaF32) {
+      const sw = studioBuf.w;
+      const sh = studioBuf.h;
+      const gpuF32 = renderWebGL2ToFloat32(sw, sh, (gl) => {
+        if (!gl.getExtension("OES_texture_float_linear")) return false;
+        const mk = (type: number, s: string) => {
+          const shObj = gl.createShader(type)!;
+          gl.shaderSource(shObj, s);
+          gl.compileShader(shObj);
+          return shObj;
+        };
+        const vsh = mk(gl.VERTEX_SHADER, VERT_SRC);
+        const fsh = mk(gl.FRAGMENT_SHADER, FRAG_SRC);
+        const prog = gl.createProgram()!;
+        gl.attachShader(prog, vsh);
+        gl.attachShader(prog, fsh);
+        gl.linkProgram(prog);
+        const vao = gl.createVertexArray()!;
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer()!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+        const tImg = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, tImg);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, studioBuf.rgbaF32);
+
+        const tDepth = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, tDepth);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, dImg);
+
+        gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tImg);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_img"), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, tDepth);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_depth"), 1);
+        gl.uniform2f(gl.getUniformLocation(prog, "u_texel"), 1 / Math.max(1, sw), 1 / Math.max(1, sh));
+        gl.uniform1f(gl.getUniformLocation(prog, "u_focusDepth"), focusDepth);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_aperture"), aperture);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_fogDensity"), fogDensity);
+        const [fr, fg, fb] = hexToRgb01(fogColor);
+        gl.uniform3f(gl.getUniformLocation(prog, "u_fogColor"), fr, fg, fb);
+        gl.uniform1f(gl.getUniformLocation(prog, "u_lightIntensity"), lightIntensity);
+        gl.uniform3f(gl.getUniformLocation(prog, "u_lightPos"), lightX, lightY, 0.85);
+        const [lr, lg, lb] = hexToRgb01(lightColor);
+        gl.uniform3f(gl.getUniformLocation(prog, "u_lightColor"), lr, lg, lb);
+        gl.uniform1i(gl.getUniformLocation(prog, "u_showDepth"), 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.deleteTexture(tImg);
+        gl.deleteTexture(tDepth);
+        gl.deleteBuffer(buf);
+        gl.deleteVertexArray(vao);
+        gl.deleteShader(vsh);
+        gl.deleteShader(fsh);
+        gl.deleteProgram(prog);
+        return true;
+      });
+      let outF32 = gpuF32;
+      if (!outF32) {
+        const dc = document.createElement("canvas");
+        dc.width = dImg.width;
+        dc.height = dImg.height;
+        const dctx = dc.getContext("2d")!;
+        dctx.drawImage(dImg, 0, 0);
+        const dPixels = dctx.getImageData(0, 0, dImg.width, dImg.height).data;
+        outF32 = renderDepthStudioFloat32(studioBuf.rgbaF32, sw, sh, dPixels, dImg.width, dImg.height, {
+          focusDepth,
+          aperture,
+          fogDensity,
+          fogColor,
+          lightIntensity,
+          lightX,
+          lightY,
+          lightColor,
+        });
+      }
+      await onCommit(outF32, sw, sh, `${layer.name} · 3D Depth FX`);
+      onClose();
+      return;
+    }
     const off = document.createElement("canvas");
     off.width = sImg.width;
     off.height = sImg.height;
