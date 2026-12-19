@@ -725,6 +725,12 @@ jpeg_has_eoi (const guchar *data,
   return FALSE;
 }
 
+static guint8 * extract_raster_icc (const guchar *data,
+                                    gsize         size,
+                                    const gchar  *format,
+                                    gboolean     *has_icc,
+                                    gsize        *out_len);
+
 /* GEGL file operations don't return an I/O status. Reject obvious bad inputs
  * before invoking a decoder, and never publish incomplete encoder output.
  */
@@ -734,6 +740,8 @@ check_raster (GFile               *file,
               const GeglRectangle *png_size,
               goffset             *bytes,
               gboolean            *has_icc,
+              guint8             **out_icc,
+              gsize               *out_icc_len,
               GError             **error)
 {
   g_autoptr (GMappedFile) map = g_mapped_file_new (g_file_peek_path (file), FALSE, error);
@@ -798,29 +806,16 @@ check_raster (GFile               *file,
       valid = size >= 20 && ! memcmp (data, "RIFF", 4) && ! memcmp (data + 8, "WEBPVP8", 7) &&
               GUINT32_FROM_LE (length) == size - 8;
     }
-  /* Detect containers before the decoder can discard a bad profile. */
-  if (valid && has_icc && g_str_equal (format, "png"))
-    for (gsize pos = 8; size - pos >= 12; )
-      {
-        gsize len = read_be32 (data + pos);
-
-        if (! memcmp (data + pos + 4, "IDAT", 4))
-          break;
-        if (! memcmp (data + pos + 4, "iCCP", 4))
-          {
-            *has_icc = TRUE;
-            break;
-          }
-        if (len > size - pos - 12)
-          break;
-        pos += len + 12;
-      }
   if (! valid)
     {
       g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
                    "Invalid or incomplete %s file", format);
       return FALSE;
     }
+  /* Read the fallback before releasing the validated mapping. A decoder
+   * may discard a malformed profile or canonicalize a valid one to sRGB. */
+  if (out_icc && out_icc_len && has_icc)
+    *out_icc = extract_raster_icc (data, size, format, has_icc, out_icc_len);
   if (bytes)
     *bytes = size;
   return TRUE;
@@ -889,32 +884,29 @@ inflate_bounded_zlib (const guchar *src,
 }
 
 static guint8 *
-extract_raster_icc (const gchar *path,
-                    const gchar *format,
-                    gsize       *out_len)
+extract_raster_icc (const guchar *data,
+                    gsize         size,
+                    const gchar  *format,
+                    gboolean     *has_icc,
+                    gsize        *out_len)
 {
-  const gsize             max_icc = 16u * 1024u * 1024u;
-  g_autoptr (GMappedFile) map = g_mapped_file_new (path, FALSE, NULL);
-  const guchar           *data;
-  gsize                   size;
+  const gsize max_icc = 16u * 1024u * 1024u;
 
   *out_len = 0;
-  if (! map)
-    return NULL;
-  data = (const guchar *) g_mapped_file_get_contents (map);
-  size = g_mapped_file_get_length (map);
-
   if (g_str_equal (format, "png"))
     {
-      for (gsize pos = 8; size - pos >= 12; )
+      if (size < 20 || memcmp (data, "\211PNG\r\n\032\n", 8))
+        return NULL;
+      for (gsize pos = 8; pos <= size && size - pos >= 12; )
         {
           gsize len = read_be32 (data + pos);
 
-          if (len > size - pos - 12)
-            return NULL;
           if (! memcmp (data + pos + 4, "IDAT", 4))
             return NULL;
-          if (! memcmp (data + pos + 4, "iCCP", 4))
+          *has_icc = ! memcmp (data + pos + 4, "iCCP", 4);
+          if (len > size - pos - 12)
+            return NULL;
+          if (*has_icc)
             {
               const guchar *payload = data + pos + 8;
               const guchar *nul = memchr (payload, 0, MIN (len, (gsize) 80));
@@ -932,6 +924,9 @@ extract_raster_icc (const gchar *path,
         }
       return NULL;
     }
+
+  if (! *has_icc)
+    return NULL;
 
   if (g_str_equal (format, "jpeg"))
     {
@@ -1366,6 +1361,8 @@ gimp_next_import_image (GimpNextSession  *session,
   GimpLayer                    *layer;
   const Babl                   *src_space = NULL;
   gboolean                      has_icc;
+  g_autofree guint8            *raw_icc = NULL;
+  gsize                         raw_icc_len = 0;
   guint                         warnings_before_profile;
 
   if (! format)
@@ -1385,7 +1382,7 @@ gimp_next_import_image (GimpNextSession  *session,
                    "Cannot open %s with %s", path, op);
       return NULL;
     }
-  if (! check_raster (file, format, NULL, NULL, &has_icc, error))
+  if (! check_raster (file, format, NULL, NULL, &has_icc, &raw_icc, &raw_icc_len, error))
     return NULL;
 
   buffer = decode_raster (file, op, NULL, gegl_meta, error);
@@ -1443,9 +1440,7 @@ gimp_next_import_image (GimpNextSession  *session,
   if (has_icc && ! gimp_image_get_color_profile (image) &&
       session->warnings->len == warnings_before_profile)
     {
-      gsize              raw_icc_len = 0;
-      g_autofree guint8 *raw_icc = extract_raster_icc (path, format, &raw_icc_len);
-      gboolean           valid_srgb = FALSE;
+      gboolean valid_srgb = FALSE;
 
       if (raw_icc && raw_icc_len > 0)
         {
@@ -3022,7 +3017,7 @@ write_raster_copy (GimpImage       *image,
         }
     }
 
-  if (! check_raster (stage, options->format, NULL, &options->bytes, NULL, error))
+  if (! check_raster (stage, options->format, NULL, &options->bytes, NULL, NULL, NULL, error))
     return FALSE;
   stream = g_file_open_readwrite (stage, NULL, error);
   return stream && sync_output (g_io_stream_get_output_stream (G_IO_STREAM (stream)), error) &&
@@ -3220,7 +3215,7 @@ valid_png (GFile               *file,
   const gchar           *path = g_file_peek_path (file);
   g_autoptr (GdkPixbuf)  probe = NULL;
 
-  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL, NULL))
+  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL, NULL, NULL, NULL))
     probe = gdk_pixbuf_new_from_file_at_scale (path, 1, 1, FALSE, NULL);
   return probe != NULL;
 }

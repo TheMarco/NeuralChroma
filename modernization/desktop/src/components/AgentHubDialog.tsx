@@ -328,7 +328,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
     setBusy(true);
     setBanner(null);
     try {
-      const res = await agentRunSkill(documentId, incarnation, id);
+      const res = await agentRunSkill(workerSession, documentId, incarnation, id);
       if (res.snapshot && onSnapshotUpdated) {
         onSnapshotUpdated(res.snapshot);
       }

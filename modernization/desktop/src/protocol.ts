@@ -2092,11 +2092,12 @@ export async function agentDeleteSkill(id: string): Promise<void> {
 }
 
 export async function agentRunSkill(
+  workerSession: string,
   document: string,
   incarnation: number,
   id: string
 ): Promise<{ executed: number; snapshot?: DocumentSnapshot }> {
-  return invoke("agent_run_skill", { document, incarnation, id });
+  return invoke("agent_run_skill", { workerSession, document, incarnation, id });
 }
 
 export async function agentListProvenance(workerSession: string, documentId: string | null, incarnation: number | null): Promise<ProvenanceEntry[]> {

@@ -415,17 +415,6 @@ impl AgentServerManager {
         }))
     }
 
-    pub fn bind_document(&self, session: Option<&str>, binding: &AgentSessionBinding) {
-        let Some(id) = session else { return };
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // A late completion from a previous worker cannot re-anchor a session.
-        if let Some(Some(state)) = sessions.get_mut(id) {
-            if state.worker_session == binding.worker_session {
-                state.document = Some((binding.document.clone(), binding.incarnation));
-            }
-        }
-    }
-
     pub fn invalidate_worker_session(&self) {
         let mut live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
         *live = None;
@@ -1321,7 +1310,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_activate_document",
-            "description": "Switches the active document targeted by MCP tools and focuses its tab in the NeuralChroma UI. Accepts an exact document ID (e.g. 'doc-1') or case-insensitive document name.",
+            "description": "Switches the active document targeted by MCP tools and focuses its tab in the NeuralChroma UI. Accepts an exact document ID (e.g. 'doc-1') or a unique case-insensitive name. A partial name is accepted only when no exact name matches.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1809,7 +1798,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_batch_execute",
-            "description": "Executes ordered commands on the open document. Step data omits snapshot and dirtyRegions. Use $lastLayer and $lastPath for the most recent layerId and pathId returned in this batch. Supports layer names, active, atomic rollback of undoable edits, and optional preview.",
+            "description": "Executes ordered commands on one open document. Create documents separately with neuralchroma_create_document. Step data omits snapshot and dirtyRegions. Use $lastLayer and $lastPath for the most recent layerId and pathId returned in this batch. Supports layer names, active, atomic rollback of undoable edits, and optional preview.",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -1899,7 +1888,7 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }
         let props = &mut tool["inputSchema"]["properties"];
         if props.get("document").is_none() {
-            props["document"] = json!({"type":"string","description":"Open document ID. Defaults to this MCP session’s document."});
+            props["document"] = json!({"type":"string","description":"Exact open document ID or unique, full case-insensitive filename. Defaults to this MCP session’s document."});
         }
         props["incarnation"] = json!({"type":"integer","minimum":1,"description":"Reject stale document incarnations."});
     }

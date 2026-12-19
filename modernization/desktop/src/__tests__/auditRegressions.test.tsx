@@ -4,11 +4,11 @@ import { computeDirtyInvalidationPlan, shouldAcceptSnapshot } from "../utils/sna
 import { ExportDialog } from "../components/ExportDialog";
 import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
-import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../protocol";
+import { agentRunSkill, type DocumentSnapshot, type ImportedPsdLayer, type RecoveryEntry } from "../protocol";
 import {
   BlendPreviewQueue, SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
   placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
-  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, runHistoryCommand, runOpacityCommand, textHistoryAction, voiceResultHandler,
+  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, runHistoryCommand, runOpacityCommand, runLiveFilterCommand, textHistoryAction, voiceResultHandler,
 } from "../utils/documentEdits";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -27,6 +27,14 @@ function entry(docKey: string): RecoveryEntry {
     width: 64, height: 32, displayName: "Project",
   };
 }
+
+it("passes the originating worker to Agent Hub skill execution", async () => {
+  invoke.mockReset().mockResolvedValue({ executed: 1 });
+  await agentRunSkill("W1", "doc-1", 1, "retouch");
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_run_skill", {
+    workerSession: "W1", document: "doc-1", incarnation: 1, id: "retouch",
+  });
+});
 
 it("dispatches continuous speech and hover cancellation to B after starting on A", async () => {
   const a = snapshot;
@@ -48,7 +56,7 @@ it("dispatches continuous speech and hover cancellation to B after starting on A
   });
   const first = dispatch(a);
   const ref = { current: first };
-  const onresult = voiceResultHandler(ref, vi.fn());
+  const onresult = voiceResultHandler(ref, vi.fn(), () => ({ ...b, layerId: null }));
   const result = (isFinal: boolean) => ({ results: [{ isFinal, 0: { transcript: "undo" } }] });
   invoke.mockReset().mockResolvedValue({ ok: true, data: { snapshot: b } });
   await onresult(result(false));
@@ -118,6 +126,23 @@ it.each([true, false])("keeps opacity.begin restoration damage for white over bl
   expect(invoke.mock.calls[2][1].arguments).toEqual({ gestureId: "gesture" });
   expect(invalidate).toHaveBeenCalledWith({ kind: "regions", regions: damage });
   expect(reconcileRestoration).toHaveBeenCalledWith(doc);
+});
+
+it.each([true, false])("preserves live filter restoration and damage across commit or abort (%s)", async (ok) => {
+  const damage = [{ x: 2, y: 4, width: 20, height: 10 }];
+  const canceled = [{ x: 1, y: 0, width: 10, height: 5 }];
+  invoke.mockReset().mockResolvedValueOnce({ ok: true, exchangeSeq: 20, data: {
+    previewId: "p", revision: 7, restoredPreview: true, dirtyRegions: damage,
+  } }).mockResolvedValueOnce(ok ? { ok, data: { snapshot, dirtyRegions: [] } } : { ok: false })
+    .mockResolvedValueOnce({ ok: true, data: { snapshot, dirtyRegions: canceled } });
+  const hooks = { handleProtocolFailure: vi.fn(), reconcileRestoration: vi.fn(), applySnapshot: vi.fn() };
+  await runLiveFilterCommand(snapshot, { operation: "gegl:exposure", layerId: "white" }, hooks);
+  expect(hooks.reconcileRestoration).toHaveBeenCalledWith({ ...snapshot, exchangeSeq: 20 });
+  expect(hooks.applySnapshot).toHaveBeenCalledWith(snapshot, ok ? damage : [...damage, ...canceled]);
+  expect(hooks.handleProtocolFailure).toHaveBeenCalledTimes(ok ? 0 : 1);
+  expect(invoke.mock.calls.map(([, args]) => args.command)).toEqual([
+    "filter.previewBegin", "filter.commitLive", ...(ok ? [] : ["filter.previewAbort"]),
+  ]);
 });
 
 describe("tab-owned recovery", () => {

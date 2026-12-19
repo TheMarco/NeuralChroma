@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -2245,29 +2245,66 @@ fn structured_output(result: &Value) -> Option<&Value> {
     result.get("structuredContent").or_else(|| result.get("content").is_none().then_some(result))
 }
 
+fn job_status(value: &Value) -> Option<&str> {
+    ["status", "state"].into_iter().find_map(|key| value[key].as_str().or_else(|| value["job"][key].as_str()))
+}
+
+fn pending_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(),
+        "queued" | "pending" | "starting" | "processing" | "running" |
+        "in_progress" | "in-progress" | "submitted" | "created")
+}
+
+fn job_id(value: &Value) -> Option<&str> {
+    ["job_id", "jobId", "prediction_id", "predictionId", "task_id", "taskId"]
+        .into_iter().find_map(|key| value[key].as_str())
+        .or_else(|| value["job"]["id"].as_str())
+}
+
+fn pending_job(value: &Value) -> Option<&str> {
+    job_status(value).filter(|status| pending_status(status))?;
+    job_id(value).or_else(|| value["id"].as_str()).filter(|id| !id.is_empty())
+}
+
+// Deferred uploads have already been substituted into the final arguments.
+// Input names are provider-specific and may include arrays and nested objects.
+fn collect_submitted_ids(value: &Value, ids: &mut HashSet<String>) {
+    match value {
+        Value::String(s) if s.starts_with("asset_") => { ids.insert(s.clone()); }
+        Value::Array(items) => items.iter().for_each(|v| collect_submitted_ids(v, ids)),
+        Value::Object(map) => map.values().for_each(|v| collect_submitted_ids(v, ids)),
+        _ => {}
+    }
+}
+
 enum AssetContext { Upload, Generation }
 
 fn find_asset_id_in_json(val: &Value, context: AssetContext) -> Option<String> {
     let mut ids = Vec::new();
-    collect_asset_ids(val, context, &mut ids);
+    collect_asset_ids(val, context, &HashSet::new(), &mut ids);
     ids.into_iter().next()
 }
 
-fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
-    collect_asset_ids(val, AssetContext::Generation, out);
+fn collect_asset_ids_from_json(val: &Value, submitted_ids: &HashSet<String>, out: &mut Vec<String>) {
+    collect_asset_ids(val, AssetContext::Generation, submitted_ids, out);
 }
 
-fn collect_asset_ids(val: &Value, context: AssetContext, out: &mut Vec<String>) {
-    fn visit(val: &Value, output_object: bool, scalar: bool, out: &mut Vec<String>) {
+fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet<String>, out: &mut Vec<String>) {
+    fn visit(
+        val: &Value, output_object: bool, scalar: bool,
+        submitted_ids: Option<&HashSet<String>>, out: &mut Vec<String>,
+    ) {
         match val {
             Value::String(s) if scalar && s.starts_with("asset_") && s.len() > 8
-                && !s.contains(char::is_whitespace) && !out.contains(s) => out.push(s.clone()),
+                && !s.contains(char::is_whitespace) && !submitted_ids.is_some_and(|ids| ids.contains(s))
+                && !out.contains(s) => out.push(s.clone()),
             Value::Array(items) => {
                 for item in items {
-                    visit(item, output_object, scalar, out);
+                    visit(item, output_object, scalar, submitted_ids, out);
                 }
             }
             Value::Object(map) => {
+                if submitted_ids.is_some() && pending_job(val).is_some() { return; }
                 let output_object = output_object
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -2283,13 +2320,17 @@ fn collect_asset_ids(val: &Value, context: AssetContext, out: &mut Vec<String>) 
                     let object = matches!(name.as_str(), "output" | "outputs" | "image" | "images"
                         | "asset" | "assets" | "result" | "results" | "items" | "generated")
                         || (name == "data" && output_object);
-                    visit(value, object, scalar || (object && value.is_array()), out);
+                    visit(value, object, scalar || (object && value.is_array()), submitted_ids, out);
                 }
             }
             _ => {}
         }
     }
-    visit(val, matches!(context, AssetContext::Upload), false, out);
+    // query_mcp_tool wraps unstructured replies in { text, raw }. Only
+    // uploads can treat the bare root id inside that wrapper as an asset.
+    let upload = matches!(context, AssetContext::Upload);
+    let root = if upload && val.get("text").is_some() { val.get("raw").unwrap_or(val) } else { val };
+    visit(root, upload, false, (!upload).then_some(submitted_ids), out);
 }
 
 /// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
@@ -2391,17 +2432,21 @@ where
     }
 
     let mut output = McpToolOutput::default();
-    extract_result_assets(&result, job_dir, server, &mut output);
     let mut text_output = extract_plain_text(&result);
-
+    let mut submitted_ids = HashSet::new();
+    collect_submitted_ids(&arguments, &mut submitted_ids);
     let mut asset_ids = Vec::new();
-    let structured = structured_output(&result);
-    if let Some(sc) = structured {
-        collect_asset_ids_from_json(sc, &mut asset_ids);
-    }
     let parsed_resp = serde_json::from_str::<Value>(text_output.trim()).ok();
-    if let Some(ref parsed) = parsed_resp {
-        collect_asset_ids_from_json(parsed, &mut asset_ids);
+    let responses = structured_output(&result).into_iter().chain(parsed_resp.as_ref());
+    // Decide whether this is a job before downloading any echoed src or
+    // walking another representation of the same response for asset IDs.
+    let pending = responses.clone().find_map(pending_job);
+    let pending_job_id = pending.or_else(|| responses.clone().find_map(job_id)).map(str::to_owned);
+    if pending.is_none() {
+        extract_result_assets(&result, job_dir, server, &mut output);
+        for value in responses {
+            collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
+        }
     }
 
     let team_id = arguments.get("team_id").and_then(Value::as_str);
@@ -2411,15 +2456,6 @@ where
         && asset_ids.is_empty()
         && server.cached_tools.iter().any(|t| matches!(t.name.as_str(), "jobs_wait" | "job_get"))
     {
-        let pending_job_id = structured.into_iter()
-            .chain(parsed_resp.as_ref())
-            .find_map(|v| {
-                v.get("job_id")
-                    .or_else(|| v.get("jobId"))
-                    .or_else(|| v.pointer("/job/id"))
-                    .and_then(Value::as_str)
-            })
-            .map(|s| s.to_string());
         if let Some(jid) = pending_job_id {
             if cancel_flag.load(Ordering::SeqCst) {
                 if server.cached_tools.iter().any(|t| t.name == "job_cancel") {
@@ -2474,14 +2510,15 @@ where
                     if let Some((_, pval)) = poll_res {
                         let pt = extract_plain_text(&pval);
                         let parsed = serde_json::from_str::<Value>(pt.trim()).ok();
-                        let mut status = None;
-                        let structured = structured_output(&pval);
-                        for value in structured.into_iter().chain(parsed.as_ref()) {
-                            collect_asset_ids_from_json(value, &mut asset_ids);
-                            status = status.or_else(|| value.get("status")
-                                .or_else(|| value.pointer("/job/status")).and_then(Value::as_str));
+                        let responses = structured_output(&pval).into_iter().chain(parsed.as_ref());
+                        // job_get can omit the already-known job ID.
+                        let st = responses.clone().find_map(job_status).unwrap_or("").to_ascii_lowercase();
+                        let pending = responses.clone().any(|v| job_status(v).is_some_and(pending_status));
+                        if !pending {
+                            for value in responses {
+                                collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
+                            }
                         }
-                        let st = status.unwrap_or("").to_ascii_lowercase();
                         if !pt.is_empty() {
                             text_output = pt;
                         }
@@ -2490,7 +2527,7 @@ where
                         }
                         let done = matches!(st.as_str(), "success" | "succeeded" | "completed" | "done")
                             || !asset_ids.is_empty();
-                        if done || st.is_empty() {
+                        if !pending && (done || st.is_empty()) {
                             extract_result_assets(&pval, job_dir, server, &mut output);
                             if done || output.image_expected || !output.assets.is_empty() {
                                 break;
@@ -2524,13 +2561,14 @@ where
                     run_http_exchange_detailed(server, "tools/call", wait_params).ok()
                 };
                 if let Some((_, wait_val)) = wait_res {
-                    extract_result_assets(&wait_val, job_dir, server, &mut output);
-                    if let Some(sc) = structured_output(&wait_val) {
-                        collect_asset_ids_from_json(sc, &mut asset_ids);
-                    }
                     let wt = extract_plain_text(&wait_val);
-                    if let Ok(wp) = serde_json::from_str::<Value>(wt.trim()) {
-                        collect_asset_ids_from_json(&wp, &mut asset_ids);
+                    let parsed = serde_json::from_str::<Value>(wt.trim()).ok();
+                    let responses = structured_output(&wait_val).into_iter().chain(parsed.as_ref());
+                    if !responses.clone().any(|v| job_status(v).is_some_and(pending_status)) {
+                        extract_result_assets(&wait_val, job_dir, server, &mut output);
+                        for value in responses {
+                            collect_asset_ids_from_json(value, &submitted_ids, &mut asset_ids);
+                        }
                     }
                     if !wt.is_empty() {
                         text_output = wt;
@@ -3737,6 +3775,7 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
             }
         }
         Value::Object(map) => {
+            if pending_job(val).is_some() { return; }
             let image_object = image_context
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -4859,6 +4898,71 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave14_pending_jobs_and_submitted_ids_are_not_outputs() {
+        let mut submitted = HashSet::new();
+        collect_submitted_ids(&json!({"params":{"images":["asset_uploaded_123"]}}), &mut submitted);
+        let mut ids = Vec::new();
+        for (key, state) in [("job_id","queued"), ("id","pending"), ("task_id","starting"),
+            ("prediction_id","processing"), ("id","running"), ("job_id","in_progress"),
+            ("id","in-progress"), ("job_id","submitted"), ("task_id","created")] {
+            let job = json!({(key):"job_42","state":state,"mimeType":"image/png",
+                "src":"https://example.invalid/input.png","image_asset_id":"asset_other_123"});
+            assert_eq!(pending_job(&job), Some("job_42"));
+            collect_urls_from_json(&job, false, &mut |_, _| panic!("queued src"));
+            collect_asset_ids_from_json(&job, &submitted, &mut ids);
+            assert!(ids.is_empty());
+        }
+        collect_asset_ids_from_json(&json!({"status":"completed","image_asset_id":"asset_uploaded_123",
+            "images":["asset_uploaded_123",{"id":"asset_uploaded_123"},"asset_render_456"]}),
+            &submitted, &mut ids);
+        assert_eq!(ids, ["asset_render_456"]);
+    }
+
+    #[test]
+    fn wave14_stdio_bare_upload_id_and_typed_queued_echo_reach_polling() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-echo"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("canvas.png");
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        let mock = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name = req['params']['name']
+        args = req['params']['arguments']
+        if name == 'upload_asset':
+            result = {"id":"asset_upload_123"}
+        elif name == 'generate':
+            assert args['inputs']['image'] == 'asset_uploaded_123'
+            result = {"job_id":"job_42","status":"queued","type":"image","src":"https://example.invalid/input.png","image_asset_id":"asset_uploaded_123"}
+        elif name == 'job_get':
+            assert args['job_id'] == 'job_42'
+            result = {"structuredContent":{"state":"completed","images":["asset_uploaded_123","asset_render_456"]}}
+        elif name == 'asset_download':
+            assert args['asset_id'] == 'asset_render_456'
+            result = {"structuredContent":{"image_url":sys.argv[1]}}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let server = serde_json::from_value(json!({
+            "id":"studio","name":"Studio","transport":"stdio","command":"python3",
+            "args":["-c",mock,format!("file://{}", src.display())],
+            "cachedTools":[{"name":"job_get"},{"name":"asset_download"}]
+        })).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(upload_scenario_asset(&dir, &server, &src, None, None, &cancel).unwrap(), "asset_upload_123");
+        let mut stages = Vec::new();
+        let output = invoke_mcp_tool_with_progress(&server, "generate",
+            json!({"inputs":{"image":"asset_uploaded_123"}}), &dir, &cancel, |stage| stages.push(stage)).unwrap();
+        assert!(stages.first().is_some_and(|s| s.starts_with("Waiting")), "{stages:?}");
+        assert_eq!(output.assets.len(), 1);
+        assert_eq!(output.download_attempts, 0);
+        assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave4_mcp_stdio_polling_extracts_direct_image_uris() {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-stdio-poll"));
         fs::create_dir_all(&dir).unwrap();
@@ -4961,10 +5065,10 @@ for line in sys.stdin:
     fn output_context_ignores_metadata_asset_ids_while_polling() {
         let result = json!({"structuredContent":{"job_id":"j1","metadata":{"asset_id":"asset_logo_123"}}});
         let mut ids = Vec::new();
-        collect_asset_ids_from_json(&result["structuredContent"], &mut ids);
+        collect_asset_ids_from_json(&result["structuredContent"], &HashSet::new(), &mut ids);
         assert!(ids.is_empty());
         collect_asset_ids_from_json(&json!({"outputs":[{"asset_id":"asset_render_123"}],
-            "_links":{"asset_id":"asset_logo_456"},"provider":{"assets":["asset_logo_789"]}}), &mut ids);
+            "_links":{"asset_id":"asset_logo_456"},"provider":{"assets":["asset_logo_789"]}}), &HashSet::new(), &mut ids);
         assert_eq!(ids, ["asset_render_123"]);
     }
 
@@ -4973,13 +5077,13 @@ for line in sys.stdin:
         let result = json!({"structuredContent":{"job_id":"j1","status":"queued",
             "inputs":{"asset_id":"asset_source_123"}}});
         let mut ids = Vec::new();
-        collect_asset_ids_from_json(&result["structuredContent"], &mut ids);
+        collect_asset_ids_from_json(&result["structuredContent"], &HashSet::new(), &mut ids);
         assert!(ids.is_empty());
         for field in ["input", "inputs", "param", "params", "parameter", "parameters",
                       "request", "requests", "source", "sources", "prompt", "prompts",
                       "args", "arguments", "config"] {
             let payload = json!({(field):{"asset_id":"asset_source_123","url":"https://cdn.example/source.png"}});
-            collect_asset_ids_from_json(&payload, &mut ids);
+            collect_asset_ids_from_json(&payload, &HashSet::new(), &mut ids);
             assert!(ids.is_empty(), "{field}");
             collect_urls_from_json(&payload, false, &mut |_, _| panic!("echoed URL in {field}"));
         }
@@ -5011,13 +5115,13 @@ for line in sys.stdin:
         let queued = json!({"job_id":"j1","status":"queued","input_asset_id":"asset_source_123",
             "source_asset_id":"asset_src_456","mask_asset_id":"asset_mask_789"});
         let mut ids = Vec::new();
-        collect_asset_ids_from_json(&queued, &mut ids);
+        collect_asset_ids_from_json(&queued, &HashSet::new(), &mut ids);
         assert!(ids.is_empty(), "{ids:?}");
         for prefix in ["input", "source", "src", "original", "reference", "mask", "init", "prompt",
                        "control", "base", "parent", "template", "logo", "brand", "avatar", "icon",
                        "user", "account", "metadata"] {
             let key = format!("{prefix}_images");
-            collect_asset_ids_from_json(&json!({(key):[{"asset_id":"asset_not_output"}]}), &mut ids);
+            collect_asset_ids_from_json(&json!({(key):[{"asset_id":"asset_not_output"}]}), &HashSet::new(), &mut ids);
             assert!(ids.is_empty(), "{prefix}: {ids:?}");
         }
         collect_asset_ids_from_json(&json!({
@@ -5025,7 +5129,7 @@ for line in sys.stdin:
                 "asset_id":"asset_ref_456"}], "original":{"assetId":"asset_original"},
             "outputs":[{"id":"asset_final_123","parent_asset_id":"asset_input_123"}],
             "generatedAssetIds":["asset_final_456"], "result_asset_id":"asset_final_789"
-        }), &mut ids);
+        }), &HashSet::new(), &mut ids);
         ids.sort();
         assert_eq!(ids, ["asset_final_123","asset_final_456","asset_final_789"]);
     }

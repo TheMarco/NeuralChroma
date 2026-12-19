@@ -185,7 +185,8 @@ import {
   placementAttributes, type PlacementResult, rasterPlacementSummary,
   finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
-  type HistoryAction, runHistoryCommand, runOpacityCommand, textHistoryAction, voiceResultHandler,
+  type HistoryAction, runHistoryCommand, runOpacityCommand, runLiveFilterCommand,
+  textHistoryAction, type VoiceTarget, voiceResultHandler,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
@@ -1287,40 +1288,7 @@ export const App: React.FC = () => {
           applySnapshot(env.data.snapshot, env.data.dirtyRegions);
         } else {
           const previewSnap = env.data.snapshot;
-          const docKey = previewSnap.document;
-          const latestHeld =
-            latestSnapshotByDocRef.current.get(docKey) ??
-            tabsRef.current.find((t) => t.snapshot.document === docKey)?.snapshot ??
-            null;
-          if (shouldAcceptSnapshot(latestHeld, previewSnap).accept) {
-            latestSnapshotByDocRef.current.set(docKey, {
-              ...(latestHeld ?? previewSnap),
-              revision: previewSnap.revision,
-              exchangeSeq: previewSnap.exchangeSeq,
-              session: previewSnap.session ?? latestHeld?.session,
-            });
-            setTabs((prev) =>
-              prev.map((tab) =>
-                tab.snapshot.document === docKey &&
-                shouldAcceptSnapshot(tab.snapshot, previewSnap).accept
-                  ? {
-                      ...tab,
-                      snapshot: {
-                        ...tab.snapshot,
-                        revision: previewSnap.revision,
-                        exchangeSeq: previewSnap.exchangeSeq,
-                      },
-                    }
-                  : tab
-              )
-            );
-            if (env.data.dirtyRegions) {
-              controllerRef.current?.invalidateDirtyRegions(env.data.dirtyRegions, {
-                document: previewSnap.document,
-                incarnation: previewSnap.incarnation,
-              });
-            }
-          }
+          applySnapshot(queue.committedSnapshot(previewSnap), env.data.dirtyRegions);
           return previewSnap;
         }
       }
@@ -1328,6 +1296,25 @@ export const App: React.FC = () => {
   }, [applySnapshot]);
 
   const restartingWorkerRef = useRef(false);
+
+  const markDocumentUncertain = useCallback((target: {
+    document: string; incarnation?: number; session?: string;
+  }) => {
+    const affected = tabsRef.current.find(({ snapshot }) =>
+      snapshot.document === target.document &&
+      (target.incarnation === undefined || snapshot.incarnation === target.incarnation) &&
+      (target.session === undefined || snapshot.session === target.session)
+    );
+    if (!affected) return;
+    checkpointsRef.current.markUncertain(affected.snapshot);
+    // A queued clean reconciliation may run before React renders the flag.
+    const key = checkpointKey(affected.snapshot);
+    const mark = (current: OpenTab[]) => current.map((tab) =>
+      checkpointKey(tab.snapshot) === key ? { ...tab, uncertainDirty: true } : tab
+    );
+    tabsRef.current = mark(tabsRef.current);
+    setTabs(mark);
+  }, []);
 
   const handleProtocolFailure = useCallback(
     (command: string, env: Envelope<unknown>) => {
@@ -1342,6 +1329,13 @@ export const App: React.FC = () => {
           code === "WORKER_UNAVAILABLE")
       ) {
         return;
+      }
+
+      const uncertain = env.uncertainOutcome || env.error?.uncertainOutcome || code === "FRAME_TOO_LARGE";
+      if (uncertain) {
+        const requested = env.requestDocument ??
+          tabsRef.current.find((tab) => tab.snapshot.document === activeDocIdRef.current)?.snapshot;
+        if (requested) markDocumentUncertain(requested);
       }
 
       // A rejected edit can still have restored the committed projection.
@@ -1369,19 +1363,7 @@ export const App: React.FC = () => {
         }
       }
 
-      if (env.uncertainOutcome) {
-        // H10: Mark the active tab uncertainDirty so Quit/Close/Restart guards
-        // and dirty-doc counts protect any mutation applied before FRAME_TOO_LARGE!
-        const curDocId = activeDocIdRef.current;
-        if (curDocId) {
-          setTabs((prev) =>
-            prev.map((tab) =>
-              tab.snapshot.document === curDocId
-                ? { ...tab, uncertainDirty: true }
-                : tab
-            )
-          );
-        }
+      if (uncertain) {
         setBanner({
           severity: "warning",
           code,
@@ -1476,7 +1458,7 @@ export const App: React.FC = () => {
         message: `[${code}] ${message}`,
       });
     },
-    [announce, applySnapshot, drainBlendModeHoverQueue, refreshWorkerStatus]
+    [announce, applySnapshot, drainBlendModeHoverQueue, markDocumentUncertain, refreshWorkerStatus]
   );
 
   // Move / translate active or multi-selected layers (Move tool drag & Arrow key nudges)
@@ -8381,6 +8363,7 @@ export const App: React.FC = () => {
       if (!target) return { completed: 0, failedIdx: 0, error: "No active document." };
       setBusyCmd(true);
       try {
+        await cancelBlendModePreview(target);
         const identity = {
           expectedSession: target.session, document: target.document, incarnation: target.incarnation,
         };
@@ -8394,35 +8377,23 @@ export const App: React.FC = () => {
           let failedCmd: string = a.kind;
           let failedEnv: Envelope<unknown> | null = null;
           if (a.kind === "filter" && curLayerId) {
-            const pEnv = await docCommand<{ previewId: string }>("filter.previewBegin", {
-              ...identity,
-              arguments: {
-                layerId: curLayerId,
-                operation: a.op,
-                name: a.name,
-                properties: a.properties,
+            let failure: string | undefined;
+            const next = await runLiveFilterCommand(curSnap, {
+              layerId: curLayerId, operation: a.op, name: a.name, properties: a.properties,
+            }, {
+              applySnapshot,
+              reconcileRestoration: (snapshot) => blendPreviewsRef.current.reconcileRestoration(snapshot),
+              handleProtocolFailure: (command, env) => {
+                failure = env.error?.message ?? command + " failed";
+                handleProtocolFailure(command, env);
               },
             });
-            if (pEnv.ok && pEnv.data?.previewId) {
-              const cEnv = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-                "filter.commitLive",
-                {
-                  ...identity,
-                  arguments: { previewId: pEnv.data.previewId },
-                }
-              );
-              if (cEnv.ok && cEnv.data?.snapshot) {
-                curSnap = cEnv.data.snapshot;
-                applySnapshot(curSnap, cEnv.data.dirtyRegions);
-                stepOk = true;
-              } else {
-                failedCmd = "filter.commitLive";
-                failedEnv = cEnv;
-              }
-            } else {
-              failedCmd = "filter.previewBegin";
-              failedEnv = pEnv;
+            if (!next) {
+              announce(`Copilot stopped at step ${i + 1} after completing ${completedSteps} of ${steps.length} steps`);
+              return { completed: completedSteps, failedIdx: i, error: failure };
             }
+            curSnap = next;
+            stepOk = true;
           } else if (a.kind === "lut" && curLayerId) {
             const env = await docCommand<{ layerId?: string; snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
               "layer.applyLut",
@@ -8622,7 +8593,7 @@ export const App: React.FC = () => {
         setBusyCmd(false);
       }
     },
-    [announce, applySnapshot, handleProtocolFailure]
+    [announce, applySnapshot, cancelBlendModePreview, handleProtocolFailure]
   );
 
   // Sync Computer-Use Agent Mode (⇧⌘A) into WebGL/Overlay Canvas Controller
@@ -8700,6 +8671,7 @@ export const App: React.FC = () => {
       actor?: string;
       stepCount?: number;
       restoredPreview?: boolean;
+      restoredPreviewAt?: { revision: number; exchangeSeq: number } | null;
     }>("agent-doc-updated", (event) => {
       if (disposed) return;
       const p = event.payload;
@@ -8709,8 +8681,11 @@ export const App: React.FC = () => {
           ...(p.session ? { session: p.session } : {}),
           ...(typeof p.exchangeSeq === "number" ? { exchangeSeq: p.exchangeSeq } : {}),
         };
-        if (p.restoredPreview) blendPreviewsRef.current.reconcileRestoration(snap);
-        applySnapshot(snap, p.dirtyRegions ?? undefined);
+        const previews = blendPreviewsRef.current;
+        if (p.restoredPreview) {
+          previews.reconcileRestoration(p.restoredPreviewAt ? { ...snap, ...p.restoredPreviewAt } : snap);
+        }
+        applySnapshot(previews.committedSnapshot(snap), p.dirtyRegions ?? undefined);
         announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
       }
     }).then((fn) => {
@@ -8831,16 +8806,7 @@ export const App: React.FC = () => {
       if (disposed) return;
       const p = event.payload;
       if (!p?.document) return;
-      const matchesTab = (t: OpenTab) =>
-        t.snapshot.document === p.document &&
-        (typeof p.incarnation !== "number" ||
-          t.snapshot.incarnation === p.incarnation) &&
-        (!p.session || !t.snapshot.session || t.snapshot.session === p.session);
-      const affected = tabsRef.current.find(matchesTab);
-      if (affected) checkpointsRef.current.markUncertain(affected.snapshot);
-      setTabs((prev) =>
-        prev.map((t) => (matchesTab(t) ? { ...t, uncertainDirty: true } : t))
-      );
+      markDocumentUncertain(p);
       setBanner({
         severity: "warning",
         code: p.code ?? "UNCERTAIN_OUTCOME",
@@ -8859,7 +8825,7 @@ export const App: React.FC = () => {
       if (unlistenClosed) unlistenClosed();
       if (unlistenUncertain) unlistenUncertain();
     };
-  }, [announce, applySnapshot, switchActiveTab]);
+  }, [announce, applySnapshot, markDocumentUncertain, switchActiveTab]);
 
   const runHistory = useCallback(
     (target: DocumentSnapshot, action: HistoryAction, prepare?: () => Promise<boolean>) =>
@@ -8899,6 +8865,7 @@ export const App: React.FC = () => {
         let curLayerId = layer?.id ?? pickDefaultLayer(target.layers)?.id ?? null;
         const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
         const edit = async (command: string, args: Record<string, unknown>) => {
+          await cancelBlendModePreview(curSnap);
           const env = await docCommand<{
             snapshot?: DocumentSnapshot;
             dirtyRegions?: DirtyRect[];
@@ -9106,9 +9073,22 @@ export const App: React.FC = () => {
   );
 
   // Push-to-Talk Voice Studio (⇧⌘V) using Web Speech API (macOS dictation / speech recognition)
+  const captureVoiceTarget = useCallback((): VoiceTarget | null => {
+    const { doc, activeLayer } = stateRef.current;
+    return doc ? {
+      document: doc.document, incarnation: doc.incarnation, session: doc.session,
+      layerId: activeLayer?.id ?? null,
+    } : null;
+  }, []);
+
   const handleVoicePhrase = useCallback(
-    async (raw: string) => {
-      const liveDoc = stateRef.current.doc;
+    async (raw: string, target = captureVoiceTarget()) => {
+      const tab = target && tabsRef.current.find((t) => checkpointKey(t.snapshot) === checkpointKey(target));
+      if (target && !tab) {
+        announce("Voice command skipped because the original document was closed or the worker restarted.");
+        return;
+      }
+      const liveDoc = tab && latestDocument(tab.snapshot, latestSnapshotByDocRef.current);
       const p = raw.trim().toLowerCase();
       if (!p) return;
       setVoiceTranscript(raw.trim());
@@ -9158,14 +9138,12 @@ export const App: React.FC = () => {
       }
       const steps = planNaturalLanguageEdits(p);
       if (steps.length > 0 && liveDoc) {
-        const layerId = stateRef.current.activeLayer?.id ?? null;
-        await cancelBlendModePreview(liveDoc);
-        await handleRunCopilotPlan(steps, () => {}, liveDoc, layerId);
+        await handleRunCopilotPlan(steps, () => {}, liveDoc, target?.layerId ?? null);
       } else {
         announce(`Voice heard: "${raw.trim()}"`);
       }
     },
-    [announce, cancelBlendModePreview, handleRunCopilotPlan, runHistory]
+    [announce, captureVoiceTarget, handleRunCopilotPlan, runHistory]
   );
 
   const handleVoicePhraseRef = useRef(handleVoicePhrase);
@@ -9212,7 +9190,7 @@ export const App: React.FC = () => {
       rec.continuous = true;
       rec.interimResults = true;
       rec.lang = "en-US";
-      rec.onresult = voiceResultHandler(handleVoicePhraseRef, setVoiceTranscript);
+      rec.onresult = voiceResultHandler(handleVoicePhraseRef, setVoiceTranscript, captureVoiceTarget);
       rec.onerror = () => {
         setVoiceTranscript("Mic unavailable — type or dictate a command below");
       };
@@ -9227,7 +9205,7 @@ export const App: React.FC = () => {
       setVoiceListening(true);
       setVoiceTranscript("");
     }
-  }, [voiceListening]);
+  }, [captureVoiceTarget, voiceListening]);
 
   const handlePromoteVariant = useCallback(
     async (variant: VisualVariantSpec) => {

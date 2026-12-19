@@ -43,6 +43,33 @@ export class BlendPreviewQueue {
 
   get hovering() { return this.originals.size > 0; }
 
+  // The worker snapshot includes committed edits that can overtake their
+  // notifications. Only the previewed mode is transient, even inside groups.
+  committedSnapshot(snapshot: DocumentSnapshot): DocumentSnapshot {
+    const original = this.originals.get(checkpointKey(snapshot));
+    if (!original) return snapshot;
+    const restore = (layers: LayerNode[]): LayerNode[] => {
+      let changed = false;
+      const next = layers.map((layer) => {
+        if (layer.id === original.layerId && layer.mode !== original.mode) {
+          changed = true;
+          return { ...layer, mode: original.mode };
+        }
+        if (layer.children?.length) {
+          const children = restore(layer.children);
+          if (children !== layer.children) {
+            changed = true;
+            return { ...layer, children };
+          }
+        }
+        return layer;
+      });
+      return changed ? next : layers;
+    };
+    const layers = restore(snapshot.layers);
+    return layers === snapshot.layers ? snapshot : { ...snapshot, layers };
+  }
+
   isHovering(doc: DocumentTarget) { return this.originals.has(checkpointKey(doc)); }
 
   has(doc: DocumentTarget) {
@@ -172,10 +199,13 @@ export function textHistoryAction(text: string, source: "palette" | "voice"): Hi
   if (!count || source === "voice") return { kind: direction };
 }
 
+export type VoiceTarget = DocumentTarget & { layerId: string | null };
+
 /** Final results are immutable and precede the changing interim suffix. */
 export function voiceResultHandler(
-  handleVoicePhraseRef: { current: (transcript: string) => Promise<void> },
-  setTranscript: (transcript: string) => void
+  handleVoicePhraseRef: { current: (transcript: string, target: VoiceTarget | null) => Promise<void> },
+  setTranscript: (transcript: string) => void,
+  captureTarget: () => VoiceTarget | null
 ) {
   const finalized = new Set<number>();
   let pending = Promise.resolve();
@@ -188,7 +218,8 @@ export function voiceResultHandler(
       if (!result.isFinal || finalized.has(i)) continue;
       finalized.add(i);
       if (transcript.trim()) {
-        const dispatch = () => handleVoicePhraseRef.current(transcript);
+        const target = captureTarget();
+        const dispatch = () => handleVoicePhraseRef.current(transcript, target);
         pending = pending.then(dispatch, dispatch);
       }
     }
@@ -222,58 +253,87 @@ export async function runHistoryCommand(
   return snapshot;
 }
 
-/** A shortcut spans several worker replies. Any one can restore a hover
- * or damage tiles, even if the final opacity is unchanged. */
+interface EditHooks {
+  applySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => void;
+  reconcileRestoration: (snapshot: DocumentSnapshot) => void;
+  handleProtocolFailure: (command: string, env: Envelope<unknown>) => void;
+}
+
 export async function runOpacityCommand(
   target: DocumentSnapshot, layerId: string, layerIds: string[], opacity: number,
-  hooks: {
-    cancelBlendModePreview: (target: DocumentTarget) => Promise<void>;
-    applySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => void;
-    reconcileRestoration: (snapshot: DocumentSnapshot) => void;
-    handleProtocolFailure: (command: string, env: Envelope<unknown>) => void;
-  }
+  hooks: EditHooks & { cancelBlendModePreview: (target: DocumentTarget) => Promise<void> }
 ) {
   await hooks.cancelBlendModePreview(target);
+  return runPreviewCommand(target, layerIds.length > 1 ? { layerId, layerIds } : { layerId }, hooks, { kind: "opacity", opacity });
+}
+
+export function runLiveFilterCommand(target: DocumentSnapshot, args: Record<string, unknown>, hooks: EditHooks) {
+  return runPreviewCommand(target, args, hooks, { kind: "filter" });
+}
+
+/** Damage and restoration belong to the whole gesture, including a no-op
+ * commit or a failed command followed by cancellation. */
+async function runPreviewCommand(
+  target: DocumentSnapshot, args: Record<string, unknown>, hooks: EditHooks,
+  action: { kind: "filter" } | { kind: "opacity"; opacity: number }
+) {
   const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
   const regions: DirtyRect[] = [];
-  let restored = false;
+  let restored: PreviewStamp | undefined;
   let damageKnown = true;
-  type Reply = { gestureId?: string; snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; restoredPreview?: boolean };
+  type Reply = { previewId?: string; gestureId?: string; revision?: number; snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; restoredPreview?: boolean };
   const send = async (command: string, args: Record<string, unknown>) => {
     const env = await docCommand<Reply>(command, { ...identity, arguments: args });
     const damage = env.ok ? env.data : env.error?.details;
-    restored ||= !!damage?.restoredPreview;
+    if (damage?.restoredPreview) {
+      restored = {
+        revision: damage.revision ?? env.data?.snapshot?.revision ?? target.revision,
+        exchangeSeq: env.exchangeSeq ?? env.data?.snapshot?.exchangeSeq,
+      };
+    }
     if (damage?.dirtyRegions) regions.push(...damage.dirtyRegions);
     else if (env.ok || damage?.restoredPreview) damageKnown = false;
     return env;
   };
   const apply = (snapshot: DocumentSnapshot) => {
-    if (restored) hooks.reconcileRestoration(snapshot);
+    if (restored) hooks.reconcileRestoration({
+      ...snapshot, ...restored, exchangeSeq: restored.exchangeSeq ?? snapshot.exchangeSeq,
+    });
     // A reply without damage information needs a full refresh even if the
-    // final opacity was a no-op and the revision did not advance.
+    // final commit was a no-op and the revision did not advance.
     hooks.applySnapshot(snapshot, damageKnown ? regions : [
       { x: 0, y: 0, width: snapshot.width, height: snapshot.height },
     ]);
   };
-  const begin = await send("opacity.begin", layerIds.length > 1 ? { layerId, layerIds } : { layerId });
-  const gestureId = begin.data?.gestureId;
-  if (!begin.ok || !gestureId) {
-    hooks.handleProtocolFailure("opacity.begin", begin);
+  const filter = action.kind === "filter";
+  const beginCommand = filter ? "filter.previewBegin" : "opacity.begin";
+  const begin = await send(beginCommand, args);
+  const id = filter ? begin.data?.previewId : begin.data?.gestureId;
+  if (!begin.ok || !id) {
+    hooks.handleProtocolFailure(beginCommand, begin);
     return;
   }
+  const token = filter ? { previewId: id } : { gestureId: id };
   let committed = false;
   try {
-    const update = await send("opacity.update", { gestureId, opacity });
-    const end = update.ok ? await send("opacity.commit", { gestureId }) : update;
+    if (!filter) {
+      const update = await send("opacity.update", { ...token, opacity: action.opacity });
+      if (!update.ok) {
+        hooks.handleProtocolFailure("opacity.update", update);
+        return;
+      }
+    }
+    const command = filter ? "filter.commitLive" : "opacity.commit";
+    const end = await send(command, token);
     if (end.ok && end.data?.snapshot) {
       committed = true;
       apply(end.data.snapshot);
       return end.data.snapshot;
     }
-    hooks.handleProtocolFailure(update.ok ? "opacity.commit" : "opacity.update", end);
+    hooks.handleProtocolFailure(command, end);
   } finally {
     if (!committed) {
-      const cancel = await send("opacity.cancel", { gestureId }).catch(() => undefined);
+      const cancel = await send(filter ? "filter.previewAbort" : "opacity.cancel", token).catch(() => undefined);
       if (cancel?.data?.snapshot) apply(cancel.data.snapshot);
       else {
         const fresh = await docCommand<Reply>("document.snapshot", identity).catch(() => undefined);

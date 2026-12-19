@@ -3254,7 +3254,7 @@ change_layer (Request   *r,
 
       if (preview_only)
         {
-          gboolean any_changed = FALSE;
+          gboolean any_changed = FALSE, any_restored = FALSE;
           if (! r->doc->mode_preview_baselines)
             r->doc->mode_preview_baselines = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
           for (i = 0; i < targets->len; i++)
@@ -3269,6 +3269,7 @@ change_layer (Request   *r,
                 {
                   restore_mode_baseline (l, base);
                   g_hash_table_remove (r->doc->mode_preview_baselines, key);
+                  any_restored = TRUE;
                   any_changed = TRUE;
                   continue;
                 }
@@ -3288,6 +3289,8 @@ change_layer (Request   *r,
                 }
             }
           g_ptr_array_unref (targets);
+          if (any_restored && g_hash_table_size (r->doc->mode_preview_baselines) == 0)
+            json_object_set_boolean_member (r->data, "restoredPreview", TRUE);
           if (! any_changed)
             return TRUE;
         }
@@ -10874,6 +10877,7 @@ layer_command (Request *r)
           if (doc->mode_preview_baselines && g_hash_table_size (doc->mode_preview_baselines))
             {
               clear_mode_preview_baselines (doc, TRUE);
+              json_object_set_boolean_member (r->data, "restoredPreview", TRUE);
               doc->revision++;
             }
           return TRUE;
