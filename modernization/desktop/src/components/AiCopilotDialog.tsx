@@ -10,6 +10,7 @@ import {
   Sparkle,
   Tag,
   X,
+  XCircle,
 } from "@phosphor-icons/react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { LutPresetId } from "./LutAndRangePopover";
@@ -293,6 +294,12 @@ export function planNaturalLanguageEdits(prompt: string): CopilotStep[] {
 
 type CopilotTab = "copilot" | "semantic" | "reference" | "autoname" | "setup";
 
+export interface OfflinePlanRunResult {
+  completed: number;
+  failedIdx: number | null;
+  error?: string;
+}
+
 interface AiCopilotDialogProps {
   open: boolean;
   busy: boolean;
@@ -300,7 +307,10 @@ interface AiCopilotDialogProps {
   incarnation: number | null;
   activeLayerId: string | null;
   onClose: () => void;
-  onRunPlan: (steps: CopilotStep[], onStepDone: (idx: number) => void) => Promise<void>;
+  onRunPlan: (
+    steps: CopilotStep[],
+    onStepDone: (idx: number) => void
+  ) => Promise<OfflinePlanRunResult>;
   onSnapshotUpdated?: (snapshot: DocumentSnapshot) => void;
 }
 
@@ -333,7 +343,10 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
   const [mode, setMode] = useState<"offline" | "vision-llm">("offline");
   const [prompt, setPrompt] = useState("");
   const [doneIdx, setDoneIdx] = useState<number>(-1);
+  const [failedIdx, setFailedIdx] = useState<number | null>(null);
   const [running, setRunning] = useState(false);
+  // Synchronous re-entry lock so rapid Cmd+Enter or double-clicks can never launch two plans in parallel.
+  const runningRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -426,22 +439,35 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
   const hasDoc = Boolean(documentId && incarnation !== null);
 
   const runOfflinePlan = async () => {
-    if (plannedSteps.length === 0) return;
+    if (plannedSteps.length === 0 || runningRef.current) return;
+    runningRef.current = true;
     setRunning(true);
     setErrorMsg(null);
+    setStatusMsg(null);
     setDoneIdx(-1);
+    setFailedIdx(null);
     try {
-      await onRunPlan(plannedSteps, (idx) => setDoneIdx(idx));
-      setStatusMsg(`Executed ${plannedSteps.length} real non-destructive GIMP steps.`);
+      const res = await onRunPlan(plannedSteps, (idx) => setDoneIdx(idx));
+      if (res.failedIdx !== null) {
+        setFailedIdx(res.failedIdx);
+        setErrorMsg(
+          res.error ??
+            `Stopped at step ${res.failedIdx + 1} (${plannedSteps[res.failedIdx]?.label ?? "step"}) after completing ${res.completed} of ${plannedSteps.length} steps.`
+        );
+      } else {
+        setStatusMsg(`Executed ${res.completed} real non-destructive GIMP steps.`);
+      }
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
 
   const runVisionArtDirectorPlan = async () => {
-    if (!documentId || incarnation === null || !prompt.trim()) return;
+    if (!documentId || incarnation === null || !prompt.trim() || runningRef.current) return;
+    runningRef.current = true;
     setRunning(true);
     setErrorMsg(null);
     setStatusMsg(null);
@@ -469,6 +495,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
@@ -479,11 +506,12 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     verify: boolean,
     origin: { documentId: string; incarnation: number } | null
   ) => {
-    if (!documentId || incarnation === null || stepsToRun.length === 0) return;
+    if (!documentId || incarnation === null || stepsToRun.length === 0 || runningRef.current) return;
     if (origin && (origin.documentId !== documentId || origin.incarnation !== incarnation)) {
       setErrorMsg("This plan was generated for another document. Re-run planning on the active document.");
       return;
     }
+    runningRef.current = true;
     setRunning(true);
     setErrorMsg(null);
     try {
@@ -507,6 +535,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
@@ -771,7 +800,7 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   e.stopPropagation();
-                  if (running || e.repeat) return;
+                  if (runningRef.current || running || e.repeat) return;
                   if (mode === "offline") void runOfflinePlan();
                   else void runVisionArtDirectorPlan();
                 }
@@ -797,19 +826,33 @@ export const AiCopilotDialog: React.FC<AiCopilotDialogProps> = ({
                     Works 100% offline with zero API calls — or switch to <strong>Multimodal Vision-LLM</strong> above to inspect pixels, critique composition, and self-verify results.
                   </div>
                 ) : (
-                  plannedSteps.map((st, idx) => (
-                    <div
-                      key={st.id}
-                      className="agent-step-row"
-                      style={{ background: doneIdx >= idx ? "rgba(34, 197, 94, 0.14)" : undefined }}
-                    >
-                      <div>
-                        <strong>{idx + 1}. {st.label}</strong>
-                        <div style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>{st.detail}</div>
+                  plannedSteps.map((st, idx) => {
+                    const isFailed = failedIdx === idx;
+                    const isOk = !isFailed && doneIdx >= idx;
+                    return (
+                      <div
+                        key={st.id}
+                        className="agent-step-row"
+                        style={{
+                          background: isFailed
+                            ? "rgba(239, 68, 68, 0.16)"
+                            : isOk
+                            ? "rgba(34, 197, 94, 0.14)"
+                            : undefined,
+                        }}
+                      >
+                        <div>
+                          <strong>{idx + 1}. {st.label}</strong>
+                          <div style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>{st.detail}</div>
+                        </div>
+                        {isFailed ? (
+                          <XCircle size={16} weight="fill" color="#F87171" aria-label="Step failed" />
+                        ) : isOk ? (
+                          <CheckCircle size={16} weight="fill" color="#4ADE80" aria-hidden="true" />
+                        ) : null}
                       </div>
-                      {doneIdx >= idx && <CheckCircle size={16} weight="fill" color="#4ADE80" aria-hidden="true" />}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             ) : (

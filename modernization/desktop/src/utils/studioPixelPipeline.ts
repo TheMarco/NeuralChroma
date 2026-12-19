@@ -133,16 +133,61 @@ export function premultiplyRgba8(src: Uint8ClampedArray | Uint8Array): Uint8Arra
   return out;
 }
 
-function bytesToFloat32Copy(bytes: Uint8Array): Float32Array {
+function bytesToFloat32ViewOrCopy(bytes: Uint8Array): Float32Array {
+  if (bytes.byteOffset % 4 === 0 && bytes.byteLength % 4 === 0) {
+    return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  }
   const aligned = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(aligned).set(bytes);
   return new Float32Array(aligned);
 }
 
-function bytesToUint16Copy(bytes: Uint8Array): Uint16Array {
+function bytesToUint16ViewOrCopy(bytes: Uint8Array): Uint16Array {
+  if (bytes.byteOffset % 2 === 0 && bytes.byteLength % 2 === 0) {
+    return new Uint16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+  }
   const aligned = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(aligned).set(bytes);
   return new Uint16Array(aligned);
+}
+
+/**
+ * Uploads a straight Float32 RGBA buffer to the currently bound WebGL2 TEXTURE_2D,
+ * optionally premultiplying in 256-row strips (~24 MB scratch on a 24 MP layer instead
+ * of allocating a full 384 MB premultiplied copy on the JS heap).
+ */
+export function uploadRgba32FTexture(
+  gl: WebGL2RenderingContext,
+  src: Float32Array,
+  w: number,
+  h: number,
+  premultiply: boolean
+): void {
+  if (!premultiply) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, src);
+    return;
+  }
+  if (typeof gl.texSubImage2D !== "function") {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, premultiplyRgbaF32(src));
+    return;
+  }
+  const stripRows = Math.max(1, Math.min(h, 256));
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+  const strip = new Float32Array(w * stripRows * 4);
+  for (let y = 0; y < h; y += stripRows) {
+    const rows = Math.min(stripRows, h - y);
+    const count = rows * w * 4;
+    const base = y * w * 4;
+    for (let i = 0; i < count; i += 4) {
+      const a = Math.max(0, Math.min(1, src[base + i + 3]));
+      strip[i] = src[base + i] * a;
+      strip[i + 1] = src[base + i + 1] * a;
+      strip[i + 2] = src[base + i + 2] * a;
+      strip[i + 3] = a;
+    }
+    const view = rows === stripRows ? strip : strip.subarray(0, count);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, w, rows, gl.RGBA, gl.FLOAT, view);
+  }
 }
 
 /**
@@ -175,19 +220,20 @@ export async function loadStudioSourceBuffer(
   let bitDepth: 8 | 32 = 8;
 
   if (res.bitDepth === 32) {
-    rgbaF32 = bytesToFloat32Copy(res.data);
-    rgba8 = float32ToRgba8(rgbaF32);
+    rgbaF32 = bytesToFloat32ViewOrCopy(res.data);
+    // Avoid duplicating a full-resolution 8-bit RGBA copy (~96 MB on 24 MP) when float data is authoritative.
+    rgba8 = new Uint8ClampedArray(0);
     bitDepth = 32;
   } else if (res.bitDepth === 16) {
-    const u16 = bytesToUint16Copy(res.data);
+    const u16 = bytesToUint16ViewOrCopy(res.data);
     rgbaF32 = new Float32Array(u16.length);
     for (let i = 0; i < u16.length; i++) {
       rgbaF32[i] = u16[i] / 65535;
     }
-    rgba8 = float32ToRgba8(rgbaF32);
+    rgba8 = new Uint8ClampedArray(0);
     bitDepth = 32;
   } else {
-    rgba8 = new Uint8ClampedArray(res.data.slice().buffer);
+    rgba8 = new Uint8ClampedArray(res.data.buffer, res.data.byteOffset, res.data.byteLength);
     bitDepth = 8;
   }
 
@@ -195,19 +241,27 @@ export async function loadStudioSourceBuffer(
   const pw = Math.max(1, Math.round(w * sc));
   const ph = Math.max(1, Math.round(h * sc));
 
-  const fullCanvas = document.createElement("canvas");
-  fullCanvas.width = w;
-  fullCanvas.height = h;
-  const fctx = fullCanvas.getContext("2d")!;
-  fctx.putImageData(new ImageData(new Uint8ClampedArray(rgba8), w, h), 0, 0);
-
   const previewCanvas = document.createElement("canvas");
   previewCanvas.width = pw;
   previewCanvas.height = ph;
   const pctx = previewCanvas.getContext("2d")!;
-  pctx.drawImage(fullCanvas, 0, 0, pw, ph);
-  const previewRgba = pctx.getImageData(0, 0, pw, ph).data;
-  const previewRgbaF32 = rgbaF32 ? downsampleRgbaFloat32(rgbaF32, w, h, pw, ph) : null;
+
+  let previewRgba: Uint8ClampedArray;
+  let previewRgbaF32: Float32Array | null = null;
+  if (rgbaF32) {
+    // Downsample directly from Float32 without ever allocating a full-res 2D canvas or full-res RGBA8 copy.
+    previewRgbaF32 = downsampleRgbaFloat32(rgbaF32, w, h, pw, ph);
+    previewRgba = float32ToRgba8(previewRgbaF32);
+    pctx.putImageData(new ImageData(new Uint8ClampedArray(previewRgba), pw, ph), 0, 0);
+  } else {
+    const fullCanvas = document.createElement("canvas");
+    fullCanvas.width = w;
+    fullCanvas.height = h;
+    const fctx = fullCanvas.getContext("2d")!;
+    fctx.putImageData(new ImageData(new Uint8ClampedArray(rgba8), w, h), 0, 0);
+    pctx.drawImage(fullCanvas, 0, 0, pw, ph);
+    previewRgba = pctx.getImageData(0, 0, pw, ph).data;
+  }
 
   return {
     w,

@@ -384,9 +384,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.duplicate", "layer", true, true, true,
-            "Duplicate a layer or group (including masks, filters, and parasites).",
-            json!({ "layerId": "string", "dx": "int? (-32768..32768)", "dy": "int? (-32768..32768)" }),
-            "{ layerId, dirtyRegions, snapshot }",
+            "Duplicate one or more layers or groups in a single undo step (including masks, filters, and parasites).",
+            json!({ "layerId": "string?", "layerIds": "string[]? (multi-layer single undo)", "dx": "int? (-32768..32768)", "dy": "int? (-32768..32768)" }),
+            "{ layerId, layerIds, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
         cmd_entry(
@@ -398,8 +398,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.delete", "layer", true, true, true,
-            "Delete a layer or layer group (undoable).",
-            json!({ "layerId": "string" }),
+            "Delete one or more layers or layer groups in a single undo step.",
+            json!({ "layerId": "string?", "layerIds": "string[]? (multi-layer single undo)" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
@@ -517,9 +517,10 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.setMode", "layer", true, true, true,
-            "Set a layer's blend mode.",
+            "Set the blend mode on one or more layers in a single undo step.",
             json!({
-                "layerId": "string",
+                "layerId": "string?",
+                "layerIds": "string[]? (multi-layer single undo)",
                 "mode": "GIMP layer mode nick valid for the target, e.g. 'normal', 'multiply', 'screen', 'overlay' or 'pass-through' (groups only)",
                 "preview": "bool? (default false)",
                 "baselineMode": "string? (original mode when committing a preview)"
@@ -550,8 +551,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.translate", "layer", true, true, true,
-            "Translate (move) a layer by (dx, dy) pixels.",
-            json!({ "layerId": "string", "dx": "int (-32768..32768)", "dy": "int (-32768..32768)" }),
+            "Translate (move) one or more layers by (dx, dy) pixels in a single undo step.",
+            json!({ "layerId": "string?", "layerIds": "string[]? (multi-layer single undo)", "dx": "int (-32768..32768)", "dy": "int (-32768..32768)" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "dx": 40, "dy": -20 }),
         ),
@@ -1061,8 +1062,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         // ================= OPACITY (4) =================
         cmd_entry(
             "opacity.begin", "opacity", false, false, true,
-            "Start an interactive live opacity drag gesture on a layer.",
-            json!({ "layerId": "string" }),
+            "Start an interactive live opacity drag gesture on one or more layers.",
+            json!({ "layerId": "string?", "layerIds": "string[]? (multi-layer single undo)" }),
             "{ gestureId, baseline, dirtyRegions }",
             json!({ "layerId": "$activeLayer" }),
         ),
@@ -1188,9 +1189,10 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         // ================= LIVE FILTERS (7) =================
         cmd_entry(
             "filter.previewBegin", "filter", false, false, true,
-            "Begin a live non-destructive GEGL/GIMP filter preview on a layer.",
+            "Begin a live GEGL/GIMP filter preview on a layer (non-destructive) or layer mask (merged into mask on commit).",
             json!({
                 "layerId": "string (required)",
+                "component": "'layer'|'mask'? (default 'layer')",
                 "operation": "string (required, see session.inventory.liveFilters for availability, e.g. gegl:gaussian-blur, gegl:exposure, gegl:levels, gegl:shadows-highlights, gimp:curves, gimp:color-balance)",
                 "name": "string?",
                 "properties": "operation-specific parameters using protocol names such as stdDevX and stdDevY"
@@ -1214,9 +1216,10 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "filter.commitLive", "filter", true, true, true,
-            "Attach and commit a non-destructive live GEGL/GIMP filter. In neuralchroma_batch_execute, pass { layerId, operation, name?, properties? } directly for single-step attachment (or { previewId } to commit an active preview).",
+            "Attach and commit a GEGL/GIMP filter on a layer (live NDE) or layer mask (merged into mask). In neuralchroma_batch_execute, pass { layerId, operation, component?, name?, properties? } directly for single-step attachment (or { previewId } to commit an active preview).",
             json!({
                 "layerId": "string? (single-step mode)",
+                "component": "'layer'|'mask'? (default 'layer')",
                 "operation": "string? (single-step mode)",
                 "name": "string?",
                 "properties": "object?",

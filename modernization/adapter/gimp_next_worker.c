@@ -68,6 +68,7 @@ str_eq (const gchar *a,
 }
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
+#include "core/gimplayermask.h"
 #include "core/gimplayer-floating-selection.h"
 #include "core/gimplayer-new.h"
 #include "core/gimplink.h"
@@ -105,6 +106,12 @@ typedef struct
 
 typedef struct
 {
+  GimpLayer *layer;
+  gdouble    baseline;
+} OpacityTarget;
+
+typedef struct
+{
   GimpImage          *image;
   gchar              *id;
   gchar              *name;
@@ -127,6 +134,7 @@ typedef struct
   GimpNextOpacity    *opacity;
   GimpLayer          *opacity_layer; /* borrowed from the gesture */
   gdouble             baseline;
+  GArray             *opacity_targets; /* extra OpacityTarget entries for multi-select */
   GimpNextPaint      *paint;
   GimpDrawable       *paint_drawable;
   GimpNextPaintTool   paint_tool;
@@ -379,6 +387,109 @@ lookup_layer (Request     *r,
   if (! layer)
     fail (r, "INVALID_TARGET", "Layer not found in document", key);
   return layer;
+}
+
+static gboolean
+layer_has_ancestor_in_array (GimpLayer *layer,
+                             GPtrArray *array)
+{
+  GimpLayer *parent = gimp_layer_get_parent (layer);
+
+  while (parent)
+    {
+      guint i;
+      for (i = 0; i < array->len; i++)
+        {
+          if (g_ptr_array_index (array, i) == parent)
+            return TRUE;
+        }
+      parent = gimp_layer_get_parent (parent);
+    }
+  return FALSE;
+}
+
+static GPtrArray *
+resolve_target_layers (Request   *r,
+                       GimpLayer *primary,
+                       gboolean   prune_descendants)
+{
+  GPtrArray *targets = g_ptr_array_new ();
+
+  if (json_object_has_member (r->args, "layerIds"))
+    {
+      JsonNode  *ids_node = json_object_get_member (r->args, "layerIds");
+      JsonArray *arr;
+      guint      len;
+      guint      i;
+
+      if (! ids_node || ! JSON_NODE_HOLDS_ARRAY (ids_node))
+        {
+          g_ptr_array_unref (targets);
+          invalid (r, "layerIds");
+          return NULL;
+        }
+      arr = json_node_get_array (ids_node);
+      len = json_array_get_length (arr);
+      if (len < 1 || len > 256)
+        {
+          g_ptr_array_unref (targets);
+          invalid (r, "layerIds");
+          return NULL;
+        }
+      for (i = 0; i < len; i++)
+        {
+          const gchar *lid = array_string (arr, i);
+          GimpLayer   *found;
+          guint        j;
+          gboolean     dup = FALSE;
+
+          if (! lid)
+            {
+              g_ptr_array_unref (targets);
+              invalid (r, "layerIds");
+              return NULL;
+            }
+          found = find_layer (r->doc->image, lid);
+          if (! found)
+            {
+              g_ptr_array_unref (targets);
+              fail (r, "INVALID_TARGET", "Layer not found in document", "layerIds");
+              return NULL;
+            }
+          for (j = 0; j < targets->len; j++)
+            {
+              if (g_ptr_array_index (targets, j) == found)
+                {
+                  dup = TRUE;
+                  break;
+                }
+            }
+          if (! dup)
+            g_ptr_array_add (targets, found);
+        }
+      if (prune_descendants && targets->len > 1)
+        {
+          GPtrArray *pruned = g_ptr_array_new ();
+          for (i = 0; i < targets->len; i++)
+            {
+              GimpLayer *candidate = g_ptr_array_index (targets, i);
+              if (! layer_has_ancestor_in_array (candidate, targets))
+                g_ptr_array_add (pruned, candidate);
+            }
+          g_ptr_array_unref (targets);
+          targets = pruned;
+        }
+      return targets;
+    }
+
+  if (! primary)
+    {
+      g_ptr_array_unref (targets);
+      fail (r, "INVALID_TARGET", "Layer not found in document", "layerId");
+      return NULL;
+    }
+  g_ptr_array_add (targets, primary);
+  return targets;
 }
 
 static GimpDrawableFilter *
@@ -1676,8 +1787,29 @@ read_thumbnail (Request *r)
 }
 
 static void
+clear_opacity_targets (Document *doc,
+                       gboolean  restore_baselines)
+{
+  guint i;
+
+  if (! doc->opacity_targets)
+    return;
+  for (i = 0; i < doc->opacity_targets->len; i++)
+    {
+      OpacityTarget *t = &g_array_index (doc->opacity_targets, OpacityTarget, i);
+      if (restore_baselines && t->layer && gimp_item_is_attached (GIMP_ITEM (t->layer)))
+        gimp_layer_set_opacity (t->layer, t->baseline, FALSE);
+      g_clear_object (&t->layer);
+    }
+  g_clear_pointer (&doc->opacity_targets, g_array_unref);
+  if (restore_baselines && doc->image)
+    gimp_image_flush (doc->image);
+}
+
+static void
 cancel_interaction (Document *doc)
 {
+  clear_opacity_targets (doc, TRUE);
   g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
   doc->opacity_layer = NULL;
   g_clear_pointer (&doc->paint, gimp_next_paint_cancel);
@@ -2417,33 +2549,69 @@ add_layer (Request   *r,
            GimpLayer *original)
 {
   GimpImage *image = r->doc->image;
-  GimpLayer *layer;
+  GimpLayer *layer = NULL;
 
-  if (original)
+  if (original || str_eq (r->command, "layer.duplicate"))
     {
-      gint64 dx = 0, dy = 0;
-      gboolean has_shift = FALSE;
+      GPtrArray *targets = resolve_target_layers (r, original, TRUE);
+      gint64     dx = 0, dy = 0;
+      gboolean   has_shift = FALSE;
+      gboolean   grouped = FALSE;
+      JsonArray *created_ids = NULL;
+      guint      i;
+
+      if (! targets)
+        return FALSE;
       if (json_object_has_member (r->args, "dx"))
         {
           if (! get_int (r->args, "dx", &dx) || dx < -32768 || dx > 32768)
-            return invalid (r, "dx");
+            {
+              g_ptr_array_unref (targets);
+              return invalid (r, "dx");
+            }
           has_shift = has_shift || (dx != 0);
         }
       if (json_object_has_member (r->args, "dy"))
         {
           if (! get_int (r->args, "dy", &dy) || dy < -32768 || dy > 32768)
-            return invalid (r, "dy");
+            {
+              g_ptr_array_unref (targets);
+              return invalid (r, "dy");
+            }
           has_shift = has_shift || (dy != 0);
         }
-      if (has_shift)
-        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Duplicate & move layer");
-      layer = gimp_next_duplicate_layer (original);
-      if (layer)
-        remap_duplicated_subtree_uids (GIMP_ITEM (layer));
-      if (layer && has_shift)
-        gimp_item_translate (GIMP_ITEM (layer), (gint) dx, (gint) dy, TRUE);
-      if (has_shift)
+      grouped = (targets->len > 1) || has_shift;
+      created_ids = json_array_new ();
+      if (grouped)
+        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD,
+                                     has_shift
+                                       ? (targets->len > 1 ? "Duplicate & move layers" : "Duplicate & move layer")
+                                       : "Duplicate layers");
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpLayer *src = g_ptr_array_index (targets, i);
+          GimpLayer *dup = gimp_next_duplicate_layer (src);
+          g_autofree gchar *dup_id_str = NULL;
+
+          if (! dup)
+            {
+              if (grouped)
+                gimp_image_undo_group_end (image);
+              json_array_unref (created_ids);
+              g_ptr_array_unref (targets);
+              return fail (r, "FAILED", "Cannot duplicate layer", "layerId");
+            }
+          remap_duplicated_subtree_uids (GIMP_ITEM (dup));
+          if (has_shift)
+            gimp_item_translate (GIMP_ITEM (dup), (gint) dx, (gint) dy, TRUE);
+          dup_id_str = g_strdup_printf ("layer-%d", gimp_item_get_id (GIMP_ITEM (dup)));
+          json_array_add_string_element (created_ids, dup_id_str);
+          layer = dup;
+        }
+      if (grouped)
         gimp_image_undo_group_end (image);
+      g_ptr_array_unref (targets);
+      json_object_set_array_member (r->data, "layerIds", created_ids);
     }
   else
     {
@@ -2637,16 +2805,38 @@ static gboolean
 change_layer (Request   *r,
               GimpLayer *layer)
 {
-  GimpItem *target = GIMP_ITEM (layer);
+  GimpItem *target = layer ? GIMP_ITEM (layer) : NULL;
   gboolean  value;
 
   if (str_eq (r->command, "layer.duplicate"))
     return add_layer (r, layer);
   if (str_eq (r->command, "layer.delete"))
     {
-      if (gimp_item_is_content_locked (target, NULL))
-        return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
-      gimp_image_remove_layer (r->doc->image, layer, TRUE, NULL);
+      GPtrArray *targets = resolve_target_layers (r, layer, TRUE);
+      guint      i;
+
+      if (! targets)
+        return FALSE;
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpLayer *l = g_ptr_array_index (targets, i);
+          if (gimp_item_is_content_locked (GIMP_ITEM (l), NULL))
+            {
+              g_ptr_array_unref (targets);
+              return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+            }
+        }
+      if (targets->len > 1)
+        gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_IMAGE_ITEM_REMOVE, "Delete layers");
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpLayer *l = g_ptr_array_index (targets, i);
+          if (gimp_item_is_attached (GIMP_ITEM (l)))
+            gimp_image_remove_layer (r->doc->image, l, TRUE, NULL);
+        }
+      if (targets->len > 1)
+        gimp_image_undo_group_end (r->doc->image);
+      g_ptr_array_unref (targets);
     }
   else if (str_eq (r->command, "layer.addAlpha"))
     {
@@ -2729,41 +2919,101 @@ change_layer (Request   *r,
     }
   else if (str_eq (r->command, "layer.setMode"))
     {
-      GimpLayerModeContext context = GIMP_IS_GROUP_LAYER (layer) ?
-                                     GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
-      gint                 mode;
-      gboolean             preview_only = FALSE;
+      GPtrArray *targets = resolve_target_layers (r, layer, FALSE);
+      gint       mode;
+      gboolean   preview_only = FALSE;
+      gboolean   has_baseline = FALSE;
+      gint       baseline = 0;
+      guint      i;
 
-      if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "mode"), &mode) ||
-          ! (gimp_layer_mode_get_context (mode) & context))
-        return invalid (r, "mode");
+      if (! targets)
+        return FALSE;
+      if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "mode"), &mode))
+        {
+          g_ptr_array_unref (targets);
+          return invalid (r, "mode");
+        }
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpLayer           *l = g_ptr_array_index (targets, i);
+          GimpLayerModeContext ctx = GIMP_IS_GROUP_LAYER (l) ?
+                                     GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
+          if (! (gimp_layer_mode_get_context (mode) & ctx))
+            {
+              g_ptr_array_unref (targets);
+              return invalid (r, "mode");
+            }
+        }
       if (json_object_has_member (r->args, "preview") &&
           ! get_bool (r->args, "preview", &preview_only))
-        return invalid (r, "preview");
+        {
+          g_ptr_array_unref (targets);
+          return invalid (r, "preview");
+        }
+      if (! preview_only && json_object_has_member (r->args, "baselineMode"))
+        {
+          GimpLayer           *base_layer = layer ? layer : g_ptr_array_index (targets, 0);
+          GimpLayerModeContext base_ctx = GIMP_IS_GROUP_LAYER (base_layer) ?
+                                          GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
+          if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "baselineMode"), &baseline) ||
+              ! (gimp_layer_mode_get_context (baseline) & base_ctx))
+            {
+              g_ptr_array_unref (targets);
+              return invalid (r, "baselineMode");
+            }
+          has_baseline = TRUE;
+        }
 
       if (preview_only)
         {
-          if (gimp_layer_get_mode (layer) == mode)
+          gboolean any_changed = FALSE;
+          for (i = 0; i < targets->len; i++)
+            {
+              GimpLayer *l = g_ptr_array_index (targets, i);
+              if (gimp_layer_get_mode (l) != mode)
+                {
+                  gimp_layer_set_mode (l, mode, FALSE);
+                  any_changed = TRUE;
+                }
+            }
+          g_ptr_array_unref (targets);
+          if (! any_changed)
             return TRUE;
-          gimp_layer_set_mode (layer, mode, FALSE);
         }
       else
         {
-          if (json_object_has_member (r->args, "baselineMode"))
+          guint changed_count = 0;
+
+          if (has_baseline)
             {
-              gint baseline;
-              if (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "baselineMode"), &baseline) ||
-                  ! (gimp_layer_mode_get_context (baseline) & context))
-                return invalid (r, "baselineMode");
-              if (gimp_layer_get_mode (layer) != baseline)
-                gimp_layer_set_mode (layer, baseline, FALSE);
+              GimpLayer *base_layer = layer ? layer : g_ptr_array_index (targets, 0);
+              if (gimp_layer_get_mode (base_layer) != baseline)
+                gimp_layer_set_mode (base_layer, baseline, FALSE);
             }
-          if (gimp_layer_get_mode (layer) == mode)
+          for (i = 0; i < targets->len; i++)
             {
+              GimpLayer *l = g_ptr_array_index (targets, i);
+              if (gimp_layer_get_mode (l) != mode)
+                changed_count++;
+            }
+          if (changed_count == 0)
+            {
+              g_ptr_array_unref (targets);
               r->doc->revision++;
               return TRUE;
             }
-          gimp_layer_set_mode (layer, mode, TRUE);
+          if (changed_count > 1)
+            gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_ITEM_PROPERTIES,
+                                         "Set layers blend mode");
+          for (i = 0; i < targets->len; i++)
+            {
+              GimpLayer *l = g_ptr_array_index (targets, i);
+              if (gimp_layer_get_mode (l) != mode)
+                gimp_layer_set_mode (l, mode, TRUE);
+            }
+          if (changed_count > 1)
+            gimp_image_undo_group_end (r->doc->image);
+          g_ptr_array_unref (targets);
         }
     }
   else if (str_eq (r->command, "layer.alignCenter"))
@@ -2781,17 +3031,41 @@ change_layer (Request   *r,
     }
   else if (str_eq (r->command, "layer.translate"))
     {
-      gint64 dx, dy;
+      GPtrArray *targets;
+      gint64     dx, dy;
+      guint      i;
 
       if (! get_int (r->args, "dx", &dx) || dx < -32768 || dx > 32768)
         return invalid (r, "dx");
       if (! get_int (r->args, "dy", &dy) || dy < -32768 || dy > 32768)
         return invalid (r, "dy");
+      targets = resolve_target_layers (r, layer, TRUE);
+      if (! targets)
+        return FALSE;
       if (! dx && ! dy)
-        return TRUE;
-      if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
-        return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
-      gimp_item_translate (target, dx, dy, TRUE);
+        {
+          g_ptr_array_unref (targets);
+          return TRUE;
+        }
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpItem *it = GIMP_ITEM (g_ptr_array_index (targets, i));
+          if (gimp_item_is_content_locked (it, NULL) || gimp_item_is_position_locked (it, NULL))
+            {
+              g_ptr_array_unref (targets);
+              return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
+            }
+        }
+      if (targets->len > 1)
+        gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_ITEM_DISPLACE, "Move layers");
+      for (i = 0; i < targets->len; i++)
+        {
+          GimpItem *it = GIMP_ITEM (g_ptr_array_index (targets, i));
+          gimp_item_translate (it, (gint) dx, (gint) dy, TRUE);
+        }
+      if (targets->len > 1)
+        gimp_image_undo_group_end (r->doc->image);
+      g_ptr_array_unref (targets);
     }
   else if (str_eq (r->command, "layer.setVisibility"))
     {
@@ -3066,10 +3340,21 @@ opacity_command (Request *r)
   if (str_eq (r->command, "opacity.update"))
     {
       gdouble value;
+      guint   i;
 
       if (! get_number (r->args, "opacity", &value) || value < 0.0 || value > 1.0)
         return invalid (r, "opacity");
       gimp_next_opacity_update (doc->opacity, value);
+      if (doc->opacity_targets)
+        {
+          for (i = 0; i < doc->opacity_targets->len; i++)
+            {
+              OpacityTarget *t = &g_array_index (doc->opacity_targets, OpacityTarget, i);
+              if (t->layer && gimp_item_is_attached (GIMP_ITEM (t->layer)))
+                gimp_layer_set_opacity (t->layer, value, FALSE);
+            }
+          gimp_image_flush (doc->image);
+        }
       json_object_set_double_member (r->data, "opacity", gimp_layer_get_opacity (doc->opacity_layer));
     }
   else if (str_eq (r->command, "opacity.cancel"))
@@ -3079,14 +3364,66 @@ opacity_command (Request *r)
     }
   else
     {
-      gboolean changed = gimp_layer_get_opacity (doc->opacity_layer) != doc->baseline;
+      if (doc->opacity_targets && doc->opacity_targets->len > 0)
+        {
+          GimpLayer *primary = doc->opacity_layer;
+          gdouble    final_val = gimp_layer_get_opacity (primary);
+          gdouble    primary_baseline = doc->baseline;
+          guint      changed_count = (final_val != primary_baseline) ? 1u : 0u;
+          guint      i;
 
-      g_clear_pointer (&doc->opacity, gimp_next_opacity_commit);
-      doc->opacity_layer = NULL;
-      g_clear_pointer (&doc->interaction, g_free);
-      if (changed)
-        doc->revision++;
-      json_object_set_boolean_member (r->data, "committed", changed);
+          for (i = 0; i < doc->opacity_targets->len; i++)
+            {
+              OpacityTarget *t = &g_array_index (doc->opacity_targets, OpacityTarget, i);
+              if (t->layer && gimp_item_is_attached (GIMP_ITEM (t->layer)) &&
+                  final_val != t->baseline)
+                changed_count++;
+            }
+
+          /* Restore all baselines without undo, then commit all changed layers in ONE undo step. */
+          g_clear_pointer (&doc->opacity, gimp_next_opacity_cancel);
+          for (i = 0; i < doc->opacity_targets->len; i++)
+            {
+              OpacityTarget *t = &g_array_index (doc->opacity_targets, OpacityTarget, i);
+              if (t->layer && gimp_item_is_attached (GIMP_ITEM (t->layer)))
+                gimp_layer_set_opacity (t->layer, t->baseline, FALSE);
+            }
+
+          if (changed_count > 0)
+            {
+              if (changed_count > 1)
+                gimp_image_undo_group_start (doc->image, GIMP_UNDO_GROUP_ITEM_PROPERTIES,
+                                             "Set layers opacity");
+              if (final_val != primary_baseline && gimp_item_is_attached (GIMP_ITEM (primary)))
+                gimp_layer_set_opacity (primary, final_val, TRUE);
+              for (i = 0; i < doc->opacity_targets->len; i++)
+                {
+                  OpacityTarget *t = &g_array_index (doc->opacity_targets, OpacityTarget, i);
+                  if (t->layer && gimp_item_is_attached (GIMP_ITEM (t->layer)) &&
+                      final_val != t->baseline)
+                    gimp_layer_set_opacity (t->layer, final_val, TRUE);
+                }
+              if (changed_count > 1)
+                gimp_image_undo_group_end (doc->image);
+              gimp_image_flush (doc->image);
+              doc->revision++;
+            }
+          clear_opacity_targets (doc, FALSE);
+          doc->opacity_layer = NULL;
+          g_clear_pointer (&doc->interaction, g_free);
+          json_object_set_boolean_member (r->data, "committed", changed_count > 0);
+        }
+      else
+        {
+          gboolean changed = gimp_layer_get_opacity (doc->opacity_layer) != doc->baseline;
+
+          g_clear_pointer (&doc->opacity, gimp_next_opacity_commit);
+          doc->opacity_layer = NULL;
+          g_clear_pointer (&doc->interaction, g_free);
+          if (changed)
+            doc->revision++;
+          json_object_set_boolean_member (r->data, "committed", changed);
+        }
     }
   return TRUE;
 }
@@ -10186,9 +10523,20 @@ layer_command (Request *r)
     return add_layer (r, NULL);
   if (str_eq (cmd, "text.create"))
     return change_text (r, NULL);
-  layer = lookup_layer (r, "layerId");
-  if (! layer)
-    return FALSE;
+  if ((str_eq (cmd, "layer.duplicate") || str_eq (cmd, "layer.delete") ||
+       str_eq (cmd, "layer.setMode") || str_eq (cmd, "layer.translate") ||
+       str_eq (cmd, "opacity.begin")) &&
+      json_object_has_member (r->args, "layerIds") &&
+      ! json_object_has_member (r->args, "layerId"))
+    {
+      layer = NULL;
+    }
+  else
+    {
+      layer = lookup_layer (r, "layerId");
+      if (! layer)
+        return FALSE;
+    }
   if (str_eq (cmd, "layer.exportPng"))
     return export_layer_png_cmd (r, layer);
   if (str_eq (cmd, "layer.setClipping"))
@@ -10233,9 +10581,33 @@ layer_command (Request *r)
     return mask_background (r, layer);
   if (str_eq (cmd, "opacity.begin"))
     {
-      doc->opacity_layer = layer;
-      doc->baseline = gimp_layer_get_opacity (layer);
-      doc->opacity = gimp_next_opacity_begin (layer);
+      GPtrArray *targets = resolve_target_layers (r, layer, FALSE);
+      GimpLayer *primary;
+      guint      i;
+
+      if (! targets)
+        return FALSE;
+      primary = layer ? layer : g_ptr_array_index (targets, 0);
+      doc->opacity_layer = primary;
+      doc->baseline = gimp_layer_get_opacity (primary);
+      doc->opacity = gimp_next_opacity_begin (primary);
+      clear_opacity_targets (doc, FALSE);
+      if (targets->len > 1)
+        {
+          doc->opacity_targets = g_array_new (FALSE, FALSE, sizeof (OpacityTarget));
+          for (i = 0; i < targets->len; i++)
+            {
+              GimpLayer *l = g_ptr_array_index (targets, i);
+              if (l != primary)
+                {
+                  OpacityTarget t;
+                  t.layer = g_object_ref (l);
+                  t.baseline = gimp_layer_get_opacity (l);
+                  g_array_append_val (doc->opacity_targets, t);
+                }
+            }
+        }
+      g_ptr_array_unref (targets);
       start_interaction (r, "gestureId", "gesture");
       json_object_set_double_member (r->data, "baseline", doc->baseline);
       return TRUE;
@@ -10243,7 +10615,23 @@ layer_command (Request *r)
   if (str_eq (cmd, "paint.begin"))
     return paint_begin (r, layer);
   if (str_eq (cmd, "filter.previewBegin"))
-    return preview_begin (r, GIMP_DRAWABLE (layer));
+    {
+      const gchar  *comp = optional_string (r->args, "component", "layer");
+      GimpDrawable *target_drawable = GIMP_DRAWABLE (layer);
+
+      if (! comp || (! str_eq (comp, "layer") && ! str_eq (comp, "mask")))
+        return invalid (r, "component");
+      if (str_eq (comp, "mask"))
+        {
+          GimpLayerMask *mask = gimp_layer_get_mask (layer);
+          if (! mask)
+            return fail (r, "INVALID_TARGET", "Layer has no mask", "component");
+          if (gimp_item_get_lock_content (GIMP_ITEM (mask)))
+            return fail (r, "TARGET_LOCKED", "Mask content is locked", "layerId");
+          target_drawable = GIMP_DRAWABLE (mask);
+        }
+      return preview_begin (r, target_drawable);
+    }
   if (g_str_has_prefix (cmd, "filter."))
     return change_filter (r, GIMP_DRAWABLE (layer));
   if (g_str_has_prefix (cmd, "mask."))

@@ -38,6 +38,7 @@
 #include "core/gimpimage-undo.h"
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
+#include "core/gimplayermask.h"
 #include "core/gimplayer-new.h"
 #include "core/gimplink.h"
 #include "core/gimplinklayer.h"
@@ -2141,6 +2142,28 @@ gimp_next_filter_commit_live (GimpDrawableFilter *filter)
 {
   GimpDrawable *drawable = gimp_drawable_filter_get_drawable (filter);
   GimpImage    *image = gimp_item_get_image (GIMP_ITEM (drawable));
+
+  /* Upstream GIMP does not serialize NDE filter stacks on layer masks in XCF;
+   * merge destructively into the mask buffer (matching gimpfiltertool.c) so the
+   * result persists across XCF/PSD saves with a single native undo entry.
+   */
+  if (GIMP_IS_LAYER_MASK (drawable))
+    {
+      if (! gimp_image_undo_is_enabled (image))
+        {
+          gimp_next_filter_preview_abort (filter);
+          return FALSE;
+        }
+      if (! gimp_drawable_has_filter (drawable, GIMP_FILTER (filter)))
+        gimp_drawable_filter_apply (filter, NULL);
+      if (! gimp_drawable_filter_commit (filter, FALSE, NULL, FALSE))
+        {
+          gimp_next_filter_preview_abort (filter);
+          return FALSE;
+        }
+      gimp_image_flush (image);
+      return TRUE;
+    }
 
   /* A push while undo is frozen dirties the image even though it fails. */
   if (! gimp_image_undo_is_enabled (image) ||

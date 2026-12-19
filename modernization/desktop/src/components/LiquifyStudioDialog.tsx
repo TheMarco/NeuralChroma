@@ -18,9 +18,9 @@ import {
   float32ToRgba8,
   loadStudioSourceBuffer,
   premultiplyRgba8,
-  premultiplyRgbaF32,
   renderWebGL2ToFloat32,
   rgba8ToFloat32,
+  uploadRgba32FTexture,
   warpLiquifyFloat32,
 } from "../utils/studioPixelPipeline";
 
@@ -342,7 +342,6 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         // Full 32-bit float GPU render target (with exact pure-TS Float32 fallback!) — premultiplied filtering, zero 8-bit quantization!
         let gpuF32: Float32Array | null = null;
         try {
-          const premulF32 = premultiplyRgbaF32(src.rgbaF32);
           gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
             const hasLin = Boolean(gl.getExtension("OES_texture_float_linear"));
             if (!hasLin) return false;
@@ -375,7 +374,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+              uploadRgba32FTexture(gl, src.rgbaF32!, src.w, src.h, true);
               if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
               gl.bindTexture(gl.TEXTURE_2D, dispTex);

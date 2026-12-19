@@ -255,6 +255,24 @@ interface CachedTile {
 
 const TILE_SIZE = 256;
 const MAX_CACHED_TILES = 384;
+
+/**
+ * Computes a dynamic LRU tile ceiling large enough to hold the entire visible viewport
+ * (including 4K/5K HiDPI displays and rotated views) with >= 2.5x headroom so panning
+ * never evicts currently visible tiles.
+ */
+export function computeTileCacheLimit(
+  cssWidth: number,
+  cssHeight: number,
+  dpr = 1
+): number {
+  const scale = Math.max(1, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
+  const effW = Math.max(256, (Number.isFinite(cssWidth) ? cssWidth : 1024) * scale);
+  const effH = Math.max(256, (Number.isFinite(cssHeight) ? cssHeight : 768) * scale);
+  const cols = Math.ceil(effW / TILE_SIZE) + 4;
+  const rows = Math.ceil(effH / TILE_SIZE) + 4;
+  return Math.min(2048, Math.max(MAX_CACHED_TILES, Math.ceil(cols * rows * 2.5)));
+}
 const MAX_IN_FLIGHT = 2;
 const MAX_LASSO_POINTS = 3900;
 
@@ -5216,11 +5234,12 @@ export class TileCanvasController {
   }
 
   private evictOldTiles(): void {
-    if (this.tiles.size <= MAX_CACHED_TILES) return;
+    const limit = computeTileCacheLimit(this.cssWidth, this.cssHeight, this.dpr);
+    if (this.tiles.size <= limit) return;
     const entries = Array.from(this.tiles.values()).sort(
       (a, b) => a.lastUsed - b.lastUsed
     );
-    const excess = this.tiles.size - MAX_CACHED_TILES;
+    const excess = this.tiles.size - limit;
     for (let i = 0; i < excess; i++) {
       this.gl.deleteTexture(entries[i].texture);
       this.tiles.delete(entries[i].key);
@@ -6090,22 +6109,24 @@ export class TileCanvasController {
         ctx.save();
         ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
         const tw = ctx.measureText(badge).width + 14;
-        ctx.fillStyle = "rgba(15, 20, 30, 0.92)";
-        ctx.beginPath();
-        ctx.roundRect(bx, by, tw, 20, 5);
-        ctx.fill();
-        ctx.strokeStyle =
-          this.activeSelectionOp === "add"
-            ? "rgba(56, 189, 248, 0.7)"
-            : this.activeSelectionOp === "subtract"
-            ? "rgba(244, 63, 94, 0.75)"
-            : this.activeSelectionOp === "intersect"
-            ? "rgba(250, 204, 21, 0.75)"
-            : "rgba(255, 255, 255, 0.16)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = "#F8FAFC";
-        ctx.fillText(badge, bx + 7, by + 13.5);
+        withUprightAt(bx + tw * 0.5, by + 10, () => {
+          ctx.fillStyle = "rgba(15, 20, 30, 0.92)";
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 20, 5);
+          ctx.fill();
+          ctx.strokeStyle =
+            this.activeSelectionOp === "add"
+              ? "rgba(56, 189, 248, 0.7)"
+              : this.activeSelectionOp === "subtract"
+              ? "rgba(244, 63, 94, 0.75)"
+              : this.activeSelectionOp === "intersect"
+              ? "rgba(250, 204, 21, 0.75)"
+              : "rgba(255, 255, 255, 0.16)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = "#F8FAFC";
+          ctx.fillText(badge, bx + 7, by + 13.5);
+        });
         ctx.restore();
       }
     }
@@ -6294,15 +6315,17 @@ export class TileCanvasController {
       const tw = ctx.measureText(badge).width + 18;
       const bx = cx;
       const by = Math.max(6, cy - 28);
-      ctx.fillStyle = isExpand ? "rgba(76, 29, 149, 0.92)" : "rgba(20, 21, 23, 0.92)";
-      ctx.beginPath();
-      ctx.roundRect(bx, by, tw, 22, 6);
-      ctx.fill();
-      ctx.strokeStyle = isExpand ? "rgba(196, 181, 253, 0.65)" : "rgba(241, 243, 245, 0.16)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = "#F8FAFC";
-      ctx.fillText(badge, bx + 9, by + 15);
+      withUprightAt(bx + tw * 0.5, by + 11, () => {
+        ctx.fillStyle = isExpand ? "rgba(76, 29, 149, 0.92)" : "rgba(20, 21, 23, 0.92)";
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw, 22, 6);
+        ctx.fill();
+        ctx.strokeStyle = isExpand ? "rgba(196, 181, 253, 0.65)" : "rgba(241, 243, 245, 0.16)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#F8FAFC";
+        ctx.fillText(badge, bx + 9, by + 15);
+      });
       ctx.restore();
     }
 
@@ -6470,15 +6493,17 @@ export class TileCanvasController {
         const tw = ctx.measureText(tag).width + 10;
         const bx = cx - tw * 0.5;
         const by = cy - Math.max(14, r) - 20;
-        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
-        ctx.beginPath();
-        ctx.roundRect(bx, by, tw, 16, 4);
-        ctx.fill();
-        ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = "#FDE68A";
-        ctx.fillText(tag, bx + 5, by + 11.5);
+        withUprightAt(cx, by + 8, () => {
+          ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 16, 4);
+          ctx.fill();
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = "#FDE68A";
+          ctx.fillText(tag, bx + 5, by + 11.5);
+        });
       } else {
         // Transient hardness inner ring preview when adjusting with { / }
         if (performance.now() < this.hardnessHudUntil) {
@@ -6530,15 +6555,17 @@ export class TileCanvasController {
           const tw = ctx.measureText(invertedLabel).width + 10;
           const bx = cx - tw * 0.5;
           const by = cy - r - 20;
-          ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
-          ctx.beginPath();
-          ctx.roundRect(bx, by, tw, 16, 4);
-          ctx.fill();
-          ctx.strokeStyle = this.tool === "dodge" ? "#F97316" : "#FACC15";
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.fillStyle = "#F8FAFC";
-          ctx.fillText(invertedLabel, bx + 5, by + 11.5);
+          withUprightAt(cx, by + 8, () => {
+            ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+            ctx.beginPath();
+            ctx.roundRect(bx, by, tw, 16, 4);
+            ctx.fill();
+            ctx.strokeStyle = this.tool === "dodge" ? "#F97316" : "#FACC15";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.fillStyle = "#F8FAFC";
+            ctx.fillText(invertedLabel, bx + 5, by + 11.5);
+          });
         }
       }
       // Lazy Nezumi weighted pull-string tether when stabilizer active
@@ -6620,10 +6647,12 @@ export class TileCanvasController {
         ctx.strokeRect(Math.round(ax) + 0.5, Math.round(ay) + 0.5, Math.round(aw), Math.round(ah));
         const tag = `${ab.name} · ${ab.width}×${ab.height}`;
         const tw = ctx.measureText(tag).width;
-        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
-        ctx.fillRect(ax, ay - 22, tw + 12, 18);
-        ctx.fillStyle = "#93C5FD";
-        ctx.fillText(tag, ax + 6, ay - 9);
+        withUprightAt(ax + (tw + 12) * 0.5, ay - 13, () => {
+          ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+          ctx.fillRect(ax, ay - 22, tw + 12, 18);
+          ctx.fillStyle = "#93C5FD";
+          ctx.fillText(tag, ax + 6, ay - 9);
+        });
       }
       ctx.restore();
     }
@@ -6660,10 +6689,12 @@ export class TileCanvasController {
         const txt = `${Math.round(pxVal)}`;
         ctx.font = "600 10px -apple-system, BlinkMacSystemFont, monospace";
         const tw = ctx.measureText(txt).width;
-        ctx.fillStyle = "#F43F5E";
-        ctx.fillRect(mx - tw * 0.5 - 4, my - 8, tw + 8, 15);
-        ctx.fillStyle = "#FFFFFF";
-        ctx.fillText(txt, mx - tw * 0.5, my + 3);
+        withUprightAt(mx, my - 0.5, () => {
+          ctx.fillStyle = "#F43F5E";
+          ctx.fillRect(mx - tw * 0.5 - 4, my - 8, tw + 8, 15);
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillText(txt, mx - tw * 0.5, my + 3);
+        });
       };
       ctx.save();
       const aMidX = a.x + a.width * 0.5;
@@ -6713,12 +6744,15 @@ export class TileCanvasController {
       ctx.arc(hx, hy, 7, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+      const handleLabel = this.directHandle.label;
       ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
-      const tw = ctx.measureText(this.directHandle.label).width;
-      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
-      ctx.fillRect(hx + 12, hy - 11, tw + 12, 20);
-      ctx.fillStyle = "#E0F2FE";
-      ctx.fillText(this.directHandle.label, hx + 18, hy + 3);
+      const tw = ctx.measureText(handleLabel).width;
+      withUprightAt(hx + 12 + (tw + 12) * 0.5, hy - 1, () => {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        ctx.fillRect(hx + 12, hy - 11, tw + 12, 20);
+        ctx.fillStyle = "#E0F2FE";
+        ctx.fillText(handleLabel, hx + 18, hy + 3);
+      });
       ctx.restore();
     }
 
@@ -6911,67 +6945,111 @@ export class TileCanvasController {
       ctx.fillStyle = "rgba(226, 232, 240, 0.72)";
       ctx.strokeStyle = "rgba(226, 232, 240, 0.34)";
 
-      // Top horizontal ruler ticks
-      const minDocX = Math.floor((R - this.panX) / this.zoom / minorStep) * minorStep;
-      const maxDocX = Math.ceil((this.cssWidth - this.panX) / this.zoom / minorStep) * minorStep;
+      // Project document coordinates along the ruler axes so mirrored and rotated views stay accurate.
+      const pTopL = this.cssToDoc(R, R);
+      const pTopR = this.cssToDoc(this.cssWidth, R);
+      const pBotL = this.cssToDoc(R, this.cssHeight);
+      const isRotated = Math.abs(this.viewRotationDeg) > 0.05;
+
       ctx.beginPath();
-      for (let d = minDocX; d <= maxDocX; d += minorStep) {
-        const sx = Math.round(this.panX + d * this.zoom) + 0.5;
-        if (sx <= R) continue;
-        const isMajor = Math.abs(d % majorStep) < 0.001;
-        ctx.moveTo(sx, isMajor ? 5 : 14);
-        ctx.lineTo(sx, R);
-        if (isMajor) {
-          ctx.fillText(String(Math.round(d)), sx + 3, 12);
+      if (!isRotated) {
+        // Unrotated (normal or horizontally mirrored): project exact document X/Y ticks via docToCss.
+        const minDocX = Math.floor(Math.min(pTopL.x, pTopR.x) / minorStep) * minorStep;
+        const maxDocX = Math.ceil(Math.max(pTopL.x, pTopR.x) / minorStep) * minorStep;
+        for (let d = minDocX; d <= maxDocX; d += minorStep) {
+          const sx = Math.round(this.docToCss(d, 0).x) + 0.5;
+          if (sx <= R || sx > this.cssWidth) continue;
+          const isMajor = Math.abs(d % majorStep) < 0.001;
+          ctx.moveTo(sx, isMajor ? 5 : 14);
+          ctx.lineTo(sx, R);
+          if (isMajor) {
+            ctx.fillText(String(Math.round(d)), sx + 3, 12);
+          }
+        }
+        const minDocY = Math.floor(Math.min(pTopL.y, pBotL.y) / minorStep) * minorStep;
+        const maxDocY = Math.ceil(Math.max(pTopL.y, pBotL.y) / minorStep) * minorStep;
+        for (let d = minDocY; d <= maxDocY; d += minorStep) {
+          const sy = Math.round(this.docToCss(0, d).y) + 0.5;
+          if (sy <= R || sy > this.cssHeight) continue;
+          const isMajor = Math.abs(d % majorStep) < 0.001;
+          ctx.moveTo(isMajor ? 5 : 14, sy);
+          ctx.lineTo(R, sy);
+        }
+        ctx.stroke();
+
+        const firstMajorY = Math.floor(minDocY / majorStep) * majorStep;
+        for (let d = firstMajorY; d <= maxDocY; d += majorStep) {
+          const sy = Math.round(this.docToCss(0, d).y) + 0.5;
+          if (sy <= R + 6 || sy > this.cssHeight) continue;
+          ctx.save();
+          ctx.translate(11, sy + 3);
+          ctx.rotate(-Math.PI / 2);
+          ctx.fillText(String(Math.round(d)), 0, 0);
+          ctx.restore();
+        }
+      } else {
+        // Rotated view: project viewport-aligned ticks relative to the rotated document origin (0,0)
+        // in document-pixel scale so tick spacing and origin remain true under arbitrary view rotation!
+        const originScreen = this.docToCss(0, 0);
+        const minOffX = Math.floor((R - originScreen.x) / this.zoom / minorStep) * minorStep;
+        const maxOffX = Math.ceil((this.cssWidth - originScreen.x) / this.zoom / minorStep) * minorStep;
+        for (let d = minOffX; d <= maxOffX; d += minorStep) {
+          const sx = Math.round(originScreen.x + d * this.zoom) + 0.5;
+          if (sx <= R || sx > this.cssWidth) continue;
+          const isMajor = Math.abs(d % majorStep) < 0.001;
+          ctx.moveTo(sx, isMajor ? 5 : 14);
+          ctx.lineTo(sx, R);
+          if (isMajor) {
+            ctx.fillText(String(Math.round(d)), sx + 3, 12);
+          }
+        }
+        const minOffY = Math.floor((R - originScreen.y) / this.zoom / minorStep) * minorStep;
+        const maxOffY = Math.ceil((this.cssHeight - originScreen.y) / this.zoom / minorStep) * minorStep;
+        for (let d = minOffY; d <= maxOffY; d += minorStep) {
+          const sy = Math.round(originScreen.y + d * this.zoom) + 0.5;
+          if (sy <= R || sy > this.cssHeight) continue;
+          const isMajor = Math.abs(d % majorStep) < 0.001;
+          ctx.moveTo(isMajor ? 5 : 14, sy);
+          ctx.lineTo(R, sy);
+        }
+        ctx.stroke();
+
+        const firstMajorY = Math.floor(minOffY / majorStep) * majorStep;
+        for (let d = firstMajorY; d <= maxOffY; d += majorStep) {
+          const sy = Math.round(originScreen.y + d * this.zoom) + 0.5;
+          if (sy <= R + 6 || sy > this.cssHeight) continue;
+          ctx.save();
+          ctx.translate(11, sy + 3);
+          ctx.rotate(-Math.PI / 2);
+          ctx.fillText(String(Math.round(d)), 0, 0);
+          ctx.restore();
         }
       }
-      // Left vertical ruler ticks
-      const minDocY = Math.floor((R - this.panY) / this.zoom / minorStep) * minorStep;
-      const maxDocY = Math.ceil((this.cssHeight - this.panY) / this.zoom / minorStep) * minorStep;
-      for (let d = minDocY; d <= maxDocY; d += minorStep) {
-        const sy = Math.round(this.panY + d * this.zoom) + 0.5;
-        if (sy <= R) continue;
-        const isMajor = Math.abs(d % majorStep) < 0.001;
-        ctx.moveTo(isMajor ? 5 : 14, sy);
-        ctx.lineTo(R, sy);
-      }
-      ctx.stroke();
 
-      // Rotated vertical labels — aligned strictly to majorStep multiples (fixes minor-tick drift!)
-      const firstMajorY = Math.floor((R - this.panY) / this.zoom / majorStep) * majorStep;
-      for (let d = firstMajorY; d <= maxDocY; d += majorStep) {
-        const sy = Math.round(this.panY + d * this.zoom) + 0.5;
-        if (sy <= R + 6 || sy > this.cssHeight) continue;
-        ctx.save();
-        ctx.translate(11, sy + 3);
-        ctx.rotate(-Math.PI / 2);
-        ctx.fillText(String(Math.round(d)), 0, 0);
-        ctx.restore();
-      }
-
-      // Live cyan cursor ticks on both rulers
+      // Live cyan cursor ticks on both rulers (uses docToCss so rotated & mirrored cursors match!)
       if (this.cursorDocX !== null && this.cursorDocY !== null) {
-        const cx = Math.round(this.panX + this.cursorDocX * this.zoom) + 0.5;
-        const cy = Math.round(this.panY + this.cursorDocY * this.zoom) + 0.5;
+        const sc = this.docToCss(this.cursorDocX, this.cursorDocY);
+        const cx = Math.round(sc.x) + 0.5;
+        const cy = Math.round(sc.y) + 0.5;
         ctx.strokeStyle = "#38BDF8";
         ctx.lineWidth = 1.25;
         ctx.beginPath();
-        if (cx > R) {
+        if (cx > R && cx < this.cssWidth) {
           ctx.moveTo(cx, 0);
           ctx.lineTo(cx, R);
         }
-        if (cy > R) {
+        if (cy > R && cy < this.cssHeight) {
           ctx.moveTo(0, cy);
           ctx.lineTo(R, cy);
         }
         ctx.stroke();
       }
 
-      // Corner origin square
+      // Corner origin square (signals rotated/mirrored view mode subtly)
       ctx.fillStyle = "rgba(24, 27, 36, 0.98)";
       ctx.fillRect(0, 0, R, R);
-      ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
-      ctx.fillText("px", 4, 14);
+      ctx.fillStyle = isRotated || this.viewMirroredX ? "#38BDF8" : "rgba(148, 163, 184, 0.72)";
+      ctx.fillText(isRotated ? "°" : this.viewMirroredX ? "⇄" : "px", isRotated ? 7 : 4, 14);
       ctx.restore();
     }
 
@@ -6985,23 +7063,30 @@ export class TileCanvasController {
         if (!lb.visible || lb.width <= 0 || lb.height <= 0) continue;
         markIdx += 1;
         const col = somPalette[(markIdx - 1) % somPalette.length];
-        const sr = this.docToScreenRect(lb);
-        const x0 = Math.round(sr.left) + 0.5;
-        const y0 = Math.round(sr.top) + 0.5;
-        const bw = Math.round(sr.width);
-        const bh = Math.round(sr.height);
+        const c0 = this.docToCss(lb.x, lb.y);
+        const c1 = this.docToCss(lb.x + lb.width, lb.y);
+        const c2 = this.docToCss(lb.x + lb.width, lb.y + lb.height);
+        const c3 = this.docToCss(lb.x, lb.y + lb.height);
         const isActive = lb.id === this.activeLayerId;
 
         ctx.strokeStyle = col;
         ctx.lineWidth = isActive ? 2.5 : 1.5;
         ctx.setLineDash(isActive ? [] : [4, 3]);
-        ctx.strokeRect(x0, y0, bw, bh);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(c0.x) + 0.5, Math.round(c0.y) + 0.5);
+        ctx.lineTo(Math.round(c1.x) + 0.5, Math.round(c1.y) + 0.5);
+        ctx.lineTo(Math.round(c2.x) + 0.5, Math.round(c2.y) + 0.5);
+        ctx.lineTo(Math.round(c3.x) + 0.5, Math.round(c3.y) + 0.5);
+        ctx.closePath();
+        ctx.stroke();
         ctx.setLineDash([]);
 
+        const minX = Math.min(c0.x, c1.x, c2.x, c3.x);
+        const minY = Math.min(c0.y, c1.y, c2.y, c3.y);
         const tag = `[#${markIdx} ${lb.name.slice(0, 18)}]`;
         const tw = ctx.measureText(tag).width;
-        const ty = Math.max(this.showRulers ? 24 : 4, y0);
-        const tx = Math.max(this.showRulers ? 24 : 4, x0);
+        const ty = Math.max(this.showRulers ? 24 : 4, Math.round(minY));
+        const tx = Math.max(this.showRulers ? 24 : 4, Math.round(minX));
         ctx.fillStyle = col;
         ctx.fillRect(tx, ty, tw + 8, 16);
         ctx.fillStyle = "#090B10";

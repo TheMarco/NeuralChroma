@@ -1753,7 +1753,7 @@ export async function localVisionAction(params: {
 }
 
 export async function localVisionResolveConflict(params: {
-  resolution: "place-as-layer" | "discard";
+  resolution: "place-as-layer" | "open-as-document" | "discard";
   document: string;
   incarnation: number;
   expectedSession?: string;

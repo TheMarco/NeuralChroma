@@ -9,10 +9,10 @@ import {
   float32ToRgba8,
   loadStudioSourceBuffer,
   premultiplyRgba8,
-  premultiplyRgbaF32,
   rasterizeWarpTrianglesFloat32,
   renderWebGL2ToFloat32,
   rgba8ToFloat32,
+  uploadRgba32FTexture,
 } from "../utils/studioPixelPipeline";
 
 type WarpMode = "perspective" | "mesh";
@@ -375,7 +375,6 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
       if (src.rgbaF32) {
         let gpuF32: Float32Array | null = null;
         try {
-          const premulF32 = premultiplyRgbaF32(src.rgbaF32);
           gpuF32 = renderWebGL2ToFloat32(src.w, src.h, (gl) => {
             if (!gl.getExtension("OES_texture_float_linear")) return false;
             const vs = `#version 300 es
@@ -425,7 +424,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, src.w, src.h, 0, gl.RGBA, gl.FLOAT, premulF32);
+              uploadRgba32FTexture(gl, src.rgbaF32!, src.w, src.h, true);
               if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
               gl.clearColor(0, 0, 0, 0);
               gl.clear(gl.COLOR_BUFFER_BIT);

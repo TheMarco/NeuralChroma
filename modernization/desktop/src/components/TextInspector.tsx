@@ -219,15 +219,19 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
     applyAll({ colorHex: hex });
   };
 
+  // Trailing debounce: commit ONCE after color-well dragging pauses (or on blur) so
+  // dragging <input type="color"> never floods the undo stack or sends overlapping revisions.
   const scheduleColorHex = (hex: string) => {
     pendingColorHexRef.current = hex;
-    if (pendingColorTimerRef.current !== null) return;
+    if (pendingColorTimerRef.current !== null) {
+      window.clearTimeout(pendingColorTimerRef.current);
+    }
     pendingColorTimerRef.current = window.setTimeout(() => {
       pendingColorTimerRef.current = null;
       const latest = pendingColorHexRef.current;
       pendingColorHexRef.current = null;
       if (latest) applyAll({ colorHex: latest });
-    }, 90);
+    }, 260);
   };
 
   return (

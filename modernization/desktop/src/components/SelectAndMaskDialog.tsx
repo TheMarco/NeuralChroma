@@ -139,7 +139,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
       <div className="dialog-header">
         <h2 id="select-mask-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Scissors size={17} weight="duotone" aria-hidden="true" />
-          Select &amp; Mask · Apple Neural Engine ({layer.name})
+          Select &amp; Mask · Local Refine Edge ({layer.name})
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Select and Mask workspace" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -231,7 +231,7 @@ export const SelectAndMaskDialog: React.FC<SelectAndMaskDialogProps> = ({
             <input type="range" min={0} max={1} step={0.05} value={decontaminate} onChange={(e) => setDecontaminate(Number(e.target.value))} />
           </div>
           <p style={{ fontSize: 11, color: "var(--ink-secondary)", margin: 0, lineHeight: 1.45 }}>
-            Runs Apple Vision foreground matting locally on Apple Silicon (zero cloud upload), refines hair/fur borders, and strips color-fringe halos.
+            Runs local foreground matting (Apple Vision on macOS, offline local estimator on Windows/Linux — zero cloud upload), refines hair/fur borders, and strips color-fringe halos.
           </p>
         </div>
       </div>

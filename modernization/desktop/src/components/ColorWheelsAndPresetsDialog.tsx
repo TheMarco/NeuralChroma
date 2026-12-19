@@ -269,7 +269,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
       <div className="dialog-header">
         <h2 id="wheels-presets-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Palette size={17} weight="duotone" aria-hidden="true" />
-          Color Studio · Live Presets, 3-Way Wheels &amp; Apple Silicon Enhance
+          Color Studio · Live Presets, 3-Way Wheels &amp; Local Enhance
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Color Studio dialog" onClick={onClose}>
           <X size={15} aria-hidden="true" />

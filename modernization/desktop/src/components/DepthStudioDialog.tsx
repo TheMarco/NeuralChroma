@@ -7,9 +7,9 @@ import {
   createCheckedWebGL2Program,
   drainGlErrors,
   loadStudioSourceBuffer,
-  premultiplyRgbaF32,
   renderDepthStudioFloat32,
   renderWebGL2ToFloat32,
+  uploadRgba32FTexture,
 } from "../utils/studioPixelPipeline";
 
 interface DepthStudioDialogProps {
@@ -504,7 +504,6 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const usePremul = aperture > 0.01;
         let gpuF32: Float32Array | null = null;
         try {
-          const uploadF32 = usePremul ? premultiplyRgbaF32(studioBuf.rgbaF32) : studioBuf.rgbaF32;
           gpuF32 = renderWebGL2ToFloat32(sw, sh, (gl) => {
             if (!gl.getExtension("OES_texture_float_linear")) return false;
             const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
@@ -536,7 +535,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, sw, sh, 0, gl.RGBA, gl.FLOAT, uploadF32);
+              uploadRgba32FTexture(gl, studioBuf.rgbaF32!, sw, sh, usePremul);
               if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) return false;
 
               gl.bindTexture(gl.TEXTURE_2D, tDepth);
@@ -696,7 +695,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         >
           {loading && (
             <div style={{ position: "absolute", fontSize: 12, color: "var(--ink-secondary)" }}>
-              Estimating local depth map on Apple Neural Engine…
+              Estimating local depth map…
             </div>
           )}
           {!loading && loadError && (

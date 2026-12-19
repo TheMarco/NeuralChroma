@@ -4172,6 +4172,26 @@ pub(crate) fn resolve_vision_conflict_core(
             remove()?;
             return Ok(json!({ "ok": true, "discarded": true }));
         }
+        "open-as-document" => {
+            let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+            let (env, _, _) = host
+                .request_bound(
+                    "document.importImage",
+                    expected_session,
+                    None,
+                    None,
+                    None,
+                    json!({ "path": path }),
+                )
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            if env["ok"] != true {
+                return Err(worker_step_error(&env));
+            }
+            let cleanup_warning = std::fs::remove_file(&path)
+                .err()
+                .map(|e| format!("Failed removing conflict file: {e}"));
+            return Ok(json!({ "ok": true, "envelope": env, "cleanupWarning": cleanup_warning }));
+        }
         "place-as-layer" => {}
         _ => return Err(format!("Unknown vision conflict resolution '{resolution}'")),
     }
@@ -6422,7 +6442,11 @@ fn dispatch_native_step(
         "opacity.commit" if args.get("gestureId").is_none() => {
             let opacity = args["opacity"].as_f64().filter(|n| n.is_finite())
                 .ok_or("opacity.commit requires a finite numeric opacity")?.clamp(0.0, 1.0);
-            let begin = request("opacity.begin", json!({ "layerId": args["layerId"] }))?;
+            let mut begin_args = json!({ "layerId": args["layerId"] });
+            if let Some(layer_ids) = args.get("layerIds") {
+                begin_args["layerIds"] = layer_ids.clone();
+            }
+            let begin = request("opacity.begin", begin_args)?;
             if begin["ok"] != true {
                 return Ok(begin);
             }
@@ -9050,7 +9074,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("app.quit", "Quit NeuralChroma", Some("CmdOrCtrl+Q"))?)
         .build()?;
 
-    let file_menu = SubmenuBuilder::new(app, "File")
+    let mut file_builder = SubmenuBuilder::new(app, "File")
         .item(&item("file.new", "New Document…", Some("CmdOrCtrl+N"))?)
         .item(&item("file.newFromClipboard", "New Document from Clipboard", Some("CmdOrCtrl+Alt+V"))?)
         .item(&item("file.open", "Open Project or Image…", Some("CmdOrCtrl+O"))?)
@@ -9068,8 +9092,16 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("file.recipes", "Export Recipes…", None)?)
         .item(&item("file.batch", "Batch Automation…", None)?)
         .item(&item("file.aiBatch", "AI Batch Folder Studio…", None)?)
-        .item(&item("file.artboards", "Multi-Artboards & Batch Export…", None)?)
-        .item(&item("file.captureWindows", "Capture Layered macOS Windows…", None)?)
+        .item(&item("file.artboards", "Multi-Artboards & Batch Export…", None)?);
+    #[cfg(target_os = "macos")]
+    {
+        file_builder = file_builder.item(&item(
+            "file.captureWindows",
+            "Capture Layered macOS Windows…",
+            None,
+        )?);
+    }
+    let file_menu = file_builder
         .separator()
         .item(&item("file.print", "Print…", Some("CmdOrCtrl+P"))?)
         .separator()
@@ -13997,6 +14029,249 @@ mod real_worker_tests {
         assert!(third.is_some());
         assert!(!recovery::is_secondary_instance());
         drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_worker_wave7_multi_layer_single_undo_and_mask_filter() {
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
+        let (created, _, _) = host
+            .request(
+                "document.create",
+                None,
+                None,
+                None,
+                json!({ "width": 64, "height": 64, "background": "transparent" }),
+            )
+            .expect("create doc");
+        assert_eq!(created["ok"], true, "{created}");
+        let doc = created["data"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+        let l1 = created["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+
+        let (c2, _, _) = host
+            .request("layer.create", Some(&doc), Some(inc), None, json!({ "name": "L2", "fill": "white" }))
+            .expect("create L2");
+        assert_eq!(c2["ok"], true);
+        let l2 = c2["data"]["layerId"].as_str().unwrap().to_string();
+        let (c3, _, _) = host
+            .request("layer.create", Some(&doc), Some(inc), None, json!({ "name": "L3", "fill": "white" }))
+            .expect("create L3");
+        assert_eq!(c3["ok"], true);
+        let l3 = c3["data"]["layerId"].as_str().unwrap().to_string();
+        let undo_before = c3["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap();
+
+        // 1. Multi-layer translate -> 1 undo step, both moved, 1 undo reverts both
+        let (tr, _, _) = host
+            .request(
+                "layer.translate",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l1, "layerIds": [l1, l2], "dx": 14, "dy": -9 }),
+            )
+            .expect("multi translate");
+        assert_eq!(tr["ok"], true, "{tr}");
+        assert_eq!(tr["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(), undo_before + 1);
+        let find_layer = |snap: &Value, id: &str| -> Value {
+            snap["layers"].as_array().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap()
+        };
+        assert_eq!(find_layer(&tr["data"]["snapshot"], &l1)["offsetX"], 14);
+        assert_eq!(find_layer(&tr["data"]["snapshot"], &l2)["offsetX"], 14);
+        let (u1, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo translate");
+        assert_eq!(find_layer(&u1["data"]["snapshot"], &l1)["offsetX"], 0);
+        assert_eq!(find_layer(&u1["data"]["snapshot"], &l2)["offsetX"], 0);
+
+        // 2. Multi-layer Alt-drag duplicate+move -> 2 new layers, 1 undo step, 1 undo removes both
+        let (dup, _, _) = host
+            .request(
+                "layer.duplicate",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l1, "layerIds": [l1, l2], "dx": 7, "dy": 5 }),
+            )
+            .expect("multi duplicate");
+        assert_eq!(dup["ok"], true, "{dup}");
+        let dup_ids = dup["data"]["layerIds"].as_array().unwrap();
+        assert_eq!(dup_ids.len(), 2);
+        assert_eq!(dup["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(), undo_before + 1);
+        assert_eq!(dup["data"]["snapshot"]["layers"].as_array().unwrap().len(), 5);
+        for did in dup_ids {
+            assert_eq!(find_layer(&dup["data"]["snapshot"], did.as_str().unwrap())["offsetX"], 7);
+        }
+        let (u2, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo dup");
+        assert_eq!(u2["data"]["snapshot"]["layers"].as_array().unwrap().len(), 3);
+
+        // 3. Multi-layer setMode -> 1 undo step
+        let (sm, _, _) = host
+            .request(
+                "layer.setMode",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l1, "layerIds": [l1, l2], "mode": "multiply" }),
+            )
+            .expect("multi setMode");
+        assert_eq!(sm["ok"], true, "{sm}");
+        assert_eq!(sm["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(), undo_before + 1);
+        assert_eq!(find_layer(&sm["data"]["snapshot"], &l1)["mode"], "multiply");
+        assert_eq!(find_layer(&sm["data"]["snapshot"], &l2)["mode"], "multiply");
+        let (u3, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo setMode");
+        assert_eq!(find_layer(&u3["data"]["snapshot"], &l1)["mode"], "normal");
+        assert_eq!(find_layer(&u3["data"]["snapshot"], &l2)["mode"], "normal");
+
+        // 4. Multi-layer opacity gesture -> 1 undo step
+        let (ob, _, _) = host
+            .request("opacity.begin", Some(&doc), Some(inc), None, json!({ "layerId": l1, "layerIds": [l1, l2] }))
+            .expect("multi opacity begin");
+        assert_eq!(ob["ok"], true, "{ob}");
+        let gid = ob["data"]["gestureId"].as_str().unwrap().to_string();
+        let (ou, _, _) = host
+            .request("opacity.update", Some(&doc), Some(inc), None, json!({ "gestureId": gid, "opacity": 0.4 }))
+            .expect("multi opacity update");
+        assert_eq!(ou["ok"], true);
+        let (oc, _, _) = host
+            .request("opacity.commit", Some(&doc), Some(inc), None, json!({ "gestureId": gid }))
+            .expect("multi opacity commit");
+        assert_eq!(oc["ok"], true, "{oc}");
+        assert_eq!(oc["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(), undo_before + 1);
+        assert!((find_layer(&oc["data"]["snapshot"], &l1)["opacity"].as_f64().unwrap() - 0.4).abs() < 0.02);
+        assert!((find_layer(&oc["data"]["snapshot"], &l2)["opacity"].as_f64().unwrap() - 0.4).abs() < 0.02);
+        let (u4, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo opacity");
+        assert!((find_layer(&u4["data"]["snapshot"], &l1)["opacity"].as_f64().unwrap() - 1.0).abs() < 0.02);
+        assert!((find_layer(&u4["data"]["snapshot"], &l2)["opacity"].as_f64().unwrap() - 1.0).abs() < 0.02);
+
+        // 5. Multi-layer delete -> 1 undo step
+        let (dl, _, _) = host
+            .request("layer.delete", Some(&doc), Some(inc), None, json!({ "layerId": l2, "layerIds": [l2, l3] }))
+            .expect("multi delete");
+        assert_eq!(dl["ok"], true, "{dl}");
+        assert_eq!(dl["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap(), undo_before + 1);
+        assert_eq!(dl["data"]["snapshot"]["layers"].as_array().unwrap().len(), 1);
+        let (u5, _, _) = host.request("history.undo", Some(&doc), Some(inc), None, json!({})).expect("undo delete");
+        assert_eq!(u5["data"]["snapshot"]["layers"].as_array().unwrap().len(), 3);
+
+        // 6. Mask-targeted filter preview & commit merges into mask buffer without altering layer RGB
+        let (no_mask, _, _) = host
+            .request(
+                "filter.previewBegin",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l2, "component": "mask", "operation": "gegl:gaussian-blur", "properties": { "stdDevX": 4.0, "stdDevY": 4.0 } }),
+            )
+            .expect("mask filter without mask");
+        assert_eq!(no_mask["ok"], false);
+        assert_eq!(no_mask["error"]["code"], "INVALID_TARGET");
+
+        // Paint a sharp half-white / half-black mask on L2 (white layer)
+        let dir = std::env::temp_dir().join(format!("nc-wave7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mask_png = dir.join("half_mask.png");
+        let mut mask_img = image::RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if x < 32 { 255 } else { 0 };
+                mask_img.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+            }
+        }
+        mask_img.save(&mask_png).unwrap();
+        let (ma, _, _) = host
+            .request("mask.fromPng", Some(&doc), Some(inc), None, json!({ "layerId": l2, "path": mask_png.to_string_lossy() }))
+            .expect("apply half mask");
+        assert_eq!(ma["ok"], true, "{ma}");
+        let undo_pre_mask_filter = ma["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap();
+
+        // Hide L3 and L1 so document projection equals L2 with its mask
+        let _ = host.request("layer.setVisibility", Some(&doc), Some(inc), None, json!({ "layerId": l3, "visible": false }));
+        let _ = host.request("layer.setVisibility", Some(&doc), Some(inc), None, json!({ "layerId": l1, "visible": false }));
+
+        // Sample boundary pixel (32, 32): before blur it is fully masked (alpha ~ 0)
+        let (s_before, _, _) = host
+            .request("color.sample", Some(&doc), Some(inc), None, json!({ "x": 32, "y": 32 }))
+            .expect("sample before mask blur");
+        let alpha_before = s_before["data"]["documentRgba"][3].as_f64().unwrap();
+        assert!(alpha_before < 0.05, "expected sharp unblurred mask edge alpha ~ 0, got {alpha_before}");
+
+        let (pb, _, _) = host
+            .request(
+                "filter.previewBegin",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l2, "component": "mask", "operation": "gegl:gaussian-blur", "properties": { "stdDevX": 5.0, "stdDevY": 5.0 } }),
+            )
+            .expect("mask blur begin");
+        assert_eq!(pb["ok"], true, "{pb}");
+        let pid = pb["data"]["previewId"].as_str().unwrap().to_string();
+        let (pc, _, _) = host
+            .request("filter.commitLive", Some(&doc), Some(inc), None, json!({ "previewId": pid }))
+            .expect("mask blur commit");
+        assert_eq!(pc["ok"], true, "{pc}");
+        assert!(pc["data"]["snapshot"]["history"]["undoDepth"].as_u64().unwrap() > undo_pre_mask_filter);
+        // Layer's NDE filter stack stays empty (mask filter merged into mask buffer for XCF/PSD safety)
+        assert_eq!(find_layer(&pc["data"]["snapshot"], &l2)["filters"].as_array().unwrap().len(), 0);
+
+        // After blurring the mask, pixel (32, 32) now has soft intermediate alpha!
+        let (s_after, _, _) = host
+            .request("color.sample", Some(&doc), Some(inc), None, json!({ "x": 32, "y": 32 }))
+            .expect("sample after mask blur");
+        let alpha_after = s_after["data"]["documentRgba"][3].as_f64().unwrap();
+        assert!(
+            alpha_after > 0.25 && alpha_after < 0.75,
+            "expected blurred mask boundary alpha ~0.5, got {alpha_after}"
+        );
+
+        // Locked mask rejects filter.previewBegin with TARGET_LOCKED
+        let _ = host.request(
+            "layer.setLockContent",
+            Some(&doc),
+            Some(inc),
+            None,
+            json!({ "layerId": l2, "component": "mask", "locked": true }),
+        );
+        let (locked_res, _, _) = host
+            .request(
+                "filter.previewBegin",
+                Some(&doc),
+                Some(inc),
+                None,
+                json!({ "layerId": l2, "component": "mask", "operation": "gegl:gaussian-blur", "properties": { "stdDevX": 2.0, "stdDevY": 2.0 } }),
+            )
+            .expect("locked mask blur");
+        assert_eq!(locked_res["ok"], false);
+        assert_eq!(locked_res["error"]["code"], "TARGET_LOCKED");
+
+        // 7. Vision conflict "open-as-document" preserves candidate even after source doc closes
+        let conflicts_dir = dir.join("conflicts");
+        std::fs::create_dir_all(&conflicts_dir).unwrap();
+        let cand = conflicts_dir.join("cand-wave7.png");
+        mask_img.save(&cand).unwrap();
+        let _ = host.request("document.close", Some(&doc), Some(inc), None, json!({}));
+        let worker_mutex = Mutex::new(host);
+        let opened = resolve_vision_conflict_core(
+            &worker_mutex,
+            &conflicts_dir,
+            "open-as-document",
+            &doc,
+            inc,
+            None,
+            &l2,
+            "auto-enhance",
+            &cand,
+            false,
+        )
+        .expect("open-as-document conflict resolution");
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["envelope"]["ok"], true);
+        assert!(!cand.exists(), "conflict staging file should be removed after opening as document");
+        let new_doc = opened["envelope"]["data"]["document"].as_str().unwrap().to_string();
+        let new_inc = opened["envelope"]["data"]["incarnation"].as_u64().unwrap();
+        let _ = worker_mutex.lock().unwrap().request("document.close", Some(&new_doc), Some(new_inc), None, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

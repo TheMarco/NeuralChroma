@@ -98,7 +98,7 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
     expect(colorWheelsSrc).toContain("setRawImage(null);");
     expect(channelsStudioSrc).toContain("Math.round((1 - (1 - r - k) * inv) * 255)");
     expect(exportRecipesSrc).toContain('const nextExt = nextFmt === "jpeg" ? "jpg" : nextFmt === "tiff" ? "tif" : nextFmt;');
-    expect(aiCopilotSrc).toContain("if (running || e.repeat) return;");
+    expect(aiCopilotSrc).toContain("if (runningRef.current || running || e.repeat) return;");
   });
 
   it("H13, H14, H15 & canvas mediums in TileCanvasController", () => {
@@ -110,7 +110,7 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
     expect(tccSrc).toContain("private zoomDownExplicitMode:");
     expect(tccSrc).toContain("function decimatePolygonPoints");
     expect(tccSrc).toContain("const withUprightAt =");
-    expect(tccSrc).toContain("const sr = this.docToScreenRect(lb);");
+    expect(tccSrc).toContain("const c0 = this.docToCss(lb.x, lb.y);");
   });
 
   it("H1, H4, H5, H6, H10, H19, H23 & lifecycle mediums in App.tsx", () => {
