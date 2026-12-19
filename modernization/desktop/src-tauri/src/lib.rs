@@ -14021,6 +14021,18 @@ mod real_worker_tests {
             let r_val = smp["data"]["documentRgba"][0].as_f64().unwrap();
             eprintln!("HDR round-trip {fmt}: precision={rprec}, r={r_val}");
             assert!(r_val > 2.0, "{fmt} clipped HDR value 2.5 down to {r_val}");
+            if fmt == "hdr" {
+                let (linked, _, _) = host
+                    .request(
+                        "layer.placeLinked",
+                        Some(&fdid),
+                        Some(finc),
+                        None,
+                        json!({ "path": p.to_string_lossy(), "x": 0, "y": 0 }),
+                    )
+                    .expect("placeLinked hdr");
+                assert_eq!(linked["ok"], true, "layer.placeLinked must decode .hdr via register_raster_loader: {linked}");
+            }
             let _ = host.request("document.close", Some(&rid), Some(rinc), None, json!({}));
         }
 

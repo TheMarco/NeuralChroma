@@ -4740,6 +4740,8 @@ export const App: React.FC = () => {
           ? "webp"
           : lower.endsWith(".tif") || lower.endsWith(".tiff")
           ? "tiff"
+          : lower.endsWith(".hdr")
+          ? "hdr"
           : "png";
         const exportArgs: Record<string, unknown> = {
           destPath: sourcePath,
@@ -4752,6 +4754,8 @@ export const App: React.FC = () => {
           exportArgs.bitDepth = req.bitDepth === 32 ? 16 : req.bitDepth;
         } else if (inferredFormat === "tiff") {
           exportArgs.bitDepth = req.bitDepth;
+        } else if (inferredFormat === "hdr") {
+          exportArgs.bitDepth = 32;
         }
         const env = await docCommand<{
           destPath: string;
@@ -5071,8 +5075,12 @@ export const App: React.FC = () => {
           return replaced === p ? `${p}.xcf` : replaced;
         };
         const stem = targetDoc.name.replace(/\.(xcf|png|jpe?g|webp|tiff?|hdr|exr|ps[db])$/i, "");
-        const suggested = targetTab?.suggestedSavePath
-          ? ensureXcfExtension(targetTab.suggestedSavePath)
+        const safeTabSuggested =
+          targetTab?.suggestedSavePath && !isInternalRecoveryPath(targetTab.suggestedSavePath)
+            ? ensureXcfExtension(targetTab.suggestedSavePath)
+            : "";
+        const suggested = safeTabSuggested
+          ? safeTabSuggested
           : fixtures
           ? `${fixtures.defaultSaveDir}/${stem}.xcf`
           : `${stem}.xcf`;
@@ -5082,6 +5090,14 @@ export const App: React.FC = () => {
           filters: [{ name: "GIMP XCF", extensions: ["xcf"] }],
         });
         if (!picked) return { ok: false };
+        if (isInternalRecoveryPath(picked)) {
+          setBanner({
+            severity: "warning",
+            message:
+              "Choose a destination outside NeuralChroma's internal recovery folder so your saved project is never removed by recovery cleanup.",
+          });
+          return { ok: false };
+        }
         destPath = picked;
       }
       setBusyCmd(true);
@@ -5119,9 +5135,11 @@ export const App: React.FC = () => {
           )
         );
         const docKey = targetTab?.recoveryKey || targetDoc.path || targetDoc.document;
-        void discardRecovery(docKey).then(() =>
-          setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
-        );
+        if (!isInternalRecoveryPath(env.data.destPath)) {
+          void discardRecovery(docKey).then(() =>
+            setRecoverable((r) => r.filter((x) => x.docKey !== docKey))
+          );
+        }
         setBanner({
           severity: "info",
           message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
@@ -6254,12 +6272,14 @@ export const App: React.FC = () => {
       return replaced === p ? `${p}.xcf` : replaced;
     };
     // Capture currently open tabs so Restart Engine automatically reopens their latest
-    // recovery checkpoints (or clean source files) instead of discarding open work!
+    // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
+    const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
     const prevTabs = tabsRef.current.map((t) => ({
       recoveryKey: t.recoveryKey,
       name: t.snapshot.name,
-      projectPath: t.snapshot.path || "",
-      reopenPath: t.snapshot.path || t.snapshot.importedPath || "",
+      suggestedSavePath: safeUserPath(t.suggestedSavePath),
+      projectPath: safeUserPath(t.snapshot.path),
+      reopenPath: safeUserPath(t.snapshot.path) || safeUserPath(t.snapshot.importedPath),
       dirty: Boolean(t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty),
     }));
     const dirtyTabs = prevTabs.filter((t) => t.dirty);
@@ -6326,7 +6346,12 @@ export const App: React.FC = () => {
           if (cp && cp.checkpointPath) {
             const ok = await openAnyPath(cp.checkpointPath, { preserveBusy: true });
             if (ok) {
-              const safeSuggested = ensureXcfExtension(cp.sourcePath || prev.projectPath || prev.reopenPath);
+              const rawSuggested =
+                safeUserPath(cp.sourcePath) ||
+                prev.suggestedSavePath ||
+                prev.projectPath ||
+                prev.reopenPath;
+              const safeSuggested = rawSuggested ? ensureXcfExtension(rawSuggested) : "";
               setTabs((cur) =>
                 cur.map((t) =>
                   t.snapshot.path === cp.checkpointPath

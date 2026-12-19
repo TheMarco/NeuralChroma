@@ -147,7 +147,7 @@ register_raster_loader (Gimp *gimp)
   procedure->marshal_func = load_raster;
   proc->menu_label = g_strdup ("Linked raster image");
   gimp_object_set_static_name (GIMP_OBJECT (procedure), "gimp-next-raster-load");
-  gimp_plug_in_procedure_set_file_proc (proc, "png,jpg,jpeg,webp,tif,tiff", NULL, "", NULL);
+  gimp_plug_in_procedure_set_file_proc (proc, "png,jpg,jpeg,webp,tif,tiff,hdr", NULL, "", NULL);
   gimp_procedure_add_argument (procedure,
                                gimp_param_spec_enum ("run-mode", "Run mode", "Run mode",
                                                      GIMP_TYPE_RUN_MODE, GIMP_RUN_NONINTERACTIVE,

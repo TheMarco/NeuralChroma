@@ -122,9 +122,19 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const canOverwriteSource = Boolean(
     doc.imported &&
       sourcePath &&
-      /\.(png|jpe?g|webp|tiff?)$/i.test(sourcePath) &&
+      /\.(png|jpe?g|webp|tiff?|hdr)$/i.test(sourcePath) &&
       onOverwriteOriginal
   );
+  // Overwrite Source must match the source file's format capabilities, never the unrelated export dropdown.
+  const overwriteBitDepth: 8 | 16 | 32 = /\.hdr$/i.test(sourcePath)
+    ? 32
+    : /\.tiff?$/i.test(sourcePath)
+    ? bitDepth
+    : /\.png$/i.test(sourcePath)
+    ? bitDepth === 32
+      ? 16
+      : bitDepth
+    : 8;
 
   return (
     <dialog
@@ -307,7 +317,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                     format,
                     quality,
                     matteHex,
-                    bitDepth: effectiveBitDepth,
+                    bitDepth: overwriteBitDepth,
                   });
                   if (ok !== false) onClose();
                 } finally {
