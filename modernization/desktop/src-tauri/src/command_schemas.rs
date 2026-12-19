@@ -121,7 +121,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "document.saveCopy", "document", false, false, false,
             "Save a copy of the document to destPath without changing active path (interactive desktop only).",
-            json!({ "destPath": "string (absolute path)" }),
+            json!({ "destPath": "string (absolute path)", "expectedRevision": "int?" }),
             "{ destPath, snapshot }",
             json!({ "destPath": "/path/to/copy.xcf" }),
         ),

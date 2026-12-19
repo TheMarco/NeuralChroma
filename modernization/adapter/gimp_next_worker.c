@@ -2122,12 +2122,26 @@ create_document (Request *r)
 }
 
 static gboolean
+check_save_revision (Request *r)
+{
+  gint64 expected;
+
+  if (json_object_has_member (r->args, "expectedRevision"))
+    {
+      if (! get_int (r->args, "expectedRevision", &expected))
+        return invalid (r, "expectedRevision");
+      if (expected < 0 || (guint64) expected != r->doc->revision)
+        return fail (r, "STALE_REVISION", "Document revision has changed", "expectedRevision");
+    }
+  return TRUE;
+}
+
+static gboolean
 save_document (Request *r)
 {
   Document    *doc = r->doc;
   gboolean     save_as = json_object_has_member (r->args, "destPath");
   const gchar *path = optional_string (r->args, "destPath", doc->path);
-  gint64       expected;
   GError      *error = NULL;
 
   if (! save_as && doc->protected_open)
@@ -2136,13 +2150,8 @@ save_document (Request *r)
     return fail (r, "IMPORTED_DOCUMENT", "Choose an XCF destination for this import", "destPath");
   if (! path || ! *path)
     return invalid (r, "destPath");
-  if (json_object_has_member (r->args, "expectedRevision"))
-    {
-      if (! get_int (r->args, "expectedRevision", &expected))
-        return invalid (r, "expectedRevision");
-      if (expected < 0 || (guint64) expected != doc->revision)
-        return fail (r, "STALE_REVISION", "Document revision has changed", "expectedRevision");
-    }
+  if (! check_save_revision (r))
+    return FALSE;
   if (! gimp_next_save_xcf (doc->image, path, doc->protected_open, &error))
     return native_error (r, error, "destPath");
   doc->metadata_dirty = FALSE;
@@ -2169,6 +2178,8 @@ save_copy (Request *r)
 
   if (! path || ! *path)
     return invalid (r, "destPath");
+  if (! check_save_revision (r))
+    return FALSE;
   if (! gimp_next_save_xcf_copy (r->worker->session, r->doc->image, path, &error))
     return native_error (r, error, "destPath");
 
@@ -11216,10 +11227,9 @@ run_with_damage (Request           *r,
       (ok || r->doc->revision != before_revision))
     sync_clipping_masks (r->doc->image);
   finish_damage (r, damage);
-  if (restore_preview && (! ok || r->doc->interaction))
+  if (restore_preview)
     {
-      /* Keep restoration metadata on gesture begin in case a later step
-       * fails. Rejections omit data, so move the damage to error.details. */
+      /* Rejections omit data, so move the damage to error.details. */
       JsonObject *details = r->data;
 
       if (! ok)

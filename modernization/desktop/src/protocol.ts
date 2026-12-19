@@ -2016,6 +2016,8 @@ export interface SavedAgentSkill {
 }
 
 export interface ProvenanceEntry {
+  workerSession: string;
+  incarnation: number;
   timestampMs: number;
   documentId: string;
   actor: string;
@@ -2069,11 +2071,12 @@ export async function agentServerStatus(): Promise<AgentServerStatus> {
 }
 
 export async function agentSetActiveDoc(
+  workerSession: string,
   document: string | null,
   incarnation: number | null,
   layerId?: string | null
 ): Promise<void> {
-  return invoke("agent_set_active_doc", { document, incarnation, layerId: layerId ?? null });
+  return invoke("agent_set_active_doc", { workerSession, document, incarnation, layerId: layerId ?? null });
 }
 
 export async function agentListSkills(): Promise<SavedAgentSkill[]> {
@@ -2096,8 +2099,8 @@ export async function agentRunSkill(
   return invoke("agent_run_skill", { document, incarnation, id });
 }
 
-export async function agentListProvenance(documentId?: string): Promise<ProvenanceEntry[]> {
-  return invoke<ProvenanceEntry[]>("agent_list_provenance", { documentId });
+export async function agentListProvenance(workerSession: string, documentId: string | null, incarnation: number | null): Promise<ProvenanceEntry[]> {
+  return invoke<ProvenanceEntry[]>("agent_list_provenance", { workerSession, documentId, incarnation });
 }
 
 export async function agentRecordProvenance(entry: ProvenanceEntry): Promise<void> {
@@ -2105,10 +2108,12 @@ export async function agentRecordProvenance(entry: ProvenanceEntry): Promise<voi
 }
 
 export async function agentExportProvenance(
-  documentId: string | undefined,
+  workerSession: string,
+  documentId: string | null,
+  incarnation: number | null,
   destPath: string
 ): Promise<string> {
-  return invoke<string>("agent_export_provenance", { documentId, destPath });
+  return invoke<string>("agent_export_provenance", { workerSession, documentId, incarnation, destPath });
 }
 
 export async function agentSemanticMask(params: {

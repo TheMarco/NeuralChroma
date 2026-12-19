@@ -686,9 +686,11 @@ gimp_next_open_xcf (GimpNextSession  *session,
  */
 static gboolean
 jpeg_has_eoi (const guchar *data,
-              gsize         size)
+              gsize         size,
+              gboolean     *has_icc)
 {
   gsize pos = 2;
+  gboolean header = TRUE;
 
   if (size < 4 || data[0] != 0xff || data[1] != 0xd8)
     return FALSE;
@@ -713,6 +715,11 @@ jpeg_has_eoi (const guchar *data,
       len = ((gsize) data[pos] << 8) | data[pos + 1];
       if (len < 2 || len > size - pos)
         break;
+      if (marker == 0xda)
+        header = FALSE;
+      if (has_icc && header && marker == 0xe2 && len >= 14 &&
+          ! memcmp (data + pos + 2, "ICC_PROFILE\0", 12))
+        *has_icc = TRUE;
       pos += len;
     }
   return FALSE;
@@ -726,6 +733,7 @@ check_raster (GFile               *file,
               const gchar         *format,
               const GeglRectangle *png_size,
               goffset             *bytes,
+              gboolean            *has_icc,
               GError             **error)
 {
   g_autoptr (GMappedFile) map = g_mapped_file_new (g_file_peek_path (file), FALSE, error);
@@ -737,6 +745,8 @@ check_raster (GFile               *file,
     return FALSE;
   data = (const guchar *) g_mapped_file_get_contents (map);
   size = g_mapped_file_get_length (map);
+  if (has_icc)
+    *has_icc = FALSE;
   if (g_str_equal (format, "png"))
     valid = size >= 45 && ! memcmp (data, "\211PNG\r\n\032\n\0\0\0\015IHDR", 16) &&
             ! memcmp (data + size - 12, "\0\0\0\0IEND\256B\140\202", 12) &&
@@ -760,11 +770,23 @@ check_raster (GFile               *file,
               memcpy (&entries, data + offset, 2);
               entries = little ? GUINT16_FROM_LE (entries) : GUINT16_FROM_BE (entries);
               valid = entries > 0 && 12u * entries <= size - offset - 6;
+              if (valid && has_icc)
+                for (guint i = 0; i < entries; i++)
+                  {
+                    guint16 tag;
+
+                    memcpy (&tag, data + offset + 2 + i * 12, 2);
+                    if ((little ? GUINT16_FROM_LE (tag) : GUINT16_FROM_BE (tag)) == 34675)
+                      {
+                        *has_icc = TRUE;
+                        break;
+                      }
+                  }
             }
         }
     }
   else if (g_str_equal (format, "jpeg"))
-    valid = jpeg_has_eoi (data, size);
+    valid = jpeg_has_eoi (data, size, has_icc);
   else if (g_str_equal (format, "hdr"))
     valid = size >= 16 && (! memcmp (data, "#?RADIANCE", 10) || ! memcmp (data, "#?RGBE", 6));
   else
@@ -776,6 +798,23 @@ check_raster (GFile               *file,
       valid = size >= 20 && ! memcmp (data, "RIFF", 4) && ! memcmp (data + 8, "WEBPVP8", 7) &&
               GUINT32_FROM_LE (length) == size - 8;
     }
+  /* Detect containers before the decoder can discard a bad profile. */
+  if (valid && has_icc && g_str_equal (format, "png"))
+    for (gsize pos = 8; size - pos >= 12; )
+      {
+        gsize len = read_be32 (data + pos);
+
+        if (! memcmp (data + pos + 4, "IDAT", 4))
+          break;
+        if (! memcmp (data + pos + 4, "iCCP", 4))
+          {
+            *has_icc = TRUE;
+            break;
+          }
+        if (len > size - pos - 12)
+          break;
+        pos += len + 12;
+      }
   if (! valid)
     {
       g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
@@ -808,6 +847,217 @@ gimp_next_raster_format (const gchar *path)
 }
 
 static guint8 *
+inflate_bounded_zlib (const guchar *src,
+                      gsize         src_len,
+                      gsize         max_out,
+                      gsize        *out_len)
+{
+  g_autoptr (GZlibDecompressor) decomp =
+    g_zlib_decompressor_new (G_ZLIB_COMPRESSOR_FORMAT_ZLIB);
+  g_autoptr (GByteArray)        out = g_byte_array_new ();
+  guchar                        buf[8192];
+  gsize                         in_pos = 0;
+
+  *out_len = 0;
+  for (;;)
+    {
+      gsize             bytes_read = 0, bytes_written = 0;
+      GConverterResult  res;
+
+      res = g_converter_convert (G_CONVERTER (decomp),
+                                 src + in_pos, src_len - in_pos,
+                                 buf, sizeof (buf),
+                                 in_pos == src_len ? G_CONVERTER_INPUT_AT_END : G_CONVERTER_NO_FLAGS,
+                                 &bytes_read, &bytes_written, NULL);
+      if (res == G_CONVERTER_ERROR)
+        return NULL;
+      if (bytes_written > max_out - out->len)
+        return NULL;
+      if (bytes_written > 0)
+        g_byte_array_append (out, buf, (guint) bytes_written);
+      in_pos += bytes_read;
+      if (res == G_CONVERTER_FINISHED)
+        {
+          if (out->len == 0)
+            return NULL;
+          *out_len = out->len;
+          return g_byte_array_free (g_steal_pointer (&out), FALSE);
+        }
+      if (bytes_read == 0 && bytes_written == 0)
+        return NULL;
+    }
+}
+
+static guint8 *
+extract_raster_icc (const gchar *path,
+                    const gchar *format,
+                    gsize       *out_len)
+{
+  const gsize             max_icc = 16u * 1024u * 1024u;
+  g_autoptr (GMappedFile) map = g_mapped_file_new (path, FALSE, NULL);
+  const guchar           *data;
+  gsize                   size;
+
+  *out_len = 0;
+  if (! map)
+    return NULL;
+  data = (const guchar *) g_mapped_file_get_contents (map);
+  size = g_mapped_file_get_length (map);
+
+  if (g_str_equal (format, "png"))
+    {
+      for (gsize pos = 8; size - pos >= 12; )
+        {
+          gsize len = read_be32 (data + pos);
+
+          if (len > size - pos - 12)
+            return NULL;
+          if (! memcmp (data + pos + 4, "IDAT", 4))
+            return NULL;
+          if (! memcmp (data + pos + 4, "iCCP", 4))
+            {
+              const guchar *payload = data + pos + 8;
+              const guchar *nul = memchr (payload, 0, MIN (len, (gsize) 80));
+              gsize         name_len;
+
+              if (! nul)
+                return NULL;
+              name_len = (gsize) (nul - payload);
+              if (name_len + 2 >= len || payload[name_len + 1] != 0)
+                return NULL;
+              return inflate_bounded_zlib (payload + name_len + 2,
+                                           len - name_len - 2, max_icc, out_len);
+            }
+          pos += len + 12;
+        }
+      return NULL;
+    }
+
+  if (g_str_equal (format, "jpeg"))
+    {
+      const guchar *parts[255] = { 0 };
+      gsize         part_lens[255] = { 0 };
+      guint         total_parts = 0;
+      gsize         total_len = 0, pos = 2;
+
+      if (size < 4 || data[0] != 0xff || data[1] != 0xd8)
+        return NULL;
+      while (pos < size)
+        {
+          guchar marker;
+          gsize  len;
+
+          while (pos < size && data[pos] != 0xff)
+            pos++;
+          while (pos < size && data[pos] == 0xff)
+            pos++;
+          if (pos >= size)
+            break;
+          marker = data[pos++];
+          if (marker == 0xda || marker == 0xd9)
+            break;
+          if (marker == 0x00 || (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01)
+            continue;
+          if (pos + 2 > size)
+            break;
+          len = ((gsize) data[pos] << 8) | data[pos + 1];
+          if (len < 2 || len > size - pos)
+            break;
+          if (marker == 0xe2 && len >= 14 && ! memcmp (data + pos + 2, "ICC_PROFILE\0", 12))
+            {
+              guint seq, count;
+              gsize plen;
+
+              if (len < 16)
+                return NULL;
+              seq = data[pos + 14];
+              count = data[pos + 15];
+              if (count == 0 || count > 255 || seq == 0 || seq > count)
+                return NULL;
+              if (total_parts == 0)
+                total_parts = count;
+              else if (total_parts != count)
+                return NULL;
+              if (parts[seq - 1])
+                return NULL;
+              plen = len - 16;
+              if (plen > max_icc - total_len)
+                return NULL;
+              parts[seq - 1] = data + pos + 16;
+              part_lens[seq - 1] = plen;
+              total_len += plen;
+            }
+          pos += len;
+        }
+      if (total_parts == 0 || total_len == 0)
+        return NULL;
+      for (guint i = 0; i < total_parts; i++)
+        if (! parts[i])
+          return NULL;
+      {
+        guint8 *buf = g_malloc (total_len);
+        gsize   dst = 0;
+
+        for (guint i = 0; i < total_parts; i++)
+          {
+            if (part_lens[i] > 0)
+              memcpy (buf + dst, parts[i], part_lens[i]);
+            dst += part_lens[i];
+          }
+        *out_len = total_len;
+        return buf;
+      }
+    }
+
+  if (g_str_equal (format, "tiff"))
+    {
+      gboolean little = size >= 8 && ! memcmp (data, "II\052\0", 4);
+      guint32  offset;
+      guint16  entries;
+
+      if (! little && (size < 8 || memcmp (data, "MM\0\052", 4) != 0))
+        return NULL;
+      memcpy (&offset, data + 4, 4);
+      offset = little ? GUINT32_FROM_LE (offset) : GUINT32_FROM_BE (offset);
+      if (offset < 8 || offset > size - 6)
+        return NULL;
+      memcpy (&entries, data + offset, 2);
+      entries = little ? GUINT16_FROM_LE (entries) : GUINT16_FROM_BE (entries);
+      if (entries == 0 || 12u * entries > size - offset - 6)
+        return NULL;
+      for (guint i = 0; i < entries; i++)
+        {
+          const guchar *e = data + offset + 2 + i * 12;
+          guint16       tag, type;
+          guint32       count, val_off;
+
+          memcpy (&tag, e, 2);
+          if ((little ? GUINT16_FROM_LE (tag) : GUINT16_FROM_BE (tag)) != 34675)
+            continue;
+          memcpy (&type, e + 2, 2);
+          memcpy (&count, e + 4, 4);
+          memcpy (&val_off, e + 8, 4);
+          type = little ? GUINT16_FROM_LE (type) : GUINT16_FROM_BE (type);
+          count = little ? GUINT32_FROM_LE (count) : GUINT32_FROM_BE (count);
+          if ((type != 1 && type != 7) || count == 0 || count > max_icc)
+            return NULL;
+          if (count <= 4)
+            {
+              *out_len = count;
+              return g_memdup2 (e + 8, count);
+            }
+          val_off = little ? GUINT32_FROM_LE (val_off) : GUINT32_FROM_BE (val_off);
+          if (val_off > size || count > size - val_off)
+            return NULL;
+          *out_len = count;
+          return g_memdup2 (data + val_off, count);
+        }
+    }
+
+  return NULL;
+}
+
+static guint8 *
 extract_webp_icc (GimpNextSession *session,
                   const gchar     *path,
                   gsize           *out_len)
@@ -832,10 +1082,10 @@ extract_webp_icc (GimpNextSession *session,
       chunk_size = GUINT32_FROM_LE (chunk_size);
       if (memcmp (data + pos, "ICCP", 4) == 0)
         {
-          if (chunk_size > size - pos - 8 || chunk_size > 16u * 1024u * 1024u)
+          if (! chunk_size || chunk_size > size - pos - 8 || chunk_size > 16u * 1024u * 1024u)
             g_ptr_array_add (session->warnings,
-                             g_strdup ("The embedded ICC profile is truncated or too large. Colors may differ."));
-          else if (chunk_size > 0)
+                             g_strdup ("The embedded ICC profile is empty, truncated or too large. Colors may differ."));
+          else
             {
               *out_len = chunk_size;
               return g_memdup2 (data + pos + 8, chunk_size);
@@ -1115,6 +1365,8 @@ gimp_next_import_image (GimpNextSession  *session,
   GimpImage                    *image;
   GimpLayer                    *layer;
   const Babl                   *src_space = NULL;
+  gboolean                      has_icc;
+  guint                         warnings_before_profile;
 
   if (! format)
     {
@@ -1133,7 +1385,7 @@ gimp_next_import_image (GimpNextSession  *session,
                    "Cannot open %s with %s", path, op);
       return NULL;
     }
-  if (! check_raster (file, format, NULL, NULL, error))
+  if (! check_raster (file, format, NULL, NULL, &has_icc, error))
     return NULL;
 
   buffer = decode_raster (file, op, NULL, gegl_meta, error);
@@ -1174,6 +1426,8 @@ gimp_next_import_image (GimpNextSession  *session,
   gimp_image_undo_disable (image);
   gimp_image_set_imported_file (image, file);
 
+  warnings_before_profile = session->warnings->len;
+
   /* Preserve embedded ICC profile BEFORE copying pixels so wide-gamut
    * images (Display P3, Adobe RGB, ProPhoto) are NOT converted to sRGB.
    */
@@ -1184,6 +1438,32 @@ gimp_next_import_image (GimpNextSession  *session,
 
       if (icc_len > 0)
         import_embedded_profile (session, image, (const guint8 *) icc_bytes, icc_len, FALSE);
+    }
+
+  if (has_icc && ! gimp_image_get_color_profile (image) &&
+      session->warnings->len == warnings_before_profile)
+    {
+      gsize              raw_icc_len = 0;
+      g_autofree guint8 *raw_icc = extract_raster_icc (path, format, &raw_icc_len);
+      gboolean           valid_srgb = FALSE;
+
+      if (raw_icc && raw_icc_len > 0)
+        {
+          g_autoptr (GimpColorProfile) embedded =
+            gimp_color_profile_new_from_icc_profile (raw_icc, raw_icc_len, NULL);
+          if (embedded && gimp_color_profile_is_rgb (embedded))
+            {
+              g_autoptr (GimpColorProfile) srgb = gimp_color_profile_new_rgb_srgb ();
+              const Babl *prof_space = gimp_color_profile_get_space (
+                embedded, GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC, NULL);
+
+              valid_srgb = gimp_color_profile_is_equal (embedded, srgb) ||
+                           prof_space == babl_space ("sRGB");
+            }
+        }
+      if (! valid_srgb)
+        g_ptr_array_add (session->warnings,
+                         g_strdup ("The decoder did not preserve the embedded ICC profile. Colors may differ."));
     }
 
   /* Preserve the decoder's alpha model, including RGB-only imports. */
@@ -2742,7 +3022,7 @@ write_raster_copy (GimpImage       *image,
         }
     }
 
-  if (! check_raster (stage, options->format, NULL, &options->bytes, error))
+  if (! check_raster (stage, options->format, NULL, &options->bytes, NULL, error))
     return FALSE;
   stream = g_file_open_readwrite (stage, NULL, error);
   return stream && sync_output (g_io_stream_get_output_stream (G_IO_STREAM (stream)), error) &&
@@ -2940,7 +3220,7 @@ valid_png (GFile               *file,
   const gchar           *path = g_file_peek_path (file);
   g_autoptr (GdkPixbuf)  probe = NULL;
 
-  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL))
+  if (g_file_test (path, G_FILE_TEST_IS_REGULAR) && check_raster (file, "png", bounds, NULL, NULL, NULL))
     probe = gdk_pixbuf_new_from_file_at_scale (path, 1, 1, FALSE, NULL);
   return probe != NULL;
 }

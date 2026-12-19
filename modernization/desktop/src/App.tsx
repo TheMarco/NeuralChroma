@@ -185,7 +185,7 @@ import {
   placementAttributes, type PlacementResult, rasterPlacementSummary,
   finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
-  type HistoryAction, runHistoryCommand, textHistoryAction, voiceResultHandler,
+  type HistoryAction, runHistoryCommand, runOpacityCommand, textHistoryAction, voiceResultHandler,
   psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
@@ -1130,6 +1130,8 @@ export const App: React.FC = () => {
           return entry;
         })
         .catch((err) => {
+          // A newer edit won the worker lock. Let the next autosave use it.
+          if (String(err).startsWith("STALE_REVISION:")) return undefined;
           failedCheckpointBackoffRef.current[cpKey] = {
             rev: s.revision,
             retryAfterMs: Date.now() + 30_000,
@@ -1319,6 +1321,7 @@ export const App: React.FC = () => {
               });
             }
           }
+          return previewSnap;
         }
       }
     });
@@ -3882,7 +3885,9 @@ export const App: React.FC = () => {
         setBackdrop(nextTab.backdrop);
       }
       activeDocIdRef.current = nextDocId;
-      void agentSetActiveDoc(
+      const workerSession = nextTab?.snapshot.session ?? outgoing?.session;
+      if (workerSession && (nextTab || !nextDocId)) void agentSetActiveDoc(
+        workerSession,
         nextTab?.snapshot.document ?? null,
         nextTab?.snapshot.incarnation ?? null,
         nextTab?.target?.layerId ?? null
@@ -8372,7 +8377,7 @@ export const App: React.FC = () => {
       onStepDone: (idx: number) => void,
       target = stateRef.current.doc,
       layerId = stateRef.current.activeLayer?.id ?? null
-    ): Promise<OfflinePlanRunResult> => {
+    ): Promise<OfflinePlanRunResult & { snapshot?: DocumentSnapshot; layerId?: string | null }> => {
       if (!target) return { completed: 0, failedIdx: 0, error: "No active document." };
       setBusyCmd(true);
       try {
@@ -8612,7 +8617,7 @@ export const App: React.FC = () => {
           onStepDone(i);
         }
         announce(`Copilot executed ${completedSteps} non-destructive editing steps`);
-        return { completed: completedSteps, failedIdx: null };
+        return { completed: completedSteps, failedIdx: null, snapshot: curSnap, layerId: curLayerId };
       } finally {
         setBusyCmd(false);
       }
@@ -8627,12 +8632,14 @@ export const App: React.FC = () => {
 
   // Keep Rust Local MCP Server synced with the active document & active layer pointer
   useEffect(() => {
+    if (!doc?.session) return;
     void agentSetActiveDoc(
+      doc.session,
       doc?.document ?? null,
       doc?.incarnation ?? null,
       activeLayer?.id ?? null
     ).catch(() => {});
-  }, [doc?.document, doc?.incarnation, activeLayer?.id]);
+  }, [doc?.session, doc?.document, doc?.incarnation, activeLayer?.id]);
 
   // Auto-start Local MCP Server on launch when user enabled autoStartAgentMcp
   const autoStartMcpTriggeredRef = useRef(false);
@@ -8692,6 +8699,7 @@ export const App: React.FC = () => {
       dirtyRegions?: DirtyRect[] | null;
       actor?: string;
       stepCount?: number;
+      restoredPreview?: boolean;
     }>("agent-doc-updated", (event) => {
       if (disposed) return;
       const p = event.payload;
@@ -8701,6 +8709,7 @@ export const App: React.FC = () => {
           ...(p.session ? { session: p.session } : {}),
           ...(typeof p.exchangeSeq === "number" ? { exchangeSeq: p.exchangeSeq } : {}),
         };
+        if (p.restoredPreview) blendPreviewsRef.current.reconcileRestoration(snap);
         applySnapshot(snap, p.dirtyRegions ?? undefined);
         announce(`Agent (${p.actor ?? "mcp"}) updated canvas (${p.stepCount ?? 1} step${(p.stepCount ?? 1) === 1 ? "" : "s"})`);
       }
@@ -8827,6 +8836,8 @@ export const App: React.FC = () => {
         (typeof p.incarnation !== "number" ||
           t.snapshot.incarnation === p.incarnation) &&
         (!p.session || !t.snapshot.session || t.snapshot.session === p.session);
+      const affected = tabsRef.current.find(matchesTab);
+      if (affected) checkpointsRef.current.markUncertain(affected.snapshot);
       setTabs((prev) =>
         prev.map((t) => (matchesTab(t) ? { ...t, uncertainDirty: true } : t))
       );
@@ -8859,10 +8870,20 @@ export const App: React.FC = () => {
     [applySnapshot, cancelBlendModePreview, handleProtocolFailure, recordCommandTiming]
   );
 
+  const runOpacity = useCallback(
+    (target: DocumentSnapshot, layerId: string, ids: string[], opacity: number) =>
+      runOpacityCommand(target, layerId, ids, opacity, {
+        cancelBlendModePreview, applySnapshot, handleProtocolFailure,
+        reconcileRestoration: (snapshot) => blendPreviewsRef.current.reconcileRestoration(snapshot),
+      }),
+    [applySnapshot, cancelBlendModePreview, handleProtocolFailure]
+  );
+
   // ⌘K `>` Deterministic Command-Line Script Power Strip executor
   const handleRunCliScript = useCallback(
     async (script: string): Promise<{ ok: boolean; summary: string }> => {
-      if (!doc) {
+      const { doc: target, activeLayer: layer } = stateRef.current;
+      if (!target) {
         return { ok: false, summary: "Open or create a document before running CLI scripts." };
       }
       const clauses = script
@@ -8874,11 +8895,42 @@ export const App: React.FC = () => {
       }
       setBusyCmd(true);
       try {
-        let curSnap = doc;
-        let curLayerId = activeLayer?.id ?? pickDefaultLayer(doc.layers)?.id ?? null;
+        let curSnap: DocumentSnapshot = target;
+        let curLayerId = layer?.id ?? pickDefaultLayer(target.layers)?.id ?? null;
+        const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
+        const edit = async (command: string, args: Record<string, unknown>) => {
+          const env = await docCommand<{
+            snapshot?: DocumentSnapshot;
+            dirtyRegions?: DirtyRect[];
+            layerId?: string;
+            restoredPreview?: boolean;
+          }>(
+            command, { ...identity, arguments: args }
+          );
+          if (!env.ok || !env.data?.snapshot) {
+            handleProtocolFailure(command, env);
+            throw new Error(env.error?.message ?? "Could not run " + command);
+          }
+          curSnap = env.data.snapshot;
+          curLayerId = env.data.layerId ?? curLayerId;
+          if (!curLayerId || !findLayerById(curSnap.layers, curLayerId)) {
+            curLayerId = pickDefaultLayer(curSnap.layers)?.id ?? null;
+          }
+          if (env.data.restoredPreview) blendPreviewsRef.current.reconcileRestoration(curSnap);
+          applySnapshot(curSnap, env.data.dirtyRegions);
+        };
+        const runPlan = async (steps: CopilotStep[]) => {
+          const result = await handleRunCopilotPlan(steps, () => {}, curSnap, curLayerId);
+          if (result.failedIdx !== null || !result.snapshot) throw new Error(result.error ?? "Copilot stopped.");
+          curSnap = result.snapshot;
+          curLayerId = result.layerId ?? null;
+        };
         let ran = 0;
 
         for (const clause of clauses) {
+          if (checkpointKey(curSnap) !== checkpointKey(target)) {
+            return { ok: false, summary: "The script target changed. Run the script again." };
+          }
           const lower = clause.toLowerCase();
           const selectMatch = clause.match(/^select\s+layer\s+["']?(.+?)["']?$/i);
           if (selectMatch) {
@@ -8889,25 +8941,16 @@ export const App: React.FC = () => {
               return { ok: false, summary: `No layer matching "${selectMatch[1]}"` };
             }
             curLayerId = found.layer.id;
-            handleSelectTarget({ layerId: found.layer.id, component: "layer" });
+            if (activeDocIdRef.current === curSnap.document) {
+              handleSelectTarget({ layerId: found.layer.id, component: "layer" });
+            }
             ran += 1;
             continue;
           }
 
           const moveMatch = clause.match(/^move\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$/i);
           if (moveMatch && curLayerId) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.translate",
-              {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
-                arguments: { layerId: curLayerId, dx: Math.round(Number(moveMatch[1])), dy: Math.round(Number(moveMatch[2])) },
-              }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.translate", { layerId: curLayerId, dx: Math.round(Number(moveMatch[1])), dy: Math.round(Number(moveMatch[2])) });
             ran += 1;
             continue;
           }
@@ -8916,83 +8959,23 @@ export const App: React.FC = () => {
           if (opMatch && curLayerId) {
             const raw = Number(opMatch[1]);
             const opVal = Math.max(0, Math.min(1, raw > 1 ? raw / 100 : raw));
-            const beg = await docCommand<{ gestureId?: string }>("opacity.begin", {
-              expectedSession: curSnap.session,
-              document: curSnap.document,
-              incarnation: curSnap.incarnation,
-              arguments: { layerId: curLayerId },
-            });
-            const gid = beg.ok ? beg.data?.gestureId : undefined;
-            if (!gid) {
-              handleProtocolFailure("opacity.begin", beg);
-              return { ok: false, summary: beg.error?.message ?? "Failed to begin opacity change" };
-            }
-            const upd = await docCommand("opacity.update", {
-              expectedSession: curSnap.session,
-              document: curSnap.document,
-              incarnation: curSnap.incarnation,
-              arguments: { gestureId: gid, opacity: opVal },
-            });
-            if (!upd.ok) {
-              await docCommand("opacity.cancel", {
-                expectedSession: curSnap.session,
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
-                arguments: { gestureId: gid },
-              }).catch(() => {});
-              handleProtocolFailure("opacity.update", upd);
-              return { ok: false, summary: upd.error?.message ?? "Failed to update opacity" };
-            }
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "opacity.commit",
-              {
-                expectedSession: curSnap.session,
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
-                arguments: { gestureId: gid },
-              }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-              ran += 1;
-            } else {
-              await docCommand("opacity.cancel", {
-                expectedSession: curSnap.session,
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
-                arguments: { gestureId: gid },
-              }).catch(() => {});
-              handleProtocolFailure("opacity.commit", env);
-              return { ok: false, summary: env.error?.message ?? "Failed to commit opacity" };
-            }
+            const next = await runOpacity(curSnap, curLayerId, [curLayerId], opVal);
+            if (!next) return { ok: false, summary: "Could not set opacity." };
+            curSnap = next;
+            ran += 1;
             continue;
           }
 
           const modeMatch = clause.match(/^mode\s+([a-z0-9-]+)$/i);
           if (modeMatch && curLayerId) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.setMode",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, mode: modeMatch[1].toLowerCase() } }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.setMode", { layerId: curLayerId, mode: modeMatch[1].toLowerCase() });
             ran += 1;
             continue;
           }
 
           const renameMatch = clause.match(/^rename\s+["']?(.+?)["']?$/i);
           if (renameMatch && curLayerId) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.rename",
-              { expectedSession: curSnap.session, document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, name: renameMatch[1] } }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.rename", { layerId: curLayerId, name: renameMatch[1] });
             ran += 1;
             continue;
           }
@@ -9012,24 +8995,16 @@ export const App: React.FC = () => {
             };
             const preset = presetMap[presetRaw] ?? "teal-orange";
             const strength = lutMatch[2] ? Math.max(0.05, Math.min(1, Number(lutMatch[2]))) : 0.85;
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.applyLut",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId, preset, strength, asNewLayer: true } }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.applyLut", { layerId: curLayerId, preset, strength, asNewLayer: true });
             ran += 1;
             continue;
           }
 
           const visionMatch = clause.match(/^vision\s+(lift-subject|select-sky|auto-enhance|super-res)$/i);
           if (visionMatch && curLayerId) {
+            await cancelBlendModePreview(curSnap);
             const res = await localVisionAction({
-              document: curSnap.document,
-              incarnation: curSnap.incarnation,
-              expectedSession: curSnap.session,
+              ...identity,
               layerId: curLayerId,
               action: visionMatch[1].toLowerCase() as "lift-subject" | "select-sky" | "auto-enhance" | "super-res",
             });
@@ -9046,6 +9021,8 @@ export const App: React.FC = () => {
             if (res.envelope?.ok && res.envelope.data?.snapshot) {
               curSnap = res.envelope.data.snapshot;
               applySnapshot(curSnap, res.envelope.data.dirtyRegions);
+            } else {
+              return { ok: false, summary: res.envelope?.error?.message ?? "Vision action failed." };
             }
             ran += 1;
             continue;
@@ -9055,7 +9032,7 @@ export const App: React.FC = () => {
           if (filterMatch && curLayerId) {
             const steps = planNaturalLanguageEdits(filterMatch[1].replace("dropshadow", "drop shadow"));
             if (steps.length > 0) {
-              await handleRunCopilotPlan(steps, () => {});
+              await runPlan(steps);
               ran += 1;
               continue;
             }
@@ -9071,69 +9048,38 @@ export const App: React.FC = () => {
             let ch = curSnap.height;
             if (cr > tr) cw = Math.max(16, Math.round(ch * tr));
             else ch = Math.max(16, Math.round(cw / tr));
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "image.crop",
-              {
-                document: curSnap.document,
-                incarnation: curSnap.incarnation,
-                arguments: {
-                  x: Math.floor((curSnap.width - cw) / 2),
-                  y: Math.floor((curSnap.height - ch) / 2),
-                  width: cw,
-                  height: ch,
-                  deletePixels: false,
-                },
-              }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("image.crop", {
+              x: Math.floor((curSnap.width - cw) / 2),
+              y: Math.floor((curSnap.height - ch) / 2),
+              width: cw,
+              height: ch,
+              deletePixels: false,
+            });
             ran += 1;
             continue;
           }
 
           if (lower === "align center" && curLayerId) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.alignCenter",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.alignCenter", { layerId: curLayerId });
             ran += 1;
             continue;
           }
           if (lower === "duplicate" && curLayerId) {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "layer.duplicate",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: { layerId: curLayerId } }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("layer.duplicate", { layerId: curLayerId });
             ran += 1;
             continue;
           }
           if (lower === "flatten") {
-            const env = await docCommand<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(
-              "image.flatten",
-              { document: curSnap.document, incarnation: curSnap.incarnation, arguments: {} }
-            );
-            if (env.ok && env.data?.snapshot) {
-              curSnap = env.data.snapshot;
-              applySnapshot(curSnap, env.data.dirtyRegions);
-            }
+            await edit("image.flatten", {});
             ran += 1;
             continue;
           }
           const history = textHistoryAction(lower, "palette");
           if (history) {
             const next = await runHistory(curSnap, history);
-            if (!next) return { ok: false, summary: "Could not " + history + "." };
+            if (!next) return { ok: false, summary: "Could not " + history.kind + "." };
             curSnap = next;
+            if (!findLayerById(next.layers, curLayerId)) curLayerId = pickDefaultLayer(next.layers)?.id ?? null;
             ran += 1;
             continue;
           }
@@ -9141,7 +9087,7 @@ export const App: React.FC = () => {
           // Fallback: natural language copilot clause
           const nlSteps = planNaturalLanguageEdits(clause);
           if (nlSteps.length > 0) {
-            await handleRunCopilotPlan(nlSteps, () => {});
+            await runPlan(nlSteps);
             ran += 1;
           } else {
             return { ok: false, summary: `Unrecognized CLI clause: "${clause}"` };
@@ -9150,11 +9096,13 @@ export const App: React.FC = () => {
 
         announce(`CLI script executed ${ran} command${ran === 1 ? "" : "s"}`);
         return { ok: true, summary: `Executed ${ran} command(s)` };
+      } catch (error) {
+        return { ok: false, summary: String(error) };
       } finally {
         setBusyCmd(false);
       }
     },
-    [activeLayer?.id, announce, applySnapshot, doc, handleRunCopilotPlan, handleSelectTarget, runHistory]
+    [announce, applySnapshot, cancelBlendModePreview, handleProtocolFailure, handleRunCopilotPlan, handleSelectTarget, runHistory, runOpacity]
   );
 
   // Push-to-Talk Voice Studio (⇧⌘V) using Web Speech API (macOS dictation / speech recognition)
@@ -9235,7 +9183,7 @@ export const App: React.FC = () => {
         continuous: boolean;
         interimResults: boolean;
         lang: string;
-        onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -9245,7 +9193,7 @@ export const App: React.FC = () => {
         continuous: boolean;
         interimResults: boolean;
         lang: string;
-        onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -10061,62 +10009,18 @@ export const App: React.FC = () => {
       const targetIds = selectedIds.length > 1 && selectedIds.includes(layer.id) ? selectedIds : [layer.id];
       quickOpacityInFlightRef.current = true;
       try {
-        const curDoc = stateRef.current.doc ?? doc;
-        const beg = await docCommand<{ gestureId: string }>("opacity.begin", {
-          expectedSession: curDoc.session,
-          document: curDoc.document,
-          incarnation: curDoc.incarnation,
-          arguments:
-            targetIds.length > 1
-              ? { layerId: layer.id, layerIds: targetIds }
-              : { layerId: layer.id },
-        });
-        if (!beg.ok || !beg.data?.gestureId) return;
-        const gid = beg.data.gestureId;
-        const upd = await docCommand("opacity.update", {
-          expectedSession: curDoc.session,
-          document: curDoc.document,
-          incarnation: curDoc.incarnation,
-          arguments: { gestureId: gid, opacity: clamped },
-        });
-        if (!upd.ok) {
-          await docCommand("opacity.cancel", {
-            expectedSession: curDoc.session,
-            document: curDoc.document,
-            incarnation: curDoc.incarnation,
-            arguments: { gestureId: gid },
-          }).catch(() => {});
-          return;
-        }
-        const com = await docCommand<{
-          snapshot: DocumentSnapshot;
-          dirtyRegions?: DirtyRect[];
-        }>("opacity.commit", {
-          expectedSession: curDoc.session,
-          document: curDoc.document,
-          incarnation: curDoc.incarnation,
-          arguments: { gestureId: gid },
-        });
-        if (com.ok && com.data?.snapshot) {
-          applySnapshot(com.data.snapshot, com.data.dirtyRegions);
+        if (await runOpacity(doc, layer.id, targetIds, clamped)) {
           announce(
             targetIds.length > 1
               ? `Set opacity to ${Math.round(clamped * 100)}% on ${targetIds.length} layers`
               : `Layer opacity ${Math.round(clamped * 100)}%`
           );
-        } else {
-          await docCommand("opacity.cancel", {
-            expectedSession: curDoc.session,
-            document: curDoc.document,
-            incarnation: curDoc.incarnation,
-            arguments: { gestureId: gid },
-          }).catch(() => {});
         }
       } finally {
         quickOpacityInFlightRef.current = false;
       }
     },
-    [announce, applySnapshot, doc, selectedIds]
+    [announce, doc, runOpacity, selectedIds]
   );
 
   const handleApplyInstantEffect = useCallback(
@@ -10466,7 +10370,7 @@ export const App: React.FC = () => {
   // Undo consumes an active gesture before it consumes a history entry.
   const handleUndo = useCallback(async () => {
     if (!doc) return;
-    const snapshot = await runHistory(doc, "undo", async () => {
+    const snapshot = await runHistory(doc, { kind: "undo" }, async () => {
       if (await controllerRef.current?.cancelActiveStroke()) return false;
       if (await cancelOpacityGesture()) return false;
       if (await handleAbortBlurPreview()) return false;
@@ -10483,13 +10387,13 @@ export const App: React.FC = () => {
 
   const handleRedo = useCallback(async () => {
     if (!doc?.history.canRedo) return;
-    if (await runHistory(doc, "redo", prepareHistoryNavigation)) announce("Redid action");
+    if (await runHistory(doc, { kind: "redo" }, prepareHistoryNavigation)) announce("Redid action");
   }, [announce, doc, prepareHistoryNavigation, runHistory]);
 
   const handleHistoryJump = useCallback(
     async (direction: "undo" | "redo", steps: number) => {
       if (!doc || steps <= 0) return;
-      if (await runHistory(doc, { direction, steps }, prepareHistoryNavigation)) {
+      if (await runHistory(doc, { kind: "jump", direction, steps }, prepareHistoryNavigation)) {
         announce(`${direction === "undo" ? "Rewound" : "Redid"} ${steps} history steps`);
       }
     },
@@ -18203,6 +18107,8 @@ export const App: React.FC = () => {
       <AgentHubDialog
         open={agentHubOpen}
         initialTab={agentHubTab}
+        key={doc ? checkpointKey(doc) : worker?.session ?? ""}
+        workerSession={doc?.session ?? worker?.session ?? ""}
         documentId={doc?.document ?? null}
         incarnation={doc?.incarnation ?? null}
         autoStartMcp={prefs.autoStartAgentMcp ?? false}

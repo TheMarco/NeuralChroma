@@ -117,8 +117,9 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(recRegex.test("/users/me/recovery/rec-1-gen2-99421-3.xcf")).toBe(true);
     expect(recRegex.test("/users/me/recovery/project.xcf")).toBe(false);
 
-    // Command Palette opacity passes gestureId & cancels on error
-    expect(appSrc).toContain("arguments: { gestureId: gid, opacity: opVal }");
+    // Both entry points use the same gesture lifecycle, exercised in auditRegressions.
+    expect(appSrc).toContain("await runOpacity(curSnap, curLayerId, [curLayerId], opVal)");
+    expect(appSrc).toContain("await runOpacity(doc, layer.id, targetIds, clamped)");
 
     // H14 multi-layer drag includes explicitLayerId when it is part of selectedIds
     expect(appSrc).toContain("st.selectedIds.length > 1 && (!explicitLayerId || st.selectedIds.includes(explicitLayerId))");

@@ -43,6 +43,7 @@ export type AgentHubTab = "mcp" | "skills" | "provenance";
 interface AgentHubDialogProps {
   open: boolean;
   initialTab?: AgentHubTab;
+  workerSession: string;
   documentId: string | null;
   incarnation: number | null;
   autoStartMcp?: boolean;
@@ -105,6 +106,7 @@ const MCP_PROMPTS = [
 export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   open,
   initialTab = "mcp",
+  workerSession,
   documentId,
   incarnation,
   autoStartMcp = false,
@@ -141,7 +143,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       const [st, sk, prov] = await Promise.all([
         agentServerStatus(),
         agentListSkills(),
-        agentListProvenance(documentId ?? undefined),
+        agentListProvenance(workerSession, documentId, incarnation),
       ]);
       setStatus(st);
       setPortInput(String(st.port || 47321));
@@ -164,7 +166,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
     } else if (el.open) {
       el.close();
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, workerSession, documentId, incarnation]);
 
   if (!open) return null;
 
@@ -358,7 +360,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
         filters: [{ name: "C2PA Provenance JSON", extensions: ["json"] }],
       });
       if (typeof dest === "string" && dest) {
-        await agentExportProvenance(documentId ?? undefined, dest);
+        await agentExportProvenance(workerSession, documentId, incarnation, dest);
         setBanner({ kind: "ok", text: `Exported C2PA provenance ledger to ${dest.split("/").pop()}` });
       }
     } catch (e) {

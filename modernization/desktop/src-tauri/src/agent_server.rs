@@ -33,6 +33,8 @@ pub struct SavedAgentSkill {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvenanceEntry {
+    pub worker_session: String,
+    pub incarnation: u64,
     pub timestamp_ms: u64,
     pub document_id: String,
     pub actor: String, // "human" | "apple-vision" | "mcp-generator" | "vision-llm" | "external-agent"
@@ -58,6 +60,8 @@ pub struct AgentServerStatus {
 
 #[derive(Debug, Clone)]
 pub struct ActiveDocPointer {
+    pub worker_session: String,
+    pub layer_id: Option<String>,
     pub document: String,
     pub incarnation: u64,
 }
@@ -230,7 +234,7 @@ pub struct AgentServerManager {
     sessions: Mutex<HashMap<String, Option<McpSessionState>>>,
     // Worker session, document, incarnation, MCP session. Never pool different clients' edits.
     agent_undos: Mutex<HashMap<(String, String, u64, String), HashSet<u64>>>,
-    pub active_layer_id: Arc<Mutex<Option<String>>>,
+    live_worker: Mutex<Option<String>>,
     pub provenance: Arc<Mutex<Vec<ProvenanceEntry>>>,
 }
 
@@ -246,7 +250,7 @@ impl AgentServerManager {
             active_doc: Arc::new(Mutex::new(None)),
             sessions: Mutex::new(HashMap::new()),
             agent_undos: Mutex::new(HashMap::new()),
-            active_layer_id: Arc::new(Mutex::new(None)),
+            live_worker: Mutex::new(None),
             provenance: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -331,54 +335,54 @@ impl AgentServerManager {
         }
     }
 
-    pub fn set_active_doc(
-        &self,
-        document: Option<String>,
-        incarnation: Option<u64>,
-        layer_id: Option<String>,
-    ) {
-        if let Ok(mut g) = self.active_doc.lock() {
-            *g = match (document, incarnation) {
-                (Some(d), Some(inc)) => Some(ActiveDocPointer {
-                    document: d,
-                    incarnation: inc,
-                }),
-                _ => None,
-            };
-        }
-        if let Ok(mut lg) = self.active_layer_id.lock() {
-            *lg = layer_id;
+    // Only callers holding the host lock may establish a generation. Late
+    // callbacks can write within that generation but cannot change it.
+    pub fn enter_worker(&self, worker: &str) {
+        let mut live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if live.as_deref() != Some(worker) {
+            self.clear_worker_state();
+            *live = Some(worker.to_owned());
         }
     }
 
-    pub fn sync_active_doc(
-        &self,
-        document: String,
-        incarnation: u64,
-        layer_id: Option<String>,
-        force: bool,
-    ) {
-        let should_update = if let Ok(mut g) = self.active_doc.lock() {
-            let matches_or_empty = match g.as_ref() {
-                None => true,
-                Some(cur) => cur.document == document && cur.incarnation == incarnation,
-            };
-            if force || matches_or_empty {
-                *g = Some(ActiveDocPointer {
-                    document,
-                    incarnation,
-                });
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if should_update {
-            if let Ok(mut lg) = self.active_layer_id.lock() {
-                *lg = layer_id;
-            }
+    pub fn set_active_doc(&self, worker: &str, document: Option<String>, incarnation: Option<u64>,
+                          layer_id: Option<String>) {
+        let live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if live.as_deref() != Some(worker) { return }
+        *self.active_doc.lock().unwrap_or_else(|e| e.into_inner()) =
+            document.zip(incarnation).map(|(document, incarnation)| ActiveDocPointer {
+                worker_session: worker.to_owned(), document, incarnation, layer_id,
+            });
+    }
+
+    pub fn sync_active_doc(&self, worker: &str, document: String, incarnation: u64,
+                           layer_id: Option<String>, force: bool) {
+        let live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if live.as_deref() != Some(worker) { return }
+        let mut active = self.active_doc.lock().unwrap_or_else(|e| e.into_inner());
+        if force || active.as_ref().is_none_or(|p| p.document == document && p.incarnation == incarnation) {
+            *active = Some(ActiveDocPointer {
+                worker_session: worker.to_owned(), document, incarnation, layer_id,
+            });
+        }
+    }
+
+    pub fn observe_first_time(&self, session: Option<&str>, worker: &str) {
+        self.enter_worker(worker);
+        if let Some(id) = session {
+            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_owned())
+                .or_insert_with(|| Some(McpSessionState { worker_session: worker.to_owned(), document: None }));
+        }
+    }
+
+    pub fn observe_and_bind_document(&self, session: Option<&str>, binding: &AgentSessionBinding) {
+        self.enter_worker(&binding.worker_session);
+        if let Some(id) = session {
+            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(),
+                Some(McpSessionState {
+                    worker_session: binding.worker_session.clone(),
+                    document: Some((binding.document.clone(), binding.incarnation)),
+                }));
         }
     }
 
@@ -394,6 +398,7 @@ impl AgentServerManager {
     pub fn observe_worker(&self, session: Option<&str>, worker: &str, rediscover: bool)
         -> Result<Option<AgentSessionBinding>, String>
     {
+        self.enter_worker(worker);
         let Some(id) = session else { return Ok(None) };
         let fresh = || Some(McpSessionState { worker_session: worker.to_owned(), document: None });
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,35 +427,31 @@ impl AgentServerManager {
     }
 
     pub fn invalidate_worker_session(&self) {
+        let mut live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+        *live = None;
+        self.clear_worker_state();
+    }
+
+    fn clear_worker_state(&self) {
         for entry in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
             *entry = None;
         }
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.set_active_doc(None, None, None);
+        *self.active_doc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.provenance.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    pub fn forget_document(&self, doc: &str, inc: u64) {
+    pub fn forget_document(&self, worker: &str, doc: &str, inc: u64) {
         for state in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut().flatten() {
-            if state.document.as_ref().is_some_and(|(id, generation)| id == doc && *generation == inc) {
+            if state.worker_session == worker && state.document.as_ref().is_some_and(|(id, generation)| id == doc && *generation == inc) {
                 state.document = None;
             }
         }
         self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
-            .retain(|(_, id, generation, _), _| id != doc || *generation != inc);
-        let cleared = if let Ok(mut g) = self.active_doc.lock() {
-            if g.as_ref().is_some_and(|cur| cur.document == doc && cur.incarnation == inc) {
-                *g = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if cleared {
-            if let Ok(mut lg) = self.active_layer_id.lock() {
-                *lg = None;
-            }
+            .retain(|(w, id, generation, _), _| w != worker || id != doc || *generation != inc);
+        let mut active = self.active_doc.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|p| p.worker_session == worker && p.document == doc && p.incarnation == inc) {
+            *active = None;
         }
     }
 
@@ -462,6 +463,8 @@ impl AgentServerManager {
             snap["session"].as_str(), snap["document"].as_str(),
             snap["incarnation"].as_u64(), data["createdUndoId"].as_u64(),
         ) {
+            let live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+            if live.as_deref() != Some(session) { return }
             if env["ok"] == true && id != 0 && snap["history"]["undoTopId"] == id {
                 self.agent_undos.lock().unwrap_or_else(|e| e.into_inner())
                     .entry((session.into(), doc.into(), inc, client.into())).or_default().insert(id);
@@ -482,11 +485,21 @@ impl AgentServerManager {
         Ok(())
     }
 
-    pub fn active_layer(&self) -> Option<String> {
-        self.active_layer_id.lock().ok().and_then(|g| g.clone())
+    pub fn active_layer(&self, snapshot: &Value) -> Option<String> {
+        let active = self.active_doc.lock().ok()?;
+        let p = active.as_ref()?;
+        if snapshot["session"] == p.worker_session && snapshot["document"] == p.document
+            && snapshot["incarnation"] == p.incarnation
+        {
+            p.layer_id.clone()
+        } else {
+            None
+        }
     }
 
     pub fn record_provenance(&self, entry: ProvenanceEntry) {
+        let live = self.live_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if live.as_deref() != Some(&entry.worker_session) { return }
         if let Ok(mut log) = self.provenance.lock() {
             log.push(entry);
             if log.len() > 500 {
@@ -496,12 +509,11 @@ impl AgentServerManager {
         }
     }
 
-    pub fn list_provenance(&self, document_id: Option<&str>) -> Vec<ProvenanceEntry> {
-        let log = self.provenance.lock().map(|g| g.clone()).unwrap_or_default();
-        match document_id {
-            Some(doc) => log.into_iter().filter(|e| e.document_id == doc).collect(),
-            None => log,
-        }
+    pub fn list_provenance(&self, worker: &str, target: Option<(&str, u64)>) -> Vec<ProvenanceEntry> {
+        self.provenance.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|e| e.worker_session == worker && target.is_none_or(|(id, inc)|
+                e.document_id == id && e.incarnation == inc))
+            .cloned().collect()
     }
 
     fn skills_dir(&self) -> PathBuf {
@@ -561,12 +573,9 @@ impl AgentServerManager {
         let port = self.port.lock().map(|g| *g).unwrap_or(47321);
         let token = self.auth_token();
         let count = self.request_count.lock().map(|g| *g).unwrap_or(0);
-        let doc = self
-            .active_doc
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|d| d.document.clone()));
-        let active_layer_id = self.active_layer();
+        let (doc, active_layer_id) = self.active_doc.lock().ok()
+            .and_then(|g| g.as_ref().map(|p| (Some(p.document.clone()), p.layer_id.clone())))
+            .unwrap_or_default();
         let binary_path = resolve_preferred_binary_path();
         AgentServerStatus {
             running: self.running.load(Ordering::SeqCst),
@@ -3207,29 +3216,62 @@ mod tests {
     }
 
     #[test]
+    fn wave13_generation_scopes_active_pointer_binding_and_undo() {
+        let hub = AgentServerManager::new();
+        let client = Some("client");
+        let bind = |worker: &str| {
+            hub.observe_and_bind_document(client, &AgentSessionBinding {
+                worker_session: worker.into(), document: "doc-1".into(), incarnation: 1,
+            });
+            hub.set_active_doc(worker, Some("doc-1".into()), Some(1), Some("top".into()));
+        };
+        bind("W1");
+        hub.invalidate_worker_session();
+        bind("W2");
+        hub.record_undo(client, &json!({"ok":true,"data":{"createdUndoId":9,"snapshot":{
+            "session":"W2","document":"doc-1","incarnation":1,"history":{"undoTopId":9}
+        }}}));
+        hub.forget_document("W1", "doc-1", 1);
+        hub.sync_active_doc("W1", "doc-2".into(), 2, None, true);
+        hub.set_active_doc("W1", None, None, None);
+        let layer = |worker: &str| hub.active_layer(&json!({
+            "session":worker, "document":"doc-1", "incarnation":1
+        }));
+        assert_eq!(layer("W1"), None);
+        assert_eq!(layer("W2").as_deref(), Some("top"));
+        assert_eq!(hub.active_doc.lock().unwrap().as_ref().unwrap().worker_session, "W2");
+        hub.set_active_doc("W2", Some("doc-2".into()), Some(2), None);
+        hub.forget_document("W1", "doc-1", 1);
+        assert_eq!(layer("W2"), None);
+        assert_eq!(hub.observe_worker(client, "W2", false).unwrap().unwrap().document, "doc-1");
+        hub.check_undo(client, "W2", "doc-1", 1, &[json!({"undoId":9})]).unwrap();
+    }
+
+    #[test]
     fn wave2b_late_outgoing_tab_sync_and_background_close_preserve_active_doc() {
         let hub = AgentServerManager::new();
-        hub.set_active_doc(Some("doc-2".into()), Some(1), Some("layer-b".into()));
+        hub.enter_worker("w");
+        hub.set_active_doc("w", Some("doc-2".into()), Some(1), Some("layer-b".into()));
         // Late non-forced response from outgoing tab doc-1 must NOT overwrite doc-2!
-        hub.sync_active_doc("doc-1".into(), 1, Some("layer-a".into()), false);
+        hub.sync_active_doc("w", "doc-1".into(), 1, Some("layer-a".into()), false);
         assert_eq!(
             hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
             Some("doc-2")
         );
-        assert_eq!(hub.active_layer().as_deref(), Some("layer-b"));
+        assert_eq!(hub.active_layer(&json!({"session":"w","document":"doc-2","incarnation":1})).as_deref(), Some("layer-b"));
         // Closing background tab doc-1 must NOT clear active_doc doc-2!
-        hub.forget_document("doc-1", 1);
+        hub.forget_document("w", "doc-1", 1);
         assert_eq!(
             hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
             Some("doc-2")
         );
         // Explicit force (new/open) activates doc-3; closing doc-3 clears active_doc
-        hub.sync_active_doc("doc-3".into(), 1, Some("layer-c".into()), true);
+        hub.sync_active_doc("w", "doc-3".into(), 1, Some("layer-c".into()), true);
         assert_eq!(
             hub.active_doc.lock().unwrap().as_ref().map(|p| p.document.as_str()),
             Some("doc-3")
         );
-        hub.forget_document("doc-3", 1);
+        hub.forget_document("w", "doc-3", 1);
         assert!(hub.active_doc.lock().unwrap().is_none());
     }
 }

@@ -145,6 +145,7 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 ```
 
 - Item IDs derive from native GIMP IDs (`"layer-<gimp_item_id>"`, `"mask-<gimp_item_id>"`, `"filter-<gimp_drawable_filter_id>"`) so handles stay stable across reorders, snapshots, and undo/redo within a document incarnation.
+- When an edit or gesture restores a blend mode preview, `data.restoredPreview` is true and `dirtyRegions` includes the restoration. A rejected command reports the same fields in `error.details`.
 - `dirtyRegions` is an array of `{"x": int, "y": int, "width": int, "height": int}` in image coordinates captured from `GimpProjection::update` during the command.
 - Editable text layers (`kind: "text"`) include `"text": { "content": string, "font": string, "fontSize": number, "colorHex": "#rrggbb" }`.
 - Retained linked layers (`kind: "link"`) include `"link": { "path": string, "broken": bool, "scaleX": number, "scaleY": number, "originalWidth": int, "originalHeight": int }`.
@@ -165,7 +166,7 @@ Standard error codes: `TARGET_LOCKED`, `NO_ALPHA_CHANNEL`, `PROTECTED_DOCUMENT`,
 | `export.recipeRun` | `{ source: { kind: "document"\|"group"\|"layer", layerId? }, bounds?: { mode, x?, y?, width?, height? }, sampling?: "nearest"\|"linear"\|"cubic", trim?, outputs: [{ scale, destPath, format?, quality?, matteHex?, bitDepth? }] }` | `{ revision, outputs: [{ destPath, format, scale, width, height, bytes }] }` (strict ID binding returning `MISSING_TARGET`, case-insensitive collision check, isolated group render, zero document mutation) |
 | `document.snapshot` | `{}` | `{ snapshot }` |
 | `document.save` | `{ destPath?, expectedRevision? }` | `{ destPath, savedRevision, snapshot }` (atomic sibling temp + `fsync`; blocks `PROTECTED_DOCUMENT` and `IMPORTED_DOCUMENT` without explicit new `destPath`; clears `dirty` for saved state) |
-| `document.saveCopy` | `{ destPath }` | `{ destPath, snapshot }` |
+| `document.saveCopy` | `{ destPath, expectedRevision? }` | `{ destPath, snapshot }` |
 | `document.close` | `{}` | `{ closed: true }` |
 | `image.setResolution` | `{ resolutionX, resolutionY }` (`1..=2400`) | `{ snapshot }` (pixels untouched) |
 | `image.resizeCanvas` | `{ width, height, offsetX?, offsetY? }` (centers existing content if offsets omitted) | `{ snapshot, dirtyRegions }` |

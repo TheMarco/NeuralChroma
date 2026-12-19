@@ -1800,7 +1800,7 @@ pub fn upload_scenario_asset(
     }
 
     let resp = query_mcp_tool(config_dir, server.clone(), "upload_asset", Value::Object(args))?;
-    if let Some(aid) = find_asset_id_in_json(&resp) {
+    if let Some(aid) = find_asset_id_in_json(&resp, AssetContext::Upload) {
         return Ok(aid);
     }
 
@@ -1921,7 +1921,7 @@ pub fn upload_scenario_asset(
         "upload_asset_complete",
         Value::Object(comp_args),
     )?;
-    find_asset_id_in_json(&done).ok_or_else(|| {
+    find_asset_id_in_json(&done, AssetContext::Upload).ok_or_else(|| {
         format!(
             "upload_asset_complete returned no asset_id: {}",
             done.to_string().chars().take(260).collect::<String>()
@@ -2239,13 +2239,25 @@ pub fn convert_white_mask_to_alpha_png(src_mask: &Path, dst_alpha_mask: &Path) -
     crate::formats::write_rgba_png(dst_alpha_mask, w, h, &out_rgba)
 }
 
-fn find_asset_id_in_json(val: &Value) -> Option<String> {
+// MCP responses may wrap JSON in structuredContent or return it directly.
+// Never scan unparsed text/image content blocks as ordinary output fields.
+fn structured_output(result: &Value) -> Option<&Value> {
+    result.get("structuredContent").or_else(|| result.get("content").is_none().then_some(result))
+}
+
+enum AssetContext { Upload, Generation }
+
+fn find_asset_id_in_json(val: &Value, context: AssetContext) -> Option<String> {
     let mut ids = Vec::new();
-    collect_asset_ids_from_json(val, &mut ids);
+    collect_asset_ids(val, context, &mut ids);
     ids.into_iter().next()
 }
 
 fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
+    collect_asset_ids(val, AssetContext::Generation, out);
+}
+
+fn collect_asset_ids(val: &Value, context: AssetContext, out: &mut Vec<String>) {
     fn visit(val: &Value, output_object: bool, scalar: bool, out: &mut Vec<String>) {
         match val {
             Value::String(s) if scalar && s.starts_with("asset_") && s.len() > 8
@@ -2260,26 +2272,24 @@ fn collect_asset_ids_from_json(val: &Value, out: &mut Vec<String>) {
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
                 for (key, value) in map {
-                    let name = key.to_ascii_lowercase().replace(['_', '-'], "");
-                    if matches!(output_field(key), OutputField::Metadata | OutputField::Links)
-                        || ["input", "source", "src", "orig", "ref", "mask", "init", "prompt",
-                            "control", "base", "parent", "template", "logo", "brand", "avatar",
-                            "icon", "user", "account", "metadata"].iter().any(|p| name.starts_with(p))
-                    {
+                    let name = normalized_output_key(key);
+                    if matches!(output_field(&name, value), OutputField::Metadata | OutputField::Links) {
                         continue;
                     }
-                    let scalar = matches!(name.as_str(), "assetid" | "assetids" | "outputassetid"
+                    let scalar = matches!(name.as_str(), "imageassetid" | "imageassetids"
+                        | "assetid" | "assetids" | "outputassetid"
                         | "outputassetids" | "resultassetid" | "resultassetids"
                         | "generatedassetid" | "generatedassetids") || (output_object && name == "id");
                     let object = matches!(name.as_str(), "output" | "outputs" | "image" | "images"
-                        | "asset" | "assets");
-                    visit(value, object, scalar, out);
+                        | "asset" | "assets" | "result" | "results" | "items" | "generated")
+                        || (name == "data" && output_object);
+                    visit(value, object, scalar || (object && value.is_array()), out);
                 }
             }
             _ => {}
         }
     }
-    visit(val, false, false, out);
+    visit(val, matches!(context, AssetContext::Upload), false, out);
 }
 
 /// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
@@ -2385,7 +2395,8 @@ where
     let mut text_output = extract_plain_text(&result);
 
     let mut asset_ids = Vec::new();
-    if let Some(sc) = result.get("structuredContent") {
+    let structured = structured_output(&result);
+    if let Some(sc) = structured {
         collect_asset_ids_from_json(sc, &mut asset_ids);
     }
     let parsed_resp = serde_json::from_str::<Value>(text_output.trim()).ok();
@@ -2400,7 +2411,7 @@ where
         && asset_ids.is_empty()
         && server.cached_tools.iter().any(|t| matches!(t.name.as_str(), "jobs_wait" | "job_get"))
     {
-        let pending_job_id = result.get("structuredContent").into_iter()
+        let pending_job_id = structured.into_iter()
             .chain(parsed_resp.as_ref())
             .find_map(|v| {
                 v.get("job_id")
@@ -2464,7 +2475,8 @@ where
                         let pt = extract_plain_text(&pval);
                         let parsed = serde_json::from_str::<Value>(pt.trim()).ok();
                         let mut status = None;
-                        for value in pval.get("structuredContent").into_iter().chain(parsed.as_ref()) {
+                        let structured = structured_output(&pval);
+                        for value in structured.into_iter().chain(parsed.as_ref()) {
                             collect_asset_ids_from_json(value, &mut asset_ids);
                             status = status.or_else(|| value.get("status")
                                 .or_else(|| value.pointer("/job/status")).and_then(Value::as_str));
@@ -2513,7 +2525,7 @@ where
                 };
                 if let Some((_, wait_val)) = wait_res {
                     extract_result_assets(&wait_val, job_dir, server, &mut output);
-                    if let Some(sc) = wait_val.get("structuredContent") {
+                    if let Some(sc) = structured_output(&wait_val) {
                         collect_asset_ids_from_json(sc, &mut asset_ids);
                     }
                     let wt = extract_plain_text(&wait_val);
@@ -3561,11 +3573,8 @@ fn extract_result_assets(
         }
     }
 
-    let structured = result.get("structuredContent");
-    if structured.is_some() || result.get("content").is_none() {
-        // Some tools return a bare output object. Only fetch explicit image
-        // fields from that form, leaving unrelated result metadata alone.
-        extract_assets_from_json(structured.unwrap_or(result), job_dir, server, &mut seen_urls, output);
+    if let Some(structured) = structured_output(result) {
+        extract_assets_from_json(structured, job_dir, server, &mut seen_urls, output);
     }
 }
 
@@ -3667,30 +3676,43 @@ enum OutputField {
     Metadata,
     Links,
     Image,
+    ImageUrlOnly,
     Url,
     Container,
     Other,
 }
 
-fn output_field(key: &str) -> OutputField {
-    match key.to_ascii_lowercase().replace('_', "").as_str() {
-        "metadata" | "meta" | "debug" | "info" | "stats" | "usage" | "billing"
-        | "account" | "user" | "author" | "provider" | "model" | "server"
-        | "error" | "errors" | "brand" | "branding" | "logo" => OutputField::Metadata,
-        "input" | "inputs" | "param" | "params" | "parameter" | "parameters"
-        | "request" | "requests" | "source" | "sources" | "prompt" | "prompts"
-        | "args" | "arguments" | "config" => OutputField::Metadata,
+fn normalized_output_key(key: &str) -> String {
+    key.to_ascii_lowercase().replace(['_', '-'], "")
+}
+
+fn output_field(name: &str, value: &Value) -> OutputField {
+    // Keep input echoes out of both the asset and URI collectors, even
+    // when a nested object labels itself as an image.
+    // A string "src" is valid inside an image object (e.g. {"image":{"src":...}}),
+    // but must not treat top-level queued echoes {"job_id":...,"src":...} as outputs.
+    if name == "src" && value.is_string() { return OutputField::ImageUrlOnly }
+    if ["input", "source", "src", "orig", "ref", "mask", "init", "prompt",
+        "request", "control", "base", "parent", "template", "logo", "brand", "avatar",
+        "icon", "user", "account", "metadata"].iter().any(|p| name.starts_with(p))
+    {
+        return OutputField::Metadata;
+    }
+    match name {
+        "meta" | "debug" | "info" | "stats" | "usage" | "billing" | "author" | "provider"
+        | "model" | "server" | "error" | "errors" | "param" | "params" | "parameter"
+        | "parameters" | "args" | "arguments" | "config" => OutputField::Metadata,
         "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
         | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
         | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
         | "portalurl" | "accounturl" | "profileurl" | "docsurl" => OutputField::Metadata,
         "links" => OutputField::Links,
-        "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs"
+        "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs" | "generated"
         | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
         | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
-        | "cdnurl" | "originalurl" | "fullurl" | "resulturl"
+        | "cdnurl" | "fullurl" | "resulturl"
         | "imageurls" | "asseturls" | "outputurls" | "fileurls" | "downloadurls" => OutputField::Image,
-        "url" | "uri" | "href" | "src" | "link" => OutputField::Url,
+        "url" | "uri" | "href" | "link" => OutputField::Url,
         "data" | "result" | "results" | "items" | "files" | "artifacts" | "media"
         | "content" | "payload" => OutputField::Container,
         _ => OutputField::Other,
@@ -3719,12 +3741,13 @@ fn collect_urls_from_json(val: &Value, image_context: bool, visit: &mut impl FnM
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                let image = match output_field(k) {
+                let image = match output_field(&normalized_output_key(k), v) {
                     OutputField::Metadata => continue,
                     OutputField::Links if !image_context => continue,
                     // Re-evaluate explicit download keys without promoting every href.
                     OutputField::Links | OutputField::Other => false,
                     OutputField::Image => true,
+                    OutputField::ImageUrlOnly => if image_object { true } else { continue },
                     OutputField::Url => image_object || v.as_str().is_some_and(|s|
                         has_image_extension(s) || s.starts_with("data:image/")),
                     OutputField::Container => image_object,
@@ -4963,6 +4986,27 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave13_asset_ids_distinguish_generation_outputs_from_uploads_and_echoes() {
+        for key in ["image_asset_id", "imageAssetIds", "output_asset_id", "resultAssetId",
+                    "generatedAssetId", "outputs", "assets", "images", "results", "items", "generated"] {
+            let id = "asset_render_123";
+            let value = if key.ends_with("id") || key.ends_with("Id") { json!(id) } else { json!([id]) };
+            assert_eq!(find_asset_id_in_json(&json!({(key):value}), AssetContext::Generation).as_deref(),
+                Some(id), "{key}");
+        }
+        let data = json!({"data":["asset_render_123"]});
+        assert!(find_asset_id_in_json(&data, AssetContext::Generation).is_none());
+        assert_eq!(find_asset_id_in_json(&json!({"output":data}), AssetContext::Generation).as_deref(),
+            Some("asset_render_123"));
+        let upload = json!({"id":"asset_upload_123"});
+        assert_eq!(find_asset_id_in_json(&upload, AssetContext::Upload).as_deref(), Some("asset_upload_123"));
+        assert!(find_asset_id_in_json(&upload, AssetContext::Generation).is_none());
+        for key in ["input_asset_id", "source_asset_id", "mask_asset_id", "reference_asset_id"] {
+            assert!(find_asset_id_in_json(&json!({(key):"asset_input_123"}), AssetContext::Generation).is_none());
+        }
+    }
+
+    #[test]
     fn output_context_queued_input_ids_do_not_stop_polling() {
         let queued = json!({"job_id":"j1","status":"queued","input_asset_id":"asset_source_123",
             "source_asset_id":"asset_src_456","mask_asset_id":"asset_mask_789"});
@@ -5011,7 +5055,24 @@ for line in sys.stdin:
             assert!(output.warnings.is_empty());
             assert_eq!(output.download_attempts, 0);
         }
-        for root in [json!(uri), json!([uri, {"metadata":{"logo":uri}}])] {
+        for field in ["mask", "reference", "original", "input", "source", "src", "request", "prompt"] {
+            let queued = json!({"job_id":"job_42","status":"queued",
+                (field):{"url":uri,"asset_id":"asset_echo_123"}});
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&json!({"structuredContent":queued}), &dir, &server, &mut output);
+            assert!(output.assets.is_empty() && !output.image_expected && output.download_attempts == 0);
+            assert!(find_asset_id_in_json(&queued, AssetContext::Generation).is_none());
+        }
+        // Top-level string "src" echo on a queued job must not suppress polling,
+        // while {"image":{"src":uri}} remains a valid output image.
+        {
+            let queued_src = json!({"job_id":"job_42","status":"queued","src":uri});
+            let mut output = McpToolOutput::default();
+            extract_result_assets(&json!({"structuredContent":queued_src}), &dir, &server, &mut output);
+            assert!(output.assets.is_empty() && !output.image_expected && output.download_attempts == 0);
+        }
+        for root in [json!(uri), json!([uri, {"metadata":{"logo":uri}}]), json!({"image":{"src":uri}}),
+                     json!({"output":{"url":uri}}), json!({"images":[{"url":uri}]})] {
             let mut output = McpToolOutput::default();
             extract_result_assets(&json!({"structuredContent":root}), &dir, &server, &mut output);
             assert_eq!(output.assets.len(), 1);

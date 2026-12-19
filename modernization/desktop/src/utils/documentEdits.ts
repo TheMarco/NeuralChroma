@@ -27,7 +27,9 @@ export function checkpointKey(s: DocumentTarget): string {
   return `${s.session ?? ""}:${s.document}:${s.incarnation}`;
 }
 
+type PreviewStamp = Pick<DocumentSnapshot, "revision" | "exchangeSeq">;
 type BlendPreviewRequest = DocumentTarget & {
+  restoredAt?: PreviewStamp;
   preview: { layerId: string; mode: string; preview: true } | { restorePreview: true };
 };
 
@@ -35,7 +37,7 @@ type BlendPreviewRequest = DocumentTarget & {
  * FIFO position when another tab starts previewing. */
 export class BlendPreviewQueue {
   private readonly desired = new Map<string, BlendPreviewRequest>();
-  private readonly originals = new Map<string, { layerId: string; mode: string }>();
+  private readonly originals = new Map<string, { layerId: string; mode: string; applied?: PreviewStamp }>();
   private active?: BlendPreviewRequest;
   private draining?: Promise<void>;
 
@@ -54,10 +56,13 @@ export class BlendPreviewQueue {
     this.desired.set(checkpointKey(request), request);
   }
 
-  hover(doc: DocumentTarget, layer: Pick<LayerNode, "id" | "mode">, mode: string) {
+  hover(doc: DocumentTarget & Partial<PreviewStamp>, layer: Pick<LayerNode, "id" | "mode">, mode: string) {
     const key = checkpointKey(doc);
     if (!this.originals.has(key)) {
-      this.originals.set(key, { layerId: layer.id, mode: layer.mode ?? "normal" });
+      this.originals.set(key, {
+        layerId: layer.id, mode: layer.mode ?? "normal",
+        applied: doc.revision === undefined ? undefined : { revision: doc.revision, exchangeSeq: doc.exchangeSeq },
+      });
     }
     this.enqueue(doc, { layerId: layer.id, mode, preview: true });
   }
@@ -80,14 +85,43 @@ export class BlendPreviewQueue {
     return original;
   }
 
-  drain(send: (request: BlendPreviewRequest) => Promise<void>): Promise<void> {
+  // Agent events may overtake a preview response. Let the worker's exchange
+  // order decide which projection won, without sending another restore IPC.
+  reconcileRestoration(snapshot: DocumentTarget & PreviewStamp) {
+    const key = checkpointKey(snapshot);
+    if (!this.originals.has(key) || this.desired.has(key)) return;
+    if (this.active && checkpointKey(this.active) === key) {
+      const previous = this.active.restoredAt;
+      if (!previous || snapshot.revision > previous.revision ||
+          (snapshot.revision === previous.revision && (snapshot.exchangeSeq ?? 0) >= (previous.exchangeSeq ?? 0))) {
+        this.active.restoredAt = { revision: snapshot.revision, exchangeSeq: snapshot.exchangeSeq };
+      }
+    } else {
+      this.clearRestored(key, snapshot);
+    }
+  }
+
+  private clearRestored(key: string, restored: PreviewStamp) {
+    const applied = this.originals.get(key)?.applied;
+    if (applied && (applied.revision > restored.revision ||
+        (applied.exchangeSeq ?? 0) > (restored.exchangeSeq ?? Infinity))) return;
+    this.originals.delete(key);
+  }
+
+  drain(send: (request: BlendPreviewRequest) => Promise<PreviewStamp | void>): Promise<void> {
     if (this.draining) return this.draining;
     this.draining = Promise.resolve().then(async () => {
       try {
         for (const [key, request] of this.desired) {
           this.desired.delete(key);
           this.active = request;
-          await send(request);
+          const applied = await send(request);
+          this.active = undefined;
+          const original = this.originals.get(key);
+          if (original && "preview" in request.preview && !this.desired.has(key)) {
+            if (applied) original.applied = { revision: applied.revision, exchangeSeq: applied.exchangeSeq };
+            if (request.restoredAt) this.clearRestored(key, request.restoredAt);
+          }
         }
       } finally {
         this.active = undefined;
@@ -121,27 +155,44 @@ interface CheckpointTab {
 }
 
 type HistoryDirection = "undo" | "redo";
-export type HistoryAction = HistoryDirection | { direction: HistoryDirection; steps: number };
+export type HistoryAction = { kind: HistoryDirection } | { kind: "jump"; direction: HistoryDirection; steps: number };
 
-export function textHistoryAction(text: string, source: "palette" | "voice"): HistoryDirection | undefined {
+const spokenNumbers = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+  "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+
+export function textHistoryAction(text: string, source: "palette" | "voice"): HistoryAction | undefined {
   const normalized = text.trim().toLowerCase();
-  if (source === "palette") return normalized === "undo" || normalized === "redo" ? normalized : undefined;
-  if (/\bundo\b/.test(normalized)) return "undo";
-  if (/\bredo\b/.test(normalized)) return "redo";
+  const match = normalized.match(/\b(undo|redo|step back|step forward)\b(?:\s+(\d+|[a-z]+)\b(?:\s+(?:steps?|times?)\b)?)?/);
+  if (!match || (source === "palette" && match[0] !== normalized)) return;
+  const direction = match[1] === "redo" || match[1] === "step forward" ? "redo" : "undo";
+  const count = match[2];
+  const steps = count && /^\d+$/.test(count) ? Number(count) : spokenNumbers.indexOf(count);
+  if (steps === 0) return;
+  if (steps > 0) return { kind: "jump", direction, steps: Math.min(20, steps) };
+  if (!count || source === "voice") return { kind: direction };
 }
 
-/** A recognizer can outlive many tab switches. Resolve the dispatcher when
- * a final result arrives, never when the microphone was started. */
+/** Final results are immutable and precede the changing interim suffix. */
 export function voiceResultHandler(
   handleVoicePhraseRef: { current: (transcript: string) => Promise<void> },
   setTranscript: (transcript: string) => void
 ) {
-  return (ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => {
-    const last = ev.results[ev.results.length - 1];
-    if (!last) return;
-    const transcript = last[0]?.transcript ?? "";
-    setTranscript(transcript);
-    if (last.isFinal && transcript.trim()) return handleVoicePhraseRef.current(transcript);
+  const finalized = new Set<number>();
+  let pending = Promise.resolve();
+  return (ev: { resultIndex?: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => {
+    const start = Math.max(0, ev.resultIndex ?? 0);
+    for (let i = start; i < ev.results.length; i++) {
+      const result = ev.results[i];
+      const transcript = result[0]?.transcript ?? "";
+      if (i === ev.results.length - 1 || result.isFinal) setTranscript(transcript);
+      if (!result.isFinal || finalized.has(i)) continue;
+      finalized.add(i);
+      if (transcript.trim()) {
+        const dispatch = () => handleVoicePhraseRef.current(transcript);
+        pending = pending.then(dispatch, dispatch);
+      }
+    }
+    return pending;
   };
 }
 
@@ -156,10 +207,10 @@ export async function runHistoryCommand(
 ) {
   await hooks.cancelBlendModePreview(target);
   if (hooks.prepare && !await hooks.prepare()) return;
-  const command = typeof action === "string" ? `history.${action}` : "history.jump";
+  const command = "history." + action.kind;
   const env = await docCommand<{ snapshot: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>(command, {
     expectedSession: target.session, document: target.document, incarnation: target.incarnation,
-    arguments: typeof action === "string" ? {} : action,
+    arguments: action.kind === "jump" ? { direction: action.direction, steps: action.steps } : {},
   });
   hooks.recordCommandTiming(command, env);
   if (!env.ok || !env.data?.snapshot) {
@@ -171,11 +222,79 @@ export async function runHistoryCommand(
   return snapshot;
 }
 
+/** A shortcut spans several worker replies. Any one can restore a hover
+ * or damage tiles, even if the final opacity is unchanged. */
+export async function runOpacityCommand(
+  target: DocumentSnapshot, layerId: string, layerIds: string[], opacity: number,
+  hooks: {
+    cancelBlendModePreview: (target: DocumentTarget) => Promise<void>;
+    applySnapshot: (snapshot: DocumentSnapshot, regions?: DirtyRect[]) => void;
+    reconcileRestoration: (snapshot: DocumentSnapshot) => void;
+    handleProtocolFailure: (command: string, env: Envelope<unknown>) => void;
+  }
+) {
+  await hooks.cancelBlendModePreview(target);
+  const identity = { expectedSession: target.session, document: target.document, incarnation: target.incarnation };
+  const regions: DirtyRect[] = [];
+  let restored = false;
+  let damageKnown = true;
+  type Reply = { gestureId?: string; snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; restoredPreview?: boolean };
+  const send = async (command: string, args: Record<string, unknown>) => {
+    const env = await docCommand<Reply>(command, { ...identity, arguments: args });
+    const damage = env.ok ? env.data : env.error?.details;
+    restored ||= !!damage?.restoredPreview;
+    if (damage?.dirtyRegions) regions.push(...damage.dirtyRegions);
+    else if (env.ok || damage?.restoredPreview) damageKnown = false;
+    return env;
+  };
+  const apply = (snapshot: DocumentSnapshot) => {
+    if (restored) hooks.reconcileRestoration(snapshot);
+    // A reply without damage information needs a full refresh even if the
+    // final opacity was a no-op and the revision did not advance.
+    hooks.applySnapshot(snapshot, damageKnown ? regions : [
+      { x: 0, y: 0, width: snapshot.width, height: snapshot.height },
+    ]);
+  };
+  const begin = await send("opacity.begin", layerIds.length > 1 ? { layerId, layerIds } : { layerId });
+  const gestureId = begin.data?.gestureId;
+  if (!begin.ok || !gestureId) {
+    hooks.handleProtocolFailure("opacity.begin", begin);
+    return;
+  }
+  let committed = false;
+  try {
+    const update = await send("opacity.update", { gestureId, opacity });
+    const end = update.ok ? await send("opacity.commit", { gestureId }) : update;
+    if (end.ok && end.data?.snapshot) {
+      committed = true;
+      apply(end.data.snapshot);
+      return end.data.snapshot;
+    }
+    hooks.handleProtocolFailure(update.ok ? "opacity.commit" : "opacity.update", end);
+  } finally {
+    if (!committed) {
+      const cancel = await send("opacity.cancel", { gestureId }).catch(() => undefined);
+      if (cancel?.data?.snapshot) apply(cancel.data.snapshot);
+      else {
+        const fresh = await docCommand<Reply>("document.snapshot", identity).catch(() => undefined);
+        if (fresh?.data?.snapshot) apply(fresh.data.snapshot);
+      }
+    }
+  }
+}
+
 /** Ownership starts when the host publishes a verified checkpoint, never on open.
  * Keep cleanup in the same per-tab queue so a pending save cannot resurrect it. */
 export class SessionCheckpoints {
+  private readonly latest = new Map<string, { revision: number; dirty: boolean }>();
   readonly written = new Map<string, RecoveryEntry>();
   readonly pending = new Map<string, Promise<void>>();
+
+  markUncertain(snapshot: Identity) {
+    const key = checkpointKey(snapshot);
+    const revision = this.latest.get(key)?.revision ?? snapshot.revision;
+    this.latest.set(key, { revision, dirty: true });
+  }
 
   /** Called only after snapshot ordering has accepted the update. Queue
    * behind any in-flight publication so an older edit cannot reappear. */
@@ -183,9 +302,10 @@ export class SessionCheckpoints {
     tab: T, snapshot: DocumentSnapshot, checkpointTab: (tab: T) => void,
     discardTabCheckpoint: (tab: T) => Promise<void>
   ) {
-    if (snapshot.dirty) return;
     const key = checkpointKey(snapshot);
-    if (checkpointKey(tab.snapshot) !== key || (!this.written.has(key) && !this.pending.has(key))) return;
+    this.latest.set(key, { revision: snapshot.revision, dirty: snapshot.dirty || !!tab.uncertainDirty });
+    if (snapshot.dirty || checkpointKey(tab.snapshot) !== key ||
+        (!this.written.has(key) && !this.pending.has(key))) return;
     const clean = { ...tab, snapshot };
     if (tab.recoveredFromCheckpoint) checkpointTab(clean);
     else void discardTabCheckpoint(clean);
@@ -193,7 +313,7 @@ export class SessionCheckpoints {
 
   shouldPublish(tab: CheckpointTab) {
     const published = this.written.get(checkpointKey(tab.snapshot));
-    return published?.revision !== tab.snapshot.revision &&
+    return (!published || published.revision < tab.snapshot.revision) &&
       Boolean(tab.snapshot.dirty || tab.uncertainDirty || (tab.recoveredFromCheckpoint && published));
   }
 
@@ -205,6 +325,8 @@ export class SessionCheckpoints {
     if (pending && (!tab.recoveredFromCheckpoint || tab.snapshot.dirty)) return pending;
     if (!pending && !this.shouldPublish(tab)) return Promise.resolve();
     const publish = async () => {
+      const latest = this.latest.get(key);
+      if (latest && latest.revision > tab.snapshot.revision) return;
       if (!this.shouldPublish(tab)) return;
       const entry = await write(this.written.get(key) ?? tab.openedCheckpoint);
       if (typeof entry?.revision === "number") this.written.set(key, entry);
@@ -227,11 +349,15 @@ export class SessionCheckpoints {
   ): Promise<void> {
     if (!explicit && needsSave(tab)) return Promise.resolve();
     const key = checkpointKey(tab.snapshot);
+    const cleanRevision = tab.snapshot.revision;
     return this.track(key, Promise.resolve(this.pending.get(key)).then(async () => {
       const entry = this.written.get(key) ?? (explicit ? tab.openedCheckpoint : undefined);
       if (!entry || entry.docKey !== tab.recoveryKey) return;
+      const latest = this.latest.get(key);
+      if (!explicit && (latest?.dirty || (latest && latest.revision > cleanRevision) ||
+          entry.revision > cleanRevision)) return;
       await remove(entry);
-      this.written.delete(key);
+      if (this.written.get(key) === entry) this.written.delete(key);
     }));
   }
 }

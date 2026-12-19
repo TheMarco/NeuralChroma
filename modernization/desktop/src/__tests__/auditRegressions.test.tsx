@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { shouldAcceptSnapshot } from "../utils/snapshotOrdering";
+import { computeDirtyInvalidationPlan, shouldAcceptSnapshot } from "../utils/snapshotOrdering";
 import { ExportDialog } from "../components/ExportDialog";
 import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
@@ -8,7 +8,7 @@ import type { DocumentSnapshot, ImportedPsdLayer, RecoveryEntry } from "../proto
 import {
   BlendPreviewQueue, SessionCheckpoints, checkpointKey, isInternalStagingPath, placementAttributes, restartSource,
   placementSummary, rasterPlacementSummary, makeRecoveryKey, openMultiplePaths, openPsdLayers, stagedImportFiles,
-  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, runHistoryCommand, textHistoryAction, voiceResultHandler,
+  finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, runHistoryCommand, runOpacityCommand, textHistoryAction, voiceResultHandler,
 } from "../utils/documentEdits";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -62,7 +62,87 @@ it("dispatches continuous speech and hover cancellation to B after starting on A
   }));
 });
 
+it("reconciles an agent restoration without dropping a newer or in-flight hover", async () => {
+  const queue = new BlendPreviewQueue();
+  const layer = { id: "white", mode: "normal" };
+  const restored = { ...snapshot, revision: 9, exchangeSeq: 12 };
+  queue.hover(snapshot, layer, "multiply");
+  await queue.drain(async () => ({ revision: 8, exchangeSeq: 11 }));
+  queue.reconcileRestoration({ ...restored, session: "other" });
+  expect(queue.isHovering(snapshot)).toBe(true);
+  queue.reconcileRestoration(restored);
+  expect(queue.has(snapshot)).toBe(false);
+  queue.hover(snapshot, layer, "screen");
+  await queue.drain(async () => {
+    queue.reconcileRestoration(restored);
+    return { revision: 10, exchangeSeq: 13 };
+  });
+  queue.reconcileRestoration(restored);
+  expect(queue.isHovering(snapshot)).toBe(true);
+  queue.reconcileRestoration({ ...restored, revision: 10, exchangeSeq: 14 });
+  expect(queue.has(snapshot)).toBe(false);
+});
+
+it.each([true, false])("keeps opacity.begin restoration damage for white over black (commit %s)", async (commit) => {
+  const queue = new BlendPreviewQueue();
+  const white = { id: "white", mode: "normal", opacity: 1 };
+  const doc = { ...snapshot, layers: [white, { id: "black" }] } as DocumentSnapshot;
+  queue.hover(doc, white, "multiply");
+  await queue.drain(async () => {});
+  const damage = [{ x: 0, y: 0, width: 64, height: 32 }];
+  const invalidate = vi.fn();
+  invoke.mockReset().mockImplementation(async (_, { command }) => {
+    expect(queue.has(doc)).toBe(false);
+    if (command === "opacity.begin") {
+      return { ok: true, data: { gestureId: "gesture", restoredPreview: true, dirtyRegions: damage } };
+    }
+    if (command === "opacity.update") return { ok: commit, data: { dirtyRegions: [] } };
+    return { ok: true, data: { snapshot: doc, dirtyRegions: [] } };
+  });
+  const reconcileRestoration = vi.fn();
+  await runOpacityCommand(doc, white.id, [white.id], 1, {
+    cancelBlendModePreview: async (target) => {
+      queue.restore(target);
+      await queue.drain(async () => {});
+    },
+    handleProtocolFailure: vi.fn(), reconcileRestoration,
+    applySnapshot: (snap, dirtyRegions) => invalidate(computeDirtyInvalidationPlan({
+      activeDocId: doc.document, activeIncarnation: doc.incarnation, activeSession: doc.session,
+      prevSnapshot: doc, incomingSnapshot: snap, dirtyRegions, decision: shouldAcceptSnapshot(doc, snap),
+    })),
+  });
+  expect(invoke.mock.calls.map(([, args]) => args.command)).toEqual([
+    "opacity.begin", "opacity.update", commit ? "opacity.commit" : "opacity.cancel",
+  ]);
+  expect(invoke.mock.calls[1][1].arguments).toEqual({ gestureId: "gesture", opacity: 1 });
+  expect(invoke.mock.calls[2][1].arguments).toEqual({ gestureId: "gesture" });
+  expect(invalidate).toHaveBeenCalledWith({ kind: "regions", regions: damage });
+  expect(reconcileRestoration).toHaveBeenCalledWith(doc);
+});
+
 describe("tab-owned recovery", () => {
+  it.each([[true, 10], [true, 8], [false, 10], ["uncertain", 8]] as const)(
+    "rechecks dirty state and published revision after clean undo (redo %s, written %s)", async (redo, revision) => {
+      const checkpoints = new SessionCheckpoints();
+      const tab = { recoveryKey: "rec-race", snapshot: { ...snapshot, dirty: true, revision: 8 } };
+      const key = checkpointKey(snapshot);
+      const remove = vi.fn().mockResolvedValue(undefined);
+      let finish!: (entry: RecoveryEntry) => void;
+      const accept = (dirty: boolean, revision: number) => checkpoints.reconcileClean(
+        tab, { ...snapshot, dirty, revision }, vi.fn(), (clean) => checkpoints.discard(clean, remove)
+      );
+      accept(true, 8);
+      void checkpoints.publish(tab, () => new Promise<RecoveryEntry>((resolve) => { finish = resolve; }));
+      accept(false, 9);
+      if (redo === "uncertain") checkpoints.markUncertain(tab.snapshot);
+      else if (redo) accept(true, 10);
+      finish({ ...entry(tab.recoveryKey), revision });
+      await checkpoints.pending.get(key);
+      expect(remove).not.toHaveBeenCalled();
+      expect(checkpoints.written.get(key)?.revision).toBe(revision);
+    }
+  );
+
   it.each([
     ["palette", "undo", "history.undo"], ["palette", "REDO", "history.redo"],
     ["voice", "please undo that", "history.undo"], ["voice", "redo please", "history.redo"],
