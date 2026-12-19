@@ -504,9 +504,9 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
           toolName: tool.name,
           arguments: args,
           bindings: canvasBindings,
-          workerSession: capturesDocument ? workerSession : undefined,
-          document: capturesDocument ? doc?.document : undefined,
-          incarnation: capturesDocument ? doc?.incarnation : undefined,
+          workerSession: doc?.session,
+          document: doc?.document,
+          incarnation: doc?.incarnation,
           activeLayerId: capturesDocument ? activeLayer?.id : undefined,
         });
         activeJobIdRef.current = started.jobId;
@@ -554,11 +554,7 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
         const firstAsset = latest.assets[0] ?? null;
         if (firstAsset) {
           carryAsset = firstAsset;
-          // Placement still belongs to the original tab even when the server
-          // only consumed a prompt or an earlier step's file.
-          lastCompletedJob = !capturesDocument && doc ? {
-            ...latest, session: doc.session, documentId: doc.document, incarnation: doc.incarnation,
-          } : latest;
+          lastCompletedJob = latest;
         }
         setStepProgress((prev) =>
           prev.map((p, idx) =>

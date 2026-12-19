@@ -6,7 +6,7 @@ import { App } from "../App";
 import { AiCopilotDialog } from "../components/AiCopilotDialog";
 import { NodeGraphDialog } from "../components/NodeGraphDialog";
 import { McpWorkflowChainsTab } from "../components/McpWorkflowChainsTab";
-import { runMcpTool, type McpServerConfig } from "../protocol";
+import { listMcpJobs, runMcpTool, type McpRunJob, type McpServerConfig } from "../protocol";
 import type { DocumentSnapshot, Envelope, RecoveryEntry } from "../protocol";
 import { BlendPreviewQueue, SessionCheckpoints, assistMatchesDocument, checkpointKey, needsSave, ownedCheckpoint, restartSource, textHistoryAction } from "../utils/documentEdits";
 
@@ -67,6 +67,7 @@ vi.mock("react", async (load) => {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
       }
       if (source.includes("document.exportImage") && source.includes("defaultPath")) harness.handlers.set("export", callback);
+      if (source.includes("document that started this AI job was closed")) harness.handlers.set("insertMcp", callback);
       if (source.includes("computeDirtyInvalidationPlan")) harness.apply = callback;
       if (source.includes("Color Wheels grade")) harness.commit = callback;
       if (source.includes("saveRecoveryCheckpoint")) harness.checkpoint = callback;
@@ -874,8 +875,12 @@ it.each([false, true])("runs welcome-screen prompt chains and blocks canvas inpu
   }));
 });
 
-it("continues a chain from disk after a worker restart without recapturing the canvas", async () => {
-  const { a } = liveApp();
+it("continues a chain after restart and rejects inserting A's disk-step history job into B", async () => {
+  // The real placement callback must have a live fallback tab if history loses its origin.
+  harness.seed = { document: "B", incarnation: 2, session: "W2", revision: 10,
+    layers: [{ id: "other", name: "Layer", kind: "layer", children: [] }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "B" } as unknown as DocumentSnapshot;
+  const { a, tabs, select } = liveApp();
   const step = { kind: "mcp", label: "Render", prompt: "", serverId: "s", toolName: "generate", imageParamKey: "image" };
   vi.stubGlobal("localStorage", { getItem: () => JSON.stringify([{
     id: "chain", name: "Test", inputSource: "full-canvas", outputMode: "layer",
@@ -884,20 +889,42 @@ it("continues a chain from disk after a worker restart without recapturing the c
   const servers = [{ id: "s", name: "Studio", enabled: true, cachedTools: [
     { name: "generate", inputSchema: { type: "object", properties: {} } },
   ] }] as unknown as McpServerConfig[];
-  harness.invoke.mockImplementation(async (_, args) => {
-    if (harness.invoke.mock.calls.length > 1 && args.workerSession) throw new Error("STALE_SESSION");
-    return { state: "completed", assets: [{ path: "/render.png" }] };
+  const history: McpRunJob[] = [];
+  let liveSession = "W1";
+  harness.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "mcp_list_jobs") return history;
+    if (cmd !== "mcp_run_tool") throw new Error(cmd);
+    const source = args.bindings.image?.source;
+    if (source && source !== "disk-file" && args.workerSession !== liveSession) throw new Error("STALE_SESSION");
+    const job: McpRunJob = {
+      jobId: String(history.length + 1), state: "completed", serverId: "s", serverName: "Studio",
+      toolName: "generate", createdAtMs: 0, textOutput: "", documentId: args.document,
+      session: args.workerSession, incarnation: args.incarnation,
+      assets: [{ index: 0, path: `/render-${history.length + 1}.png`, mimeType: "image/png", bytes: 64, sourceLabel: "Test" }],
+    };
+    history.push(job);
+    liveSession = "W2";
+    return job;
   });
   clickDialog(() => McpWorkflowChainsTab({
     doc: a, workerSession: "W1", activeLayer: a.layers[0], servers, onProtocolFailure: vi.fn(),
     onInsertAssetAsLayer: vi.fn(), onOpenAssetAsDocument: vi.fn(), onSwitchToConnect: vi.fn(),
   }) as ReactNode, "Run Chain");
-  await vi.waitFor(() => expect(harness.invoke).toHaveBeenCalledTimes(3));
-  expect(harness.invoke.mock.calls[0][1].workerSession).toBe("W1");
-  expect(harness.invoke.mock.calls[1][1].bindings.image.diskPath).toBe("/render.png");
+  await vi.waitFor(() => expect(history).toHaveLength(3));
+  expect(harness.invoke.mock.calls[0][1]).toMatchObject({ workerSession: "W1", activeLayerId: "original",
+    bindings: { image: { source: "full-canvas" } } });
+  expect(harness.invoke.mock.calls[1][1].bindings.image).toMatchObject({ source: "disk-file", diskPath: "/render-1.png" });
+  expect(harness.invoke.mock.calls[2][1].bindings).toEqual({});
   for (const [, args] of harness.invoke.mock.calls.slice(1)) {
-    expect(args).toMatchObject({ workerSession: null, document: null, incarnation: null, activeLayerId: null });
+    expect(args).toMatchObject({ workerSession: "W1", document: "A", incarnation: 1, activeLayerId: null });
   }
+  tabs.current = [{ snapshot: harness.seed, selectedIds: [], recoveryKey: "B" }];
+  select(harness.seed);
+  const diskJob = (await listMcpJobs()).find(job => job.jobId === "2")!;
+  expect(diskJob).toMatchObject({ documentId: "A", session: "W1", incarnation: 1, state: "completed" });
+  harness.invoke.mockClear();
+  expect(await harness.handlers.get("insertMcp")!(diskJob, diskJob.assets[0], false)).toBeNull();
+  expect(harness.invoke).not.toHaveBeenCalled();
 });
 
 it("stops waiting for a vanished MCP job after three consecutive misses", async () => {

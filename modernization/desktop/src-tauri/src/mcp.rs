@@ -1830,6 +1830,9 @@ fn upload_fields(payloads: &[Value]) -> Result<Value, String> {
             for item in items { visit(fields, item, upload)?; }
         }
         if let Some(map) = value.as_object() {
+            if ["status", "state"].iter().any(|key| value[*key].as_str().is_some_and(failed_status)) {
+                return Err("Remote asset upload failed".into());
+            }
             for (name, child) in map {
                 if child.is_null() { continue; }
                 let key = match name.as_str() {
@@ -1873,6 +1876,70 @@ fn transfer_headers(value: &Value) -> Result<HashMap<String, String>, String> {
     Ok(headers)
 }
 
+struct UploadPart<'a> {
+    number: u64,
+    url: &'a str,
+    headers: HashMap<String, String>,
+    bytes: &'a [u8],
+}
+
+// Validate the entire transfer before sending any bytes. Presigned URLs
+// belong to part numbers, regardless of the provider's array order.
+fn plan_multipart_transfers<'a>(
+    resp: &'a Value, bytes: &'a [u8], inline: bool,
+) -> Result<Vec<UploadPart<'a>>, String> {
+    let parts = match (resp.get("parts"), resp.get("upload_url")) {
+        (Some(Value::Array(parts)), None) => parts.as_slice(),
+        (None, Some(url)) => std::slice::from_ref(url),
+        _ => return Err("Missing or ambiguous presigned upload parts".into()),
+    };
+    // Only inline requests have already sent the file bytes. An explicit
+    // empty list in that case can be an acknowledgement awaiting completion.
+    if parts.is_empty() && !inline { return Err("Missing presigned upload parts".into()); }
+    let part_size = match resp.get("part_size") {
+        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+            .ok_or("Invalid upload part size")?,
+        None => bytes.len().div_ceil(parts.len().max(1)).max(1),
+    };
+    if !parts.is_empty() && bytes.len().div_ceil(part_size) != parts.len() {
+        return Err("Upload parts do not cover the file".into());
+    }
+    let common_headers = transfer_headers(&resp["headers"])?;
+    let mut transfers = Vec::new();
+    for (idx, part_entry) in parts.iter().enumerate() {
+        let put_url = part_entry
+            .as_str()
+            .or_else(|| part_entry.get("upload_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("uploadUrl").and_then(Value::as_str))
+            .or_else(|| part_entry.get("url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("presignedUrl").and_then(Value::as_str))
+            .or_else(|| part_entry.get("presigned_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("signed_url").and_then(Value::as_str))
+            .or_else(|| part_entry.get("signedUrl").and_then(Value::as_str))
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| format!("Missing presigned URL for upload part {}", idx + 1))?;
+        let part_num = match (part_entry.get("partNumber"), part_entry.get("part_number")) {
+            (None, None) => (idx + 1) as u64,
+            (Some(a), Some(b)) if a != b => return Err("Conflicting upload part numbers".into()),
+            (Some(n), _) | (_, Some(n)) => n.as_u64()
+                .filter(|&n| n > 0 && n <= parts.len() as u64)
+                .ok_or("Invalid upload part number")?,
+        };
+        let zero_idx = (part_num - 1) as usize;
+        let start = zero_idx.checked_mul(part_size).ok_or("Upload part offset overflow")?;
+        if start >= bytes.len() { return Err("Upload part starts beyond the file".into()); }
+        let end = start.saturating_add(part_size).min(bytes.len());
+        let mut headers = common_headers.clone();
+        headers.extend(transfer_headers(&part_entry["headers"])?);
+        transfers.push(UploadPart { number: part_num, url: put_url, headers, bytes: &bytes[start..end] });
+    }
+    transfers.sort_unstable_by_key(|part| part.number);
+    if transfers.iter().enumerate().any(|(idx, part)| part.number != (idx + 1) as u64) {
+        return Err("Duplicate or missing upload part number".into());
+    }
+    Ok(transfers)
+}
+
 /// Uploads a local PNG image to Scenario via `upload_asset` (presigned multipart or inline base64)
 /// and returns its `asset_xxx` ID for use in `model_run` / `workflow_run`.
 pub fn upload_scenario_asset(
@@ -1882,6 +1949,49 @@ pub fn upload_scenario_asset(
     team_id: Option<&str>,
     project_id: Option<&str>,
     cancel_flag: &AtomicBool,
+) -> Result<String, String> {
+    upload_scenario_asset_with_put(config_dir, server, file_path, team_id, project_id, cancel_flag, |part| {
+        let UploadPart { number: part_num, url: put_url, headers, bytes: chunk } = part;
+        let agent = outbound_agent_ex(
+            put_url,
+            (server.transport != "stdio").then_some(server.url.as_str()),
+            server.allow_private_network,
+        )?
+            .timeout(Duration::from_secs(120))
+            .build();
+        let request = agent.put(put_url).set("Content-Type", "application/octet-stream");
+        let resp = set_request_headers(request, &headers).send_bytes(chunk);
+        match resp {
+            Ok(r) if (200..300).contains(&r.status()) => {}
+            Ok(r) => {
+                return Err(format!(
+                    "Uploading canvas part {part_num} failed with HTTP {}",
+                    r.status()
+                ));
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let preview = read_ureq_response_string(r, 1024 * 1024).unwrap_or_default();
+                return Err(format!(
+                    "Uploading canvas part {part_num} failed (HTTP {code}): {}",
+                    preview.chars().take(200).collect::<String>()
+                ));
+            }
+            Err(ureq::Error::Transport(e)) => {
+                return Err(format!("Uploading canvas part {part_num} failed: {e}"));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn upload_scenario_asset_with_put(
+    config_dir: &Path,
+    server: &McpServerConfig,
+    file_path: &Path,
+    team_id: Option<&str>,
+    project_id: Option<&str>,
+    cancel_flag: &AtomicBool,
+    mut put: impl FnMut(UploadPart<'_>) -> Result<(), String>,
 ) -> Result<String, String> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err("Upload canceled by user".to_string());
@@ -1914,89 +2024,26 @@ pub fn upload_scenario_asset(
     }
 
     let resp = query_mcp_tool(config_dir, server.clone(), "upload_asset", Value::Object(args))?;
-    if let Some(aid) = find_asset_id_in_json(&resp, AssetContext::Upload) {
-        return Ok(aid);
+    let preallocated_asset_id = resp["asset_id"].as_str()
+        .filter(|id| !id.trim().is_empty()).map(str::to_owned);
+    let transfer = ["upload_id", "parts", "upload_url"].iter().any(|key| resp.get(*key).is_some());
+    if inline && !transfer {
+        return preallocated_asset_id.ok_or_else(|| "upload_asset returned neither asset_id nor upload_id".into());
     }
 
     // Complete multipart presigned PUT upload
     let upload_id = resp["upload_id"].as_str().filter(|id| !id.trim().is_empty())
-        .ok_or("upload_asset returned neither asset_id nor upload_id")?;
-    let parts = match (resp.get("parts"), resp.get("upload_url")) {
-        (Some(Value::Array(parts)), None) => parts.clone(),
-        (None, Some(url)) => vec![url.clone()],
-        _ => return Err("Missing or ambiguous presigned upload parts".into()),
-    };
-    // Only inline requests have already sent the file bytes. An explicit
-    // empty list in that case can be an acknowledgement awaiting completion.
-    if parts.is_empty() && !inline { return Err("Missing presigned upload parts".into()); }
-    let part_size = match resp.get("part_size") {
-        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
-            .ok_or("Invalid upload part size")?,
-        None => bytes.len().div_ceil(parts.len().max(1)).max(1),
-    };
-    if !parts.is_empty() && bytes.len().div_ceil(part_size) != parts.len() {
-        return Err("Upload parts do not cover the file".into());
-    }
-    let common_headers = transfer_headers(&resp["headers"])?;
-    let mut transfers = Vec::new();
-    for (idx, part_entry) in parts.iter().enumerate() {
-        let put_url = part_entry
-            .as_str()
-            .or_else(|| part_entry.get("upload_url").and_then(Value::as_str))
-            .or_else(|| part_entry.get("uploadUrl").and_then(Value::as_str))
-            .or_else(|| part_entry.get("url").and_then(Value::as_str))
-            .or_else(|| part_entry.get("presignedUrl").and_then(Value::as_str))
-            .or_else(|| part_entry.get("presigned_url").and_then(Value::as_str))
-            .or_else(|| part_entry.get("signed_url").and_then(Value::as_str))
-            .or_else(|| part_entry.get("signedUrl").and_then(Value::as_str))
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| format!("Missing presigned URL for upload part {}", idx + 1))?;
-        let part_num = part_entry
-            .get("partNumber")
-            .or_else(|| part_entry.get("part_number"))
-            .and_then(Value::as_u64)
-            .unwrap_or((idx + 1) as u64);
-
-        let mut headers = common_headers.clone();
-        headers.extend(transfer_headers(&part_entry["headers"])?);
-        validate_outbound_fetch_url_ex(put_url, (server.transport != "stdio").then_some(server.url.as_str()),
+        .ok_or("Missing upload_id for presigned transfer")?;
+    let transfers = plan_multipart_transfers(&resp, &bytes, inline)?;
+    for part in &transfers {
+        validate_outbound_fetch_url_ex(part.url, (server.transport != "stdio").then_some(server.url.as_str()),
             server.allow_private_network)?;
-        transfers.push((put_url, part_num, headers));
     }
-    for (idx, (put_url, part_num, headers)) in transfers.into_iter().enumerate() {
+    for part in transfers {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err("Upload canceled by user".to_string());
         }
-        let start = idx * part_size;
-        let end = start.saturating_add(part_size).min(bytes.len());
-        let agent = outbound_agent_ex(
-            put_url,
-            (server.transport != "stdio").then_some(server.url.as_str()),
-            server.allow_private_network,
-        )?
-            .timeout(Duration::from_secs(120))
-            .build();
-        let request = agent.put(put_url).set("Content-Type", "application/octet-stream");
-        let resp = set_request_headers(request, &headers).send_bytes(&bytes[start..end]);
-        match resp {
-            Ok(r) if (200..300).contains(&r.status()) => {}
-            Ok(r) => {
-                return Err(format!(
-                    "Uploading canvas part {part_num} failed with HTTP {}",
-                    r.status()
-                ));
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                let preview = read_ureq_response_string(r, 1024 * 1024).unwrap_or_default();
-                return Err(format!(
-                    "Uploading canvas part {part_num} failed (HTTP {code}): {}",
-                    preview.chars().take(200).collect::<String>()
-                ));
-            }
-            Err(ureq::Error::Transport(e)) => {
-                return Err(format!("Uploading canvas part {part_num} failed: {e}"));
-            }
-        }
+        put(part)?;
     }
 
     if cancel_flag.load(Ordering::SeqCst) { return Err("Upload canceled by user".into()); }
@@ -2016,12 +2063,11 @@ pub fn upload_scenario_asset(
         "upload_asset_complete",
         Value::Object(comp_args),
     )?;
-    find_asset_id_in_json(&done, AssetContext::Upload).ok_or_else(|| {
-        format!(
-            "upload_asset_complete returned no asset_id: {}",
-            done.to_string().chars().take(260).collect::<String>()
-        )
-    })
+    done["asset_id"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned)
+        .or(preallocated_asset_id).ok_or_else(|| {
+            format!("upload_asset_complete returned no asset_id: {}",
+                done.to_string().chars().take(260).collect::<String>())
+        })
 }
 
 /// Validates an HTTP/HTTPS URL strictly (rejecting file://, ftp://, control chars, newlines, and
@@ -2378,69 +2424,94 @@ fn job_owner(value: &Value, job_object: bool) -> Option<&str> {
     })
 }
 
-// Only the requested job owns a poll's outputs. Do not filter ordinary
-// image arrays or interpret an asset's bare ID as a job identifier.
-fn scope_polled_jobs(value: &mut Value, jid: &str) {
-    fn keep(value: &mut Value, jid: &str, job_object: bool) -> bool {
+#[derive(Default)]
+struct PollOwners {
+    requested: bool,
+    foreign: bool,
+}
+
+// Record ownership while scoping, before foreign evidence disappears.
+fn scope_polled_jobs(value: &mut Value, jid: &str) -> PollOwners {
+    fn keep(value: &mut Value, jid: &str, job_object: bool, owners: &mut PollOwners) -> bool {
         if let Some(items) = value.as_array_mut() {
-            items.retain_mut(|item| keep(item, jid, job_object));
+            items.retain_mut(|item| keep(item, jid, job_object, owners));
             return true;
         }
-        let owner = job_owner(value, job_object);
-        if owner.is_some_and(|id| id != jid) { return false; }
         // A single nested job also owns the wrapper's adjacent image fields.
-        if owner.is_none() && value.get("jobs").is_none() &&
-            value.get("job").and_then(|job| job_owner(job, true)).is_some_and(|id| id != jid)
-        {
-            return false;
+        let owner = job_owner(value, job_object).or_else(|| {
+            if value.get("jobs").is_some() { return None; }
+            value.get("job").and_then(|job| job_owner(job, true))
+        });
+        if let Some(id) = owner {
+            if id != jid {
+                owners.foreign = true;
+                return false;
+            }
+            owners.requested = true;
         }
         if let Some(map) = value.as_object_mut() {
-            map.retain(|key, child| keep(child, jid, matches!(key.as_str(), "job" | "jobs")));
+            map.retain(|key, child| keep(child, jid, matches!(key.as_str(), "job" | "jobs"), owners));
         }
         true
     }
-    if !keep(value, jid, false) { *value = Value::Null; }
+    let mut owners = PollOwners::default();
+    if !keep(value, jid, false, &mut owners) { *value = Value::Null; }
+    owners
 }
 
-// Filter JSON inside text blocks before publishing either text or images.
-// Split JSON has to be scoped as a single document, never as prose fragments.
+// Text can be split even when other blocks contain complete JSON. Join
+// fragments before classifying any unowned content as safe to publish.
 fn scope_poll_reply(reply: &mut Value, jid: &str) {
-    let structured_owner = reply.get("structuredContent").and_then(|value|
-        job_owner(value, false).or_else(|| value.get("job").and_then(|job| job_owner(job, true))));
-    if structured_owner.is_some_and(|owner| owner != jid) {
-        // Text JSON blocks can independently report the requested job, but
-        // unowned prose and image blocks may mirror the foreign record.
-        if let Some(blocks) = reply.get_mut("content").and_then(Value::as_array_mut) {
-            blocks.retain(|item| item["text"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .is_some_and(|value| {
-                    let mut jobs = RemoteJob::default();
-                    jobs.inspect(&value, false);
-                    jobs.ids.contains(&jid)
-                }));
+    let mut foreign = scope_polled_jobs(reply, jid).foreign;
+    let Some(blocks) = reply.get_mut("content").and_then(Value::as_array_mut) else { return };
+    let mut owned = vec![false; blocks.len()];
+    let mut partial = String::new();
+    let mut start = 0;
+    for idx in 0..blocks.len() {
+        let (previous, rest) = blocks.split_at_mut(idx);
+        let item = &mut rest[0];
+        if item["type"] != "text" { continue; }
+        let Some(text) = item["text"].as_str() else { continue };
+        let mut parsed = serde_json::from_str::<Value>(text);
+        if !partial.is_empty() {
+            partial.push_str(text);
+            match serde_json::from_str::<Value>(&partial) {
+                Ok(value) => {
+                    for fragment in &mut previous[start..] {
+                        if fragment["type"] == "text" { *fragment = Value::Null; }
+                    }
+                    parsed = Ok(value);
+                    partial.clear();
+                }
+                // Still scope a complete block on its own in case the
+                // surrounding fragments never form a valid document.
+                Err(e) if e.is_eof() => {}
+                Err(_) => partial.clear(),
+            }
+        }
+        match parsed {
+            Ok(mut payload) => {
+                let owners = scope_polled_jobs(&mut payload, jid);
+                foreign |= owners.foreign;
+                owned[idx] = owners.requested;
+                if payload.is_null() {
+                    *item = Value::Null;
+                } else {
+                    item["text"] = Value::String(payload.to_string());
+                }
+            }
+            Err(e) if partial.is_empty() && e.is_eof() && text.trim_start().starts_with(['{', '[']) => {
+                start = idx;
+                partial.push_str(text);
+            }
+            Err(_) => {}
         }
     }
-    scope_polled_jobs(reply, jid);
-    let Some(blocks) = reply.get("content").and_then(Value::as_array) else { return };
-    let split = blocks.len() > 1 && !blocks.iter().filter_map(|item| item["text"].as_str())
-        .any(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok());
-    let mut combined = split.then(|| serde_json::from_str::<Value>(&extract_plain_text(reply)).ok()).flatten();
-    let was_split = combined.is_some();
-    if let Some(blocks) = reply["content"].as_array_mut() {
-        blocks.retain_mut(|item| {
-            let Some(text) = item["text"].as_str() else { return true };
-            let mut payload = if was_split {
-                let Some(value) = combined.take() else { return false };
-                value
-            } else {
-                let Ok(value) = serde_json::from_str(text) else { return true };
-                value
-            };
-            scope_polled_jobs(&mut payload, jid);
-            if payload.is_null() { return false; }
-            item["text"] = Value::String(payload.to_string());
-            true
-        });
-    }
+    let mut owned = owned.into_iter();
+    blocks.retain(|item| {
+        let reports_jid = owned.next().unwrap();
+        !item.is_null() && (!foreign || reports_jid)
+    });
 }
 
 const JOB_CONTAINERS: [&str; 6] = ["job", "jobs", "data", "result", "results", "structuredContent"];
@@ -2448,8 +2519,12 @@ const JOB_CONTAINERS: [&str; 6] = ["job", "jobs", "data", "result", "results", "
 fn empty_job_list(value: &Value) -> bool {
     if let Some(items) = value.as_array() { return items.iter().any(empty_job_list); }
     ["jobs", "data"].iter().any(|key| value[*key].as_array().is_some_and(Vec::is_empty))
-        || ["data", "result", "results", "structuredContent"].iter()
+        || ["job", "data", "result", "results", "structuredContent"].iter()
             .any(|key| value.get(*key).is_some_and(empty_job_list))
+}
+
+fn failed_status(status: &str) -> bool {
+    matches!(status.trim().to_ascii_lowercase().as_str(), "failed" | "failure" | "error" | "canceled" | "cancelled")
 }
 
 fn completed_status(status: &str) -> bool {
@@ -2488,11 +2563,14 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
     }
     if nested.len() == 1 && (owner.is_none() || nested[0].id.is_none() || nested[0].id == owner) {
         let child = &mut nested[0];
-        if owner.is_some() && child.id.is_none() && status.is_some() && !value["jobs"].is_array() {
-            child.payload = value;
-            if !child.status.is_some_and(pending_status) { child.status = status; }
-        }
+        let anonymous = child.id.is_none();
         child.id = child.id.or(owner);
+        if owner.is_some() && anonymous && status.is_some() && !value["jobs"].is_array()
+            && (status.is_some_and(failed_status) || !child.status.is_some_and(|s| pending_status(s) || failed_status(s)))
+        {
+            child.status = status;
+            if !empty_job_list(value) { child.payload = value; }
+        }
         if child.status.is_none() {
             child.status = status;
             if pending_status(status.unwrap_or("")) || !value["jobs"].is_array() {
@@ -2501,7 +2579,8 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
                 // A jobs_wait acknowledgement is not a terminal job record.
                 child.status = None;
             }
-        } else if value.get("job").is_some() && !empty_job_list(value) && !pending_status(status.unwrap_or("")) {
+        } else if value.get("job").is_some() && !empty_job_list(value) && !status.is_some_and(pending_status)
+            && !child.status.is_some_and(|s| pending_status(s) || failed_status(s)) {
             child.payload = value;
         }
         return;
@@ -2518,6 +2597,7 @@ fn normalize_jobs<'a>(value: &'a Value, job_object: bool, records: &mut Vec<JobR
 #[derive(Default)]
 struct RemoteJob<'a> {
     ids: Vec<&'a str>,
+    unsettled_jobs: Vec<(&'a str, &'a Value)>,
     pending_jobs: Vec<(Option<&'a str>, &'a str)>,
     completed_ids: Vec<Option<&'a str>>,
     completed_payloads: Vec<&'a Value>,
@@ -2530,11 +2610,13 @@ impl<'a> RemoteJob<'a> {
         normalize_jobs(value, job_object, &mut records);
         for JobRecord { id, status, payload } in records {
             if let Some(id) = id { self.ids.push(id); }
-            let Some(status) = status else { continue };
+            let Some(status) = status else {
+                if let Some(id) = id { self.unsettled_jobs.push((id, payload)); }
+                continue;
+            };
             if pending_status(status) {
                 self.pending_jobs.push((id, status));
-            } else if matches!(status.trim().to_ascii_lowercase().as_str(),
-                "failed" | "failure" | "error" | "canceled" | "cancelled") {
+            } else if failed_status(status) {
                 self.failed_jobs.push((id, status));
             } else if completed_status(status) && !empty_job_list(payload) {
                 self.completed_ids.push(id);
@@ -2543,16 +2625,52 @@ impl<'a> RemoteJob<'a> {
         }
     }
 
+    fn submission_pending_ids(&mut self, submitted: &HashSet<String>, failures: &mut Vec<String>) -> Vec<String> {
+        let mut pending = Vec::new();
+        let mut accounted = HashSet::new();
+        for &(id, _) in &self.pending_jobs {
+            match id {
+                Some(id) if accounted.insert(id) => pending.push(id.to_owned()),
+                None => failures.push("MCP remote job is pending without a job ID".into()),
+                _ => {}
+            }
+        }
+        // Only a sole job can claim output from the entire envelope. Wait
+        // for extraction to decide its fate, including native image blocks.
+        let multiple = self.ids.windows(2).any(|ids| ids[0] != ids[1]);
+        if !multiple && self.pending_jobs.is_empty() && self.failed_jobs.is_empty() {
+            return pending;
+        }
+        accounted.extend(self.completed_ids.iter().flatten().copied());
+        accounted.extend(self.failed_jobs.iter().filter_map(|&(id, _)| id));
+        for &(id, payload) in &self.unsettled_jobs {
+            if accounted.contains(id) { continue; }
+            let mut ids = Vec::new();
+            collect_asset_ids_from_json(payload, submitted, &mut ids);
+            let mut image = false;
+            collect_urls_from_json(payload, false, submitted, &mut |_, is_image| image |= is_image);
+            if image || !ids.is_empty() {
+                accounted.insert(id);
+                self.completed_ids.push(Some(id));
+                self.completed_payloads.push(payload);
+            }
+        }
+        for &id in &self.ids {
+            if accounted.insert(id) { pending.push(id.to_owned()); }
+        }
+        pending
+    }
+
     fn pending(&self, polling: Option<&str>) -> Option<(Option<&'a str>, &'a str)> {
         self.pending_jobs.iter().copied().find(|(id, _)| id.is_some() && (polling.is_none() || *id == polling))
             .or_else(|| self.pending_jobs.iter().copied().find(|(id, _)| id.is_none()))
     }
 }
 
-fn contains_pending_status(value: &Value) -> bool {
+fn contains_pending_or_failed_job(value: &Value) -> bool {
     let mut job = RemoteJob::default();
     job.inspect(value, false);
-    !job.pending_jobs.is_empty()
+    !job.pending_jobs.is_empty() || !job.failed_jobs.is_empty()
 }
 
 // A submitted representation owns all of its derivatives. An envelope
@@ -2562,15 +2680,20 @@ fn submitted_object(value: &Value, ids: &HashSet<String>) -> bool {
         .any(|key| value[key].as_str().is_some_and(|id| ids.contains(id)))
 }
 
-fn independent_outputs(value: &Value) -> impl Iterator<Item = &Value> {
-    ["output", "outputs", "image", "images", "asset", "assets", "result", "results", "items", "generated"].into_iter()
+fn independent_outputs<'a>(value: &'a Value, ids: &'a HashSet<String>) -> impl Iterator<Item = &'a Value> {
+    let outputs = ["output", "outputs", "result", "results", "items", "generated"].into_iter()
+        .filter_map(|key| value.get(key));
+    // Media nested under a submitted ID represents that same input unless
+    // the individual child identifies a different asset.
+    let media = ["image", "images", "asset", "assets"].into_iter()
         .filter_map(|key| value.get(key))
-        .filter(|child| match child {
-            Value::Array(items) => !items.is_empty(),
-            Value::Object(map) => !map.is_empty(),
-            Value::String(s) => !s.is_empty(),
-            _ => false,
-        })
+        .flat_map(|v| v.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(v)))
+        .filter(move |child| {
+            if let Some(id) = child.as_str() { return id.starts_with("asset_") && !ids.contains(id); }
+            !submitted_object(child, ids) && ["id", "asset_id", "assetId", "image_asset_id", "imageAssetId"]
+                .iter().any(|key| child[*key].as_str().is_some_and(|id| !id.trim().is_empty()))
+        });
+    outputs.chain(media)
 }
 
 // Deferred uploads have already been substituted into the final arguments.
@@ -2612,9 +2735,9 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
             }
             Value::Object(map) => {
                 if let Some(ids) = submitted_ids {
-                    if contains_pending_status(val) { return; }
+                    if contains_pending_or_failed_job(val) { return; }
                     if submitted_object(val, ids) {
-                        for child in independent_outputs(val) {
+                        for child in independent_outputs(val, ids) {
                             visit(child, true, true, submitted_ids, out);
                         }
                         return;
@@ -2785,7 +2908,46 @@ where
     let deadline = Instant::now() + poll_timeout;
     let mut failures = Vec::new();
     let mut completed_text = Vec::new();
-    let mut inspect = |reply: &Value, text: &str, polling: Option<&str>, failures: &mut Vec<String>| -> Result<_, String> {
+    let mut downloaded_asset_ids = HashSet::new();
+    let mut resolve_assets = |ids: &[String], output: &mut McpToolOutput, failures: &mut Vec<String>, on_stage: &mut F| {
+        if ids.is_empty() || !has_tool("asset_download") { return; }
+        output.image_expected = true;
+        on_stage("Downloading generated image…".to_string());
+        for aid in ids {
+            if output.assets.len() >= 4 || downloaded_asset_ids.len() >= 4 || cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if !downloaded_asset_ids.insert(aid.clone()) { continue; }
+            if Instant::now() >= deadline {
+                failures.push("MCP remote job timed out before asset download".into());
+                break;
+            }
+            let mut args = json!({"asset_id":aid, "format":"png", "response_format":"json"});
+            if let Some(team) = team_id.filter(|s| !s.trim().is_empty()) { args["team_id"] = json!(team); }
+            if let Some(project) = project_id.filter(|s| !s.trim().is_empty()) { args["project_id"] = json!(project); }
+            let before = (output.assets.len(), output.warnings.len());
+            match call(json!({"name":"asset_download", "arguments":args}), deadline) {
+                Ok((_, reply)) if reply["isError"] != true => {
+                    extract_payload_assets(&reply, &extract_json_payloads(&reply), job_dir, server,
+                        &submitted_ids, output, Some(deadline));
+                    output.assets.truncate(4);
+                    if before == (output.assets.len(), output.warnings.len()) {
+                        output.warnings.push("Image download failed: asset_download returned no image".into());
+                    }
+                }
+                Ok(_) => output.warnings.push("Image download failed: asset_download reported an error".into()),
+                Err(e) => output.warnings.push(format!("Image download failed: asset_download: {e}")),
+            }
+            if Instant::now() >= deadline {
+                output.assets.truncate(before.0);
+                failures.push("MCP remote job timed out during asset download".into());
+                break;
+            }
+        }
+    };
+
+    let mut inspect = |reply: &Value, text: &str, polling: Option<&str>,
+                       failures: &mut Vec<String>, on_stage: &mut F| -> Result<_, String> {
         if reply["isError"] == true {
             return Err(format!("Remote AI job query failed: {text}"));
         }
@@ -2802,20 +2964,17 @@ where
             if !failures.contains(&message) { failures.push(message); }
         }
         let pending = job.pending(polling).map(|(_, status)| status.to_owned());
-        let mut pending_ids = Vec::new();
+        if polling.is_some() && (pending.is_some() || !job.failed_jobs.is_empty()) {
+            return Ok((Vec::new(), pending, !job.failed_jobs.is_empty()));
+        }
+        let mut pending_ids = if polling.is_none() {
+            job.submission_pending_ids(&submitted_ids, failures)
+        } else {
+            Vec::new()
+        };
         let mut completed = Vec::new();
-        let mixed = pending.is_some() || !job.failed_jobs.is_empty();
+        let mixed = pending.is_some() || !pending_ids.is_empty() || !job.failed_jobs.is_empty();
         if mixed {
-            if polling.is_some() {
-                return Ok((pending_ids, pending, !job.failed_jobs.is_empty()));
-            }
-            for (id, _) in &job.pending_jobs {
-                let Some(id) = id else {
-                    failures.push("MCP remote job is pending without a job ID".into());
-                    continue;
-                };
-                if !pending_ids.iter().any(|known| known == id) { pending_ids.push((*id).to_owned()); }
-            }
             // A success wrapper can contain an input echo or a failed sibling.
             for &value in &job.completed_payloads {
                 if !completed.contains(value) { completed.push(value.clone()); }
@@ -2846,16 +3005,17 @@ where
         }
         let has_output = before != (output.assets.len(), asset_ids.len());
         if polling.is_none() && !mixed && !has_output {
-            for id in &job.ids {
-                if !job.completed_ids.contains(&Some(id)) && !pending_ids.iter().any(|known| known == id) {
-                    pending_ids.push((*id).to_owned());
-                }
+            if let Some(&id) = job.ids.first() {
+                if !job.completed_ids.contains(&Some(id)) { pending_ids.push(id.to_owned()); }
             }
         }
+        // Materialize this reply's successes before any sibling can exhaust
+        // the shared deadline. Never retry an ID returned in another reply.
+        resolve_assets(&asset_ids[before.1..], &mut output, failures, on_stage);
         Ok((pending_ids, pending, terminal || has_output))
     };
 
-    let (pending_ids, pending, _) = inspect(&result, &text_output, None, &mut failures)?;
+    let (pending_ids, pending, _) = inspect(&result, &text_output, None, &mut failures, &mut on_stage)?;
     for (index, jid) in pending_ids.iter().enumerate() {
         let mut use_wait = has_tool("jobs_wait");
         if !use_wait && !can_get {
@@ -2902,7 +3062,7 @@ where
             if let Ok((_, mut reply)) = exchange {
                 scope_poll_reply(&mut reply, jid);
                 let text = extract_plain_text(&reply);
-                let (_, pending, done) = match inspect(&reply, &text, Some(jid), &mut failures) {
+                let (_, pending, done) = match inspect(&reply, &text, Some(jid), &mut failures, &mut on_stage) {
                     Ok(result) => result,
                     Err(err) => { failures.push(format!("{err} (job {jid})")); break; }
                 };
@@ -2930,64 +3090,6 @@ where
     }
 
     let unresolved_output = !asset_ids.is_empty() && !has_tool("asset_download");
-    let download_deadline = (!pending_ids.is_empty()).then_some(deadline);
-    // If a catalog MCP (like Scenario) returned output asset IDs (`asset_xxx`) instead of direct URLs,
-    // automatically resolve & download them via `asset_download` so they appear right in the gallery!
-    if !asset_ids.is_empty()
-        && server
-            .cached_tools
-            .iter()
-            .any(|t| t.name == "asset_download")
-    {
-        output.image_expected = true;
-        on_stage("Downloading generated image…".to_string());
-
-        for aid in asset_ids.iter().take(4usize.saturating_sub(output.assets.len())) {
-            let mut dl_args = serde_json::Map::new();
-            dl_args.insert("asset_id".to_string(), json!(aid));
-            dl_args.insert("format".to_string(), json!("png"));
-            dl_args.insert("response_format".to_string(), json!("json"));
-            if let Some(tid) = team_id.filter(|s| !s.trim().is_empty()) {
-                dl_args.insert("team_id".to_string(), json!(tid));
-            }
-            if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
-                dl_args.insert("project_id".to_string(), json!(pid));
-            }
-            let dl_params = json!({
-                "name": "asset_download",
-                "arguments": Value::Object(dl_args)
-            });
-            let dl_res = if let Some(limit) = download_deadline {
-                if Instant::now() >= limit {
-                    failures.push("MCP remote job timed out before asset download".into());
-                    break;
-                }
-                call(dl_params, limit)
-            } else if server.transport == "stdio" {
-                run_stdio_exchange(server, "tools/call", dl_params, None)
-            } else {
-                run_http_exchange_detailed(server, "tools/call", dl_params, None).map_err(|e| e.into_message())
-            };
-            match dl_res {
-                Ok((_, dl_val)) if dl_val["isError"] != true => {
-                    let before = (output.assets.len(), output.warnings.len());
-                    extract_payload_assets(&dl_val, &extract_json_payloads(&dl_val), job_dir, server, &submitted_ids,
-                        &mut output, download_deadline);
-                    if download_deadline.is_some_and(|limit| Instant::now() >= limit) {
-                        output.assets.truncate(before.0);
-                        failures.push("MCP remote job timed out during asset download".into());
-                        break;
-                    }
-                    if before == (output.assets.len(), output.warnings.len()) {
-                        output.warnings.push("Image download failed: asset_download returned no image".into());
-                    }
-                }
-                Ok(_) => output.warnings.push("Image download failed: asset_download reported an error".into()),
-                Err(e) => output.warnings.push(format!("Image download failed: asset_download: {e}")),
-            }
-        }
-    }
-
     if !failures.is_empty() {
         if output.assets.is_empty() && !unresolved_output && completed_text.is_empty() {
             return Err(failures.join("; "));
@@ -4239,9 +4341,9 @@ fn collect_urls_from_json(
             }
         }
         Value::Object(map) => {
-            if contains_pending_status(val) { return; }
+            if contains_pending_or_failed_job(val) { return; }
             if submitted_object(val, submitted_ids) {
-                for child in independent_outputs(val) {
+                for child in independent_outputs(val, submitted_ids) {
                     collect_urls_from_json(child, true, submitted_ids, visit);
                 }
                 return;
@@ -4806,6 +4908,71 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave19_multipart_numbers_control_byte_ranges_and_must_form_a_permutation() {
+        let parts = json!({"parts":[{"partNumber":2,"url":"second"},{"part_number":1,"url":"first"}]});
+        let plan = plan_multipart_transfers(&parts, b"abcdefg", false).unwrap();
+        assert_eq!((plan[0].url, plan[0].bytes), ("first", &b"abcd"[..]));
+        assert_eq!((plan[1].url, plan[1].bytes), ("second", &b"efg"[..]));
+        let implicit = json!({"parts":["one",{"url":"two"}]});
+        assert_eq!(plan_multipart_transfers(&implicit, b"ab", false).unwrap()[1].bytes, b"b");
+        for bad in [json!(0), json!(1), json!(3), json!(-1), json!(1.5), json!("2"), Value::Null] {
+            let invalid = json!({"parts":[{"partNumber":1,"url":"one"},{"part_number":bad,"url":"two"}]});
+            assert!(plan_multipart_transfers(&invalid, b"ab", false).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn wave19_reserved_id_requires_transfer_and_successful_completion_unless_inline() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave19-upload"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("canvas.png");
+        let mock = r#"import json,sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        args = req['params']['arguments']
+        if req['params']['name'] == 'upload_asset':
+            result = {'structuredContent':{'asset_id':'asset_reserved_123'}}
+            if args.get('team_id'):
+                assert args['file_size'] == 90 * 1024 and 'data' not in args
+                result['structuredContent']['upload'] = {'id':'upload_123','parts':[
+                    {'part_number':1,'upload_url':'https://example.test/upload'}]}
+        else:
+            assert req['params']['name'] == 'upload_asset_complete'
+            assert args['upload_id'] == 'upload_123'
+            assert open(sys.argv[1], 'rb').read() == bytes([1]) * (90 * 1024)
+            result = {'structuredContent':{'asset_id':'asset_complete_456'}}
+            if args['project_id'] == 'fallback': result = {'structuredContent':{'status':'ready'}}
+            if args['project_id'] == 'failed': result = {'structuredContent':{'status':'failed'}}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
+"#;
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+            "command":"python3","args":["-c",mock,dir.join("put")]})).unwrap();
+        let upload = || upload_scenario_asset(&dir, &server, &src, None, None, &AtomicBool::new(false));
+        fs::write(&src, vec![1; 90 * 1024]).unwrap();
+        assert!(upload().unwrap_err().contains("Missing upload_id"));
+        for project in ["complete", "fallback", "failed"] {
+            let result = upload_scenario_asset_with_put(&dir, &server, &src, Some("team"), Some(project),
+                &AtomicBool::new(false), |part| {
+                    assert_eq!(part.url, "https://example.test/upload");
+                    fs::write(dir.join("put"), part.bytes).unwrap();
+                    Ok(())
+                });
+            fs::remove_file(dir.join("put")).unwrap();
+            match project {
+                "failed" => assert!(result.unwrap_err().contains("upload failed")),
+                "fallback" => assert_eq!(result.unwrap(), "asset_reserved_123"),
+                _ => assert_eq!(result.unwrap(), "asset_complete_456"),
+            }
+        }
+        fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        assert_eq!(upload().unwrap(), "asset_reserved_123");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn scenario_multipart_upload_uses_upload_url_and_completes_without_parts_key() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4859,7 +5026,14 @@ for line in sys.stdin:
                 } else if method == "tools/call" {
                     let tname = parsed.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
                     let targs = parsed.pointer("/params/arguments").cloned().unwrap_or(Value::Null);
-                    let res_text = if tname == "upload_asset" {
+                    let reserved = targs["team_id"] == "reserved";
+                    let res_text = if tname == "upload_asset" && reserved {
+                        assert_eq!(targs["file_size"], 90 * 1024);
+                        assert!(targs.get("data").is_none());
+                        json!({"asset_id":"asset_reserved_123", "upload":{"id":"upload_123","parts":[
+                            {"part_number":1,"upload_url":format!("http://{addr}/s3-part-1?sig=ok")}
+                        ]}}).to_string()
+                    } else if tname == "upload_asset" {
                         json!({
                             "upload_id": "upl_mock_123",
                             "parts": [{
@@ -4871,9 +5045,14 @@ for line in sys.stdin:
                         })
                         .to_string()
                     } else if tname == "upload_asset_complete" {
-                        assert_eq!(targs.get("upload_id").and_then(Value::as_str), Some("upl_mock_123"));
+                        assert!(put_srv.load(Ordering::SeqCst));
+                        assert_eq!(targs["upload_id"], if reserved { "upload_123" } else { "upl_mock_123" });
                         assert!(targs.get("parts").is_none(), "upload_asset_complete must not send unknown 'parts' field");
-                        json!({ "asset_id": "asset_uploaded_999", "status": "ready" }).to_string()
+                        if targs["project_id"] == "fallback" {
+                            json!({"status":"ready"}).to_string()
+                        } else {
+                            json!({ "asset_id": "asset_uploaded_999", "status": "ready" }).to_string()
+                        }
                     } else {
                         "{}".to_string()
                     };
@@ -4927,6 +5106,13 @@ for line in sys.stdin:
             .expect("scenario multipart upload");
         assert_eq!(asset_id, "asset_uploaded_999");
         assert!(put_received.load(std::sync::atomic::Ordering::SeqCst));
+        for (project, expected) in [("complete", "asset_uploaded_999"), ("fallback", "asset_reserved_123")] {
+            put_received.store(false, Ordering::SeqCst);
+            let id = upload_scenario_asset(&tmp, &srv, &big_png, Some("reserved"), Some(project),
+                &AtomicBool::new(false)).unwrap();
+            assert_eq!(id, expected);
+            assert!(put_received.load(Ordering::SeqCst));
+        }
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = srv_thread.join();
@@ -5385,6 +5571,177 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn wave19_poll_ownership_spans_split_json_and_native_content() {
+        let image = json!({"type":"image","mimeType":"image/png","data":SAMPLE_PNG_B64});
+        let native = json!([image, {"type":"resource","resource":{"blob":SAMPLE_PNG_B64}},
+            {"type":"resource_link","uri":"https://cdn.example/source.png"}, {"type":"text","text":"prose"}]);
+        let text = |value: Value| json!({"type":"text","text":value.to_string()});
+        let foreign = json!({"id":"X","status":"completed"});
+        let target = json!({"id":"B","status":"completed","asset_id":"asset_render_B"});
+        let mut reply = json!({"content":[text(foreign.clone()), image]});
+        scope_poll_reply(&mut reply, "B");
+        assert_eq!(reply["content"], json!([]));
+        let mut incomplete = json!({"content":[{"type":"text","text":"{\"job\":"}, text(foreign.clone()), image]});
+        scope_poll_reply(&mut incomplete, "B");
+        assert_eq!(incomplete["content"], json!([]));
+        let mut split = json!({"content":[text(foreign.clone()), {"type":"text","text":"{\"job\":"},
+            image, text(target.clone()), {"type":"text","text":"}"}]});
+        scope_poll_reply(&mut split, "B");
+        assert_eq!(split["content"], json!([text(json!({"job":target}))]));
+        for structured in [true, false] {
+            let mut reply = json!({"content":native});
+            if structured {
+                reply["structuredContent"] = json!({"data":{"jobs":[foreign]}});
+            } else {
+                reply["content"].as_array_mut().unwrap().extend([
+                    json!({"type":"text","text":"{\"id\":\"X\",\"sta"}),
+                    json!({"type":"text","text":"tus\":\"completed\"}"}),
+                ]);
+            }
+            reply["content"].as_array_mut().unwrap().extend([
+                text(json!({"asset_id":"asset_unowned"})),
+                text(json!({"jobs":[foreign,target]})),
+            ]);
+            scope_poll_reply(&mut reply, "B");
+            assert_eq!(reply["content"], json!([text(json!({"jobs":[target]}))]));
+        }
+        for owner in [None, Some(target)] {
+            let mut reply = json!({"content":native});
+            if let Some(job) = owner { reply["structuredContent"] = job; }
+            scope_poll_reply(&mut reply, "B");
+            assert_eq!(reply["content"], native);
+        }
+    }
+
+    #[test]
+    fn wave19_job_failure_and_empty_ack_survive_success_wrappers() {
+        let failed = json!({"job_id":"B","status":"success","job":{"status":"failed",
+            "error":"Generation failed","asset_id":"asset_bad_B"}});
+        let mut job = RemoteJob::default();
+        job.inspect(&failed, false);
+        assert_eq!(job.failed_jobs, [(Some("B"), "failed")]);
+        assert!(job.completed_payloads.is_empty());
+        assert!(find_asset_id_in_json(&failed, AssetContext::Generation).is_none());
+        let ack = json!({"status":"success","job":{"id":"B","result":{"jobs":[]}}});
+        assert!(empty_job_list(&ack));
+        let mut job = RemoteJob::default();
+        job.inspect(&ack, false);
+        assert!(job.completed_ids.is_empty());
+        let terminal = json!({"job_id":"B","status":"success","result":{"jobs":[]},
+            "job":{"id":"B","status":"completed"}});
+        let mut job = RemoteJob::default();
+        job.inspect(&terminal, false);
+        assert_eq!(job.completed_ids, [Some("B")]);
+        assert_eq!(job.completed_payloads, [&terminal["job"]]);
+    }
+
+    #[test]
+    fn wave19_submitted_media_requires_independent_identity() {
+        let submitted = HashSet::from(["asset_source_123".to_owned()]);
+        let check = |value: Value| {
+            let mut ids = Vec::new();
+            let mut urls = Vec::new();
+            collect_asset_ids_from_json(&value, &submitted, &mut ids);
+            collect_urls_from_json(&value, false, &submitted, &mut |url, _| urls.push(url.to_owned()));
+            assert_eq!(ids, ["asset_render_456"]);
+            assert_eq!(urls, ["https://cdn.example/render.png"]);
+        };
+        let source = json!({"url":"https://cdn.example/source.png"});
+        let render = json!({"id":"asset_render_456","url":"https://cdn.example/render.png"});
+        check(json!({"images":[{"id":"asset_source_123","image":source},render]}));
+        for key in ["image","images","asset","assets"] {
+            check(json!({"asset_id":"asset_source_123",(key):[source,render,"asset_source_123"]}));
+        }
+        check(json!({"id":"asset_source_123","assets":["asset_render_456"],
+            "output":{"url":"https://cdn.example/render.png"}}));
+    }
+
+    fn wave19_stdio_jobs(mode: &str, timeout: Duration, expected: &str) -> Result<McpToolOutput, String> {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("wave19-jobs"));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls");
+        let mock = r#"import json, sys, time
+mode, log, png = sys.argv[1:]
+def text(value): return {'type':'text','text':json.dumps(value)}
+def record(msg):
+    with open(log, 'a') as f: print(msg, file=f)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/call':
+        name, args = req['params']['name'], req['params']['arguments']
+        if name == 'generate':
+            payload = {'jobs':[{'id':'A','status':'completed','asset_id':'asset_render_A'}, {'id':'B'}]}
+            if mode == 'timeout': payload['jobs'][1]['status'] = 'running'
+            if mode == 'foreign' or mode == 'ack': payload = {'id':'B','status':'running'}
+            if mode == 'failed':
+                payload = {'job_id':'B','status':'success','job':{'status':'failed',
+                    'error':'Generation failed','asset_id':'asset_bad_B'}}
+            if mode == 'echo':
+                payload = {'asset_id':'asset_unowned','jobs':[{'id':'A','asset_id':'asset_render_A'},
+                    {'id':'B','asset_id':'asset_source_123'},{'id':'B'}]}
+            result = {'structuredContent':payload}
+        elif name == 'jobs_wait':
+            record('wait ' + args['job_ids'][0])
+            if mode == 'timeout': time.sleep(6)
+            if mode == 'foreign':
+                result = {'content':[text({'id':'X','status':'completed'}),
+                    {'type':'image','mimeType':'image/png','data':png}]}
+            else:
+                result = {'structuredContent':{'status':'success','job':{'id':'B','result':{'jobs':[]}}}}
+        elif name == 'job_get':
+            record('get ' + args['job_id'])
+            result = {'structuredContent':{'id':'B','status':'completed','asset_id':'asset_render_B'}}
+        elif name == 'asset_download':
+            record(args['asset_id'])
+            result = {'content':[{'type':'image','mimeType':'image/png','data':png}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"stdio",
+            "command":"python3","args":["-c",mock,mode,log,SAMPLE_PNG_B64],
+            "cachedTools":[{"name":"jobs_wait"},{"name":"job_get"},{"name":"asset_download"}]})).unwrap();
+        let result = invoke_with_poll_timeout(&server, "generate", json!({"input":"asset_source_123"}),
+            &dir, &AtomicBool::new(false), |_| {}, timeout);
+        assert_eq!(fs::read_to_string(log).unwrap_or_default(), expected, "{mode}");
+        if let Ok(output) = &result {
+            for asset in &output.assets {
+                assert_eq!(fs::read(&asset.path).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+        result
+    }
+
+    #[test]
+    fn wave19_stdio_foreign_image_and_nested_ack_cannot_settle_b() {
+        for mode in ["foreign", "ack"] {
+            let output = wave19_stdio_jobs(mode, Duration::from_secs(5), "wait B\nget B\nasset_render_B\n").unwrap();
+            assert_eq!(output.assets.len(), 1);
+            assert!(output.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn wave19_stdio_failed_child_never_downloads_and_id_only_siblings_are_polled() {
+        let failure = wave19_stdio_jobs("failed", Duration::from_secs(5), "");
+        assert!(failure.is_err_and(|error| error.contains("job B ended with status 'failed'")));
+        for mode in ["siblings", "echo"] {
+            let output = wave19_stdio_jobs(mode, Duration::from_secs(5),
+                "asset_render_A\nwait B\nget B\nasset_render_B\n").unwrap();
+            assert_eq!(output.assets.len(), 2);
+            assert!(output.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn wave19_stdio_downloads_completed_sibling_before_poll_timeout() {
+        let output = wave19_stdio_jobs("timeout", Duration::from_millis(1200), "asset_render_A\nwait B\n").unwrap();
+        assert_eq!(output.assets.len(), 1);
+        assert!(output.warnings.iter().any(|w| w.starts_with("Partial failure: MCP remote job timed out")));
+    }
+
+    #[test]
     fn wave18_scopes_status_owners_and_propagates_empty_acknowledgements() {
         for key in ["result", "data", "outputs"] {
             for status in ["status", "state"] {
@@ -5456,8 +5813,8 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 "#;
         for (mode, expected, failed) in [
-            ("nested", "polled B\nasset_render_A\nasset_render_B\n", "C"),
-            ("aggregate", "polled B\npolled D\nasset_render_B\n", "D"),
+            ("nested", "asset_render_A\npolled B\nasset_render_B\n", "C"),
+            ("aggregate", "polled B\nasset_render_B\npolled D\n", "D"),
             ("failure", "", "C"),
             ("text", "", "C"),
         ] {
@@ -5693,7 +6050,7 @@ for line in sys.stdin:
         let output = invoke_with_poll_timeout(&server, "generate", json!({}), &dir,
             &cancel, |_| {}, Duration::from_secs(5)).unwrap();
         assert_eq!(fs::read_to_string(log).unwrap(),
-            "polled B\npolled C\nasset_output_A\nasset_output_B\nasset_output_C\n");
+            "asset_output_A\npolled B\nasset_output_B\npolled C\nasset_output_C\n");
         assert_eq!(output.assets.len(), 3);
         assert!(!output.text_output.contains("asset_foreign_X"));
         fs::remove_dir_all(dir).unwrap();
@@ -5763,7 +6120,7 @@ time.sleep(5)
             {"id":"job_B","status":"completed","asset_id":"asset_render_456"}
         ]});
         scope_polled_jobs(&mut mixed, "job_B");
-        assert!(!contains_pending_status(&mixed));
+        assert!(!contains_pending_or_failed_job(&mixed));
         let mut ids = Vec::new();
         collect_asset_ids_from_json(&mixed, &HashSet::new(), &mut ids);
         assert_eq!(ids, ["asset_render_456"]);
@@ -5830,7 +6187,7 @@ for line in sys.stdin:
                     {"id":"job_B","status":"completed","asset_id":"asset_render_456"}]}}
         elif name == 'asset_download':
             assert args['asset_id'] == 'asset_render_456'
-            result = {"structuredContent":{"image_asset_id":"asset_uploaded_123","images":[{"url":sys.argv[1]}]}}
+            result = {"structuredContent":{"image_asset_id":"asset_uploaded_123","images":[{"id":"asset_render_456","url":sys.argv[1]}]}}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 "#;
         for mode in ["empty", "ack", "mixed", "late"] {

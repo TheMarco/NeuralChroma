@@ -901,6 +901,15 @@ impl WorkerHost {
         Ok((session, env))
     }
 
+    pub fn request_session(
+        &mut self,
+        command: &str,
+        args: Value,
+    ) -> Result<(Value, Vec<u8>, u64), HostError> {
+        self.request_bound(command, None, None, None, None, args)
+    }
+
+    #[cfg(test)]
     pub fn request(
         &mut self,
         command: &str,
@@ -926,6 +935,9 @@ impl WorkerHost {
         base_revision: Option<i64>,
         arguments: Value,
     ) -> Result<(Value, Vec<u8>, u64), HostError> {
+        // Only test fixtures may dispatch document commands without a session.
+        #[cfg(not(test))]
+        super::validate_doc_session(document, expected_session)?;
         self.ensure_started()?;
         if let Some(expected) = expected_session {
             if self.session_id.as_deref() != Some(expected) {

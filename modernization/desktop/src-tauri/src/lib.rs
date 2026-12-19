@@ -965,7 +965,7 @@ fn photo_merge_files_sync(
 }
 
 fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<Value, String> {
-    let (opened, _, _) = host.request("document.importImage", None, None, None,
+    let (opened, _, _) = host.request_session("document.importImage",
         json!({"path": out_png})).map_err(|e| e.message)?;
     if opened["ok"] != true {
         return Err(worker_step_error(&opened));
@@ -1583,11 +1583,8 @@ fn ai_batch_folder_run_sync(
                 .worker
                 .lock()
                 .map_err(|_| "Worker host lock poisoned".to_string())?;
-            host.request(
+            host.request_session(
                 open_cmd,
-                None,
-                None,
-                None,
                 json!({ "path": open_target.to_string_lossy() }),
             )
             .map_err(|e| e.message)
@@ -2284,14 +2281,17 @@ fn resolve_mcp_bindings(
     arguments: &mut Value,
 ) -> Result<(Option<McpCapturedRegion>, Vec<McpDeferredUpload>, Option<Arc<mcp::InputStage>>), String> {
     let McpBindingContext { worker, session, document, incarnation: inc, active_layer_id, scope } = context;
-    // Fence even disk-only bindings before creating a staging directory.
-    // Every export below rechecks this same identity under the worker lock.
+    // History always needs a complete origin. Only live captures depend on
+    // the current worker, and each export rechecks it under the worker lock.
+    let needs_canvas = bindings.as_ref().is_some_and(|b| b.values().any(|v| v.source != "disk-file"));
     if document.is_some() {
         let expected = session.filter(|s| !s.trim().is_empty()).ok_or("STALE_SESSION: Missing originating worker")?;
-        if worker.lock().map_err(|_| "Worker lock poisoned")?.session_id() != Some(expected) {
+        if inc == 0 { return Err("STALE_INCARNATION: Missing document incarnation".into()); }
+        if needs_canvas && worker.lock().map_err(|_| "Worker lock poisoned")?.session_id() != Some(expected) {
             return Err("STALE_SESSION: Worker session has changed".into());
         }
-        if inc == 0 { return Err("STALE_INCARNATION: Missing document incarnation".into()); }
+    } else if needs_canvas {
+        return Err("Open a document before binding a canvas input".into());
     }
     let mut captured_region: Option<McpCapturedRegion> = None;
     let mut deferred_uploads: Vec<McpDeferredUpload> = Vec::new();
@@ -2803,11 +2803,8 @@ fn execute_batch_internal(
                 .worker
                 .lock()
                 .map_err(|_| "Worker host lock poisoned".to_string())?;
-            host.request(
+            host.request_session(
                 "batch.resizeExport",
-                None,
-                None,
-                None,
                 json!({
                     "inputPath": input_path,
                     "destPath": dest_path.display().to_string(),
@@ -11447,6 +11444,9 @@ mod unit_tests {
 
     #[test]
     fn wave18_no_unbound_document_requests() {
+        let worker: String = include_str!("worker.rs").split_whitespace().collect();
+        assert_eq!(worker.matches("pubfnrequest(").count(), 1);
+        assert!(worker.contains("#[cfg(test)]pubfnrequest("));
         let production = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
         assert!(production.contains("tauri::generate_handler!"));
         let source: String = production.split_whitespace().collect();
@@ -12107,6 +12107,39 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn wave19_mcp_history_origin_outlives_the_worker_for_disk_and_prompt_steps() {
+        let worker = Mutex::new(WorkerHost::new());
+        let dir = std::env::temp_dir().join(unique_work_stem("wave19-origin"));
+        let resolve = |session, document, incarnation, source: Option<&str>| {
+            let context = McpBindingContext {
+                worker: &worker, session, document, incarnation, active_layer_id: None, scope: None,
+            };
+            let bindings = source.map(|source| [("image".into(), McpCanvasBinding {
+                source: source.into(), format: "file-path".into(), disk_path: Some("previous.png".into()),
+            })].into());
+            let mut args = json!({});
+            let (region, _, _stage) = resolve_mcp_bindings(context, &dir, bindings, &mut args)?;
+            assert!(region.is_none());
+            Ok::<_, String>(args)
+        };
+        let retired = Some("retired");
+        let doc = Some("A");
+        let disk = Some("disk-file");
+        for source in [disk, None] {
+            for missing in [None, Some(""), Some("  ")] {
+                assert_eq!(resolve(missing, doc, 1, source).unwrap_err(), "STALE_SESSION: Missing originating worker");
+            }
+            assert_eq!(resolve(retired, doc, 0, source).unwrap_err(), "STALE_INCARNATION: Missing document incarnation");
+        }
+        assert_eq!(resolve(retired, doc, 1, Some("full-canvas")).unwrap_err(), "STALE_SESSION: Worker session has changed");
+        assert!(resolve(None, None, 0, Some("full-canvas")).unwrap_err().contains("Open a document"));
+        assert!(!dir.exists());
+        assert_eq!(resolve(retired, doc, 1, disk).unwrap(), json!({"image":"previous.png"}));
+        assert_eq!(resolve(retired, doc, 1, None).unwrap(), json!({}));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn request_bound_rejects_reused_document_after_restart() {
         let Some(mut host) = require_worker_for_integration_test() else { return };
         let create = |host: &mut WorkerHost| {
@@ -12169,7 +12202,7 @@ mod real_worker_tests {
             &psd, false, None, &std::env::temp_dir(), "unused");
         assert!(result.unwrap_err().starts_with("STALE_SESSION"));
         assert!(!psd.exists());
-        // A delayed second workflow step must stop before input staging.
+        // A delayed live capture must stop before input staging.
         let stage = std::env::temp_dir().join(unique_work_stem("wave16-mcp"));
         for session in [None, Some(""), Some(session1.as_str())] {
             let context = McpBindingContext {
@@ -12184,6 +12217,21 @@ mod real_worker_tests {
             assert!(error.starts_with("STALE_SESSION:"), "{error}");
             assert!(!stage.exists());
         }
+        // The same retired origin remains valid for the previous step's PNG.
+        let context = McpBindingContext {
+            worker: &worker, session: Some(&session1), document: Some("doc-1"), incarnation: 1,
+            active_layer_id: None, scope: None,
+        };
+        let disk = McpCanvasBinding {
+            source: "disk-file".into(), format: "data-uri".into(), disk_path: Some(input.display().to_string()),
+        };
+        let mut args = json!({});
+        let (region, uploads, owner) = resolve_mcp_bindings(context, &stage,
+            Some([("image".into(), disk)].into()), &mut args).unwrap();
+        assert!(region.is_none() && uploads.is_empty());
+        assert!(args["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        drop(owner);
+        std::fs::remove_dir_all(&stage).unwrap();
         let layer = first["layers"][0]["id"].as_str().unwrap();
         let error = run_vision_action_impl(&worker, &std::env::temp_dir(), "doc-1", 1,
             &session1, layer, "lift-subject", None, None, None).unwrap_err();
