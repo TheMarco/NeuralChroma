@@ -32,6 +32,7 @@ type LayerFilterKind = "all" | "text" | "fx" | "masked" | "locked";
 
 interface LayerTreeProps {
   documentId: string | null;
+  expectedSession: string;
   incarnation: number;
   revision: number;
   docWidth?: number;
@@ -71,6 +72,7 @@ interface LayerTreeProps {
 
 export const LayerTree: React.FC<LayerTreeProps> = ({
   documentId,
+  expectedSession,
   incarnation,
   revision,
   docWidth,
@@ -533,6 +535,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             {documentId ? (
               <LayerThumbnailCanvas
                 documentId={documentId}
+                expectedSession={expectedSession}
                 incarnation={incarnation}
                 revision={revision}
                 layerId={node.id}
@@ -592,6 +595,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               {documentId ? (
                 <LayerThumbnailCanvas
                   documentId={documentId}
+                  expectedSession={expectedSession}
                   incarnation={incarnation}
                   revision={revision}
                   layerId={node.id}

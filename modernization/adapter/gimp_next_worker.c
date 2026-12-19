@@ -96,6 +96,7 @@ str_eq (const gchar *a,
 #endif
 
 #define MAX_JSON    (4u * 1024 * 1024)
+#define MAX_JSON_DEPTH 96u
 #define MAX_BINARY (32u * 1024 * 1024)
 
 typedef struct
@@ -2168,6 +2169,22 @@ compact_state (Request    *r,
   json_object_set_string_member (state, "session", r->worker->session_id);
   json_object_set_int_member (state, "revision", doc->revision);
   json_object_set_boolean_member (state, "dirty", doc->metadata_dirty || gimp_image_is_dirty (image));
+  json_object_set_boolean_member (state, "protectedOpen", doc->protected_open);
+  json_object_set_boolean_member (state, "canDisplayFaithfully", doc->faithful);
+  {
+    JsonArray *summaries = json_array_new ();
+    guint      count = json_array_get_length (doc->issues);
+
+    json_object_set_int_member (state, "compatibilityIssueCount", count);
+    for (guint i = 0; i < MIN (count, 3u); i++)
+      {
+        JsonObject *issue = json_array_get_object_element (doc->issues, i);
+        const gchar *summary = bounded_label (get_string (issue, "summary"), 200);
+
+        json_array_add_string_element (summaries, *summary ? summary : "Compatibility issue");
+      }
+    json_object_set_array_member (state, "compatibilitySummaries", summaries);
+  }
   json_object_set_string_member (state, "path", bounded_label (doc->path, 1024));
   json_object_set_string_member (state, "name", bounded_label (doc->name, 320));
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
@@ -2189,7 +2206,7 @@ compact_open (Request  *r,
   r->data = json_object_new ();
   compact_state (r, state);
   if (oversized)
-    json_array_add_string_element (warnings, "Layer metadata exceeds 4 MiB. Canvas, save, export and recovery remain available.");
+    json_array_add_string_element (warnings, "Layer metadata exceeds the response size or nesting limit. Canvas, save, export and recovery remain available.");
   json_object_set_boolean_member (r->data, "compact", TRUE);
   json_object_set_object_member (r->data, "state", state);
   json_object_set_array_member (r->data, "warnings", warnings);
@@ -11521,11 +11538,52 @@ write_exact (gint          fd,
   return TRUE;
 }
 
+/* Count containers, stopping before either encoder or decoder can exhaust
+ * its recursion budget. Include the envelope in the depth calculation. */
+static guint
+json_node_max_depth (JsonNode *node,
+                     guint     depth)
+{
+  guint maximum;
+
+  if (! JSON_NODE_HOLDS_OBJECT (node) && ! JSON_NODE_HOLDS_ARRAY (node))
+    return depth;
+  maximum = ++depth;
+  if (depth > MAX_JSON_DEPTH)
+    return depth;
+  if (JSON_NODE_HOLDS_OBJECT (node))
+    {
+      JsonObjectIter iter;
+      JsonNode      *child;
+
+      json_object_iter_init (&iter, json_node_get_object (node));
+      while (maximum <= MAX_JSON_DEPTH && json_object_iter_next (&iter, NULL, &child))
+        {
+          guint child_depth = json_node_max_depth (child, depth);
+
+          maximum = MAX (maximum, child_depth);
+        }
+    }
+  else
+    {
+      JsonArray *array = json_node_get_array (node);
+
+      for (guint i = 0; maximum <= MAX_JSON_DEPTH && i < json_array_get_length (array); i++)
+        {
+          guint child_depth = json_node_max_depth (json_array_get_element (array, i), depth);
+
+          maximum = MAX (maximum, child_depth);
+        }
+    }
+  return maximum;
+}
+
 static gchar *
 encode_response (Request     *r,
                  const gchar *request_id,
                  gdouble      elapsed,
-                 gsize       *length)
+                 gsize       *length,
+                 guint       *depth)
 {
   JsonBuilder   *builder = json_builder_new ();
   JsonGenerator *generator = json_generator_new ();
@@ -11549,8 +11607,14 @@ encode_response (Request     *r,
   json_builder_add_value (builder, body);
   json_builder_end_object (builder);
   root = json_builder_get_root (builder);
-  json_generator_set_root (generator, root);
-  json = json_generator_to_data (generator, length);
+  *depth = json_node_max_depth (root, 0);
+  *length = 0;
+  json = NULL;
+  if (*depth <= MAX_JSON_DEPTH)
+    {
+      json_generator_set_root (generator, root);
+      json = json_generator_to_data (generator, length);
+    }
   json_node_free (root);
   g_object_unref (generator);
   g_object_unref (builder);
@@ -11593,6 +11657,7 @@ handle_frame (Worker      *worker,
   const gchar *request_id = NULL;
   gchar       *response;
   gsize        length = 0;
+  guint        depth;
   gdouble      elapsed;
   guint32      header[2];
   gboolean     written;
@@ -11626,21 +11691,21 @@ handle_frame (Worker      *worker,
   elapsed = (g_get_monotonic_time () - start) / 1000.0;
   opening = r.registered && (str_eq (r.command, "document.open") ||
                              str_eq (r.command, "document.importImage"));
-  response = encode_response (&r, request_id, elapsed, &length);
-  if (opening && ! r.error && (! response || length > MAX_JSON))
+  response = encode_response (&r, request_id, elapsed, &length, &depth);
+  if (opening && ! r.error && (! response || length > MAX_JSON || depth > MAX_JSON_DEPTH))
     {
       g_free (response);
       compact_open (&r, TRUE);
-      response = encode_response (&r, request_id, elapsed, &length);
+      response = encode_response (&r, request_id, elapsed, &length, &depth);
     }
-  if (length > MAX_JSON && ! r.error && r.doc &&
+  if ((length > MAX_JSON || depth > MAX_JSON_DEPTH) && ! r.error && r.doc &&
       (str_eq (r.command, "document.save") || str_eq (r.command, "document.saveCopy")))
     {
       g_free (response);
       save_ack (&r, TRUE);
-      response = encode_response (&r, request_id, elapsed, &length);
+      response = encode_response (&r, request_id, elapsed, &length, &depth);
     }
-  if (length > MAX_JSON)
+  if (length > MAX_JSON || depth > MAX_JSON_DEPTH)
     {
       gboolean restored = FALSE;
 
@@ -11651,7 +11716,7 @@ handle_frame (Worker      *worker,
         get_bool (json_object_get_object_member (r.error, "details"), "restoredPreview", &restored);
       g_free (response);
       g_clear_pointer (&r.error, json_object_unref);
-      fail (&r, "FRAME_TOO_LARGE", "Response JSON exceeds 4 MiB", "json");
+      fail (&r, "FRAME_TOO_LARGE", "Response JSON exceeds size or nesting limit", "json");
       if (restored && r.doc)
         {
           JsonObject *details = json_object_new ();
@@ -11662,7 +11727,7 @@ handle_frame (Worker      *worker,
           json_object_set_int_member (details, "revision", r.doc->revision);
           json_object_set_object_member (r.error, "details", details);
         }
-      response = encode_response (&r, request_id, elapsed, &length);
+      response = encode_response (&r, request_id, elapsed, &length, &depth);
     }
 
   header[0] = GUINT32_TO_LE ((guint32) length);

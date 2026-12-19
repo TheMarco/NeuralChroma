@@ -79,7 +79,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
       return;
     }
     if (!dlg.open) dlg.showModal();
-    if (!doc?.session) return;
+    if (!doc?.session) { setLoading(false); return; }
     const workerSession = doc.session;
     setLoading(true);
     setExporting(false);
@@ -169,14 +169,16 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
 
   if (!open) return null;
 
+  const noFrames = frameBmpsRef.current.length === 0;
   const handleExportGif = async () => {
+    if (loading || exporting || !frameBmpsRef.current.length) return;
     const generation = loadGenRef.current;
     const dest = await saveDialog({
       title: "Export Looping Animated GIF89a",
       defaultPath: `${(doc?.name ?? "neuralchroma-animation").replace(/\.[^.]+$/, "")}.gif`,
       filters: [{ name: "Animated GIF", extensions: ["gif"] }],
     });
-    if (!dest || generation !== loadGenRef.current) return;
+    if (!dest || generation !== loadGenRef.current || !frameBmpsRef.current.length) return;
 
     setExporting(true);
     setStatusMsg("Encoding pure-Rust GIF89a frames…");
@@ -265,6 +267,9 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
               </span>
             </div>
           </div>
+          {!loading && noFrames && (
+            <div role="status">GIF export unavailable. No image frames could be loaded from this document.</div>
+          )}
           {statusMsg && <div style={{ fontSize: 12, color: "#93c5fd" }}>{statusMsg}</div>}
         </div>
 
@@ -323,7 +328,7 @@ export const AnimationStudioDialog: React.FC<AnimationStudioDialogProps> = ({
         <button type="button" className="btn-ghost" disabled={exporting} onClick={onClose}>
           Close
         </button>
-        <button type="button" className="btn-primary" disabled={exporting || loading} onClick={() => void handleExportGif()}>
+        <button type="button" className="btn-primary" disabled={exporting || loading || noFrames} onClick={() => void handleExportGif()}>
           <Sparkle size={13} weight="fill" aria-hidden="true" />
           <DownloadSimple size={13} aria-hidden="true" />
           {exporting ? "Encoding GIF…" : "Export Animated .GIF"}

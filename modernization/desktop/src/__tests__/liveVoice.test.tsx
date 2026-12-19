@@ -1,14 +1,14 @@
 import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
-import { loadAnimationFrames } from "../components/AnimationStudioDialog";
+import { AnimationStudioDialog, loadAnimationFrames } from "../components/AnimationStudioDialog";
 import { App } from "../App";
 import { AiCopilotDialog } from "../components/AiCopilotDialog";
 import { NodeGraphDialog } from "../components/NodeGraphDialog";
 import { McpWorkflowChainsTab } from "../components/McpWorkflowChainsTab";
 import { runMcpTool, type McpServerConfig } from "../protocol";
 import type { DocumentSnapshot, Envelope, RecoveryEntry } from "../protocol";
-import { BlendPreviewQueue, SessionCheckpoints, checkpointKey, needsSave, restartSource, textHistoryAction } from "../utils/documentEdits";
+import { BlendPreviewQueue, SessionCheckpoints, assistMatchesDocument, checkpointKey, needsSave, ownedCheckpoint, restartSource, textHistoryAction } from "../utils/documentEdits";
 
 // Capture the live refs while rendering the App handlers without a WebView.
 // One SpeechRecognition instance stays running during the tab change.
@@ -63,7 +63,7 @@ vi.mock("react", async (load) => {
     },
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
-      for (const name of ["layer.applyLut", "filter.setVisible", "settleDiscardedDocument", "document.importImage"]) {
+      for (const name of ["layer.applyLut", "filter.setVisible", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "assist.insertCandidate"]) {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
       }
       if (source.includes("document.exportImage") && source.includes("defaultPath")) harness.handlers.set("export", callback);
@@ -513,7 +513,7 @@ it.each(["mcp", "local-vision"])("rejects a delayed %s chain step on a reused do
   const step = { kind: "mcp", label: "Model", prompt: "", serverId: "s", toolName: "generate" };
   vi.stubGlobal("localStorage", { getItem: () => JSON.stringify([{
     id: "chain", name: "Test", inputSource: "full-canvas", outputMode: "new-layer",
-    steps: [{ ...step, id: "1" }, { ...step, id: "2", kind, imageParamKey: "image", localAction: "lift-subject" }],
+    steps: [{ ...step, id: "1", imageParamKey: "image" }, { ...step, id: "2", kind, imageParamKey: "image", localAction: "lift-subject" }],
   }]) });
   const servers = [{ id: "s", name: "Studio", enabled: true, cachedTools: [
     { name: "generate", inputSchema: { type: "object", properties: {} } },
@@ -722,6 +722,8 @@ it.each(["deleted", "absent", "replaced"])("reconciles %s while a recovered tab 
   const saved = { ...a, name: "a.xcf", path: "/projects/out.xcf", exchangeSeq: 11 };
   const key = checkpointKey(a);
   const original = { docKey: "A", generation: 4, revision: 10, checkpointPath: "/recovery/A.xcf" } as RecoveryEntry;
+  const competing = { ...original, generation: 5, checkpointPath: "/recovery/A-5.xcf" };
+  const disk = new Map([["A", competing]]);
   const tab = tabs.current[0];
   tab.snapshot = { ...saved, exchangeSeq: 10, dirty: true };
   tab.openedCheckpoint = original;
@@ -734,22 +736,21 @@ it.each(["deleted", "absent", "replaced"])("reconciles %s while a recovered tab 
       await new Promise<void>((resolve) => { finish = resolve; });
       return status;
     }
-    if (cmd === "recovery_checkpoint") return { docKey: args.docKey, revision: args.revision, generation: 0 };
+    if (cmd === "recovery_checkpoint") {
+      const entry = { docKey: args.docKey, revision: args.revision, generation: (args.expectedPrevious?.generation ?? 0) + 1,
+        checkpointPath: "/recovery/fresh.xcf" } as RecoveryEntry;
+      disk.set(args.docKey, entry);
+      return entry;
+    }
     return [];
   });
   const saving = harness.save!("A");
   await vi.waitFor(() => expect(finish).toBeDefined());
-  if (status === "deleted") harness.apply!({ ...saved, dirty: true, revision: 11, exchangeSeq: 12 });
+  if (status !== "absent") harness.apply!({ ...saved, dirty: true, revision: 11, exchangeSeq: 12 });
   if (status === "absent") checkpoints.markUncertain(a, 12);
   finish();
   expect((await saving).ok).toBe(false);
   const current = tabs.current[0];
-  if (status === "replaced") {
-    expect(current.recoveryKey).toBe("A");
-    expect(current.openedCheckpoint).toBe(original);
-    expect(checkpoints.written.get(key)).toBe(original);
-    return;
-  }
   expect(current.openedCheckpoint).toBeUndefined();
   expect(current.recoveredFromCheckpoint).toBe(false);
   expect(current.recoveryKey).not.toBe("A");
@@ -760,6 +761,54 @@ it.each(["deleted", "absent", "replaced"])("reconciles %s while a recovered tab 
   expect(checkpoint.docKey).toBe(current.recoveryKey);
   expect(checkpoint.expectedPrevious).toBeUndefined();
   expect(checkpoints.written.get(key)?.docKey).toBe(current.recoveryKey);
+  if (status === "replaced") {
+    expect(ownedCheckpoint(competing, original)).toBeUndefined();
+    expect(checkpoints.written.get(key)?.generation).toBe(1);
+    harness.apply!({ ...saved, dirty: true, revision: 12, exchangeSeq: 13 });
+    harness.checkpoint!(tabs.current[0]);
+    await checkpoints.pending.get(key);
+    expect(disk.get(current.recoveryKey!)).toMatchObject({ generation: 2, revision: 12 });
+    expect(disk.get("A")).toBe(competing);
+  }
+});
+
+it("does not close a replacement tab while a previous discard is settling", async () => {
+  const { tabs, a } = liveApp();
+  tabs.current[0].snapshot = { ...a, document: "doc-1" };
+  let resume!: () => void;
+  harness.invoke.mockResolvedValueOnce({ ok: true }).mockImplementationOnce(() =>
+    new Promise<void>((resolve) => { resume = resolve; }));
+  const close = harness.handlers.get("settleDiscardedDocument")!("doc-1", { forceDiscard: true });
+  await vi.waitFor(() => expect(resume).toBeDefined());
+  const reopened = { ...tabs.current[0], snapshot: { ...a, document: "doc-1", session: "W2" } };
+  tabs.current = [reopened];
+  resume();
+  expect(await close).toBe(false);
+  expect(tabs.current).toEqual([reopened]);
+  expect(harness.invoke).toHaveBeenCalledTimes(2);
+});
+
+it("requires confirmation for native uncertainty before the UI learns of it", async () => {
+  const { tabs, a } = liveApp();
+  harness.invoke.mockRejectedValueOnce("PENDING_UNCERTAINTY: " + JSON.stringify({ session: a.session, pending: [a] }));
+  const restart = harness.handlers.get("PENDING_UNCERTAINTY")!;
+  await restart();
+  expect(tabs.current[0].uncertainDirty).toBe(true);
+  expect(harness.invoke).toHaveBeenCalledExactlyOnceWith("worker_restart", { force: false, acknowledgedSession: "W1" });
+  harness.invoke.mockRejectedValueOnce("stop after dispatch");
+  await restart(true);
+  expect(harness.invoke).toHaveBeenLastCalledWith("worker_restart", { force: true, acknowledgedSession: "W1" });
+});
+
+it("rejects Assist candidates from a retired worker even with stale placement allowed", async () => {
+  harness.seed = { document: "doc-1", incarnation: 1, session: "W2", revision: 10,
+    layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "A" } as unknown as DocumentSnapshot;
+  liveApp();
+  const job = { documentId: "doc-1", incarnation: 1, workerSession: "W1" };
+  expect(assistMatchesDocument(job, harness.seed)).toBe(false);
+  await harness.handlers.get("assist.insertCandidate")!(job, "repair.png", true);
+  expect(harness.invoke).not.toHaveBeenCalled();
 });
 
 it("settles the exact crashed worker tab on explicit discard", async () => {
@@ -792,13 +841,15 @@ it("invalidates all tiles on a compact uncertain refresh with no restoration met
 it("opens a compact recovery document with an empty layer tree and working history", async () => {
   const { tabs } = liveApp();
   const state = { document: "C", incarnation: 3, session: "W1", revision: 0, path: "/recovery/C.xcf",
+    protectedOpen: true, canDisplayFaithfully: false, compatibilityIssueCount: 5, compatibilitySummaries: ["Missing font"],
     width: 25, height: 27, name: "C", dirty: false, history: { undoDepth: 2, redoDepth: 0 } };
   harness.invoke.mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 12, data: { compact: true, state } })
     .mockResolvedValue({});
   const entry = { docKey: "rec-C", displayName: "Restored", checkpointPath: state.path };
   expect(await harness.handlers.get("document.importImage")!(state.path, { recovery: { entry } })).toBe(true);
   expect(tabs.current.at(-1)).toMatchObject({ recoveredFromCheckpoint: true, openedCheckpoint: entry,
-    snapshot: { ...state, name: "Restored", dirty: true, oversizedSnapshot: true, exchangeSeq: 12, layers: [],
+    snapshot: { ...state, compatibility: { protectedOpen: true, canDisplayFaithfully: false,
+      compatibilityIssueCount: 5, issues: [{ summary: "Missing font" }] }, name: "Restored", dirty: true, oversizedSnapshot: true, exchangeSeq: 12, layers: [],
       history: { ...state.history, canUndo: true, canRedo: false } } });
 });
 
@@ -821,6 +872,66 @@ it.each([false, true])("runs welcome-screen prompt chains and blocks canvas inpu
   else expect(harness.invoke).toHaveBeenCalledWith("mcp_run_tool", expect.objectContaining({
     document: null, workerSession: null, arguments: { prompt: "forest" }, bindings: {},
   }));
+});
+
+it("continues a chain from disk after a worker restart without recapturing the canvas", async () => {
+  const { a } = liveApp();
+  const step = { kind: "mcp", label: "Render", prompt: "", serverId: "s", toolName: "generate", imageParamKey: "image" };
+  vi.stubGlobal("localStorage", { getItem: () => JSON.stringify([{
+    id: "chain", name: "Test", inputSource: "full-canvas", outputMode: "layer",
+    steps: [{ ...step, id: "1" }, { ...step, id: "2" }, { ...step, id: "3", imageParamKey: "" }],
+  }]) });
+  const servers = [{ id: "s", name: "Studio", enabled: true, cachedTools: [
+    { name: "generate", inputSchema: { type: "object", properties: {} } },
+  ] }] as unknown as McpServerConfig[];
+  harness.invoke.mockImplementation(async (_, args) => {
+    if (harness.invoke.mock.calls.length > 1 && args.workerSession) throw new Error("STALE_SESSION");
+    return { state: "completed", assets: [{ path: "/render.png" }] };
+  });
+  clickDialog(() => McpWorkflowChainsTab({
+    doc: a, workerSession: "W1", activeLayer: a.layers[0], servers, onProtocolFailure: vi.fn(),
+    onInsertAssetAsLayer: vi.fn(), onOpenAssetAsDocument: vi.fn(), onSwitchToConnect: vi.fn(),
+  }) as ReactNode, "Run Chain");
+  await vi.waitFor(() => expect(harness.invoke).toHaveBeenCalledTimes(3));
+  expect(harness.invoke.mock.calls[0][1].workerSession).toBe("W1");
+  expect(harness.invoke.mock.calls[1][1].bindings.image.diskPath).toBe("/render.png");
+  for (const [, args] of harness.invoke.mock.calls.slice(1)) {
+    expect(args).toMatchObject({ workerSession: null, document: null, incarnation: null, activeLayerId: null });
+  }
+});
+
+it("stops waiting for a vanished MCP job after three consecutive misses", async () => {
+  liveApp();
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal("localStorage", { getItem: () => JSON.stringify([{
+      id: "chain", name: "Test", inputSource: "full-canvas", outputMode: "new-document",
+      steps: [{ kind: "mcp", id: "1", label: "Render", prompt: "sky", serverId: "s", toolName: "generate" }],
+    }]) });
+    const servers = [{ id: "s", name: "Studio", enabled: true, cachedTools: [
+      { name: "generate", inputSchema: { type: "object", properties: {} } },
+    ] }] as unknown as McpServerConfig[];
+    harness.invoke.mockResolvedValueOnce({ jobId: "lost", state: "running" }).mockResolvedValue([]);
+    clickDialog(() => McpWorkflowChainsTab({
+      doc: null, activeLayer: null, servers, onProtocolFailure: vi.fn(),
+      onInsertAssetAsLayer: vi.fn(), onOpenAssetAsDocument: vi.fn(), onSwitchToConnect: vi.fn(),
+    }) as ReactNode, "Run Chain");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(harness.invoke.mock.calls.map(([name]) => name)).toEqual(["mcp_run_tool", ...Array(3).fill("mcp_list_jobs")]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("disables GIF export for compact documents and failed frame decodes", async () => {
+  const { a } = liveApp();
+  const markup = renderToStaticMarkup(<AnimationStudioDialog open doc={{ ...a, layers: [], oversizedSnapshot: true }}
+    activeLayer={null} onClose={vi.fn()} />);
+  expect(markup).toContain("GIF export unavailable");
+  expect(markup).toMatch(/<button[^>]+disabled[^>]*>[^]*?Export Animated/);
+  const frames = { current: [] as ImageBitmap[] };
+  const ready = vi.fn();
+  loadAnimationFrames({ current: 0 }, frames, [async () => { throw new Error("decode failed"); }], ready);
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
+  expect(frames.current).toHaveLength(0);
 });
 
 it("closes late animation decodes without replacing another document's frames", async () => {

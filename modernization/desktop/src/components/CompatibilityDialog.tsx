@@ -56,6 +56,7 @@ export const CompatibilityDialog: React.FC<CompatibilityDialogProps> = ({
           canDisplayFaithfully: false,
         }));
 
+  const totalIssues = Math.max(compatibility?.compatibilityIssueCount ?? 0, issues.length);
   const faithful = compatibility ? compatibility.canDisplayFaithfully : false;
 
   // Group issues by layer (W6 requirement)
@@ -96,8 +97,8 @@ export const CompatibilityDialog: React.FC<CompatibilityDialogProps> = ({
           {!faithful ? (
             <>
               <strong>Displayed composite is NOT faithful:</strong>{" "}
-              {issues.length}{" "}
-              {issues.length === 1
+              {totalIssues}{" "}
+              {totalIssues === 1
                 ? "required operation or resource could not run"
                 : "required operations or resources could not run"}
               . Ordinary <strong>Save</strong> is blocked to protect the
@@ -106,12 +107,15 @@ export const CompatibilityDialog: React.FC<CompatibilityDialogProps> = ({
             </>
           ) : (
             <>
-              GIMP emitted {issues.length}{" "}
-              {issues.length === 1 ? "compatibility note" : "compatibility notes"}{" "}
+              GIMP emitted {totalIssues}{" "}
+              {totalIssues === 1 ? "compatibility note" : "compatibility notes"}{" "}
               while opening this project.
             </>
           )}
         </p>
+        {totalIssues > issues.length && (
+          <p>Showing {issues.length} of {totalIssues} compatibility notes in this compact view.</p>
+        )}
         {documentPath && <p className="dialog-path">{documentPath}</p>}
 
         <div className="compat-groups">

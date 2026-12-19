@@ -498,21 +498,23 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
           }
         }
 
+        const capturesDocument = Object.values(canvasBindings).some((binding) => binding.source !== "disk-file");
         const started = await runMcpTool({
           serverId: srv.id,
           toolName: tool.name,
           arguments: args,
           bindings: canvasBindings,
-          workerSession,
-          document: workerSession ? doc?.document : undefined,
-          incarnation: workerSession ? doc?.incarnation : undefined,
-          activeLayerId: workerSession ? activeLayer?.id : undefined,
+          workerSession: capturesDocument ? workerSession : undefined,
+          document: capturesDocument ? doc?.document : undefined,
+          incarnation: capturesDocument ? doc?.incarnation : undefined,
+          activeLayerId: capturesDocument ? activeLayer?.id : undefined,
         });
         activeJobIdRef.current = started.jobId;
         recordSessionSpend(estimateToolCost(srv, tool, args));
         onSpendUpdated?.();
 
         let latest: McpRunJob = started;
+        let missingPolls = 0;
         while (latest.state === "running") {
           if (cancelRef.current) {
             await cancelMcpJob(latest.jobId).catch(() => {});
@@ -537,7 +539,12 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
           await new Promise((r) => setTimeout(r, 650));
           const allJobs = await listMcpJobs().catch(() => [] as McpRunJob[]);
           const hit = allJobs.find((j) => j.jobId === latest.jobId);
-          if (hit) latest = hit;
+          if (hit) {
+            latest = hit;
+            missingPolls = 0;
+          } else if (++missingPolls >= 3) {
+            throw new Error("The MCP job disappeared from the running jobs list. Check the server before retrying.");
+          }
         }
         activeJobIdRef.current = null;
 
@@ -547,7 +554,11 @@ export const McpWorkflowChainsTab: React.FC<McpWorkflowChainsTabProps> = ({
         const firstAsset = latest.assets[0] ?? null;
         if (firstAsset) {
           carryAsset = firstAsset;
-          lastCompletedJob = latest;
+          // Placement still belongs to the original tab even when the server
+          // only consumed a prompt or an earlier step's file.
+          lastCompletedJob = !capturesDocument && doc ? {
+            ...latest, session: doc.session, documentId: doc.document, incarnation: doc.incarnation,
+          } : latest;
         }
         setStepProgress((prev) =>
           prev.map((p, idx) =>

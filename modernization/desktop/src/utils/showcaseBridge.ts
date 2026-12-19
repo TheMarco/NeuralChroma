@@ -75,6 +75,7 @@ export async function installShowcaseBridgeIfRequested(): Promise<void> {
   let startupPathsDrained = false;
 
   const buildSnapshot = () => ({
+    session: "neuralchroma-showcase",
     document: "doc-showcase-1",
     incarnation: 1,
     revision: rev,

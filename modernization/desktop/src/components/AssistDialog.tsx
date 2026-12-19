@@ -1,3 +1,4 @@
+import { assistMatchesDocument, boundDocument } from "../utils/documentEdits";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AssistConfig,
@@ -113,7 +114,7 @@ export const AssistDialog: React.FC<AssistDialogProps> = ({
   const staleAlignment =
     !!activeJob &&
     !!doc &&
-    activeJob.documentId === doc.document &&
+    assistMatchesDocument(activeJob, doc) &&
     activeJob.sourceRevision !== doc.revision;
 
   const handleSaveCfg = async () => {
@@ -148,8 +149,7 @@ export const AssistDialog: React.FC<AssistDialogProps> = ({
     setBusy(true);
     try {
       const job = await startAssistRepair({
-        document: doc.document,
-        incarnation: doc.incarnation,
+        ...boundDocument(doc),
         scope,
         layerId: scope === "layer" ? activeLayer?.id ?? null : null,
         padding,
@@ -390,6 +390,9 @@ export const AssistDialog: React.FC<AssistDialogProps> = ({
               </div>
             )}
 
+            {activeJob.state === "completed" && !assistMatchesDocument(activeJob, doc) && (
+              <p role="alert">This repair belongs to another document or an earlier worker session. Capture a new repair after restarting the engine.</p>
+            )}
             {staleAlignment && activeJob.state === "completed" && (
               <div className="resolved-note is-error" style={{ marginTop: 6 }}>
                 <strong>Alignment changed while job ran:</strong> Document moved
@@ -447,8 +450,7 @@ export const AssistDialog: React.FC<AssistDialogProps> = ({
                     disabled={
                       busy ||
                       !doc ||
-                      activeJob.documentId !== doc.document ||
-                      activeJob.incarnation !== doc.incarnation
+                      !assistMatchesDocument(activeJob, doc)
                     }
                     onClick={() => {
                       const cand = activeJob.candidates[selectedCandIdx];

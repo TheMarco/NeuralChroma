@@ -222,6 +222,7 @@ export interface CompatibilityIssue {
 }
 
 export interface CompatibilityReport {
+  compatibilityIssueCount?: number;
   protectedOpen: boolean;
   canDisplayFaithfully: boolean;
   issues: CompatibilityIssue[];
@@ -260,6 +261,7 @@ export interface AssistConnectionTest {
 }
 
 export interface AssistJob {
+  workerSession: string;
   jobId: string;
   state: "queued" | "running" | "completed" | "canceled" | "failed";
   endpoint: string;
@@ -864,8 +866,8 @@ export async function cancelWorkerRequest(): Promise<boolean> {
   return invoke<boolean>("cancel_worker_request");
 }
 
-export async function restartWorker(): Promise<WorkerStatus> {
-  return invoke<WorkerStatus>("worker_restart");
+export async function restartWorker(force: boolean, acknowledgedSession?: string): Promise<WorkerStatus> {
+  return invoke<WorkerStatus>("worker_restart", { force, acknowledgedSession });
 }
 
 export async function getDefaultFixtures(): Promise<DefaultFixtures> {
@@ -891,6 +893,7 @@ export async function testAssistConnection(
 }
 
 export async function startAssistRepair(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   scope: "merged" | "layer";
@@ -1194,6 +1197,7 @@ function decodePackedBinary<M>(raw: ArrayBuffer | Uint8Array): {
 }
 
 export async function readProjectionTile(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   x: number;
@@ -1203,6 +1207,7 @@ export async function readProjectionTile(params: {
   scale: number;
 }): Promise<TilePayload> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("projection_tile", {
+    expectedSession: params.expectedSession,
     document: params.document,
     incarnation: params.incarnation,
     x: params.x,
@@ -1215,6 +1220,7 @@ export async function readProjectionTile(params: {
 }
 
 export async function readLayerThumbnail(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   layerId: string;
@@ -1222,6 +1228,7 @@ export async function readLayerThumbnail(params: {
   maxSize?: number;
 }): Promise<ThumbnailPayload> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("layer_thumbnail", {
+    expectedSession: params.expectedSession,
     document: params.document,
     incarnation: params.incarnation,
     layerId: params.layerId,
@@ -1687,6 +1694,7 @@ export async function cleanupExternalImportFiles(paths: string[]): Promise<void>
 }
 
 export async function exportExternalFormat(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   destPath: string;
@@ -1695,6 +1703,7 @@ export async function exportExternalFormat(params: {
   bitDepth?: 8 | 16;
 }): Promise<{ path: string; format: string; bitDepth?: number; bytes: number; layerCount?: number; groupCount?: number; maskCount?: number }> {
   return invoke("export_external_format", {
+    expectedSession: params.expectedSession,
     document: params.document,
     incarnation: params.incarnation,
     destPath: params.destPath,
@@ -1705,10 +1714,11 @@ export async function exportExternalFormat(params: {
 }
 
 export async function preparePrintPng(
+  expectedSession: string,
   document: string,
   incarnation: number
 ): Promise<Uint8Array> {
-  const arr = await invoke<number[]>("prepare_print_png", { document, incarnation });
+  const arr = await invoke<number[]>("prepare_print_png", { expectedSession, document, incarnation });
   return new Uint8Array(arr);
 }
 
@@ -2002,6 +2012,7 @@ export async function captureMacosLayeredWindows(): Promise<CapturedDesktopResul
 }
 
 export async function exportArtboardsBatch(params: {
+  expectedSession: string;
   document: string;
   incarnation: number;
   destDir: string;
@@ -2009,6 +2020,7 @@ export async function exportArtboardsBatch(params: {
   artboards: Array<{ name: string; x: number; y: number; width: number; height: number }>;
 }): Promise<string[]> {
   return invoke<string[]>("export_artboards_batch", {
+    expectedSession: params.expectedSession,
     document: params.document,
     incarnation: params.incarnation,
     destDir: params.destDir,

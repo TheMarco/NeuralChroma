@@ -3,6 +3,7 @@ import { TargetComponent, readLayerThumbnail } from "../protocol";
 
 interface LayerThumbnailCanvasProps {
   documentId: string;
+  expectedSession: string;
   incarnation: number;
   revision: number;
   layerId: string;
@@ -18,6 +19,7 @@ const MAX_THUMB_CACHE = 300;
 
 export const LayerThumbnailCanvas: React.FC<LayerThumbnailCanvasProps> = ({
   documentId,
+  expectedSession,
   incarnation,
   revision,
   layerId,
@@ -27,7 +29,7 @@ export const LayerThumbnailCanvas: React.FC<LayerThumbnailCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [loaded, setLoaded] = useState(false);
 
-  const cacheKey = `${documentId}:${incarnation}:${revision}:${layerId}:${component}`;
+  const cacheKey = `${expectedSession}:${documentId}:${incarnation}:${revision}:${layerId}:${component}`;
 
   useEffect(() => {
     let canceled = false;
@@ -55,8 +57,10 @@ export const LayerThumbnailCanvas: React.FC<LayerThumbnailCanvasProps> = ({
       return;
     }
 
+    setLoaded(false);
     void readLayerThumbnail({
       document: documentId,
+      expectedSession,
       incarnation,
       layerId,
       component,
@@ -88,7 +92,7 @@ export const LayerThumbnailCanvas: React.FC<LayerThumbnailCanvasProps> = ({
     return () => {
       canceled = true;
     };
-  }, [cacheKey, component, documentId, incarnation, layerId]);
+  }, [cacheKey, component, documentId, expectedSession, incarnation, layerId]);
 
   return (
     <>

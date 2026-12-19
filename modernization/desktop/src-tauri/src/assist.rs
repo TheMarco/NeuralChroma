@@ -93,6 +93,7 @@ pub struct AssistJob {
     pub state: String, // "queued" | "running" | "completed" | "canceled" | "failed"
     pub endpoint: String,
     pub workflow_template: String,
+    pub worker_session: String,
     pub document_id: String,
     pub incarnation: u64,
     pub source_revision: u64,
@@ -351,7 +352,6 @@ pub fn test_connection(config: &AssistConfig) -> ConnectionTestResult {
 pub struct AssistJobManager {
     jobs: Arc<Mutex<HashMap<String, AssistJob>>>,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    seq: Mutex<u64>,
 }
 
 impl AssistJobManager {
@@ -359,7 +359,6 @@ impl AssistJobManager {
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
-            seq: Mutex::new(0),
         }
     }
 
@@ -368,16 +367,21 @@ impl AssistJobManager {
     }
 
     pub fn prepare_capture_paths(&self, config_dir: &Path) -> Result<(String, PathBuf, PathBuf), String> {
-        let mut s = self.seq.lock().map_err(|_| "Assist lock poisoned".to_string())?;
-        *s += 1;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let job_id = format!("job-{now}-{}", *s);
-        let dir = Self::jobs_root(config_dir).join(&job_id);
-        fs::create_dir_all(&dir).map_err(|e| format!("Cannot create assist job dir: {e}"))?;
-        Ok((job_id, dir.join("crop.png"), dir.join("mask.png")))
+        Self::reserve_capture(config_dir, || crate::unique_work_stem("assist"))
+    }
+
+    fn reserve_capture(config_dir: &Path, mut next: impl FnMut() -> String) -> Result<(String, PathBuf, PathBuf), String> {
+        let root = Self::jobs_root(config_dir);
+        fs::create_dir_all(&root).map_err(|e| format!("Cannot create assist root: {e}"))?;
+        loop {
+            let job_id = next();
+            let dir = root.join(&job_id);
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok((job_id, dir.join("crop.png"), dir.join("mask.png"))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Cannot create assist job dir: {e}")),
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -386,6 +390,7 @@ impl AssistJobManager {
         config_dir: &Path,
         config: &AssistConfig,
         job_id: String,
+        worker_session: String,
         document_id: String,
         incarnation: u64,
         source_revision: u64,
@@ -415,6 +420,7 @@ impl AssistJobManager {
             state: "running".to_string(),
             endpoint: config.endpoint_url.clone(),
             workflow_template: config.workflow_template.clone(),
+            worker_session,
             document_id,
             incarnation,
             source_revision,
@@ -594,8 +600,8 @@ fn run_comfyui_job(
         return Err("Canceled".to_string());
     }
 
-    let uploaded_crop = upload_multipart_png(target, "crop.png", &crop_bytes, step_timeout, cfg.max_bytes)?;
-    let uploaded_mask = upload_multipart_png(target, "mask.png", &mask_bytes, step_timeout, cfg.max_bytes)?;
+    let uploaded_crop = upload_multipart_png(target, &format!("{job_id}-crop.png"), &crop_bytes, step_timeout, cfg.max_bytes)?;
+    let uploaded_mask = upload_multipart_png(target, &format!("{job_id}-mask.png"), &mask_bytes, step_timeout, cfg.max_bytes)?;
     if cancel.load(Ordering::SeqCst) {
         return Err("Canceled".to_string());
     }
@@ -681,7 +687,7 @@ fn run_comfyui_job(
         return Err("Timed out waiting for local model candidates".to_string());
     }
 
-    fs::create_dir_all(out_dir).map_err(|e| format!("Cannot create candidate dir: {e}"))?;
+    // Only publish into the exclusive capture directory. Never recreate a discarded job.
     let mut candidates = Vec::new();
     for (idx, (fname, sub, kind)) in output_specs.into_iter().take(cfg.max_output_count).enumerate() {
         if cancel.load(Ordering::SeqCst) {
@@ -772,6 +778,20 @@ mod tests {
     }
 
     #[test]
+    fn wave18_assist_reservation_retries_without_reusing_another_capture() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("assist-test"));
+        let (_, crop, _) = AssistJobManager::reserve_capture(&dir, || "occupied".into()).unwrap();
+        fs::write(&crop, "other process").unwrap();
+        let mut ids = ["occupied", "fresh"].into_iter();
+        let (id, fresh, mask) = AssistJobManager::reserve_capture(&dir, || ids.next().unwrap().into()).unwrap();
+        assert_eq!(id, "fresh");
+        assert_eq!(fresh.parent(), mask.parent());
+        assert!(!fresh.exists());
+        assert_eq!(fs::read_to_string(crop).unwrap(), "other process");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn default_config_is_disabled_and_offline() {
         let dir = std::env::temp_dir().join("gimp-next-assist-default");
         let _ = fs::remove_dir_all(&dir);
@@ -787,6 +807,7 @@ mod tests {
                 &dir,
                 &cfg,
                 jid,
+                "W1".into(),
                 "doc-1".into(),
                 1,
                 0,
@@ -877,6 +898,7 @@ mod tests {
             &dir,
             &cfg,
             jid.clone(),
+            "W1".into(),
             "doc-1".into(),
             1,
             3,

@@ -1,3 +1,4 @@
+import { requireWorkerSession } from "../utils/documentEdits";
 import {
   DirtyRect,
   DocumentSnapshot,
@@ -1956,7 +1957,7 @@ export class TileCanvasController {
     const prevW = this.doc?.width ?? null;
     const prevH = this.doc?.height ?? null;
     const changedDoc =
-      !doc || doc.document !== prevDoc || doc.incarnation !== prevInc;
+      !doc || this.doc?.session !== doc.session || doc.document !== prevDoc || doc.incarnation !== prevInc;
     const changedSize =
       !changedDoc && !!doc && (doc.width !== prevW || doc.height !== prevH);
 
@@ -1986,6 +1987,7 @@ export class TileCanvasController {
     if (!doc) return;
     if (
       this.doc &&
+      this.doc.session === doc.session &&
       this.doc.document === doc.document &&
       this.doc.incarnation === doc.incarnation &&
       this.doc.width === doc.width &&
@@ -5106,6 +5108,7 @@ export class TileCanvasController {
 
     try {
       const payload = await readProjectionTile({
+        expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: job.incarnation,
         x,
@@ -5117,6 +5120,7 @@ export class TileCanvasController {
 
       if (this.destroyed || !this.doc) return;
       if (
+        this.doc.session !== doc.session ||
         this.doc.document !== doc.document ||
         this.doc.incarnation !== job.incarnation
       ) {

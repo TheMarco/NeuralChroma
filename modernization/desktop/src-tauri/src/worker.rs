@@ -995,12 +995,7 @@ impl WorkerHost {
             }
         };
 
-        let mut resp_val: Value = serde_json::from_slice(&resp_json_bytes).map_err(|e| {
-            HostError::new(
-                "PROTOCOL_ERROR",
-                format!("Worker returned malformed JSON: {e}"),
-            )
-        })?;
+        let mut resp_val = self.decode_response(command, document, incarnation, &resp_json_bytes)?;
 
         if let Some(obj) = resp_val.as_object_mut() {
             obj.insert("exchangeSeq".into(), json!(self.exchange_seq));
@@ -1021,6 +1016,23 @@ impl WorkerHost {
                 .observe(command, session, doc, inc, &resp_val);
         }
         Ok((resp_val, resp_bin_bytes, host_ms))
+    }
+
+    fn decode_response(
+        &self, command: &str, document: Option<&str>, incarnation: Option<u64>, bytes: &[u8],
+    ) -> Result<Value, HostError> {
+        serde_json::from_slice(bytes).map_err(|e| {
+            if let (Some(session), Some(doc), Some(inc)) = (self.session_id(), document, incarnation) {
+                if super::command_schemas::mutates_document(command) {
+                    self.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner())
+                        .uncertain(session, doc, inc, Some(self.exchange_seq));
+                }
+            }
+            HostError::new(
+                "PROTOCOL_ERROR",
+                format!("Worker returned malformed JSON: {e}"),
+            )
+        })
     }
 
     fn exchange_frame(
@@ -1201,6 +1213,22 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave18_undecodable_mutation_marks_native_uncertainty() {
+        let mut host = WorkerHost::new();
+        host.session_id = Some("W1".into());
+        host.uncertain_docs.lock().unwrap().enter(host.session_id.clone());
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for command in ["document.snapshot", "layer.rename"] {
+            host.exchange_seq += 1;
+            let error = host.decode_response(command, Some("doc-1"), Some(1), deep.as_bytes()).unwrap_err();
+            assert_eq!(error.code, "PROTOCOL_ERROR");
+            let guard = host.uncertain_docs.lock().unwrap();
+            assert_eq!(guard.pending.get(&("W1".into(), "doc-1".into(), 1)).copied(),
+                (command == "layer.rename").then_some(host.exchange_seq));
+        }
+    }
 
     #[test]
     fn stale_sweep_keeps_linked_assets_and_removes_only_old_external_imports() {

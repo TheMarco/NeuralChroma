@@ -14,10 +14,26 @@ export function latestDocument<T extends Identity>(snapshot: T, latest: Readonly
 
 export type CompactState = Pick<DocumentSnapshot, "session" | "document" | "incarnation" | "revision" |
   "dirty" | "path" | "name" | "width" | "height"> & {
+  protectedOpen?: boolean;
+  canDisplayFaithfully?: boolean;
+  compatibilityIssueCount?: number;
+  compatibilitySummaries?: string[];
   history?: Pick<DocumentSnapshot["history"], "undoDepth" | "redoDepth">;
 };
 
 export type OpenResponse = { snapshot?: DocumentSnapshot; compact?: boolean; state?: CompactState; warnings?: string[] };
+
+function compactCompatibility(state: CompactState, previous?: DocumentSnapshot["compatibility"]) {
+  if (state.protectedOpen == null || state.canDisplayFaithfully == null) return previous;
+  const { protectedOpen, canDisplayFaithfully, compatibilityIssueCount } = state;
+  const summaries = state.compatibilitySummaries ?? [];
+  const issues = previous?.issues.length && previous.issues.length === compatibilityIssueCount
+    ? previous.issues : summaries.map((summary) => ({
+        summary, detail: summary, classification: "approximate" as const, canDisplayFaithfully,
+        layerId: null, layerName: null, resource: null,
+      }));
+  return { protectedOpen, canDisplayFaithfully, compatibilityIssueCount, issues };
+}
 
 export function openedSnapshot(env: Envelope<OpenResponse>, path: string): DocumentSnapshot | undefined {
   if (!env.ok || !env.data) return;
@@ -28,7 +44,8 @@ export function openedSnapshot(env: Envelope<OpenResponse>, path: string): Docum
   return {
     ...state, exchangeSeq: env.exchangeSeq, oversizedSnapshot: true, layers: [],
     name: state.name || path.split(/[\\/]/).pop() || "Untitled",
-    precision: "unknown", warnings: warnings ?? [], dirtyCount: Number(state.dirty),
+    compatibility: compactCompatibility(state),
+    precision: "unknown", warnings: [...(warnings ?? []), ...(state.compatibilitySummaries ?? [])], dirtyCount: Number(state.dirty),
     history: { undoDepth, redoDepth, canUndo: undoDepth > 0, canRedo: redoDepth > 0, undoLabel: null, redoLabel: null },
   };
 }
@@ -37,7 +54,7 @@ export function mergeCompactState(base: DocumentSnapshot, state: CompactState, e
   if (checkpointKey(base) !== checkpointKey(state) || exchangeSeq == null ||
       state.revision < base.revision || exchangeSeq < (base.exchangeSeq ?? 0)) return;
   return {
-    ...base, exchangeSeq, dirty: state.dirty, revision: state.revision,
+    ...base, compatibility: compactCompatibility(state, base.compatibility), exchangeSeq, dirty: state.dirty, revision: state.revision,
     width: state.width, height: state.height,
     path: savedPath || state.path || base.path, name: state.name || base.name,
     imported: savedPath ? false : base.imported,
@@ -49,6 +66,14 @@ export function mergeCompactState(base: DocumentSnapshot, state: CompactState, e
 export function requireWorkerSession(doc: Pick<DocumentSnapshot, "session">) {
   if (!doc.session?.trim()) throw new Error("STALE_SESSION: Missing originating worker");
   return doc.session;
+}
+
+export function assistMatchesDocument(
+  job: { workerSession: string; documentId: string; incarnation: number },
+  doc: DocumentTarget | null,
+) {
+  return !!doc?.session && job.workerSession === doc.session &&
+    job.documentId === doc.document && job.incarnation === doc.incarnation;
 }
 
 export function boundDocument(target: DocumentTarget) {
@@ -537,9 +562,11 @@ export class SessionCheckpoints {
       if (!entry) { result.retired = result.cleared = true; return; }
       if (entry.docKey !== tab.recoveryKey) return;
       const status = await remove(entry);
-      if (status !== "deleted" && status !== "absent") return;
+      if (status !== "deleted" && status !== "absent" && status !== "replaced") return;
       if (this.written.get(key) === entry) this.written.delete(key);
       result.retired = true;
+      // A competing generation is never ours to delete or use as an autosave baseline.
+      if (status === "replaced") return;
       // The disk generation is gone even if another edit won the IPC race.
       const current = this.latest.get(key);
       result.cleared = explicit === true || (!this.uncertain.has(key) && !current?.dirty &&
@@ -564,6 +591,11 @@ export async function restartDecision(
   if (dirty && !confirmed) return "confirm";
   if (cancel && !(await cancel().catch(() => false))) return "cancel-failed";
   return "restart";
+}
+
+export function ownedCheckpoint(entry?: RecoveryEntry, owner?: RecoveryEntry) {
+  return entry && owner && owner.docKey === entry.docKey && owner.generation === entry.generation &&
+    owner.checkpointPath === entry.checkpointPath ? entry : undefined;
 }
 
 export function restartSource<T extends Pick<RecoveryEntry, "checkpointPath" | "revision">>(

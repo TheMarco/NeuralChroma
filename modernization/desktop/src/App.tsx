@@ -144,7 +144,6 @@ import {
   getPlatformCapabilities,
   getSafeModeStatus,
   getStartupOpenPaths,
-  cancelWorkerRequest,
   getWorkerActiveRequest,
   getWorkerStatus,
   getWorkspacePrefs,
@@ -181,13 +180,13 @@ import {
   setDirtyDocsCount,
 } from "./protocol";
 import {
-  BlendPreviewQueue, SessionCheckpoints, type CompactState, type OpenResponse, openedSnapshot, mergeCompactState, boundDocument, requireWorkerSession, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
+  BlendPreviewQueue, SessionCheckpoints, type CompactState, type OpenResponse, openedSnapshot, mergeCompactState, assistMatchesDocument, boundDocument, requireWorkerSession, type UncertaintyStamp, isInternalStagingPath, makeRecoveryKey,
   placementAttributes, type PlacementResult, rasterPlacementSummary,
   finishRasterImport, rasterImportWarning, nextBannerOnTabSwitch, type ImportWarning, openMultiplePaths, openPsdLayers, stagedImportFiles,
   PendingTextUpdates, allowGroupModes, checkpointKey, latestDocument, needsSave, placementSummary,
   type HistoryAction, runHistoryCommand, runOpacityCommand, runLiveFilterCommand,
   textHistoryAction, type VoiceTarget, voiceResultHandler,
-  psdPasteArguments, restartDecision, restartSource, suggestedXcfPath,
+  psdPasteArguments, ownedCheckpoint, restartDecision, restartSource, suggestedXcfPath,
 } from "./utils/documentEdits";
 import { resolveLocale, t } from "./i18n";
 import {
@@ -669,7 +668,7 @@ export const App: React.FC = () => {
     zoomPill: true,
   });
   const [exportRecords, setExportRecords] = useState<Record<string, ExportRecord>>({});
-  const [pendingCloseDocId, setPendingCloseDocId] = useState<string | null>(null);
+  const [pendingCloseKey, setPendingCloseKey] = useState<string | null>(null);
   const [hoveredTool, setHoveredTool] = useState<{ tool: ActiveTool; topPx: number } | null>(null);
   const [backdrop, setBackdrop] = useState<InspectionBackdrop>("checker");
   const [garmentHex, setGarmentHex] = useState("#2d4a3e");
@@ -940,7 +939,8 @@ export const App: React.FC = () => {
   const [banner, setBanner] = useState<ActionBanner | null>(null);
   const [compatOpen, setCompatOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
-  const restartWithCancelRef = useRef(false);
+  const restartSessionRef = useRef<string | undefined>(undefined);
+  const [restartReason, setRestartReason] = useState<string | null>(null);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
   const [slowWorkerReq, setSlowWorkerReq] = useState<ActiveWorkerRequestInfo | null>(null);
@@ -1176,9 +1176,12 @@ export const App: React.FC = () => {
   const discardTabCheckpoint = useCallback(async (tab: OpenTab, explicit: boolean | "saved" = false) => {
     const key = checkpointKey(tab.snapshot);
     try {
-      return await checkpointsRef.current.discard(tab, async (entry) => {
+      const checkpoints = checkpointsRef.current;
+      let replaced = false;
+      const cleanup = await checkpoints.discard(tab, async (entry) => {
         const status = await discardRecovery(entry.docKey, entry);
         if (status === "replaced") {
+          replaced = true;
           setBanner({ severity: "warning", message: "A newer recovery checkpoint was preserved. Review it before closing." });
           void listRecoverable().then(setRecoverable).catch(() => {});
           return status;
@@ -1188,13 +1191,23 @@ export const App: React.FC = () => {
         ));
         return status;
       }, explicit);
+      if (replaced && !explicit && checkpoints === checkpointsRef.current) {
+        const current = tabsRef.current.find((t) => checkpointKey(t.snapshot) === key);
+        if (current && current.recoveryKey === tab.recoveryKey) {
+          const detached = { ...current, openedCheckpoint: undefined, recoveryKey: makeRecoveryKey() };
+          setTabs((prev) => prev.map((t) => t === current ? detached : t));
+          delete failedCheckpointBackoffRef.current[key];
+          if (needsSave(detached)) checkpointTab(detached);
+        }
+      }
+      return cleanup;
     } catch (error) {
       setBanner({ severity: "warning", message: `Could not clear recovery checkpoint: ${error}` });
     } finally {
       delete failedCheckpointBackoffRef.current[key];
     }
     return { retired: false, cleared: false };
-  }, []);
+  }, [checkpointTab, setTabs]);
 
   const applySnapshot = useCallback(
     (
@@ -3415,7 +3428,7 @@ export const App: React.FC = () => {
   }, [doc?.layers]);
 
   useEffect(() => {
-    const curKey = doc ? `${doc.document}:${doc.incarnation}` : null;
+    const curKey = doc ? checkpointKey(doc) : null;
     const isSameDocResize = curKey !== null && curKey === lastViewportDocKeyRef.current;
     lastViewportDocKeyRef.current = curKey;
 
@@ -3438,7 +3451,7 @@ export const App: React.FC = () => {
     if (savedVp && doc) {
       controllerRef.current?.setViewportSnapshot(savedVp);
     }
-  }, [doc?.document, doc?.incarnation, doc?.width, doc?.height]);
+  }, [doc?.session, doc?.document, doc?.incarnation, doc?.width, doc?.height]);
 
   useEffect(() => {
     controllerRef.current?.syncDocumentSnapshot(doc);
@@ -3667,7 +3680,7 @@ export const App: React.FC = () => {
       }
       pendingAppExitRef.current = true;
       switchActiveTabRef.current(firstDirty.snapshot.document);
-      setPendingCloseDocId(firstDirty.snapshot.document);
+      setPendingCloseKey(checkpointKey(firstDirty.snapshot));
     })
       .then((fn) => {
         unlisten = fn;
@@ -4082,8 +4095,13 @@ export const App: React.FC = () => {
         }
         if (isRaster && !extResForRaster) importWarning = rasterImportWarning(snap);
         if (snap.oversizedSnapshot) {
-          importWarning = { severity: "warning", message: snap.warnings[0] ??
-            "Layer metadata exceeds 4 MiB. Canvas, save, export and recovery remain available." };
+          const compatibility = snap.compatibility;
+          const warning = compatibility?.protectedOpen || compatibility?.canDisplayFaithfully === false
+            ? ["Compatibility warning.", compatibility.protectedOpen ? "Protected document. Save a converted copy." : "",
+               !compatibility.canDisplayFaithfully ? "Appearance may differ." : "",
+               ...compatibility.issues.map((issue) => issue.summary)].filter(Boolean).join(" ")
+            : snap.warnings[0] ?? "Layer metadata exceeds the response limit. Canvas, save, export and recovery remain available.";
+          importWarning = { severity: "warning", message: warning };
         }
         const defaultLayer = pickDefaultLayer(snap.layers);
         const initialTarget: ActiveTarget | null = defaultLayer
@@ -4514,8 +4532,7 @@ export const App: React.FC = () => {
           req.format === "cmyk-jpeg"
         ) {
           const out = await exportExternalFormat({
-            document: doc.document,
-            incarnation: doc.incarnation,
+            ...boundDocument(doc),
             destPath: dest,
             format: req.format,
             quality: req.quality,
@@ -5501,6 +5518,10 @@ export const App: React.FC = () => {
       allowStalePlacement: boolean
     ) => {
       if (!doc) return;
+      if (!assistMatchesDocument(job, doc)) {
+        announce("This repair belongs to a different document or worker session. Capture a new repair.");
+        return;
+      }
       const env = await docCommand<{
         layerId: string;
         maskId: string;
@@ -5567,7 +5588,8 @@ export const App: React.FC = () => {
       if (!targetTab) return null;
       const targetDoc = targetTab.snapshot;
       // H3: Reject cross-restart placement when a new worker reused the same doc-1 ID.
-      if (job.session && targetDoc.session && job.session !== targetDoc.session) {
+      if ((job.session && job.session !== targetDoc.session) ||
+          (job.incarnation != null && job.incarnation !== targetDoc.incarnation)) {
         const msg =
           "The engine restarted after this AI job began — use 'Open as New Document' instead so you do not overwrite a different project.";
         setBanner({ severity: "warning", code: "STALE_SESSION", message: msg });
@@ -6050,10 +6072,27 @@ export const App: React.FC = () => {
         expectedSession?: string;
         baseRevision?: number;
         forceDiscard?: boolean;
+        origKey?: string;
       }
     ): Promise<boolean> => {
       const targetTab = tabsRef.current.find((t) => t.snapshot.document === targetDocId);
-      if (!targetTab) return true;
+      if (!targetTab) {
+        if (guard) pendingAppExitRef.current = false;
+        return !guard;
+      }
+      const origKey = checkpointKey(targetTab.snapshot);
+      if ((guard?.origKey && guard.origKey !== origKey) ||
+          (guard?.expectedSession && guard.expectedSession !== targetTab.snapshot.session)) {
+        pendingAppExitRef.current = false;
+        return false;
+      }
+      const stillOpen = () => {
+        const valid = !restartingWorkerRef.current &&
+          tabsRef.current.some((t) => checkpointKey(t.snapshot) === origKey);
+        if (!valid) pendingAppExitRef.current = false;
+        return valid;
+      };
+      if (!stillOpen()) return false;
       const expectedSession = guard?.expectedSession ?? requireWorkerSession(targetTab.snapshot);
       // B2: Always enforce baseRevision unless user explicitly chose "Close Without Saving".
       const baseRevision = guard?.forceDiscard
@@ -6068,6 +6107,7 @@ export const App: React.FC = () => {
         ok: false as const,
         error: { code: "ENGINE_EXITED", message: String(err) },
       }));
+      if (!stillOpen()) return false;
       recordCommandTiming("document.close", env as Envelope<unknown>);
       // B2: Only remove the tab after worker close succeeds (or doc vanished / engine crashed).
       // If a post-save or intervening edit bumped revision (STALE_REVISION), refresh & abort close!
@@ -6085,12 +6125,12 @@ export const App: React.FC = () => {
             document: targetTab.snapshot.document,
             incarnation: targetTab.snapshot.incarnation,
           }).then((snapEnv) => {
-            if (snapEnv.ok && snapEnv.data?.snapshot) {
+            if (stillOpen() && snapEnv.ok && snapEnv.data?.snapshot && checkpointKey(snapEnv.data.snapshot) === origKey) {
               applySnapshot(snapEnv.data.snapshot);
             }
           });
           switchActiveTab(targetDocId);
-          setPendingCloseDocId(targetDocId);
+          setPendingCloseKey(origKey);
           setBanner({
             severity: "warning",
             code,
@@ -6122,12 +6162,14 @@ export const App: React.FC = () => {
           setBanner({ severity: "error", message: `Could not confirm discard. Retry closing the tab. ${error}` });
           return false;
         }
+        if (!stillOpen()) return false;
         // An explicit discard also acknowledges the recovery file the user opened.
         await discardTabCheckpoint(targetTab, true);
       } else if (!needsSave(targetTab)) {
         await discardTabCheckpoint(targetTab);
       }
-      const remaining = tabsRef.current.filter((t) => t.snapshot.document !== targetDocId);
+      if (!stillOpen()) return false;
+      const remaining = tabsRef.current.filter((t) => checkpointKey(t.snapshot) !== origKey);
       const closingActiveNow = activeDocIdRef.current === targetDocId;
       const nextDoc = closingActiveNow ? (remaining[0]?.snapshot.document ?? null) : null;
       // Preserve any pending local-AI stale-revision candidate when its source tab closes
@@ -6148,7 +6190,7 @@ export const App: React.FC = () => {
         switchActiveTab(nextDoc);
         setCompatOpen(false);
       }
-      setTabs((prev) => prev.filter((t) => t.snapshot.document !== targetDocId));
+      setTabs((prev) => prev.filter((t) => checkpointKey(t.snapshot) !== origKey));
       announce(`Closed ${targetTab.snapshot.name}`);
       return true;
     },
@@ -6164,7 +6206,7 @@ export const App: React.FC = () => {
         targetTab.recoveredFromCheckpoint ||
         targetTab.uncertainDirty
       ) {
-        setPendingCloseDocId(targetDocId);
+        setPendingCloseKey(checkpointKey(targetTab.snapshot));
         return;
       }
       void handleCloseDoc(targetDocId);
@@ -6182,7 +6224,7 @@ export const App: React.FC = () => {
     }
   }, [restartConfirmOpen]);
 
-  const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelFirst = false) => {
+  const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
@@ -6191,6 +6233,7 @@ export const App: React.FC = () => {
       const projectPath = safeUserPath(snap.path);
       return {
         recoveryKey: t.recoveryKey,
+        openedCheckpoint: t.openedCheckpoint,
         name: snap.name,
         suggestedSavePath: safeUserPath(t.suggestedSavePath),
         projectPath,
@@ -6203,29 +6246,24 @@ export const App: React.FC = () => {
         recoveredPath: t.recoveredFromCheckpoint && t.recoveredRevision === snap.revision ? snap.path : undefined,
       };
     });
-    const decision = await restartDecision(prevTabs.some(needsSave), confirmedDiscard,
-      cancelFirst ? cancelWorkerRequest : undefined);
-    if (decision !== "restart") {
-      restartWithCancelRef.current = decision === "confirm" && cancelFirst;
-      if (decision === "cancel-failed") {
-        setRestartConfirmOpen(false);
-        setBanner({
-          severity: "warning",
-          message: "Cancellation failed. The engine has not been restarted — use Restart Engine to force a fresh worker.",
-        });
-      } else {
-        setRestartConfirmOpen(true);
-      }
+    // Cancellation also kills the worker. Use the same guarded IPC for both actions.
+    if (!confirmedDiscard) {
+      restartSessionRef.current = tabsRef.current[0]?.snapshot.session ?? worker?.session ?? undefined;
+      setRestartReason(null);
+    }
+    if (await restartDecision(prevTabs.some(needsSave), confirmedDiscard) === "confirm") {
+      setRestartConfirmOpen(true);
       return;
     }
-    restartWithCancelRef.current = false;
     setSlowWorkerReq(null);
     setRestartConfirmOpen(false);
     restartingWorkerRef.current = true;
     setBusyCmd(true);
     setBanner(null);
     try {
-      const status = await restartWorker();
+      const status = await restartWorker(confirmedDiscard, restartSessionRef.current);
+      pendingAppExitRef.current = false;
+      setPendingCloseKey(null);
       setWorker(status);
       tabSwitchGenRef.current += 1;
       nudgeQueueRef.current.items = [];
@@ -6280,7 +6318,8 @@ export const App: React.FC = () => {
         for (const prev of prevTabs) {
           const source = restartSource(
             { ...prev, checkpointRevision: completed.get(prev.checkpointKey)?.revision },
-            prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined
+            ownedCheckpoint(prev.recoveryKey ? byKey.get(prev.recoveryKey) : undefined,
+              completed.get(prev.checkpointKey) ?? prev.openedCheckpoint)
           );
           const cp = source.recovery;
           if (source.lostEdits) lostCount += 1;
@@ -6318,6 +6357,20 @@ export const App: React.FC = () => {
       setBanner({ severity: failedCount || lostCount ? "warning" : "info", message: report });
       announce(report);
     } catch (err) {
+      const prefix = "PENDING_UNCERTAINTY: ";
+      if (String(err).startsWith(prefix)) {
+        const blocked = JSON.parse(String(err).slice(prefix.length)) as {
+          session?: string; busy: boolean; pending: Pick<DocumentSnapshot, "session" | "document" | "incarnation" | "exchangeSeq">[];
+        };
+        restartSessionRef.current = blocked.session ?? undefined;
+        setRestartReason(blocked.pending.length
+          ? "The engine reported edits whose results could not be verified. Restarting may discard those edits."
+          : blocked.busy ? "An engine operation is still in progress. Restarting will interrupt it."
+          : "The engine session changed. Review the open documents before restarting.");
+        for (const target of blocked.pending) markDocumentUncertain(target, target.exchangeSeq);
+        setRestartConfirmOpen(true);
+        return;
+      }
       setBanner({
         severity: "error",
         message: `Restart failed: ${String(err)}`,
@@ -6326,7 +6379,7 @@ export const App: React.FC = () => {
       restartingWorkerRef.current = false;
       setBusyCmd(false);
     }
-  }, [announce, openAnyPath, restorePreMaskColorsIfNeeded]);
+  }, [announce, markDocumentUncertain, openAnyPath, restorePreMaskColorsIfNeeded, worker?.session]);
 
   // Poll lock-free worker progress while a command is busy so a >6s hung operation surfaces a non-blocking Cancel & Recover control!
   useEffect(() => {
@@ -8261,8 +8314,7 @@ export const App: React.FC = () => {
       setBusyCmd(true);
       try {
         const files = await exportArtboardsBatch({
-          document: doc.document,
-          incarnation: doc.incarnation,
+          ...boundDocument(doc),
           destDir,
           format,
           artboards: activeArtboards.map(({ name, x, y, width, height }) => ({
@@ -9228,7 +9280,7 @@ export const App: React.FC = () => {
     setBusyCmd(true);
     try {
       await cancelBlendModePreview();
-      const pngBytes = await preparePrintPng(doc.document, doc.incarnation);
+      const pngBytes = await preparePrintPng(requireWorkerSession(doc), doc.document, doc.incarnation);
       const copy = new Uint8Array(pngBytes.byteLength);
       copy.set(pngBytes);
       const blobUrl = URL.createObjectURL(new Blob([copy], { type: "image/png" }));
@@ -13881,8 +13933,8 @@ export const App: React.FC = () => {
   }, [activeLayer, doc]);
 
   const pendingCloseTab = useMemo(
-    () => (pendingCloseDocId ? tabs.find((x) => x.snapshot.document === pendingCloseDocId) ?? null : null),
-    [pendingCloseDocId, tabs]
+    () => (pendingCloseKey ? tabs.find((x) => checkpointKey(x.snapshot) === pendingCloseKey) ?? null : null),
+    [pendingCloseKey, tabs]
   );
 
   const hoverToolProps = (id: ActiveTool) => ({
@@ -16729,6 +16781,7 @@ export const App: React.FC = () => {
                     >
                       {bottomTab === "layers" ? (
                         <LayerTree
+                          expectedSession={doc?.session ?? ""}
                           documentId={doc?.document ?? null}
                           incarnation={doc?.incarnation ?? 0}
                           revision={doc?.revision ?? 0}
@@ -17109,12 +17162,17 @@ export const App: React.FC = () => {
         }
         onCancel={() => {
           pendingAppExitRef.current = false;
-          setPendingCloseDocId(null);
+          setPendingCloseKey(null);
         }}
         onSaveProjectAndClose={() => {
-          const targetId = pendingCloseDocId;
-          setPendingCloseDocId(null);
-          if (!targetId) return;
+          const targetId = pendingCloseTab?.snapshot.document;
+          setPendingCloseKey(null);
+          if (!targetId || !pendingCloseTab) { pendingAppExitRef.current = false; return; }
+          const origKey = checkpointKey(pendingCloseTab.snapshot);
+          if (!tabsRef.current.some((t) => checkpointKey(t.snapshot) === origKey)) {
+            pendingAppExitRef.current = false;
+            return;
+          }
           // D2 / B2 fix: save exact closing tab and guard document.close with the saved session+revision!
           void handleSaveProject(targetId).then(async (saved) => {
             if (!saved.ok) {
@@ -17122,22 +17180,22 @@ export const App: React.FC = () => {
               return;
             }
             const closedOk = await handleCloseDoc(targetId, {
-              expectedSession: saved.session,
+              origKey, expectedSession: saved.session,
               baseRevision: saved.revision,
             });
-            if (!closedOk) {
+            if (!closedOk || restartingWorkerRef.current || tabsRef.current.some((t) => t.snapshot.document === targetId)) {
               pendingAppExitRef.current = false;
               return;
             }
             if (pendingAppExitRef.current) {
               const nextDirty = tabsRef.current.find(
                 (t) =>
-                  t.snapshot.document !== targetId &&
+                  checkpointKey(t.snapshot) !== origKey &&
                   (t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty)
               );
               if (nextDirty) {
                 switchActiveTab(nextDirty.snapshot.document);
-                setPendingCloseDocId(nextDirty.snapshot.document);
+                setPendingCloseKey(checkpointKey(nextDirty.snapshot));
               } else {
                 void confirmAppExit();
               }
@@ -17145,32 +17203,37 @@ export const App: React.FC = () => {
           });
         }}
         onExportInstead={() => {
-          const targetId = pendingCloseDocId;
+          const targetId = pendingCloseTab?.snapshot.document;
           pendingAppExitRef.current = false;
-          setPendingCloseDocId(null);
+          setPendingCloseKey(null);
           if (targetId && targetId !== activeDocId) {
             switchActiveTab(targetId);
           }
           setExportOpen(true);
         }}
         onCloseWithoutSaving={() => {
-          const targetId = pendingCloseDocId;
-          setPendingCloseDocId(null);
-          if (!targetId) return;
-          void handleCloseDoc(targetId, { forceDiscard: true }).then((closedOk) => {
-            if (!closedOk) {
+          const targetId = pendingCloseTab?.snapshot.document;
+          setPendingCloseKey(null);
+          if (!targetId || !pendingCloseTab) { pendingAppExitRef.current = false; return; }
+          const origKey = checkpointKey(pendingCloseTab.snapshot);
+          if (!tabsRef.current.some((t) => checkpointKey(t.snapshot) === origKey)) {
+            pendingAppExitRef.current = false;
+            return;
+          }
+          void handleCloseDoc(targetId, { forceDiscard: true, origKey }).then((closedOk) => {
+            if (!closedOk || restartingWorkerRef.current || tabsRef.current.some((t) => t.snapshot.document === targetId)) {
               pendingAppExitRef.current = false;
               return;
             }
             if (pendingAppExitRef.current) {
               const nextDirty = tabsRef.current.find(
                 (t) =>
-                  t.snapshot.document !== targetId &&
+                  checkpointKey(t.snapshot) !== origKey &&
                   (t.snapshot.dirty || t.recoveredFromCheckpoint || t.uncertainDirty)
               );
               if (nextDirty) {
                 switchActiveTab(nextDirty.snapshot.document);
-                setPendingCloseDocId(nextDirty.snapshot.document);
+                setPendingCloseKey(checkpointKey(nextDirty.snapshot));
               } else {
                 void confirmAppExit();
               }
@@ -18022,7 +18085,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger btn-xs"
-            onClick={() => void handleRestartWorker(false, true)}
+            onClick={() => void handleRestartWorker(false)}
           >
             Cancel &amp; Recover
           </button>
@@ -18301,6 +18364,7 @@ export const App: React.FC = () => {
           </button>
         </div>
         <div className="dialog-body" style={{ display: "grid", gap: 10 }}>
+          {restartReason && <p role="alert" style={{ margin: 0 }}>{restartReason}</p>}
           <p style={{ margin: 0, lineHeight: 1.5 }}>
             You currently have{" "}
             <strong>
@@ -18327,7 +18391,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger"
-            onClick={() => void handleRestartWorker(true, restartWithCancelRef.current)}
+            onClick={() => void handleRestartWorker(true)}
           >
             Restart Engine &amp; Recover Checkpoints
           </button>
