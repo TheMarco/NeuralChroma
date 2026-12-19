@@ -940,6 +940,7 @@ export const App: React.FC = () => {
   const [compatOpen, setCompatOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const restartSessionRef = useRef<string | undefined>(undefined);
+  const restartCancelOnlyRef = useRef(false);
   const [restartReason, setRestartReason] = useState<string | null>(null);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
   const [busyCmd, setBusyCmd] = useState(false);
@@ -6224,7 +6225,7 @@ export const App: React.FC = () => {
     }
   }, [restartConfirmOpen]);
 
-  const handleRestartWorker = useCallback(async (confirmedDiscard = false) => {
+  const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelActiveOnly?: boolean) => {
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
@@ -6246,9 +6247,11 @@ export const App: React.FC = () => {
         recoveredPath: t.recoveredFromCheckpoint && t.recoveredRevision === snap.revision ? snap.path : undefined,
       };
     });
-    // Cancellation also kills the worker. Use the same guarded IPC for both actions.
+    // Cancellation also kills the worker. Use the same guarded IPC for both actions,
+    // preserving cancelActiveOnly across the confirmation modal so an idle worker is never killed.
     if (!confirmedDiscard) {
       restartSessionRef.current = tabsRef.current[0]?.snapshot.session ?? worker?.session ?? undefined;
+      restartCancelOnlyRef.current = Boolean(cancelActiveOnly);
       setRestartReason(null);
     }
     if (await restartDecision(prevTabs.some(needsSave), confirmedDiscard) === "confirm") {
@@ -6261,7 +6264,8 @@ export const App: React.FC = () => {
     setBusyCmd(true);
     setBanner(null);
     try {
-      const status = await restartWorker(confirmedDiscard, restartSessionRef.current);
+      const status = await restartWorker(confirmedDiscard, restartSessionRef.current, restartCancelOnlyRef.current);
+      restartCancelOnlyRef.current = false;
       pendingAppExitRef.current = false;
       setPendingCloseKey(null);
       setWorker(status);
@@ -6357,6 +6361,15 @@ export const App: React.FC = () => {
       setBanner({ severity: failedCount || lostCount ? "warning" : "info", message: report });
       announce(report);
     } catch (err) {
+      if (String(err) === "NO_ACTIVE_REQUEST") {
+        restartCancelOnlyRef.current = false;
+        setSlowWorkerReq(null);
+        setRestartConfirmOpen(false);
+        const msg = "Engine operation already finished — worker left running.";
+        setBanner({ severity: "info", message: msg });
+        announce(msg);
+        return;
+      }
       const prefix = "PENDING_UNCERTAINTY: ";
       if (String(err).startsWith(prefix)) {
         const blocked = JSON.parse(String(err).slice(prefix.length)) as {
@@ -6371,6 +6384,7 @@ export const App: React.FC = () => {
         setRestartConfirmOpen(true);
         return;
       }
+      restartCancelOnlyRef.current = false;
       setBanner({
         severity: "error",
         message: `Restart failed: ${String(err)}`,
@@ -7452,7 +7466,7 @@ export const App: React.FC = () => {
     async (opts: { preset?: LutPresetId; cubePath?: string; strength: number; asNewLayer: boolean }) => {
       if (!doc || !activeLayer) return;
       const targetComp: "layer" | "mask" =
-        activeTarget?.component === "mask" && activeLayer.hasMask ? "mask" : "layer";
+        !opts.asNewLayer && activeTarget?.component === "mask" && activeLayer.hasMask ? "mask" : "layer";
       setBusyCmd(true);
       try {
         const env = await docCommand<{
@@ -17398,6 +17412,7 @@ export const App: React.FC = () => {
           busy={busyCmd}
           hasActiveLayer={!!activeLayer}
           activeLayerIsGroup={activeLayer?.kind === "group"}
+          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           onClose={() => setLutRangeOpen(false)}
           onApplyLut={handleApplyLut}
           onApplyRangeMask={handleApplyRangeMask}
@@ -17580,7 +17595,7 @@ export const App: React.FC = () => {
           incarnation={doc.incarnation}
           precision={doc.precision}
           layer={activeLayer}
-          targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
+          targetComponent="layer"
           busy={busyCmd}
           onClose={() => setDepthStudioOpen(false)}
           onCommit={(rgba, w, h, name, meta) =>
@@ -18106,7 +18121,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-danger btn-xs"
-            onClick={() => void handleRestartWorker(false)}
+            onClick={() => void handleRestartWorker(false, true)}
           >
             Cancel &amp; Recover
           </button>
@@ -18370,6 +18385,7 @@ export const App: React.FC = () => {
         aria-labelledby="restart-confirm-title"
         onCancel={(e) => {
           e.preventDefault();
+          restartCancelOnlyRef.current = false;
           setRestartConfirmOpen(false);
         }}
       >
@@ -18379,7 +18395,10 @@ export const App: React.FC = () => {
             type="button"
             className="icon-btn"
             aria-label="Cancel engine restart"
-            onClick={() => setRestartConfirmOpen(false)}
+            onClick={() => {
+              restartCancelOnlyRef.current = false;
+              setRestartConfirmOpen(false);
+            }}
           >
             ✕
           </button>
@@ -18405,7 +18424,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => setRestartConfirmOpen(false)}
+            onClick={() => {
+              restartCancelOnlyRef.current = false;
+              setRestartConfirmOpen(false);
+            }}
           >
             Cancel
           </button>

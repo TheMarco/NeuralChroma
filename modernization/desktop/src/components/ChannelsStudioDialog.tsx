@@ -72,6 +72,10 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   const [whiteHi, setWhiteHi] = useState(255);
   const [loading, setLoading] = useState(false);
 
+  // Channel inspection & plate extraction always operate on the photo layer;
+  // Blend-If in-place edits target the active mask when selected.
+  const effectiveComponent: "layer" | "mask" = tab === "blendif" && targetComponent === "mask" ? "mask" : "layer";
+
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
@@ -81,11 +85,14 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     }
     setTab(initialTab);
     if (!dlg.open) dlg.showModal();
-    if (!documentId || incarnation === null || !layer) return;
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || !documentId || incarnation === null || !layer) return;
     let alive = true;
     srcRef.current = null;
     setLoading(true);
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, targetComponent)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, effectiveComponent)
       .then((buf) => {
         if (!alive) return;
         srcRef.current = {
@@ -93,7 +100,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
           h: buf.h,
           revision: buf.revision,
           session: buf.session,
-          component: buf.component ?? targetComponent,
+          component: buf.component ?? effectiveComponent,
           rgba: buf.rgba8,
           rgbaF32: buf.rgbaF32,
           pw: buf.pw,
@@ -108,7 +115,7 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, initialTab, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, effectiveComponent]);
 
   const computeBlendIfRgba = (src: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(src.length);
@@ -271,12 +278,28 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
   };
 
   const handleExtractChannelLayer = async () => {
-    const src = srcRef.current;
+    let src = srcRef.current;
     if (!src) return;
+    if (src.component === "mask") {
+      if (!documentId || incarnation === null || !layer) return;
+      const layerBuf = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, "layer");
+      src = {
+        w: layerBuf.w,
+        h: layerBuf.h,
+        revision: layerBuf.revision,
+        session: layerBuf.session,
+        component: "layer",
+        rgba: layerBuf.rgba8,
+        rgbaF32: layerBuf.rgbaF32,
+        pw: layerBuf.pw,
+        ph: layerBuf.ph,
+        prgba: layerBuf.previewRgba,
+      };
+    }
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
-      component: src.component ?? targetComponent,
+      component: "layer",
     };
     if (src.rgbaF32) {
       const outF32 = extractChannelPlateFloat32(src.rgbaF32, channel);
@@ -332,6 +355,21 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
         <h2 id="channels-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Aperture size={17} weight="duotone" aria-hidden="true" />
           Channels, CMYK Prepress &amp; Blend-If Luminosity Studio
+          {effectiveComponent === "mask" && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 650,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                color: "#fbbf24",
+              }}
+            >
+              Editing Mask
+            </span>
+          )}
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Channels & Blend-If Studio" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -436,7 +474,8 @@ export const ChannelsStudioDialog: React.FC<ChannelsStudioDialogProps> = ({
           </button>
         ) : (
           <button type="button" className="btn btn-primary" disabled={busy || loading} onClick={() => void handleApplyBlendIf()}>
-            <Sparkle size={14} weight="fill" aria-hidden="true" /> Apply Blend-If to Active Layer
+            <Sparkle size={14} weight="fill" aria-hidden="true" />{" "}
+            {effectiveComponent === "mask" ? "Apply Blend-If to Mask" : "Apply Blend-If to Active Layer"}
           </button>
         )}
       </div>

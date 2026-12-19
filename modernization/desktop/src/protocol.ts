@@ -866,8 +866,17 @@ export async function cancelWorkerRequest(): Promise<boolean> {
   return invoke<boolean>("cancel_worker_request");
 }
 
-export async function restartWorker(force: boolean, acknowledgedSession?: string): Promise<WorkerStatus> {
-  return invoke<WorkerStatus>("worker_restart", { force, acknowledgedSession });
+export async function restartWorker(
+  force: boolean,
+  acknowledgedSession?: string,
+  cancelActiveOnly = false
+): Promise<WorkerStatus> {
+  return invoke<WorkerStatus>(
+    "worker_restart",
+    cancelActiveOnly
+      ? { force, acknowledgedSession, cancelActiveOnly: true }
+      : { force, acknowledgedSession }
+  );
 }
 
 export async function getDefaultFixtures(): Promise<DefaultFixtures> {

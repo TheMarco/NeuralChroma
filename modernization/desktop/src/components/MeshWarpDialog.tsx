@@ -523,6 +523,21 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         <h2 id="warp-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {mode === "perspective" ? <CornersOut size={17} weight="duotone" aria-hidden="true" /> : <GridFour size={17} weight="duotone" aria-hidden="true" />}
           Perspective &amp; Bézier Mesh Warp — {layer.name}
+          {targetComponent === "mask" && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 650,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                color: "#fbbf24",
+              }}
+            >
+              Editing Mask
+            </span>
+          )}
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Warp dialog" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -680,7 +695,7 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
           Cancel
         </button>
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
-          {busy ? "Warping…" : "Commit Warp to Layer"}
+          {busy ? "Warping…" : targetComponent === "mask" ? "Commit Warp to Mask" : "Commit Warp to Layer"}
         </button>
       </div>
     </dialog>

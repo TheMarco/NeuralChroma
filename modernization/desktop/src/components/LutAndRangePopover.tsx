@@ -25,6 +25,7 @@ interface LutAndRangeDialogProps {
   busy: boolean;
   hasActiveLayer: boolean;
   activeLayerIsGroup?: boolean;
+  targetComponent?: "layer" | "mask";
   onClose: () => void;
   onApplyLut: (opts: {
     preset?: LutPresetId;
@@ -57,6 +58,7 @@ export const LutAndRangeDialog: React.FC<LutAndRangeDialogProps> = ({
   busy,
   hasActiveLayer,
   activeLayerIsGroup = false,
+  targetComponent = "layer",
   onClose,
   onApplyLut,
   onApplyRangeMask,
@@ -113,6 +115,21 @@ export const LutAndRangeDialog: React.FC<LutAndRangeDialogProps> = ({
         <h2 id="lut-range-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {tab === "lut" ? <FilmStrip size={17} weight="duotone" aria-hidden="true" /> : <Sliders size={17} weight="duotone" aria-hidden="true" />}
           {tab === "lut" ? "3D LUT Color Grading (.cube)" : "Luminosity & Hue Range Masks"}
+          {tab === "lut" && targetComponent === "mask" && !asNewLayer && !activeLayerIsGroup && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 650,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                color: "#fbbf24",
+              }}
+            >
+              Editing Mask
+            </span>
+          )}
         </h2>
         <button type="button" className="icon-btn" aria-label="Close LUT & Range dialog" onClick={onClose}>
           <X size={15} aria-hidden="true" />

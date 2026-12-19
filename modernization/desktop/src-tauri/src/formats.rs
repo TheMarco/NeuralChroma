@@ -1317,11 +1317,150 @@ fn is_plausible_psd_exif(payload: &[u8]) -> bool {
     ifd_offset >= 8 && ifd_offset + 2 <= raw.len()
 }
 
-fn is_plausible_psd_xmp(payload: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return false;
+fn rewrite_xml_decl_to_utf8(xml: &str) -> String {
+    let trimmed_start = xml.trim_start_matches(|c: char| c == '\u{feff}' || c.is_ascii_whitespace());
+    if !trimmed_start.starts_with("<?xml") {
+        return xml.to_string();
+    }
+    let Some(end_rel) = trimmed_start.find("?>") else {
+        return xml.to_string();
     };
-    text.contains("<x:xmpmeta") || text.contains("<rdf:RDF") || text.contains("<?xpacket")
+    let decl = &trimmed_start[..end_rel + 2];
+    let lower = decl.to_ascii_lowercase();
+    let Some(enc_pos) = lower.find("encoding") else {
+        return xml.to_string();
+    };
+    let after_enc = &decl[enc_pos + 8..];
+    let eq_offset = match after_enc.find('=') {
+        Some(o) => o,
+        None => return xml.to_string(),
+    };
+    let after_eq = &after_enc[eq_offset + 1..];
+    let trimmed_eq = after_eq.trim_start();
+    let quote = match trimmed_eq.as_bytes().first().copied() {
+        Some(b'"') => '"',
+        Some(b'\'') => '\'',
+        _ => return xml.to_string(),
+    };
+    let rest = &trimmed_eq[1..];
+    let Some(close_q) = rest.find(quote) else {
+        return xml.to_string();
+    };
+    let quote_start_in_decl = (trimmed_eq.as_ptr() as usize) - (decl.as_ptr() as usize);
+    let val_start = quote_start_in_decl + 1;
+    let val_end = val_start + close_q;
+    let mut new_decl = String::with_capacity(decl.len());
+    new_decl.push_str(&decl[..val_start]);
+    new_decl.push_str("UTF-8");
+    new_decl.push_str(&decl[val_end..]);
+    let prefix_len = xml.len() - trimmed_start.len();
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..prefix_len]);
+    out.push_str(&new_decl);
+    out.push_str(&trimmed_start[end_rel + 2..]);
+    out
+}
+
+fn normalize_psd_xmp(payload: &[u8]) -> Option<Vec<u8>> {
+    let has_marker = |s: &str| {
+        s.contains("<x:xmpmeta") || s.contains("<rdf:RDF") || s.contains("<?xpacket")
+    };
+    // 1. Check UTF-32 BOM / no-BOM before UTF-16 (since UTF-32LE BOM FF FE 00 00 shares FF FE).
+    let utf32_spec = if payload.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        Some((false, &payload[4..]))
+    } else if payload.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        Some((true, &payload[4..]))
+    } else if payload.len() >= 8
+        && payload.len() % 4 == 0
+        && payload[0] == 0
+        && payload[1] == 0
+        && payload[2] == 0
+        && (payload[3] == b'<' || payload[3].is_ascii_whitespace())
+    {
+        Some((false, payload))
+    } else if payload.len() >= 8
+        && payload.len() % 4 == 0
+        && (payload[0] == b'<' || payload[0].is_ascii_whitespace())
+        && payload[1] == 0
+        && payload[2] == 0
+        && payload[3] == 0
+    {
+        Some((true, payload))
+    } else {
+        None
+    };
+    if let Some((is_le, body)) = utf32_spec {
+        if body.len() < 4 || body.len() % 4 != 0 {
+            return None;
+        }
+        let mut decoded = String::with_capacity(body.len() / 4);
+        for c in body.chunks_exact(4) {
+            let code = if is_le {
+                u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            } else {
+                u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+            };
+            decoded.push(char::from_u32(code)?);
+        }
+        let trimmed = decoded.trim_end_matches('\0').trim_start_matches('\u{feff}');
+        if trimmed.contains('\0') || !has_marker(trimmed) {
+            return None;
+        }
+        return Some(rewrite_xml_decl_to_utf8(trimmed).into_bytes());
+    }
+
+    // 2. Check UTF-16 BOM or no-BOM (must precede UTF-8 check because ASCII UTF-16 bytes are valid UTF-8 with NULs).
+    let utf16_spec = if payload.starts_with(&[0xFF, 0xFE]) {
+        Some((true, &payload[2..]))
+    } else if payload.starts_with(&[0xFE, 0xFF]) {
+        Some((false, &payload[2..]))
+    } else if payload.len() >= 4
+        && payload.len() % 2 == 0
+        && (payload[0] == b'<' || payload[0].is_ascii_whitespace())
+        && payload[1] == 0
+        && payload[3] == 0
+    {
+        Some((true, payload))
+    } else if payload.len() >= 4
+        && payload.len() % 2 == 0
+        && payload[0] == 0
+        && (payload[1] == b'<' || payload[1].is_ascii_whitespace())
+        && payload[2] == 0
+    {
+        Some((false, payload))
+    } else {
+        None
+    };
+    if let Some((is_le, body)) = utf16_spec {
+        if body.len() < 4 || body.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| {
+                if is_le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        let decoded = String::from_utf16(&units).ok()?;
+        let trimmed = decoded.trim_end_matches('\0').trim_start_matches('\u{feff}');
+        if trimmed.contains('\0') || !has_marker(trimmed) {
+            return None;
+        }
+        return Some(rewrite_xml_decl_to_utf8(trimmed).into_bytes());
+    }
+
+    // 3. UTF-8 (with or without UTF-8 BOM).
+    let text = std::str::from_utf8(payload).ok()?;
+    let trimmed = text.trim_end_matches('\0');
+    let no_bom = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
+    if no_bom.contains('\0') || !has_marker(no_bom) {
+        return None;
+    }
+    Some(no_bom.as_bytes().to_vec())
 }
 
 /// Parse resolution and stage binary Photoshop resources in the private import directory.
@@ -1379,8 +1518,19 @@ fn parse_psd_image_resources(res: &[u8], out_dir: &Path) -> PsdResourceMeta {
                     meta.warnings.push(format!("Embedded {kind} exceeds the resource limit."));
                 } else if res_id == 1058 && !is_plausible_psd_exif(payload) {
                     meta.warnings.push("Embedded Photoshop EXIF resource is malformed and was skipped.".into());
-                } else if res_id == 1060 && !is_plausible_psd_xmp(payload) {
-                    meta.warnings.push("Embedded Photoshop XMP resource is malformed and was skipped.".into());
+                } else if res_id == 1060 {
+                    match normalize_psd_xmp(payload) {
+                        Some(utf8_xmp) => {
+                            if let Err(err) = fs::write(&path, &utf8_xmp) {
+                                meta.warnings.push(format!("Could not stage embedded {kind}: {err}"));
+                            } else {
+                                *slot = Some(path.to_string_lossy().into_owned());
+                            }
+                        }
+                        None => {
+                            meta.warnings.push("Embedded Photoshop XMP resource is malformed and was skipped.".into());
+                        }
+                    }
                 } else if let Err(err) = fs::write(&path, payload) {
                     meta.warnings.push(format!("Could not stage embedded {kind}: {err}"));
                 } else {

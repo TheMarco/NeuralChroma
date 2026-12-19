@@ -412,12 +412,30 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   if (!open) return null;
 
   const handleCommit = async (asNewLayer: boolean) => {
-    const src = srcImageRef.current;
+    let src = srcImageRef.current;
     if (!src) return;
+    // "Commit as New Layer" always grades the photo layer rather than creating a gray copy of the mask.
+    if (asNewLayer && (src.component ?? targetComponent) === "mask") {
+      if (!documentId || incarnation === null || !layer) return;
+      const layerBuf = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 520, "layer");
+      src = {
+        w: layerBuf.w,
+        h: layerBuf.h,
+        revision: layerBuf.revision,
+        session: layerBuf.session,
+        component: "layer",
+        rgba: layerBuf.rgba8,
+        rgbaF32: layerBuf.rgbaF32,
+        previewW: layerBuf.pw,
+        previewH: layerBuf.ph,
+        previewRgba: layerBuf.previewRgba,
+        previewRgbaF32: layerBuf.previewRgbaF32,
+      };
+    }
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
       baseRevision: src.revision,
-      component: src.component ?? targetComponent,
+      component: asNewLayer ? "layer" : (src.component ?? targetComponent),
     };
     if (src.rgbaF32) {
       const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {
@@ -474,6 +492,21 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
         <h2 id="develop-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Sliders size={17} weight="duotone" aria-hidden="true" />
           Camera RAW &amp; Develop Studio · 8-Channel HSL, Gradient Map &amp; HDR Tone Map
+          {targetComponent === "mask" && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 650,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                color: "#fbbf24",
+              }}
+            >
+              Editing Mask
+            </span>
+          )}
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Develop Studio" onClick={onClose}>
           <X size={15} aria-hidden="true" />
@@ -738,7 +771,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       <div className="dialog-footer">
         <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
         <button type="button" className="btn btn-secondary" disabled={busy || loading} onClick={() => void handleCommit(false)}>
-          Apply to Layer
+          {targetComponent === "mask" ? "Apply to Mask" : "Apply to Layer"}
         </button>
         <button type="button" className="btn btn-primary" disabled={busy || loading} onClick={() => void handleCommit(true)}>
           <Sparkle size={14} weight="fill" aria-hidden="true" /> Commit as New Layer

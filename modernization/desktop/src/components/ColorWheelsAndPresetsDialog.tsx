@@ -185,6 +185,11 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     }
   }, [open, initialTab]);
 
+  // Creating a new graded layer or previewing presets always sources the layer pixels,
+  // never a gray copy of the layer mask; in-place Wheels edits target the active mask.
+  const effectiveComponent: "layer" | "mask" =
+    tab === "wheels" && !asNewLayer && targetComponent === "mask" ? "mask" : "layer";
+
   useEffect(() => {
     setRawImage(null);
     setThumbUrl(null);
@@ -192,7 +197,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
     let alive = true;
-    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, targetComponent)
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, effectiveComponent)
       .then((buf) => {
         if (!alive) return;
         setRawImage(buf);
@@ -202,25 +207,30 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
     return () => {
       alive = false;
     };
-  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
+  }, [open, workerSession, documentId, incarnation, layer?.id, effectiveComponent]);
 
   if (!open || !layer) return null;
 
   const commitWheels = async () => {
-    if (!rawImage) return;
+    const desiredComp: "layer" | "mask" = asNewLayer ? "layer" : targetComponent;
+    let src = rawImage;
+    if (!src || (src.component ?? "layer") !== desiredComp) {
+      if (!documentId || !layer) return;
+      src = await loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 320, desiredComp);
+    }
     const commitMeta: StudioCommitMeta = {
-      expectedSession: rawImage.session,
-      baseRevision: rawImage.revision,
-      component: rawImage.component ?? targetComponent,
+      expectedSession: src.session,
+      baseRevision: src.revision,
+      component: desiredComp,
     };
-    const w = rawImage.w;
-    const h = rawImage.h;
+    const w = src.w;
+    const h = src.h;
     const [sr, sg, sb] = wheelVecToRgbShift(wheels.shadows);
     const [mr, mg, mb] = wheelVecToRgbShift(wheels.midtones);
     const [hr, hg, hb] = wheelVecToRgbShift(wheels.highlights);
     try {
-      if (rawImage.rgbaF32) {
-        const outF32 = processColorWheelsFloat32(rawImage.rgbaF32, {
+      if (src.rgbaF32) {
+        const outF32 = processColorWheelsFloat32(src.rgbaF32, {
           shadowShift: [sr, sg, sb],
           midShift: [mr, mg, mb],
           highShift: [hr, hg, hb],
@@ -232,7 +242,7 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
         onClose();
         return;
       }
-      const d = new Uint8ClampedArray(rawImage.rgba8);
+      const d = new Uint8ClampedArray(src.rgba8);
       const lift = wheels.shadows.lift;
       const gamma = Math.pow(2, -wheels.midtones.gamma * 1.4);
       const gain = 1 + wheels.highlights.gain;
@@ -275,6 +285,21 @@ export const ColorWheelsAndPresetsDialog: React.FC<ColorWheelsAndPresetsDialogPr
         <h2 id="wheels-presets-title" className="dialog-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Palette size={17} weight="duotone" aria-hidden="true" />
           Color Studio · Live Presets, 3-Way Wheels &amp; Local Enhance
+          {effectiveComponent === "mask" && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 650,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(245, 158, 11, 0.45)",
+                color: "#fbbf24",
+              }}
+            >
+              Editing Mask
+            </span>
+          )}
         </h2>
         <button type="button" className="icon-btn" aria-label="Close Color Studio dialog" onClick={onClose}>
           <X size={15} aria-hidden="true" />

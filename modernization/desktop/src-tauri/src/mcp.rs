@@ -3100,6 +3100,25 @@ fn explicit_bool_failure(value: &Value) -> bool {
         || value.get("ok").and_then(Value::as_bool) == Some(false)
 }
 
+fn has_explicit_error_field(value: &Value) -> bool {
+    let Some(err) = value.get("error") else { return false };
+    if err.as_bool() == Some(true) {
+        return true;
+    }
+    if let Some(s) = err.as_str() {
+        return !s.trim().is_empty();
+    }
+    if let Some(obj) = err.as_object() {
+        return !obj.is_empty() && obj.values().any(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Number(_) => true,
+            Value::Bool(b) => *b,
+            _ => false,
+        });
+    }
+    false
+}
+
 fn extract_error_detail(value: &Value) -> Option<String> {
     for key in ["error", "message", "detail", "reason"] {
         let Some(v) = value.get(key) else { continue };
@@ -3151,6 +3170,9 @@ fn lifecycle_status(value: &Value) -> Option<&str> {
         return explicit;
     }
     if explicit_bool_failure(value) {
+        return Some("error");
+    }
+    if explicit.is_none() && has_explicit_error_field(value) {
         return Some("error");
     }
     explicit
@@ -3457,7 +3479,7 @@ impl<'a> RemoteJob<'a> {
             let mut ids = Vec::new();
             collect_asset_ids_from_json(payload, submitted, &mut ids);
             let mut image = false;
-            collect_urls_from_json_ex(payload, false, false, false, submitted, submitted_uris, &mut |_, is_image| image |= is_image);
+            collect_urls_from_json_ex(payload, false, false, false, false, submitted, submitted_uris, &mut |_, is_image| image |= is_image);
             if image || !ids.is_empty() {
                 accounted.insert(id.as_ref().to_owned());
                 self.completed_ids.push(Some(id.clone()));
@@ -3510,7 +3532,7 @@ fn object_has_direct_output(
     if submitted_object(val, submitted_ids) {
         return independent_outputs(val, submitted_ids).any(|child| {
             let mut found = false;
-            collect_urls_from_json_ex(child, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            collect_urls_from_json_ex(child, true, false, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
             if found { return true; }
             let mut ids = Vec::new();
             collect_asset_ids_from_json(child, submitted_ids, &mut ids);
@@ -3520,10 +3542,11 @@ fn object_has_direct_output(
     let img_obj = matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
         || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
     for (k, v) in map {
-        if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+        let name = normalized_output_key(k);
+        let child_allow_same = is_explicit_output_key(&name);
+        if v.as_str().is_some_and(|s| submitted_ids.contains(s) || (!child_allow_same && submitted_uris.contains(s.trim()))) {
             continue;
         }
-        let name = normalized_output_key(k);
         if name == "metadata" {
             let mut found = false;
             visit_metadata_output_asset_ids(v, Some(submitted_ids), &mut |_| found = true);
@@ -3541,26 +3564,20 @@ fn object_has_direct_output(
                     return true;
                 }
             }
-            OutputField::Image => {
-                collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
-            }
-            OutputField::DirectUrl => {
-                collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            OutputField::Image | OutputField::DirectUrl => {
+                collect_urls_from_json_ex(v, true, false, false, child_allow_same, submitted_ids, submitted_uris, &mut |_, img| found |= img);
             }
             OutputField::ImageUrlOnly => {
                 if img_obj {
-                    collect_urls_from_json_ex(v, true, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+                    collect_urls_from_json_ex(v, true, false, false, child_allow_same, submitted_ids, submitted_uris, &mut |_, img| found |= img);
                 }
             }
             OutputField::Url => {
                 let image = img_obj || v.as_str().is_some_and(is_direct_image_string);
-                collect_urls_from_json_ex(v, image, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+                collect_urls_from_json_ex(v, image, false, false, child_allow_same, submitted_ids, submitted_uris, &mut |_, img| found |= img);
             }
-            OutputField::Container => {
-                collect_urls_from_json_ex(v, img_obj, false, true, submitted_ids, submitted_uris, &mut |_, img| found |= img);
-            }
-            OutputField::Other => {
-                collect_urls_from_json_ex(v, false, false, false, submitted_ids, submitted_uris, &mut |_, img| found |= img);
+            OutputField::Container | OutputField::Other => {
+                collect_urls_from_json_ex(v, img_obj, false, true, child_allow_same, submitted_ids, submitted_uris, &mut |_, img| found |= img);
             }
             OutputField::Metadata | OutputField::Links => {}
         }
@@ -3931,12 +3948,73 @@ where
     if cancel_flag.load(Ordering::SeqCst) {
         return Err("Canceled by user".to_string());
     }
+    let mut submitted_ids = HashSet::new();
+    collect_submitted_ids(&arguments, &mut submitted_ids);
+    let mut submitted_uris = HashSet::new();
+    collect_submitted_uris(&arguments, &mut submitted_uris);
+    // For local stdio tools, snapshot input file contents before invocation so an
+    // in-place edit tool that genuinely overwrites its input file on disk is never
+    // mistakenly dropped as an unmodified input echo.
+    let mut pre_edit_local_files: Vec<(String, Vec<u8>)> = Vec::new();
+    if server.transport == "stdio" {
+        for uri in &submitted_uris {
+            let local = uri.strip_prefix("file://").unwrap_or(uri.as_str());
+            if (local.starts_with('/') || is_windows_drive_path(local))
+                && !pre_edit_local_files.iter().any(|(p, _)| p == local)
+            {
+                if let Ok(meta) = fs::metadata(local) {
+                    if meta.is_file() && meta.len() <= MAX_DOWNLOAD_BYTES as u64 {
+                        if let Ok(bytes) = fs::read(local) {
+                            pre_edit_local_files.push((local.to_owned(), bytes));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stdio_session: std::cell::RefCell<Option<StdioSession>> = std::cell::RefCell::new(None);
+    let run_stdio = |params: Value, timeout: Option<Duration>| -> Result<(String, Value), String> {
+        let mut slot = stdio_session.borrow_mut();
+        let was_reused = if let Some(sess) = slot.as_mut() {
+            if sess.is_exited() {
+                *slot = None;
+                false
+            } else {
+                sess.calls_completed > 0
+            }
+        } else {
+            false
+        };
+        if slot.is_none() {
+            *slot = Some(StdioSession::spawn(server, timeout)?);
+        }
+        let res = slot.as_mut().unwrap().call("tools/call", params.clone(), timeout);
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(err) => {
+                let transport_closed = slot.as_mut().is_some_and(StdioSession::is_exited)
+                    || err.starts_with("MCP server exited before returning a response")
+                    || err.starts_with("Failed writing MCP request:")
+                    || err == "MCP stdio writer exited";
+                if was_reused && transport_closed && !err.to_ascii_lowercase().contains("timed out") {
+                    // One-shot stdio scripts that exit after handling a single call fall back
+                    // cleanly to a fresh process, while long-lived servers keep in-memory state.
+                    *slot = Some(StdioSession::spawn(server, timeout)?);
+                    return slot.as_mut().unwrap().call("tools/call", params, timeout);
+                }
+                if transport_closed || err.to_ascii_lowercase().contains("timed out") {
+                    *slot = None;
+                }
+                Err(err)
+            }
+        }
+    };
     let params = json!({
         "name": tool_name,
         "arguments": arguments
     });
     let (_, result) = if server.transport == "stdio" {
-        run_stdio_exchange(server, "tools/call", params, None)?
+        run_stdio(params, None)?
     } else {
         run_http_exchange_detailed(server, "tools/call", params, None)
             .map_err(|e| e.into_message())?
@@ -3953,10 +4031,6 @@ where
 
     let mut output = McpToolOutput::default();
     let mut text_output = String::new();
-    let mut submitted_ids = HashSet::new();
-    collect_submitted_ids(&arguments, &mut submitted_ids);
-    let mut submitted_uris = HashSet::new();
-    collect_submitted_uris(&arguments, &mut submitted_uris);
     let mut asset_ids = Vec::new();
     let team_id = arguments.get("team_id").and_then(Value::as_str);
     let project_id = arguments.get("project_id").and_then(Value::as_str);
@@ -3981,7 +4055,7 @@ where
     let call = |params, deadline: Instant| {
         let timeout = Some(deadline.saturating_duration_since(Instant::now()));
         if server.transport == "stdio" {
-            run_stdio_exchange(server, "tools/call", params, timeout)
+            run_stdio(params, timeout)
         } else {
             run_http_exchange_detailed(server, "tools/call", params, timeout).map_err(|e| e.into_message())
         }
@@ -3999,6 +4073,7 @@ where
     let mut next_file_idx = 0usize;
     let mut resolve_one_asset = |aid: &str,
                                  existing_assets: usize,
+                                 submitted_uris: &HashSet<String>,
                                  output: &mut McpToolOutput,
                                  failures: &mut Vec<String>,
                                  on_stage: &mut F,
@@ -4034,7 +4109,7 @@ where
                 let mut dl_slots = Vec::new();
                 let mut dl_seen_urls = HashSet::new();
                 let mut dl_seen_ids = HashSet::new();
-                collect_ordered_slots_with_uris(&reply, &[], job_dir, server, &submitted_ids, &submitted_uris,
+                collect_ordered_slots_with_uris(&reply, &[], job_dir, server, &submitted_ids, submitted_uris,
                     &mut dl_seen_urls, &mut dl_seen_ids, false, output, &mut dl_slots, next_file_idx, dl_cap);
                 let mut resolved: Vec<Option<McpOutputAsset>> = dl_slots.iter_mut().map(|slot| match slot {
                     OrderedSlot::Ready(asset) => asset.take(),
@@ -4082,6 +4157,17 @@ where
                        failures: &mut Vec<String>, on_stage: &mut F| -> Result<_, String> {
         if reply["isError"] == true {
             return Err(format!("Remote AI job query failed: {}", extract_plain_text(reply)));
+        }
+        // If a local stdio tool modified an input file in place on disk (either
+        // synchronously or asynchronously before a poll completes), stop treating
+        // that path as an unmodified input echo even under generic keys like `path`.
+        for (local, before_bytes) in &pre_edit_local_files {
+            if let Ok(after_bytes) = fs::read(local) {
+                if after_bytes != *before_bytes {
+                    submitted_uris.remove(local);
+                    submitted_uris.remove(&format!("file://{local}"));
+                }
+            }
         }
         let blocks = reply["content"].as_array().map(Vec::as_slice).unwrap_or_default();
         let text_slots = parse_content_text_slots(blocks, &submitted_ids);
@@ -4187,7 +4273,7 @@ where
                         if expired() { timed_out = true; break; }
                         if seen_asset_ids.insert(aid.clone()) { asset_ids.push(aid.clone()); }
                         if preceding < cap {
-                            let dl = resolve_one_asset(&aid, output.assets.len() + preceding, &mut output, failures, on_stage, &mut next_file_idx);
+                            let dl = resolve_one_asset(&aid, output.assets.len() + preceding, &submitted_uris, &mut output, failures, on_stage, &mut next_file_idx);
                             resolved[slot_idx] = dl;
                             if expired() { timed_out = true; break; }
                         }
@@ -4373,6 +4459,16 @@ where
         output.image_expected = false;
     }
     output.warnings.extend(failures.into_iter().map(|error| format!("Partial failure: {error}")));
+    let trimmed_text = text_output.trim();
+    let has_plain_prose = !trimmed_text.is_empty() && serde_json::from_str::<Value>(trimmed_text).is_err();
+    if output.assets.is_empty()
+        && !unresolved_output
+        && completed_text.is_empty()
+        && output.warnings.is_empty()
+        && !has_plain_prose
+    {
+        output.warnings.push("MCP tool completed without returning any recognizable image or text output".into());
+    }
     output.text_output = text_output;
     Ok(output)
 }
@@ -4462,6 +4558,222 @@ fn resolve_stdio_program(command: &str, path: &std::ffi::OsStr) -> PathBuf {
     cmd.to_owned()
 }
 
+struct StdioSession {
+    child: std::process::Child,
+    req_tx: Option<std::sync::mpsc::SyncSender<(Value, Instant)>>,
+    write_res_rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    stdout_rx: std::sync::mpsc::Receiver<String>,
+    stderr_buf: Arc<Mutex<String>>,
+    next_id: u64,
+    server_info: String,
+    configured_timeout: Duration,
+    calls_completed: usize,
+}
+
+impl StdioSession {
+    fn spawn(server: &McpServerConfig, timeout: Option<Duration>) -> Result<Self, String> {
+        let configured = Duration::from_secs(server.timeout_seconds.clamp(10, 600));
+        let deadline = Instant::now() + timeout.map_or(configured, |budget| budget.min(configured));
+        if server.command.trim().is_empty() {
+            return Err("stdio MCP server requires a non-empty command".to_string());
+        }
+
+        let path = augmented_path();
+        #[cfg(windows)]
+        let mut cmd = {
+            let search = server.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| std::ffi::OsStr::new(v)).unwrap_or(path.as_os_str());
+            // Give Command the actual extension so Rust handles batch argument escaping.
+            crate::cli_command(resolve_stdio_program(&server.command, search))
+        };
+        #[cfg(not(windows))]
+        let mut cmd = crate::cli_command(&server.command);
+        cmd.env_clear();
+        for key in STDIO_SAFE_ENV_KEYS {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.args(&server.args)
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &server.env {
+            cmd.env(k, v);
+        }
+
+        if Instant::now() >= deadline { return Err("Timed out before MCP launch".into()); }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start '{}': {e}", server.command))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open MCP server stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open MCP server stdout".to_string())?;
+        let stderr = child.stderr.take();
+
+        // Drain stderr completely in background so long-lived stateful servers never deadlock on a full stderr pipe
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_arc = Arc::clone(&stderr_buf);
+        if let Some(err_stream) = stderr {
+            thread::spawn(move || {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().flatten() {
+                    if let Ok(mut g) = stderr_arc.lock() {
+                        if g.len() < 4096 {
+                            g.push_str(&line);
+                            g.push('\n');
+                        }
+                    }
+                }
+            });
+        }
+
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().flatten() {
+                if stdout_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Dedicated writer thread keeps pipe writes off the supervisor so a peer
+        // that never drains stdin can still be killed and reaped on deadline.
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<(Value, Instant)>(1);
+        let (write_res_tx, write_res_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        thread::spawn(move || {
+            while let Ok((request, write_deadline)) = req_rx.recv() {
+                let res = if Instant::now() >= write_deadline {
+                    Err("Timed out writing MCP request".into())
+                } else {
+                    writeln!(stdin, "{request}")
+                        .and_then(|_| stdin.flush())
+                        .map_err(|err| format!("Failed writing MCP request: {err}"))
+                };
+                if write_res_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut session = Self {
+            child,
+            req_tx: Some(req_tx),
+            write_res_rx,
+            stdout_rx,
+            stderr_buf,
+            next_id: 2,
+            server_info: String::new(),
+            configured_timeout: configured,
+            calls_completed: 0,
+        };
+
+        let init_res = (|| -> Result<Value, String> {
+            session.send_json(json!({
+                "jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":"2025-03-26", "capabilities":{},
+                    "clientInfo":{"name":"NeuralChroma","version":env!("CARGO_PKG_VERSION")}}
+            }), deadline)?;
+            let init = read_jsonrpc_response(&session.stdout_rx, 1, deadline)?;
+            session.send_json(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}), deadline)?;
+            Ok(init)
+        })();
+        match init_res {
+            Ok(_) if Instant::now() >= deadline => {
+                session.kill_and_reap();
+                Err(session.with_stderr("Timed out waiting for MCP server response".into()))
+            }
+            Ok(init) => {
+                session.server_info = format_server_info(&init);
+                Ok(session)
+            }
+            Err(err) => {
+                session.kill_and_reap();
+                Err(session.with_stderr(err))
+            }
+        }
+    }
+
+    fn is_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    fn send_json(&mut self, request: Value, deadline: Instant) -> Result<(), String> {
+        let Some(tx) = self.req_tx.as_ref() else {
+            return Err("MCP stdio session closed".into());
+        };
+        if Instant::now() >= deadline {
+            return Err("Timed out writing MCP request".into());
+        }
+        tx.send((request, deadline)).map_err(|_| "MCP stdio writer exited".to_string())?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match self.write_res_rx.recv_timeout(rem) {
+            Ok(res) => res,
+            Err(_) => Err("Timed out writing MCP request".into()),
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value, timeout: Option<Duration>) -> Result<(String, Value), String> {
+        let deadline = Instant::now() + timeout.map_or(self.configured_timeout, |b| b.min(self.configured_timeout));
+        let id = self.next_id;
+        self.next_id += 1;
+        let call_res = (|| -> Result<Value, String> {
+            self.send_json(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}), deadline)?;
+            read_jsonrpc_response(&self.stdout_rx, id, deadline)
+        })();
+        match call_res {
+            Ok(_) if Instant::now() >= deadline => {
+                self.kill_and_reap();
+                Err(self.with_stderr("Timed out waiting for MCP server response".into()))
+            }
+            Ok(response) => {
+                self.calls_completed += 1;
+                Ok((self.server_info.clone(), response))
+            }
+            Err(err) => {
+                if err.to_ascii_lowercase().contains("timed out") {
+                    self.kill_and_reap();
+                }
+                Err(self.with_stderr(err))
+            }
+        }
+    }
+
+    fn with_stderr(&self, err: String) -> String {
+        let err_tail = self.stderr_buf
+            .lock()
+            .map(|g| g.trim().to_string())
+            .unwrap_or_default();
+        if err_tail.is_empty() {
+            err
+        } else {
+            format!("{err} (stderr: {err_tail})")
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.req_tx = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        self.req_tx = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn run_stdio_exchange(
     server: &McpServerConfig,
     method: &str,
@@ -4470,122 +4782,9 @@ fn run_stdio_exchange(
 ) -> Result<(String, Value), String> {
     let configured = Duration::from_secs(server.timeout_seconds.clamp(10, 600));
     let deadline = Instant::now() + timeout.map_or(configured, |budget| budget.min(configured));
-    if server.command.trim().is_empty() {
-        return Err("stdio MCP server requires a non-empty command".to_string());
-    }
-
-    let path = augmented_path();
-    #[cfg(windows)]
-    let mut cmd = {
-        let search = server.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-            .map(|(_, v)| std::ffi::OsStr::new(v)).unwrap_or(path.as_os_str());
-        // Give Command the actual extension so Rust handles batch argument escaping.
-        crate::cli_command(resolve_stdio_program(&server.command, search))
-    };
-    #[cfg(not(windows))]
-    let mut cmd = crate::cli_command(&server.command);
-    cmd.env_clear();
-    for key in STDIO_SAFE_ENV_KEYS {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.args(&server.args)
-        .env("PATH", path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in &server.env {
-        cmd.env(k, v);
-    }
-
-    if Instant::now() >= deadline { return Err("Timed out before MCP launch".into()); }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start '{}': {e}", server.command))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open MCP server stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open MCP server stdout".to_string())?;
-    let stderr = child.stderr.take();
-
-    // Drain stderr in background so server never deadlocks on full stderr pipe
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    let stderr_arc = Arc::clone(&stderr_buf);
-    if let Some(err_stream) = stderr {
-        thread::spawn(move || {
-            let reader = BufReader::new(err_stream);
-            for line in reader.lines().take(64).flatten() {
-                if let Ok(mut g) = stderr_arc.lock() {
-                    if g.len() < 4096 {
-                        g.push_str(&line);
-                        g.push('\n');
-                    }
-                }
-            }
-        });
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().flatten() {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-
-    // The supervisor retains the child handle while the exchange thread
-    // writes. A peer that never drains its pipe cannot stall cancellation.
-    let method = method.to_owned();
-    let (done, result) = std::sync::mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut send = |request: Value| -> Result<(), String> {
-            if Instant::now() >= deadline { return Err("Timed out writing MCP request".into()); }
-            writeln!(stdin, "{request}").and_then(|_| stdin.flush())
-                .map_err(|err| format!("Failed writing MCP request: {err}"))
-        };
-        let exchange = (|| -> Result<_, String> {
-            send(json!({
-                "jsonrpc":"2.0", "id":1, "method":"initialize",
-                "params":{"protocolVersion":"2025-03-26", "capabilities":{},
-                    "clientInfo":{"name":"NeuralChroma","version":env!("CARGO_PKG_VERSION")}}
-            }))?;
-            let init = read_jsonrpc_response(&rx, 1, deadline)?;
-            send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
-            send(json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))?;
-            let response = read_jsonrpc_response(&rx, 2, deadline)?;
-            Ok((format_server_info(&init), response))
-        })();
-        let _ = done.send(exchange);
-    });
-    let call_res = result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|_| Err("Timed out waiting for MCP server response".into()));
-    let _ = child.kill();
-    let _ = child.wait();
-
-    match call_res {
-        Ok(_) if Instant::now() >= deadline => Err("Timed out waiting for MCP server response".into()),
-        Ok(result) => Ok(result),
-        Err(e) => {
-            let err_tail = stderr_buf
-                .lock()
-                .map(|g| g.trim().to_string())
-                .unwrap_or_default();
-            if err_tail.is_empty() {
-                Err(e)
-            } else {
-                Err(format!("{e} (stderr: {err_tail})"))
-            }
-        }
-    }
+    let mut session = StdioSession::spawn(server, timeout)?;
+    let remaining = Some(deadline.saturating_duration_since(Instant::now()));
+    session.call(method, params, remaining)
 }
 
 fn read_jsonrpc_response(
@@ -5486,7 +5685,7 @@ fn collect_ordered_slots_with_uris(
                         }
                     }
                 } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
-                    collect_uri_slot(uri, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
+                    collect_uri_slot(uri, true, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
@@ -5507,7 +5706,7 @@ fn collect_ordered_slots_with_uris(
                 } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
                     let image = mime.is_some_and(|mime| mime.starts_with("image/"));
                     if image || kind == "resource" {
-                        collect_uri_slot(uri, image, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
+                        collect_uri_slot(uri, image, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
             } else if kind == "text" {
@@ -5574,7 +5773,7 @@ fn collect_json_slots_with_uris(
     // Walk JSON once in exact traversal order so interleaved asset IDs,
     // inline b64_json images, and image URLs/data URIs preserve original order.
     enum JsonSlot<'a> {
-        Uri(&'a str, bool),
+        Uri(&'a str, bool, bool),
         Base64(&'a str),
         AssetId(&'a str),
     }
@@ -5583,7 +5782,8 @@ fn collect_json_slots_with_uris(
         val: &Value,
         image_context: bool,
         in_links: bool,
-        container_strings: bool,
+        accept_leaf_uris: bool,
+        allow_same_as_input: bool,
         output_object: bool,
         scalar_id: bool,
         include_ids: bool,
@@ -5599,30 +5799,27 @@ fn collect_json_slots_with_uris(
                 {
                     visit(JsonSlot::AssetId(s));
                 }
-                if submitted_uris.contains(s.trim()) {
+                if !allow_same_as_input && submitted_uris.contains(s.trim()) {
                     return;
                 }
-                let effective_image = image_context || (container_strings && is_direct_image_string(s));
-                if emit_uri
-                    && ((effective_image && s.starts_with("data:image/"))
-                        || s.starts_with("https://")
-                        || s.starts_with("http://")
-                        || s.starts_with("file://")
-                        || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s)))
-                {
-                    visit(JsonSlot::Uri(s, effective_image));
+                let is_uri_like = is_candidate_uri_str(s);
+                let effective_image = image_context || (accept_leaf_uris && (is_uri_like || s.starts_with("data:image/")));
+                if emit_uri && ((effective_image && s.starts_with("data:image/")) || is_uri_like) {
+                    visit(JsonSlot::Uri(s, effective_image, allow_same_as_input));
                 }
             }
             Value::Array(items) => {
+                let array_has_fresh = allow_same_as_input && items.iter().any(|it| value_has_fresh_candidate_uri(it, submitted_uris));
+                let item_allow_same = allow_same_as_input && !array_has_fresh;
                 for item in items {
-                    walk(item, image_context, in_links, container_strings, output_object, scalar_id, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
+                    walk(item, image_context, in_links, accept_leaf_uris, item_allow_same, output_object, scalar_id, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
                 }
             }
             Value::Object(map) => {
                 if contains_pending_or_failed_job_ex(val, submitted_ids, submitted_uris) { return; }
                 if submitted_object(val, submitted_ids) {
                     for child in independent_outputs(val, submitted_ids) {
-                        walk(child, true, false, false, true, true, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
+                        walk(child, true, false, false, false, true, true, include_ids, emit_uri, submitted_ids, submitted_uris, visit);
                     }
                     return;
                 }
@@ -5631,10 +5828,11 @@ fn collect_json_slots_with_uris(
                 let img_obj = image_context || typed_output;
                 let out_obj = output_object || typed_output;
                 for (k, v) in map {
-                    if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+                    let name = normalized_output_key(k);
+                    let child_allow_same = allow_same_as_input || is_explicit_output_key(&name);
+                    if v.as_str().is_some_and(|s| submitted_ids.contains(s) || (!child_allow_same && submitted_uris.contains(s.trim()))) {
                         continue;
                     }
-                    let name = normalized_output_key(k);
                     if name == "metadata" {
                         if include_ids {
                             visit_metadata_output_asset_ids(v, Some(submitted_ids), &mut |id| {
@@ -5662,7 +5860,7 @@ fn collect_json_slots_with_uris(
                         continue;
                     }
                     let child_in_links = in_links || matches!(field, OutputField::Links);
-                    let child_container = matches!(field, OutputField::Container);
+                    let child_accept_leaf = !child_in_links && matches!(field, OutputField::Container | OutputField::Other);
                     let child_image = match field {
                         OutputField::Metadata | OutputField::Base64Image => continue,
                         OutputField::Links | OutputField::Other => false,
@@ -5682,7 +5880,8 @@ fn collect_json_slots_with_uris(
                         v,
                         if skip_uri { false } else { child_image },
                         child_in_links,
-                        if skip_uri { false } else { child_container },
+                        if skip_uri { false } else { child_accept_leaf },
+                        child_allow_same,
                         child_out_obj,
                         child_scalar,
                         include_ids && !skip_id,
@@ -5706,14 +5905,15 @@ fn collect_json_slots_with_uris(
             false,
             false,
             false,
+            false,
             include_ids,
             true,
             submitted_ids,
             submitted_uris,
             &mut |event| match event {
-                JsonSlot::Uri(uri, is_image) => {
+                JsonSlot::Uri(uri, is_image, allow_same) => {
                     if is_image {
-                        collect_uri_slot(uri, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                        collect_uri_slot(uri, true, allow_same, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
                     }
                 }
                 JsonSlot::Base64(b64) => {
@@ -5829,7 +6029,7 @@ fn collect_text_slots(
                 || lower.contains("storage")
                 || lower.contains("asset")
             {
-                collect_uri_slot(tok, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                collect_uri_slot(tok, false, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         } else if server.transport == "stdio" && tok.starts_with('/') {
             let lower = tok.to_ascii_lowercase();
@@ -5838,7 +6038,7 @@ fn collect_text_slots(
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
             {
-                collect_uri_slot(tok, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                collect_uri_slot(tok, false, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
             }
         }
     }
@@ -5877,6 +6077,35 @@ fn is_direct_image_string(s: &str) -> bool {
     has_image_extension(s) || s.starts_with("data:image/")
 }
 
+fn is_candidate_uri_str(s: &str) -> bool {
+    s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("file://")
+        || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
+}
+
+/// Returns true for normalized keys that explicitly name a generated/edited output
+/// (so an in-place edit tool that writes back to its input path/URL under `output_path`,
+/// `output_url`, `save_path`, `written_to`, `dest`, `out`, `edited_image`, etc. is kept,
+/// while generic echoed input fields like `url` or `images` still suppress input echoes).
+fn is_explicit_output_key(name: &str) -> bool {
+    name.starts_with("output")
+        || name.starts_with("result")
+        || name.starts_with("generated")
+        || name.starts_with("edited")
+        || name.starts_with("save")
+        || name.starts_with("written")
+        || name.starts_with("rendered")
+        || name.starts_with("processed")
+        || name.starts_with("final")
+        || name.starts_with("dest")
+        || matches!(
+            name,
+            "out" | "outpath" | "outurl" | "outfile" | "outimage"
+                | "exportpath" | "exported" | "exporturl"
+        )
+}
+
 enum OutputField {
     Metadata,
     Links,
@@ -5893,28 +6122,59 @@ fn normalized_output_key(key: &str) -> String {
     key.to_ascii_lowercase().replace(['_', '-'], "")
 }
 
+fn value_has_fresh_candidate_uri(val: &Value, submitted_uris: &HashSet<String>) -> bool {
+    match val {
+        Value::String(s) => is_candidate_uri_str(s) && !submitted_uris.contains(s.trim()),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let name = normalized_output_key(k);
+            !matches!(output_field(&name, v), OutputField::Metadata | OutputField::Links)
+                && v.as_str().is_some_and(|s| is_candidate_uri_str(s) && !submitted_uris.contains(s.trim()))
+        }),
+        _ => false,
+    }
+}
+
 fn output_field(name: &str, value: &Value) -> OutputField {
-    // Keep input echoes out of both the asset and URI collectors, even
-    // when a nested object labels itself as an image.
+    // Recognize explicit base64 image keys BEFORE the metadata prefix check so
+    // `base64_image` and nested `{"image":{"base64":...}}` are never eaten by `base*`.
+    if matches!(name, "b64json" | "imagebase64" | "base64image" | "imageb64" | "b64image") {
+        return OutputField::Base64Image;
+    }
+    if name == "base64" || name == "b64" {
+        return OutputField::Other;
+    }
+    // Keep input echoes, documentation, control endpoints, and prose out of both
+    // the asset and URI collectors, while allowing any other non-metadata key in a
+    // final reply to deliver an image URL or local image path.
     // A string "src" is valid inside an image object (e.g. {"image":{"src":...}}),
     // but must not treat top-level queued echoes {"job_id":...,"src":...} as outputs.
     if name == "src" && value.is_string() { return OutputField::ImageUrlOnly }
-    if ["input", "source", "src", "orig", "ref", "mask", "init", "prompt",
-        "request", "control", "base", "parent", "template", "logo", "brand", "avatar",
-        "icon", "user", "account", "metadata"].iter().any(|p| name.starts_with(p))
+    if name.contains("metadata")
+        || name == "ref"
+        || name == "base"
+        || ["input", "source", "src", "orig", "reference", "refimage", "refurl", "refid",
+            "refasset", "refpath", "mask", "init", "prompt", "request", "control",
+            "baseimage", "baseurl", "basepath", "baseid", "baseasset",
+            "parent", "template", "logo", "brand", "avatar", "icon", "user", "account"]
+            .iter()
+            .any(|p| name.starts_with(p))
     {
         return OutputField::Metadata;
     }
     match name {
         "meta" | "debug" | "info" | "stats" | "usage" | "billing" | "author" | "provider"
         | "model" | "server" | "error" | "errors" | "param" | "params" | "parameter"
-        | "parameters" | "args" | "arguments" | "config" => OutputField::Metadata,
+        | "parameters" | "args" | "arguments" | "config" | "options" | "settings"
+        | "description" | "caption" | "title" | "alt" | "note" | "notes"
+        | "comment" | "comments" | "message" | "text" | "summary"
+        | "log" | "logs" | "trace" | "warning" | "warnings" | "label" => OutputField::Metadata,
         "appurl" | "dashboardurl" | "weburl" | "docs" | "documentation" | "help"
         | "website" | "homepage" | "terms" | "privacy" | "errorurl" | "billingurl"
         | "webhookurl" | "statusurl" | "callbackurl" | "cancelurl" | "supporturl"
-        | "portalurl" | "accounturl" | "profileurl" | "docsurl" => OutputField::Metadata,
+        | "portalurl" | "accounturl" | "profileurl" | "docsurl"
+        | "responseurl" | "pollurl" | "joburl" | "logsurl" | "metricsurl"
+        | "streamurl" | "eventsurl" | "healthurl" | "pingurl" | "selfurl" => OutputField::Metadata,
         "links" => OutputField::Links,
-        "b64json" | "imagebase64" | "base64image" | "imageb64" | "b64image" => OutputField::Base64Image,
         "image" | "images" | "imagepath" | "asset" | "assets" | "output" | "outputs" | "generated"
         | "imageurl" | "asseturl" | "outputurl" | "fileurl" | "downloadurl"
         | "mediaurl" | "previewurl" | "thumbnailurl" | "signedurl" | "presignedurl"
@@ -5937,43 +6197,43 @@ fn collect_urls_from_json(
     visit: &mut impl FnMut(&str, bool),
 ) {
     let empty_uris = HashSet::new();
-    collect_urls_from_json_ex(val, image_context, false, false, submitted_ids, &empty_uris, visit);
+    collect_urls_from_json_ex(val, image_context, false, false, false, submitted_ids, &empty_uris, visit);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_urls_from_json_ex(
     val: &Value,
     image_context: bool,
     in_links: bool,
-    container_strings: bool,
+    accept_leaf_uris: bool,
+    allow_same_as_input: bool,
     submitted_ids: &HashSet<String>,
     submitted_uris: &HashSet<String>,
     visit: &mut impl FnMut(&str, bool),
 ) {
     match val {
         Value::String(s) => {
-            if submitted_uris.contains(s.trim()) {
+            if !allow_same_as_input && submitted_uris.contains(s.trim()) {
                 return;
             }
-            let effective_image = image_context || (container_strings && is_direct_image_string(s));
-            if (effective_image && s.starts_with("data:image/"))
-                || s.starts_with("https://")
-                || s.starts_with("http://")
-                || s.starts_with("file://")
-                || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
-            {
+            let is_uri_like = is_candidate_uri_str(s);
+            let effective_image = image_context || (accept_leaf_uris && (is_uri_like || s.starts_with("data:image/")));
+            if (effective_image && s.starts_with("data:image/")) || is_uri_like {
                 visit(s, effective_image);
             }
         }
         Value::Array(arr) => {
+            let array_has_fresh = allow_same_as_input && arr.iter().any(|it| value_has_fresh_candidate_uri(it, submitted_uris));
+            let item_allow_same = allow_same_as_input && !array_has_fresh;
             for item in arr {
-                collect_urls_from_json_ex(item, image_context, in_links, container_strings, submitted_ids, submitted_uris, visit);
+                collect_urls_from_json_ex(item, image_context, in_links, accept_leaf_uris, item_allow_same, submitted_ids, submitted_uris, visit);
             }
         }
         Value::Object(map) => {
             if contains_pending_or_failed_job_ex(val, submitted_ids, submitted_uris) { return; }
             if submitted_object(val, submitted_ids) {
                 for child in independent_outputs(val, submitted_ids) {
-                    collect_urls_from_json_ex(child, true, false, false, submitted_ids, submitted_uris, visit);
+                    collect_urls_from_json_ex(child, true, false, false, false, submitted_ids, submitted_uris, visit);
                 }
                 return;
             }
@@ -5981,10 +6241,11 @@ fn collect_urls_from_json_ex(
                 || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                 || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
             for (k, v) in map {
-                if v.as_str().is_some_and(|s| submitted_ids.contains(s) || submitted_uris.contains(s.trim())) {
+                let name = normalized_output_key(k);
+                let child_allow_same = allow_same_as_input || is_explicit_output_key(&name);
+                if v.as_str().is_some_and(|s| submitted_ids.contains(s) || (!child_allow_same && submitted_uris.contains(s.trim()))) {
                     continue;
                 }
-                let name = normalized_output_key(k);
                 let field = output_field(&name, v);
                 if matches!(field, OutputField::Base64Image)
                     || (image_object && matches!(name.as_str(), "b64" | "base64"))
@@ -6001,7 +6262,7 @@ fn collect_urls_from_json_ex(
                     continue;
                 }
                 let child_in_links = in_links || matches!(field, OutputField::Links);
-                let child_container = matches!(field, OutputField::Container);
+                let child_accept_leaf = !child_in_links && matches!(field, OutputField::Container | OutputField::Other);
                 let image = match field {
                     OutputField::Metadata | OutputField::Base64Image => continue,
                     OutputField::Links if !image_context => continue,
@@ -6013,7 +6274,7 @@ fn collect_urls_from_json_ex(
                     OutputField::Url => image_object || v.as_str().is_some_and(is_direct_image_string),
                     OutputField::Container => image_object,
                 };
-                collect_urls_from_json_ex(v, image, child_in_links, child_container, submitted_ids, submitted_uris, visit);
+                collect_urls_from_json_ex(v, image, child_in_links, child_accept_leaf, child_allow_same, submitted_ids, submitted_uris, visit);
             }
         }
         _ => {}
@@ -6024,6 +6285,7 @@ fn collect_urls_from_json_ex(
 fn collect_uri_slot(
     uri: &str,
     image_expected: bool,
+    allow_same_as_input: bool,
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_uris: &HashSet<String>,
@@ -6034,7 +6296,7 @@ fn collect_uri_slot(
     local_saved: &mut usize,
     local_cap: usize,
 ) {
-    if submitted_uris.contains(uri.trim()) {
+    if !allow_same_as_input && submitted_uris.contains(uri.trim()) {
         return;
     }
     let is_http = uri.starts_with("https://") || uri.starts_with("http://");
@@ -11705,6 +11967,254 @@ for line in sys.stdin:
         ], Duration::from_secs(5)).unwrap();
         assert_eq!(out.assets.len(), 1, "foreign generation_id must be excluded");
         assert_eq!(*fetched_paths.lock().unwrap(), vec!["/out.png".to_owned()]);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_round8_open_keys_inplace_edit_error_warning_and_stateful_stdio() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("mcp-fable-r8"));
+        fs::create_dir_all(&dir).unwrap();
+        let png_bytes = base64_decode(SAMPLE_PNG_B64).unwrap();
+        let edited_png = {
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 180, 90, 255])))
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let local_out = dir.join("out_r8.png");
+        fs::write(&local_out, &png_bytes).unwrap();
+
+        use std::collections::VecDeque;
+        let script: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_script = Arc::clone(&script);
+        let srv_stop = Arc::clone(&stop);
+        let srv_png = png_bytes.clone();
+        let server_thread = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !srv_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_full_http_req(&mut stream);
+                        let method = req.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("");
+                        if method == "GET" {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                srv_png.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&srv_png);
+                            continue;
+                        }
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let rpc: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                        let rpc_id = rpc.get("id").cloned().unwrap_or(json!(1));
+                        let rpc_method = rpc["method"].as_str().unwrap_or("");
+                        if rpc_method == "notifications/initialized" {
+                            let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        let reply_val = if rpc_method == "initialize" {
+                            json!({"jsonrpc":"2.0","id":rpc_id,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"r8","version":"1"}}})
+                        } else {
+                            let next = srv_script.lock().unwrap().pop_front().unwrap_or_else(|| json!({"content":[]}));
+                            json!({"jsonrpc":"2.0","id":rpc_id,"result":next})
+                        };
+                        let payload = reply_val.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let run_http = |args: Value, reply: Value| {
+            {
+                let mut q = script.lock().unwrap();
+                q.clear();
+                q.push_back(reply);
+            }
+            let sub = dir.join(crate::unique_work_stem("r8-http"));
+            fs::create_dir_all(&sub).unwrap();
+            let srv: McpServerConfig = serde_json::from_value(json!({
+                "id":"r8","name":"R8","url":format!("{origin}/mcp")
+            })).unwrap();
+            invoke_with_poll_timeout(&srv, "generate", args, &sub, &AtomicBool::new(false), |_| {}, Duration::from_secs(5))
+        };
+
+        // 1. Arbitrary unlisted URL keys ALL work (no brittle allow-list!), including refined_image & base64_image
+        for key in [
+            "result_image", "generated_image", "output_image", "edited_image", "refined_image",
+            "download", "thumbnail", "public_url", "image_uri", "artifact",
+            "render", "view_url", "download_link", "blob_url", "custom_picture",
+        ] {
+            let out = run_http(json!({}), json!({"structuredContent":{(key): format!("{origin}/img/{key}")}}))
+                .unwrap_or_else(|e| panic!("URL key {key} failed: {e}"));
+            assert_eq!(out.assets.len(), 1, "unlisted URL key '{key}' must import 1 asset");
+        }
+        let b64_top = run_http(json!({}), json!({"structuredContent":{"base64_image": SAMPLE_PNG_B64}})).unwrap();
+        assert_eq!(b64_top.assets.len(), 1, "base64_image must not be shadowed by base* metadata prefix");
+        let b64_nested = run_http(json!({}), json!({"structuredContent":{"image":{"base64": SAMPLE_PNG_B64}}})).unwrap();
+        assert_eq!(b64_nested.assets.len(), 1, "image.base64 must not be shadowed by base* metadata prefix");
+
+        // 2. {"error": "rate limited"}, structured error object, AND {"error": true} all fail cleanly
+        let err = run_http(json!({}), json!({"structuredContent":{"error":"rate limited"}})).unwrap_err();
+        assert!(err.contains("rate limited"), "{err}");
+        let err = run_http(json!({}), json!({"structuredContent":{"error":{"code":429,"message":"quota exceeded"}}})).unwrap_err();
+        assert!(err.contains("quota exceeded"), "{err}");
+        let err = run_http(json!({}), json!({"structuredContent":{"error":true,"message":"service unavailable"}})).unwrap_err();
+        assert!(err.contains("service unavailable"), "{err}");
+
+        // 3. Successful empty/unrecognized JSON reply emits a warning; plain prose does not
+        let empty_out = run_http(json!({}), json!({"structuredContent":{"ok":true,"count":0}})).unwrap();
+        assert!(empty_out.assets.is_empty());
+        assert!(!empty_out.warnings.is_empty(), "empty JSON reply must warn");
+        let prose_out = run_http(json!({}), json!({"content":[{"type":"text","text":"Try cinematic rim lighting"}]})).unwrap();
+        assert!(prose_out.warnings.is_empty(), "plain prose reply must not warn: {:?}", prose_out.warnings);
+
+        // 4. In-place edit returning the same URL under an explicit output key (`output_url`) succeeds,
+        //    while a generic echoed `url` still drops the echo (and warns).
+        let same_url = format!("{origin}/same.png");
+        let inplace_url = run_http(
+            json!({"image_url": same_url}),
+            json!({"structuredContent":{"output_url": same_url}}),
+        ).unwrap();
+        assert_eq!(inplace_url.assets.len(), 1, "in-place output_url must import 1 asset");
+        let echoed_url = run_http(
+            json!({"image_url": same_url}),
+            json!({"structuredContent":{"status":"completed","url": same_url}}),
+        ).unwrap();
+        assert_eq!(echoed_url.assets.len(), 0, "generic url echo must still be suppressed");
+        assert!(!echoed_url.warnings.is_empty(), "suppressed echo yielding 0 assets must warn");
+
+        #[cfg(unix)]
+        {
+            // 5. Arbitrary unlisted stdio path keys + in-place output_path + modified-on-disk generic path
+            let py_paths = dir.join("r8_paths.py");
+            fs::write(&py_paths, format!(r#"import json, sys, base64
+OUT = {out_path:?}
+EDITED = base64.b64decode({edited_b64:?})
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    rid = req['id']
+    if req.get('method') == 'initialize':
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"p","version":"1"}}}}}}), flush=True)
+    elif req.get('method') == 'tools/call':
+        args = req['params']['arguments']
+        key = args['key']
+        target = args.get('image_path', OUT)
+        if args.get('overwrite_bytes'):
+            with open(target, 'wb') as f:
+                f.write(EDITED)
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"content":[{{"type":"text","text":json.dumps({{key: target}})}}]}}}}), flush=True)
+"#, out_path = local_out.to_string_lossy(), edited_b64 = base64_encode(&edited_png))).unwrap();
+            let srv_paths: McpServerConfig = serde_json::from_value(json!({
+                "id":"r8-paths","name":"R8 Paths","transport":"stdio",
+                "command":"python3","args":[py_paths.to_string_lossy()]
+            })).unwrap();
+            for key in ["out", "dest", "destination", "save_path", "written_to", "target_file", "exported_to"] {
+                let sub = dir.join(crate::unique_work_stem(&format!("r8-k-{key}")));
+                fs::create_dir_all(&sub).unwrap();
+                let out = invoke_with_poll_timeout(&srv_paths, "generate", json!({"key": key}), &sub, &AtomicBool::new(false), |_| {}, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("stdio path key '{key}' failed: {e}"));
+                assert_eq!(out.assets.len(), 1, "unlisted stdio path key '{key}' must import 1 asset");
+            }
+            // In-place edit: image_path in, SAME path under output_path out!
+            let inplace_file = dir.join("inplace_same.png");
+            fs::write(&inplace_file, &png_bytes).unwrap();
+            let sub_ip = dir.join(crate::unique_work_stem("r8-inplace-out"));
+            fs::create_dir_all(&sub_ip).unwrap();
+            let out_ip = invoke_with_poll_timeout(
+                &srv_paths, "generate",
+                json!({"key": "output_path", "image_path": inplace_file.to_string_lossy()}),
+                &sub_ip, &AtomicBool::new(false), |_| {}, Duration::from_secs(5),
+            ).unwrap();
+            assert_eq!(out_ip.assets.len(), 1, "image_path in -> same path under output_path out must import 1 asset");
+
+            // In-place edit that actually modifies the file on disk and returns generic `path`!
+            let mod_file = dir.join("inplace_modified.png");
+            fs::write(&mod_file, &png_bytes).unwrap();
+            let sub_mod = dir.join(crate::unique_work_stem("r8-inplace-mod"));
+            fs::create_dir_all(&sub_mod).unwrap();
+            let out_mod = invoke_with_poll_timeout(
+                &srv_paths, "generate",
+                json!({"key": "path", "image_path": mod_file.to_string_lossy(), "overwrite_bytes": true}),
+                &sub_mod, &AtomicBool::new(false), |_| {}, Duration::from_secs(5),
+            ).unwrap();
+            assert_eq!(out_mod.assets.len(), 1, "modified-in-place file under generic `path` must import 1 asset");
+            assert_eq!(fs::read(&out_mod.assets[0].path).unwrap(), edited_png);
+
+            // 6. Stateful in-memory stdio server: jobs live ONLY in RAM across generate -> job_get -> asset_download!
+            let py_stateful = dir.join("r8_stateful.py");
+            fs::write(&py_stateful, format!(r#"import json, os, sys
+JOBS = {{}}
+ASSETS = {{}}
+PID = os.getpid()
+PNG_B64 = {png_b64:?}
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    rid = req['id']
+    m = req.get('method')
+    if m == 'initialize':
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"mem","version":"1"}}}}}}), flush=True)
+    elif m == 'tools/call':
+        name = req['params']['name']
+        args = req['params']['arguments']
+        if name == 'generate':
+            jid = f'mem_job_{{PID}}'
+            JOBS[jid] = {{'polls': 0}}
+            res = {{'structuredContent': {{'job_id': jid, 'status': 'running'}}}}
+        elif name == 'job_get':
+            jid = args['job_id']
+            if jid not in JOBS:
+                res = {{'isError': True, 'content': [{{'type': 'text', 'text': f'Lost in-memory job {{jid}} in pid {{PID}}'}}]}}
+            else:
+                JOBS[jid]['polls'] += 1
+                if JOBS[jid]['polls'] == 1:
+                    res = {{'structuredContent': {{'job_id': jid, 'status': 'running'}}}}
+                else:
+                    aid = f'asset_mem_{{PID}}_1'
+                    ASSETS[aid] = PNG_B64
+                    res = {{'structuredContent': {{'job_id': jid, 'status': 'completed', 'asset_ids': [aid]}}}}
+        elif name == 'asset_download':
+            aid = args['asset_id']
+            if aid not in ASSETS:
+                res = {{'isError': True, 'content': [{{'type': 'text', 'text': f'Lost in-memory asset {{aid}}'}}]}}
+            else:
+                res = {{'content': [{{'type': 'image', 'data': ASSETS[aid], 'mimeType': 'image/png'}}]}}
+        else:
+            res = {{'isError': True, 'content': [{{'type': 'text', 'text': 'unknown tool'}}]}}
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":res}}), flush=True)
+"#, png_b64 = SAMPLE_PNG_B64)).unwrap();
+            let srv_stateful: McpServerConfig = serde_json::from_value(json!({
+                "id":"r8-mem","name":"Stateful Mem","transport":"stdio",
+                "command":"python3","args":[py_stateful.to_string_lossy()],
+                "cachedTools":[{"name":"job_get"},{"name":"asset_download"}]
+            })).unwrap();
+            let sub_mem = dir.join(crate::unique_work_stem("r8-stateful"));
+            fs::create_dir_all(&sub_mem).unwrap();
+            let out_mem = invoke_with_poll_timeout(
+                &srv_stateful, "generate", json!({}), &sub_mem, &AtomicBool::new(false), |_| {}, Duration::from_secs(10),
+            ).expect("stateful in-memory stdio server must retain job across generate -> poll -> asset_download");
+            assert_eq!(out_mem.assets.len(), 1);
+            assert_eq!(fs::read(&out_mem.assets[0].path).unwrap(), png_bytes);
+        }
 
         stop.store(true, Ordering::SeqCst);
         let _ = server_thread.join();

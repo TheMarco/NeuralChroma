@@ -8276,25 +8276,34 @@ replace_layer_pixels_cmd (Request   *r,
       g_object_unref (pb_rgba);
     }
 
-  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
-                               target_mask ? "Update layer mask" : "Update layer pixels");
   if (target_mask)
     {
       GeglBuffer *buf = gimp_drawable_get_buffer (drawable);
-      gint        mw = MIN (w, gegl_buffer_get_width (buf));
-      gint        mh = MIN (h, gegl_buffer_get_height (buf));
+      gint        mw = gegl_buffer_get_width (buf);
+      gint        mh = gegl_buffer_get_height (buf);
       GeglRectangle rect = { 0, 0, mw, mh };
       gint        src_stride = w * babl_format_get_bytes_per_pixel (format);
 
+      if (w != mw || h != mh)
+        {
+          g_free (rgba);
+          return fail (r, "INVALID_ARGUMENT",
+                       "Mask replacement buffer dimensions do not match layer mask",
+                       "width");
+        }
+
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer mask");
       gimp_drawable_push_undo (drawable, "Update layer mask", NULL, 0, 0, mw, mh);
       if (decoded)
         gegl_buffer_copy (decoded, &rect, GEGL_ABYSS_NONE, buf, &rect);
       else
         gegl_buffer_set (buf, &rect, 0, format, rgba, src_stride);
       gimp_drawable_update (drawable, 0, 0, mw, mh);
+      gimp_image_undo_group_end (image);
     }
   else
     {
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer pixels");
       if (resize_canvas && (w != gimp_image_get_width (image) || h != gimp_image_get_height (image)))
         gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, 0, 0, NULL);
       if (GIMP_IS_TEXT_LAYER (layer))
@@ -8316,8 +8325,8 @@ replace_layer_pixels_cmd (Request   *r,
           gegl_buffer_set (buf, &rect, 0, format, rgba, GEGL_AUTO_ROWSTRIDE);
       }
       gimp_drawable_update (drawable, 0, 0, w, h);
+      gimp_image_undo_group_end (image);
     }
-  gimp_image_undo_group_end (image);
   g_free (rgba);
   r->doc->revision++;
   return TRUE;
@@ -9292,7 +9301,7 @@ apply_lut_cmd (Request   *r,
       label = preset;
     }
 
-  if (target_mask)
+  if (target_mask && ! as_new)
     {
       GeglBuffer *mbuf = gimp_drawable_get_buffer (GIMP_DRAWABLE (target_layer_mask));
       GeglRectangle rect;

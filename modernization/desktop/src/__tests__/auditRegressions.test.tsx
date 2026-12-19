@@ -2,6 +2,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { computeDirtyInvalidationPlan, shouldAcceptSnapshot } from "../utils/snapshotOrdering";
 import { ExportDialog } from "../components/ExportDialog";
+import { ColorWheelsAndPresetsDialog } from "../components/ColorWheelsAndPresetsDialog";
+import { DevelopStudioDialog } from "../components/DevelopStudioDialog";
+import { ChannelsStudioDialog } from "../components/ChannelsStudioDialog";
+import { LiquifyStudioDialog } from "../components/LiquifyStudioDialog";
+import { MeshWarpDialog } from "../components/MeshWarpDialog";
+import { RelightStudioDialog } from "../components/RelightStudioDialog";
+import { CreativeFxPluginDialog } from "../components/CreativeFxPluginDialog";
+import { LutAndRangeDialog } from "../components/LutAndRangePopover";
 import { beginRangeDrag, trackRangePointer } from "../components/StudioSlider";
 import { renderDepthStudioFloat32 } from "../utils/studioPixelPipeline";
 import {
@@ -677,4 +685,82 @@ it("forwards mask component through studio export and commit IPC frames", async 
   const meta = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hdrLen)));
   expect(meta.component).toBe("mask");
   expect(meta.layerId).toBe("layer-1");
+});
+
+it("renders Editing Mask indicators only for in-place mask targets and never for new-layer defaults", () => {
+  const maskedLayer = {
+    id: "layer-1",
+    name: "Portrait",
+    kind: "layer" as const,
+    visible: true,
+    opacity: 1,
+    mode: "normal",
+    hasMask: true,
+    maskId: "mask-1",
+    maskDisabled: false,
+    maskLockContent: false,
+    clipping: false,
+    lockContent: false,
+    lockAlpha: false,
+    lockPosition: false,
+    width: 64,
+    height: 64,
+    offsetX: 0,
+    offsetY: 0,
+    filters: [],
+    children: [],
+  };
+  const noop = async () => {};
+
+  // In-place studios clearly disclose Editing Mask + Mask commit action when mask is targeted
+  for (const html of [
+    renderToStaticMarkup(
+      <DevelopStudioDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onCommit={noop} />
+    ),
+    renderToStaticMarkup(
+      <RelightStudioDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onCommit={noop} />
+    ),
+    renderToStaticMarkup(
+      <CreativeFxPluginDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onCommit={noop} />
+    ),
+  ]) {
+    expect(html).toContain("Editing Mask");
+    expect(html).toContain("Apply to Mask");
+  }
+
+  const liquifyHtml = renderToStaticMarkup(
+    <LiquifyStudioDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onCommit={noop} />
+  );
+  expect(liquifyHtml).toContain("Editing Mask");
+  expect(liquifyHtml).toContain("Commit Liquify to Mask");
+
+  const warpHtml = renderToStaticMarkup(
+    <MeshWarpDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onCommit={noop} />
+  );
+  expect(warpHtml).toContain("Editing Mask");
+  expect(warpHtml).toContain("Commit Warp to Mask");
+
+  // Default Color Studio (presets / asNewLayer=true) and Channels plate tab operate on the photo layer, NOT mask
+  const colorDefaultHtml = renderToStaticMarkup(
+    <ColorWheelsAndPresetsDialog open workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onApplyPresetLut={noop} onAutoEnhance={noop} onSuperResolution={noop} onMatchColor={noop} onApplyColorWheels={noop} />
+  );
+  expect(colorDefaultHtml).not.toContain("Editing Mask");
+
+  const channelsPlateHtml = renderToStaticMarkup(
+    <ChannelsStudioDialog open initialTab="channels" workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onApplyRgbaToLayer={noop} />
+  );
+  expect(channelsPlateHtml).not.toContain("Editing Mask");
+
+  // Channels Blend-If tab edits in-place -> shows Editing Mask
+  const channelsBlendIfHtml = renderToStaticMarkup(
+    <ChannelsStudioDialog open initialTab="blendif" workerSession="W1" documentId="doc-1" incarnation={1} layer={maskedLayer} targetComponent="mask" busy={false} onClose={() => {}} onApplyRgbaToLayer={noop} />
+  );
+  expect(channelsBlendIfHtml).toContain("Editing Mask");
+  expect(channelsBlendIfHtml).toContain("Apply Blend-If to Mask");
+
+  // LUT dialog defaults to asNewLayer=true -> does NOT show Editing Mask when creating a new LUT layer
+  const lutHtml = renderToStaticMarkup(
+    <LutAndRangeDialog open busy={false} hasActiveLayer targetComponent="mask" onClose={() => {}} onApplyLut={noop} onApplyRangeMask={noop} />
+  );
+  expect(lutHtml).not.toContain("Editing Mask");
 });

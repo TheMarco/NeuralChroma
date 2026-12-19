@@ -3058,18 +3058,30 @@ async fn worker_status(state: State<'_, AppState>) -> Result<WorkerStatus, Strin
 }
 
 fn restart_worker(
-    handles: AsyncHandles, force: bool, acknowledged_session: Option<&str>,
+    handles: AsyncHandles, force: bool, acknowledged_session: Option<&str>, cancel_active_only: bool,
 ) -> Result<WorkerStatus, String> {
     let AsyncHandles { worker, agent, uncertain_docs } = handles;
     let mut host = match worker.try_lock() {
-        Ok(host) => host,
+        Ok(host) => {
+            if cancel_active_only {
+                return Err("NO_ACTIVE_REQUEST".into());
+            }
+            host
+        }
         Err(std::sync::TryLockError::WouldBlock) => {
             // A busy worker may be wedged. Only an explicit confirmation for
             // its session may interrupt an exchange before it reports outcome.
             let guard = uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
             guard.check_restart(force, acknowledged_session, true)?;
-            worker::force_kill_active_worker();
+            let killed = if cancel_active_only {
+                worker::cancel_active_request()
+            } else {
+                worker::force_kill_active_worker()
+            };
             drop(guard);
+            if cancel_active_only && !killed {
+                return Err("NO_ACTIVE_REQUEST".into());
+            }
             worker.lock().map_err(|_| "Worker host lock poisoned")?
         }
         Err(_) => return Err("Worker host lock poisoned".into()),
@@ -3085,11 +3097,22 @@ fn restart_worker(
 
 #[tauri::command]
 async fn worker_restart(
-    state: State<'_, AppState>, force: Option<bool>, acknowledged_session: Option<String>,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+    acknowledged_session: Option<String>,
+    cancel_active_only: Option<bool>,
 ) -> Result<WorkerStatus, String> {
     let handles = state.async_handles();
-    tauri::async_runtime::spawn_blocking(move || restart_worker(handles, force.unwrap_or(false), acknowledged_session.as_deref()))
-        .await.map_err(|e| format!("Restart task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        restart_worker(
+            handles,
+            force.unwrap_or(false),
+            acknowledged_session.as_deref(),
+            cancel_active_only.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("Restart task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -5184,6 +5207,14 @@ async fn layer_export_png_bytes(
     .map_err(|e| format!("Layer export PNG task failed: {e}"))?
 }
 
+fn parse_studio_component(component: Option<&str>) -> Result<bool, String> {
+    match component {
+        None | Some("layer") => Ok(false),
+        Some("mask") => Ok(true),
+        Some(other) => Err(format!("Invalid component '{other}': expected 'layer' or 'mask'")),
+    }
+}
+
 #[tauri::command]
 async fn layer_export_studio_buffer(
     app: AppHandle,
@@ -5194,8 +5225,8 @@ async fn layer_export_studio_buffer(
     layer_id: String,
     component: Option<String>,
 ) -> Result<Response, String> {
+    let target_mask = parse_studio_component(component.as_deref())?;
     let state = state.async_handles();
-    let target_mask = component.as_deref() == Some("mask");
     tauri::async_runtime::spawn_blocking(move || {
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -5330,6 +5361,7 @@ fn commit_studio_pixels(
     let path = temps.path(dir, "commit", "rgba");
     std::fs::write(&path, rgba).map_err(|e| format!("Writing studio pixels: {e}"))?;
     let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+    let target_mask = parse_studio_component(component.as_deref())?;
     let (cmd, args) = if let Some(name) = as_new_layer_name {
         let (x, y) = if place_at_origin == Some(true) || offset_x.is_some() || offset_y.is_some()
             || layer_id.is_empty() {
@@ -5343,7 +5375,7 @@ fn commit_studio_pixels(
     } else {
         let mut replace = json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
             "width":width, "height":height});
-        if component.as_deref() == Some("mask") {
+        if target_mask {
             replace["component"] = json!("mask");
         }
         ("layer.replacePixels", replace)
@@ -12031,12 +12063,12 @@ mod real_worker_tests {
             agent: Arc::new(agent_server::AgentServerManager::new()) };
         let pid = handles.worker.lock().unwrap().status().pid;
         for (force, acknowledged) in [(false, None), (true, Some("retired"))] {
-            let err = restart_worker(handles.clone(), force, acknowledged).unwrap_err();
+            let err = restart_worker(handles.clone(), force, acknowledged, false).unwrap_err();
             assert!(err.starts_with("PENDING_UNCERTAINTY: ") && err.contains("doc-1"), "{err}");
             assert_eq!(handles.worker.lock().unwrap().status().pid, pid);
             assert_eq!(handles.uncertain_docs.lock().unwrap().pending.len(), 1);
         }
-        let status = restart_worker(handles.clone(), true, Some(session)).unwrap();
+        let status = restart_worker(handles.clone(), true, Some(session), false).unwrap();
         assert!(status.running && status.session.as_deref() != Some(session));
         assert!(handles.uncertain_docs.lock().unwrap().pending.is_empty());
     }
@@ -16865,5 +16897,229 @@ mod real_worker_tests {
 
         let _ = host.request("document.close", Some(&doc), Some(inc), None, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_round8_utf16_xmp_and_studio_component_validation() {
+        // 1. Strict component validation in host studio commands
+        assert_eq!(parse_studio_component(None).unwrap(), false);
+        assert_eq!(parse_studio_component(Some("layer")).unwrap(), false);
+        assert_eq!(parse_studio_component(Some("mask")).unwrap(), true);
+        for bad in ["Mask", "MASK", "channel", "pixels", ""] {
+            assert!(parse_studio_component(Some(bad)).is_err(), "must reject invalid component '{bad}'");
+        }
+
+        // 2. UTF-16LE and UTF-16BE XMP resources in PSD (with and without BOM) must be staged
+        //    as clean UTF-8 so libgexiv2 imports them cleanly instead of dropping them as malformed.
+        let xmp_str = "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?>\
+<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:creator><rdf:Seq><rdf:li>Round8UTF16Author</rdf:li></rdf:Seq></dc:creator></rdf:Description>\
+</rdf:RDF></x:xmpmeta><?xpacket end='w'?>";
+        let mut utf16le_bom = vec![0xFFu8, 0xFE];
+        for u in xmp_str.encode_utf16() { utf16le_bom.extend_from_slice(&u.to_le_bytes()); }
+        let mut utf16be_bom = vec![0xFEu8, 0xFF];
+        for u in xmp_str.encode_utf16() { utf16be_bom.extend_from_slice(&u.to_be_bytes()); }
+        let mut utf16le_nobom = Vec::new();
+        for u in xmp_str.encode_utf16() { utf16le_nobom.extend_from_slice(&u.to_le_bytes()); }
+        let mut utf16be_nobom = Vec::new();
+        for u in xmp_str.encode_utf16() { utf16be_nobom.extend_from_slice(&u.to_be_bytes()); }
+
+        for (label, payload) in [
+            ("utf16le-bom", utf16le_bom),
+            ("utf16be-bom", utf16be_bom),
+            ("utf16le-nobom", utf16le_nobom),
+            ("utf16be-nobom", utf16be_nobom),
+        ] {
+            let dir = std::env::temp_dir().join(unique_work_stem(&format!("psd-xmp-{label}")));
+            std::fs::create_dir_all(&dir).unwrap();
+            let psd_path = dir.join("xmp.psd");
+            let mut psd = Vec::new();
+            psd.extend_from_slice(b"8BPS");
+            psd.extend_from_slice(&1u16.to_be_bytes());
+            psd.extend_from_slice(&[0u8; 6]);
+            psd.extend_from_slice(&3u16.to_be_bytes());
+            psd.extend_from_slice(&2u32.to_be_bytes());
+            psd.extend_from_slice(&2u32.to_be_bytes());
+            psd.extend_from_slice(&8u16.to_be_bytes());
+            psd.extend_from_slice(&3u16.to_be_bytes());
+            psd.extend_from_slice(&0u32.to_be_bytes());
+            let mut res = Vec::new();
+            res.extend_from_slice(b"8BIM");
+            res.extend_from_slice(&1060u16.to_be_bytes());
+            res.extend_from_slice(&[0u8, 0u8]);
+            res.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            res.extend_from_slice(&payload);
+            if payload.len() % 2 == 1 { res.push(0); }
+            psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
+            psd.extend_from_slice(&res);
+            psd.extend_from_slice(&0u32.to_be_bytes());
+            psd.extend_from_slice(&0u16.to_be_bytes());
+            psd.extend_from_slice(&[200u8; 12]);
+            std::fs::write(&psd_path, &psd).unwrap();
+
+            let imported = formats::prepare_external_import(&psd_path, &dir).expect("PSD import");
+            let xmp_file = imported.xmp_path.as_ref().unwrap_or_else(|| {
+                panic!("{label} UTF-16 XMP should be staged, warnings={:?}", imported.warnings)
+            });
+            let staged_utf8 = std::fs::read_to_string(xmp_file).expect("staged XMP must be valid UTF-8");
+            assert!(staged_utf8.contains("Round8UTF16Author"), "{label} staged XMP lost content");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn real_worker_fable_round8_lut_as_new_layer_and_mask_dimension_guard() {
+        let Some(mut host) = require_worker_for_integration_test() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(unique_work_stem("r8-real-worker"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (created, _, _) = host
+            .request("document.create", None, None, None, json!({ "width": 32, "height": 32, "background": "transparent" }))
+            .expect("create doc");
+        let doc = created["data"]["document"].as_str().unwrap().to_string();
+        let inc = created["data"]["incarnation"].as_u64().unwrap();
+        let lid = created["data"]["snapshot"]["layers"][0]["id"].as_str().unwrap().to_string();
+
+        // Fill photo layer bright red (#ff2010) and attach a dark gray mask
+        assert_eq!(host.request("layer.fill", Some(&doc), Some(inc), None, json!({ "layerId": lid, "colorHex": "#ff2010" })).unwrap().0["ok"], true);
+        assert_eq!(host.request("mask.add", Some(&doc), Some(inc), None, json!({ "layerId": lid, "mode": "white" })).unwrap().0["ok"], true);
+        let dark_mask = [40u8, 40, 40, 255].repeat(32 * 32);
+        let mask_file = dir.join("dark_mask.rgba");
+        std::fs::write(&mask_file, &dark_mask).unwrap();
+        assert_eq!(
+            host.request(
+                "layer.replacePixels", Some(&doc), Some(inc), None,
+                json!({ "layerId": lid, "component": "mask", "path": mask_file, "raw": true, "bitDepth": 8, "width": 32, "height": 32 }),
+            ).unwrap().0["ok"],
+            true
+        );
+
+        // Read back the committed mask pixels before testing the wrong-size guard
+        let before_mask_p = dir.join("before_mask.rgba");
+        assert_eq!(
+            host.request(
+                "layer.exportPng", Some(&doc), Some(inc), None,
+                json!({ "layerId": lid, "path": before_mask_p, "mask": true, "asRgba": true, "raw": true, "bitDepth": 8 }),
+            ).unwrap().0["ok"],
+            true
+        );
+        let before_px = std::fs::read(&before_mask_p).unwrap();
+
+        // 1. LUT with asNewLayer:true (even if component:"mask" is sent!) must grade the PHOTO layer,
+        //    NOT create a gray layer from the mask!
+        let (lut_new, _, _) = host
+            .request(
+                "layer.applyLut", Some(&doc), Some(inc), None,
+                json!({ "layerId": lid, "component": "mask", "preset": "fuji-velvia", "strength": 0.9, "asNewLayer": true }),
+            )
+            .expect("lut as new layer");
+        assert_eq!(lut_new["ok"], true, "{lut_new}");
+        let new_id = lut_new["data"]["layerId"].as_str().unwrap().to_string();
+        let new_rgba_p = dir.join("new_lut_layer.rgba");
+        assert_eq!(
+            host.request(
+                "layer.exportPng", Some(&doc), Some(inc), None,
+                json!({ "layerId": new_id, "path": new_rgba_p, "raw": true, "bitDepth": 8 }),
+            ).unwrap().0["ok"],
+            true
+        );
+        let new_px = std::fs::read(&new_rgba_p).unwrap();
+        // Graded red photo has strong R > 180 and R >> B (not gray from the mask!)
+        assert!(new_px[0] > 180 && new_px[0] > new_px[2] + 100, "expected graded red photo, got {:?}", &new_px[..4]);
+
+        // 2. Mask replacePixels with mismatched buffer size (16x16 on 32x32 mask) must fail cleanly
+        //    and leave the 32x32 mask completely unmodified (never overwrite a corner!).
+        let wrong_size = [255u8, 255, 255, 255].repeat(16 * 16);
+        let wrong_path = dir.join("wrong_mask.rgba");
+        std::fs::write(&wrong_path, &wrong_size).unwrap();
+        let (bad_rep, _, _) = host
+            .request(
+                "layer.replacePixels", Some(&doc), Some(inc), None,
+                json!({ "layerId": lid, "component": "mask", "path": wrong_path, "raw": true, "bitDepth": 8, "width": 16, "height": 16 }),
+            )
+            .expect("wrong-size mask replace");
+        assert_eq!(bad_rep["ok"], false, "wrong-size mask replacePixels must fail: {bad_rep}");
+        assert_eq!(bad_rep["error"]["code"], "INVALID_ARGUMENT");
+        let check_mask_p = dir.join("check_mask.rgba");
+        assert_eq!(
+            host.request(
+                "layer.exportPng", Some(&doc), Some(inc), None,
+                json!({ "layerId": lid, "path": check_mask_p, "mask": true, "asRgba": true, "raw": true, "bitDepth": 8 }),
+            ).unwrap().0["ok"],
+            true
+        );
+        let check_px = std::fs::read(&check_mask_p).unwrap();
+        assert_eq!(check_px, before_px, "rejected wrong-size mask replacePixels must leave mask untouched");
+
+        // 3. UTF-16LE XMP staged from PSD actually loads through document.finalizeImport and survives JPEG export!
+        let xmp_str = "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?>\
+<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:creator><rdf:Seq><rdf:li>Round8WorkerUTF16</rdf:li></rdf:Seq></dc:creator></rdf:Description>\
+</rdf:RDF></x:xmpmeta><?xpacket end='w'?>";
+        let mut utf16le_nobom = Vec::new();
+        for u in xmp_str.encode_utf16() { utf16le_nobom.extend_from_slice(&u.to_le_bytes()); }
+        let psd_path = dir.join("utf16_worker.psd");
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&2u32.to_be_bytes());
+        psd.extend_from_slice(&2u32.to_be_bytes());
+        psd.extend_from_slice(&8u16.to_be_bytes());
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        let mut res = Vec::new();
+        res.extend_from_slice(b"8BIM");
+        res.extend_from_slice(&1060u16.to_be_bytes());
+        res.extend_from_slice(&[0u8, 0u8]);
+        res.extend_from_slice(&(utf16le_nobom.len() as u32).to_be_bytes());
+        res.extend_from_slice(&utf16le_nobom);
+        if utf16le_nobom.len() % 2 == 1 { res.push(0); }
+        psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&res);
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd.extend_from_slice(&[180u8; 12]);
+        std::fs::write(&psd_path, &psd).unwrap();
+        let imported = formats::prepare_external_import(&psd_path, &dir).expect("PSD import");
+        let xmp_path = imported.xmp_path.expect("UTF-16 XMP must be staged");
+        let (fin, _, _) = host
+            .request(
+                "document.finalizeImport", Some(&doc), Some(inc), None,
+                json!({ "xmpPath": xmp_path, "sourcePath": psd_path }),
+            )
+            .expect("finalizeImport UTF-16 XMP");
+        assert_eq!(fin["ok"], true, "worker must accept normalized UTF-16 XMP: {fin}");
+        let jpg_out = dir.join("round8_utf16_out.jpg");
+        let (exp, _, _) = host
+            .request(
+                "document.exportImage", Some(&doc), Some(inc), None,
+                json!({ "destPath": jpg_out, "format": "jpeg", "quality": 90 }),
+            )
+            .expect("export JPEG with UTF-16 XMP");
+        assert_eq!(exp["ok"], true, "export JPEG failed: {exp}");
+        let jpg_bytes = std::fs::read(&jpg_out).unwrap();
+        assert!(
+            jpg_bytes.windows(b"Round8WorkerUTF16".len()).any(|w| w == b"Round8WorkerUTF16"),
+            "UTF-16 XMP creator tag must reach exported JPEG"
+        );
+
+        let _ = host.request("document.close", Some(&doc), Some(inc), None, json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Cancel-pill restart path (`cancel_active_only: true`) must NOT kill or restart an idle worker!
+        let pid_before = host.status().pid;
+        let uncertain_docs = host.uncertain_docs.clone();
+        let handles = AsyncHandles {
+            worker: Arc::new(Mutex::new(host)),
+            agent: Arc::new(agent_server::AgentServerManager::new()),
+            uncertain_docs,
+        };
+        let idle_err = restart_worker(handles.clone(), true, None, true).unwrap_err();
+        assert_eq!(idle_err, "NO_ACTIVE_REQUEST");
+        assert_eq!(handles.worker.lock().unwrap().status().pid, pid_before, "idle worker must stay alive");
     }
 }
