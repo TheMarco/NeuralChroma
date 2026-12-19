@@ -524,4 +524,50 @@ describe("Round 2 Blocking #6: All 8 pixel studios preserve >8-bit (16-bit & 32-
     expect(previewDisplay[0]).toBe(commitDisplay[0]);
     expect(previewDisplay[0]).toBe(255);
   });
+
+  it("Wave 4c: Mixed-alpha HDR Float32 Develop downsampling weights RGB by alpha so transparent HDR pixels never bleed", () => {
+    // 4x1 image:
+    // - Cell 0 (x=0..1): alternating opaque black [0, 0, 0, 1] and fully transparent HDR white [2.0, 2.0, 2.0, 0.0]
+    // - Cell 1 (x=2..3): both pixels fully transparent HDR white [2.0, 2.0, 2.0, 0.0]
+    const mixed = new Float32Array([
+      0.0, 0.0, 0.0, 1.0,
+      2.0, 2.0, 2.0, 0.0,
+      2.0, 2.0, 2.0, 0.0,
+      2.0, 2.0, 2.0, 0.0,
+    ]);
+    const previewF32 = downsampleRgbaFloat32(mixed, 4, 1, 2, 1);
+    // Cell 0 MUST stay pure black with 50% alpha (NO bleed from transparent RGB=2.0!)
+    expect(previewF32[0]).toBeCloseTo(0.0, 5);
+    expect(previewF32[1]).toBeCloseTo(0.0, 5);
+    expect(previewF32[2]).toBeCloseTo(0.0, 5);
+    expect(previewF32[3]).toBeCloseTo(0.5, 5);
+    // Cell 1 MUST be clean [0, 0, 0, 0] (no NaN, no leaked hidden RGB)
+    expect(Array.from(previewF32.slice(4, 8))).toEqual([0, 0, 0, 0]);
+
+    const params = {
+      exposure: -2.0,
+      contrast: 0,
+      dehaze: 0,
+      clarity: 0,
+      vibrance: 0,
+      temp: 0,
+      tint: 0,
+      hslBands: [],
+      hslAdj: {},
+      splitShadowHex: "#000000",
+      splitHighHex: "#ffffff",
+      splitStrength: 0,
+      gradMapEnabled: false,
+      gradShadowHex: "#000000",
+      gradMidHex: "#808080",
+      gradHighHex: "#ffffff",
+      gradMix: 0,
+      toneMode: "none" as const,
+      hdrGain: 1,
+      hdrComp: 0.5,
+    };
+    const previewDisplay = float32ToRgba8(processDevelopFloat32(previewF32, 2, 1, params));
+    expect(Array.from(previewDisplay.slice(0, 4))).toEqual([0, 0, 0, 128]);
+    expect(Array.from(previewDisplay.slice(4, 8))).toEqual([0, 0, 0, 0]);
+  });
 });

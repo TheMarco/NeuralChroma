@@ -414,7 +414,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     off.height = src.h;
     const gl = off.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
     if (!gl || gl.isContextLost()) return;
-    gl.getExtension("OES_texture_float_linear");
+    const hasFloatLinear = Boolean(gl.getExtension("OES_texture_float_linear"));
     const compiled = createCheckedWebGL2Program(gl, VERT_SRC, FRAG_SRC);
     if (!compiled) {
       gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -422,15 +422,41 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     }
     const { prog, vsh, fsh } = compiled;
     drainGlErrors(gl);
-    const vao = gl.createVertexArray()!;
+    const vao = gl.createVertexArray();
+    const buf = gl.createBuffer();
+    let imgTex: WebGLTexture | null = null;
+    let dispTex: WebGLTexture | null = null;
+    const cleanupGl = () => {
+      if (!gl.isContextLost()) {
+        if (imgTex) gl.deleteTexture(imgTex);
+        if (dispTex) gl.deleteTexture(dispTex);
+        if (buf) gl.deleteBuffer(buf);
+        if (vao) gl.deleteVertexArray(vao);
+        gl.deleteShader(vsh);
+        gl.deleteShader(fsh);
+        gl.deleteProgram(prog);
+      }
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    };
+    if (!vao || !buf) {
+      cleanupGl();
+      return;
+    }
     gl.bindVertexArray(vao);
-    const buf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
+      cleanupGl();
+      return;
+    }
 
-    const imgTex = gl.createTexture()!;
+    imgTex = gl.createTexture();
+    if (!imgTex) {
+      cleanupGl();
+      return;
+    }
     gl.bindTexture(gl.TEXTURE_2D, imgTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -438,14 +464,27 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     const premul8 = premultiplyRgba8(src.rgba8);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, src.w, src.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul8);
+    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
+      cleanupGl();
+      return;
+    }
 
-    const dispTex = gl.createTexture()!;
+    dispTex = gl.createTexture();
+    if (!dispTex) {
+      cleanupGl();
+      return;
+    }
     gl.bindTexture(gl.TEXTURE_2D, dispTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const dispFilter = hasFloatLinear ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, dispFilter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, dispFilter);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
+    if (gl.isContextLost() || drainGlErrors(gl) !== gl.NO_ERROR) {
+      cleanupGl();
+      return;
+    }
 
     gl.viewport(0, 0, src.w, src.h);
     gl.useProgram(prog);
@@ -472,16 +511,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
         }
       }
     }
-    if (!gl.isContextLost()) {
-      gl.deleteTexture(imgTex);
-      gl.deleteTexture(dispTex);
-      gl.deleteBuffer(buf);
-      gl.deleteVertexArray(vao);
-      gl.deleteShader(vsh);
-      gl.deleteShader(fsh);
-      gl.deleteProgram(prog);
-    }
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    cleanupGl();
     if (!out) return;
     await onCommit(out, src.w, src.h, commitMeta);
     onClose();

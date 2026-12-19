@@ -30,6 +30,7 @@ interface AboutDialogProps {
 
 const CREATOR_X_URL = "https://x.com/aianddesign";
 const CREATOR_WEB_URL = "https://ai-created.com";
+const ICON_CREATOR_URL = "https://xp9.com/";
 const GIMP_COMMIT_URL =
   "https://gitlab.gnome.org/GNOME/gimp/-/commit/75be47e81dd7bf146ec0ad77b9b01b9671e2c3b7";
 
@@ -209,6 +210,29 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
                   <ArrowSquareOut size={12} weight="bold" aria-hidden="true" />
                 </a>
               </div>
+              <div className="about-creator-subcredit">
+                <span className="about-creator-subcredit-label">
+                  Application icon by{" "}
+                  <a
+                    href={ICON_CREATOR_URL}
+                    className="about-inline-link"
+                    onClick={handleLinkClick(ICON_CREATOR_URL)}
+                    title="Visit Synthetic Beef at xp9.com"
+                  >
+                    <strong>Synthetic Beef</strong>
+                  </a>
+                </span>
+                <a
+                  href={ICON_CREATOR_URL}
+                  className="about-link-pill about-link-pill-sm"
+                  onClick={handleLinkClick(ICON_CREATOR_URL)}
+                  title="Visit xp9.com"
+                >
+                  <Globe size={11} weight="bold" aria-hidden="true" />
+                  <span>xp9.com</span>
+                  <ArrowSquareOut size={11} weight="bold" aria-hidden="true" />
+                </a>
+              </div>
             </div>
 
             {/* Origin Story & Commit Quote */}
@@ -304,6 +328,24 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               ) and NeuralChroma Contributors (AI-first studio shell, zero-GTK worker adapter,
               WebGL2 engine, Universal MCP Studio, Local MCP Server, and Vision-LLM Art
               Director).
+              <br />
+              Application icon by{" "}
+              <a
+                href={ICON_CREATOR_URL}
+                className="about-inline-link"
+                onClick={handleLinkClick(ICON_CREATOR_URL)}
+              >
+                Synthetic Beef
+              </a>{" "}
+              (
+              <a
+                href={ICON_CREATOR_URL}
+                className="about-inline-link"
+                onClick={handleLinkClick(ICON_CREATOR_URL)}
+              >
+                xp9.com
+              </a>
+              ).
               <br />
               Copyright © 1995–2026 Spencer Kimball, Peter Mattis, and the GIMP
               Development Team (upstream GIMP {gimpVersion} core &amp; libraries).

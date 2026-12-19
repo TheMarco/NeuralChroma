@@ -31,7 +31,11 @@ export interface StudioSourceBuffer {
   previewCanvas: HTMLCanvasElement;
 }
 
-/** Downsamples a Float32 RGBA buffer without clamping HDR > 1.0 or signed < 0 values (box/nearest area average). */
+/**
+ * Downsamples a straight Float32 RGBA buffer without clamping HDR > 1.0 or signed < 0 values.
+ * Uses alpha-weighted (premultiplied) RGB accumulation so fully transparent pixels' hidden RGB
+ * never leaks into adjacent opaque pixels during preview downsampling.
+ */
 export function downsampleRgbaFloat32(
   src: Float32Array,
   sw: number,
@@ -49,23 +53,31 @@ export function downsampleRgbaFloat32(
     for (let x = 0; x < dw; x++) {
       const x0 = Math.floor(x * scaleX);
       const x1 = Math.max(x0 + 1, Math.min(sw, Math.ceil((x + 1) * scaleX)));
-      let r = 0, g = 0, b = 0, a = 0, count = 0;
+      let rPremul = 0, gPremul = 0, bPremul = 0, aSum = 0, count = 0;
       for (let sy = y0; sy < y1; sy++) {
         for (let sx = x0; sx < x1; sx++) {
           const o = (sy * sw + sx) * 4;
-          r += src[o];
-          g += src[o + 1];
-          b += src[o + 2];
-          a += src[o + 3];
+          const a = Math.max(0, Math.min(1, src[o + 3]));
+          rPremul += src[o] * a;
+          gPremul += src[o + 1] * a;
+          bPremul += src[o + 2] * a;
+          aSum += a;
           count += 1;
         }
       }
       const inv = 1 / Math.max(1, count);
       const dst = (y * dw + x) * 4;
-      out[dst] = r * inv;
-      out[dst + 1] = g * inv;
-      out[dst + 2] = b * inv;
-      out[dst + 3] = a * inv;
+      if (aSum > 1e-6) {
+        const invA = 1 / aSum;
+        out[dst] = rPremul * invA;
+        out[dst + 1] = gPremul * invA;
+        out[dst + 2] = bPremul * invA;
+      } else {
+        out[dst] = 0;
+        out[dst + 1] = 0;
+        out[dst + 2] = 0;
+      }
+      out[dst + 3] = aSum * inv;
     }
   }
   return out;
