@@ -1,8 +1,8 @@
 [package]
 name = "gimp-next-desktop"
-version = "1.5.1"
+version = "1.5.2"
 license = "GPL-3.0-or-later"
-description = "NeuralChroma 1.5.1 Tauri 2 desktop studio powered by zero-GTK GNU GIMP 3.2.8 C worker"
+description = "NeuralChroma 1.5.2 Tauri 2 desktop studio powered by zero-GTK GNU GIMP 3.2.8 C worker"
 edition = "2021"
 
 [lib]

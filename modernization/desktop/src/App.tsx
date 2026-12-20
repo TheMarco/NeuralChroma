@@ -14221,7 +14221,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.5.1 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.5.2 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -18384,7 +18384,7 @@ export const App: React.FC = () => {
         initialTitle={bugReportSeed.title}
         initialSummary={bugReportSeed.summary}
         diagnosticsContext={{
-          appVersion: "1.5.1",
+          appVersion: "1.5.2",
           osLabel: platformCaps?.os,
           archLabel: platformCaps?.arch,
           reducedGlass,

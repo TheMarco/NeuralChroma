@@ -7953,7 +7953,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.5.1",
+                "version": "1.5.2",
                 "skillCount": agent.list_skills().len()
             })
             .to_string(),
@@ -8069,7 +8069,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.5.1" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.5.2" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -9564,7 +9564,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(&worker_session, document_id.as_deref().zip(incarnation));
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.5.1 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.5.2 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
