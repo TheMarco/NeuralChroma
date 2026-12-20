@@ -271,7 +271,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
               NeuralChroma Complete Manual
             </h2>
             <div className="manual-subtitle">
-              v1.5.0 · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
+              v1.5.1 · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
             </div>
           </div>
         </div>

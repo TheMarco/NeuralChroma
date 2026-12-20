@@ -252,7 +252,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         codeBlock: {
           title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",
           lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.5.0 && git push origin v1.5.0\n\n# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
+          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.5.1 && git push origin v1.5.1\n\n# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
         }
       }
     ]

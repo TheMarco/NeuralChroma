@@ -247,7 +247,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       },
       {
         id: "built-in-local-mcp-server",
-        title: "Built-In Local MCP Server (v1.5.0 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance",
+        title: "Built-In Local MCP Server (v1.5.1 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance",
         summary: "Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with session-bound document isolation, 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.",
         menuPath: "Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…",
         keywords: ["local mcp", "mcp server", "agent dx", "mcp-stdio", "agent hub", "json-rpc", "claude", "claude code", "codex", "cursor", "windsurf", "antigravity", "resources", "prompts", "atomic", "svg import", "vector", "gradient", "layer style", "adjustment", "path", "macro", "skill recorder", "c2pa", "provenance", "audit", "session binding"],
@@ -260,7 +260,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
         ],
         figure: {
           image: "13-agent-hub-mcp-server",
-          caption: "Agent Hub (v1.5.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.",
+          caption: "Agent Hub (v1.5.1) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.",
           alt: "NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools."
         },
         codeBlock: {

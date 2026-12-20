@@ -154,7 +154,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.5.0-macos-arm64.dmg`, `NeuralChroma-1.5.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.5.1-macos-arm64.dmg`, `NeuralChroma-1.5.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 > **Automatic Update Check Privacy Note:** On launch (3 seconds after startup), NeuralChroma performs a single read-only HTTPS request to GitHub Releases (`api.github.com/repos/TheMarco/NeuralChroma/releases/latest`) with zero telemetry or unique identifiers to check for newer versions. You can disable automatic checks anytime under **Help → Check for Updates…**.
 

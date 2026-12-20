@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.5.0)
+# NeuralChroma — The Complete Manual (v1.5.1)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -49,7 +49,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (v1.5.0 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (v1.5.1 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -650,7 +650,7 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (v1.5.0 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (v1.5.1 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
@@ -667,7 +667,7 @@ Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Instal
 Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
 
 ![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub (v1.5.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+*Agent Hub (v1.5.1) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
 
 **Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
@@ -992,7 +992,7 @@ macOS users can also install or upgrade via the bundled Homebrew Tap & Cask defi
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.5.0 && git push origin v1.5.0
+git tag v1.5.1 && git push origin v1.5.1
 
 # Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma

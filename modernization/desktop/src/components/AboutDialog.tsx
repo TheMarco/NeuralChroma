@@ -133,7 +133,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               <h1 id="about-neuralchroma-title" className="about-title">
                 NeuralChroma
               </h1>
-              <span className="about-ver-pill tabular">v1.5.0</span>
+              <span className="about-ver-pill tabular">v1.5.1</span>
             </div>
             <p className="about-fullname">Half Chromatic Optics · Half Neural Machine</p>
             <p className="about-tagline">
