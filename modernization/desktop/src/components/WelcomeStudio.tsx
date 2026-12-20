@@ -44,6 +44,10 @@ interface QuickPreset {
   req: CreateDocumentRequest;
 }
 
+function isAbsoluteSamplePath(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(path);
+}
+
 const QUICK_PRESETS: QuickPreset[] = [
   {
     id: "4k",
@@ -132,6 +136,18 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
   onReportBug,
 }) => {
   const [confirmDiscard, setConfirmDiscard] = React.useState<RecoveryEntry | null>(null);
+  const samples = [
+    {
+      path: fixtures?.f0Path ?? "",
+      title: "Open F0 Layered Sample",
+      description: "Masked subject + live blur filter",
+    },
+    {
+      path: fixtures?.f0MissingOpPath ?? "",
+      title: "Protected-Open Sample",
+      description: "Inspect missing GEGL op safety flow",
+    },
+  ].filter(({ path }) => isAbsoluteSamplePath(path));
 
   return (
     <div className="welcome-studio">
@@ -384,7 +400,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
             )}
           </div>
 
-          {fixtures && (
+          {samples.length > 0 && (
             <div className="welcome-card welcome-samples-card">
               <div className="welcome-section-head">
                 <h2>
@@ -392,30 +408,21 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
                 </h2>
               </div>
               <div className="welcome-sample-actions">
-                <button
-                  type="button"
-                  className="welcome-sample-btn"
-                  disabled={busy}
-                  onClick={() => onOpenPath(fixtures.f0Path)}
-                >
-                  <Stack size={15} weight="regular" />
-                  <div>
-                    <strong>Open F0 Layered Sample</strong>
-                    <span>Masked subject + live blur filter</span>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  className="welcome-sample-btn"
-                  disabled={busy}
-                  onClick={() => onOpenPath(fixtures.f0MissingOpPath)}
-                >
-                  <Stack size={15} weight="regular" />
-                  <div>
-                    <strong>Protected-Open Sample</strong>
-                    <span>Inspect missing GEGL op safety flow</span>
-                  </div>
-                </button>
+                {samples.map(({ path, title, description }) => (
+                  <button
+                    key={title}
+                    type="button"
+                    className="welcome-sample-btn"
+                    disabled={busy}
+                    onClick={() => onOpenPath(path)}
+                  >
+                    <Stack size={15} weight="regular" />
+                    <div>
+                      <strong>{title}</strong>
+                      <span>{description}</span>
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
           )}

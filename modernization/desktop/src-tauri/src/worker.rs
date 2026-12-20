@@ -719,6 +719,15 @@ pub fn validate_tile_rect(width: i32, height: i32, scale: f64) -> Result<(), Hos
     Ok(())
 }
 
+const F0_FIXTURE_DIR: &str = "modernization/fixtures/f0";
+
+// Packaged apps must not discover QA fixtures in a developer's build tree.
+#[cfg(not(any(debug_assertions, test)))]
+pub fn locate_repo_root() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(any(debug_assertions, test))]
 pub fn locate_repo_root() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest_dir
@@ -726,14 +735,14 @@ pub fn locate_repo_root() -> Option<PathBuf> {
         .and_then(Path::parent)
         .and_then(Path::parent)
     {
-        if root.join("modernization/fixtures/f0/f0.xcf").exists() {
+        if root.join(F0_FIXTURE_DIR).is_dir() {
             return Some(root.to_path_buf());
         }
     }
 
     if let Ok(exe) = env::current_exe() {
         for ancestor in exe.ancestors() {
-            if ancestor.join("modernization/fixtures/f0/f0.xcf").exists() {
+            if ancestor.join(F0_FIXTURE_DIR).is_dir() {
                 return Some(ancestor.to_path_buf());
             }
         }
@@ -836,9 +845,22 @@ pub fn locate_worker_binary() -> Result<PathBuf, String> {
 }
 
 pub fn default_fixtures() -> DefaultFixtures {
-    let repo_root = locate_repo_root().unwrap_or_else(|| PathBuf::from("."));
-    let f0_path = repo_root.join("modernization/fixtures/f0/f0.xcf");
-    let f0_missing_op_path = repo_root.join("modernization/fixtures/f0/f0-missing-op.xcf");
+    default_fixtures_for_root(locate_repo_root())
+}
+
+fn default_fixtures_for_root(repo_root: Option<PathBuf>) -> DefaultFixtures {
+    let repo_root = repo_root
+        .as_deref()
+        .filter(|root| root.is_absolute() && root.is_dir())
+        .and_then(Path::to_str);
+    let fixture_path = |name: &str| {
+        repo_root
+            .map(|root| Path::new(root).join(F0_FIXTURE_DIR).join(name))
+            .filter(|path| path.is_file())
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+    };
+
     // D7 fix: NEVER default user saves to /tmp (which macOS/OSes purge)! Use ~/Documents/NeuralChroma.
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
@@ -857,9 +879,9 @@ pub fn default_fixtures() -> DefaultFixtures {
     let _ = std::fs::create_dir_all(&default_save_dir);
 
     DefaultFixtures {
-        repo_root: repo_root.display().to_string(),
-        f0_path: f0_path.display().to_string(),
-        f0_missing_op_path: f0_missing_op_path.display().to_string(),
+        repo_root: repo_root.unwrap_or_default().to_owned(),
+        f0_path: fixture_path("f0.xcf"),
+        f0_missing_op_path: fixture_path("f0-missing-op.xcf"),
         default_save_dir: default_save_dir.display().to_string(),
     }
 }
@@ -1575,6 +1597,56 @@ fn round_ms(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_fixtures_without_absolute_root_keeps_save_directory() {
+        for root in [None, Some(PathBuf::from("."))] {
+            let fixtures = default_fixtures_for_root(root);
+            assert_eq!(fixtures.repo_root, "");
+            assert_eq!(fixtures.f0_path, "");
+            assert_eq!(fixtures.f0_missing_op_path, "");
+            let save_dir = Path::new(&fixtures.default_save_dir);
+            assert!(save_dir.is_absolute() && save_dir.is_dir());
+        }
+    }
+
+    #[test]
+    fn default_fixtures_only_exposes_existing_sample_files() {
+        use std::fs;
+        let root = env::temp_dir().join(crate::unique_work_stem("default-fixtures"));
+        fs::create_dir(&root).unwrap();
+        let fixtures = default_fixtures_for_root(Some(root.clone()));
+        assert_eq!(Path::new(&fixtures.repo_root), root);
+        assert_eq!(fixtures.f0_path, "");
+        assert_eq!(fixtures.f0_missing_op_path, "");
+
+        let dir = root.join(F0_FIXTURE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let layered = dir.join("f0.xcf");
+        let protected = dir.join("f0-missing-op.xcf");
+        fs::write(&layered, b"sample").unwrap();
+        let fixtures = default_fixtures_for_root(Some(root.clone()));
+        assert_eq!(Path::new(&fixtures.f0_path), layered);
+        assert_eq!(fixtures.f0_missing_op_path, "");
+
+        fs::rename(&layered, &protected).unwrap();
+        fs::create_dir(&layered).unwrap();
+        let fixtures = default_fixtures_for_root(Some(root.clone()));
+        assert_eq!(fixtures.f0_path, "");
+        assert_eq!(Path::new(&fixtures.f0_missing_op_path), protected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_fixtures_finds_both_repo_samples() {
+        let fixtures = default_fixtures();
+        let root = Path::new(&fixtures.repo_root);
+        assert!(root.is_absolute() && root.is_dir());
+        for sample in [&fixtures.f0_path, &fixtures.f0_missing_op_path] {
+            let path = Path::new(sample);
+            assert!(path.is_absolute() && path.is_file(), "invalid sample: {path:?}");
+        }
+    }
 
     #[test]
     fn active_keeps_oldest_operation_until_exchange_or_cancel() {

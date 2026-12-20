@@ -1,4 +1,4 @@
-import { isValidElement, type ReactNode } from "react";
+import { isValidElement, type ComponentProps, type ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { StudioSlider } from "../components/StudioSlider";
 import { WelcomeStudio } from "../components/WelcomeStudio";
@@ -43,6 +43,23 @@ function controls(node: ReactNode): Control[] {
   return [node.props, ...controls(node.props.children)];
 }
 
+function visibleText(node: ReactNode): string {
+  if (Array.isArray(node)) return node.map(visibleText).join("");
+  if (isValidElement<Control>(node)) return visibleText(node.props.children);
+  return typeof node === "string" ? node : "";
+}
+
+function welcomeTree(overrides: Partial<ComponentProps<typeof WelcomeStudio>>) {
+  const noop = vi.fn();
+  return WelcomeStudio({
+    locale: "en", busy: false, fixtures: null, recentFiles: [], recoverable: [],
+    onQuickCreate: noop, onOpenNewDialog: noop, onBrowseOpen: noop, onOpenPath: noop,
+    onOpenRecovery: noop, onDiscardRecovery: noop, onOpenBatch: noop, onOpenMcpStudio: noop,
+    mcpServerCount: 0, onOpenShortcuts: noop, onOpenManual: noop, onOpenAbout: noop,
+    ...overrides,
+  });
+}
+
 it("Welcome confirms only the displayed generation and sends its identity to discard", async () => {
   const original: RecoveryEntry = {
     docKey: "rec-1", displayName: "Photo", sourcePath: "/photo.xcf", revision: 4,
@@ -50,14 +67,8 @@ it("Welcome confirms only the displayed generation and sends its identity to dis
   };
   const replacement = { ...original, generation: 2, checkpointPath: "/b.xcf", sha256: "second" };
   const discard = vi.fn((entry: RecoveryEntry) => discardRecovery(entry.docKey, entry));
-  const noop = vi.fn();
   const click = async (entry: RecoveryEntry) => {
-    const tree = await WelcomeStudio({
-      locale: "en", busy: false, fixtures: null, recentFiles: [], recoverable: [entry],
-      onQuickCreate: noop, onOpenNewDialog: noop, onBrowseOpen: noop, onOpenPath: noop,
-      onOpenRecovery: noop, onDiscardRecovery: discard, onOpenBatch: noop, onOpenMcpStudio: noop,
-      mcpServerCount: 0, onOpenShortcuts: noop, onOpenManual: noop, onOpenAbout: noop,
-    });
+    const tree = await welcomeTree({ recoverable: [entry], onDiscardRecovery: discard });
     controls(tree).find((c) => c.children === "Discard" || c.children === "Confirm Discard?")!.onClick!();
   };
   await click(original);
@@ -68,6 +79,53 @@ it("Welcome confirms only the displayed generation and sends its identity to dis
   expect(hooks.invoke).toHaveBeenCalledExactlyOnceWith("recovery_discard", {
     docKey: original.docKey, expected: replacement,
   });
+});
+
+const layeredLabel = "Open F0 Layered Sample";
+const protectedLabel = "Protected-Open Sample";
+
+it.each([
+  ["", ""],
+  ["./modernization/fixtures/f0/f0.xcf", "./modernization/fixtures/f0/f0-missing-op.xcf"],
+  ["C:f0.xcf", "\\f0-missing-op.xcf"],
+])("Welcome hides Reference Workspaces for invalid paths %j and %j", async (f0Path, f0MissingOpPath) => {
+  const tree = await welcomeTree({
+    fixtures: { repoRoot: "", defaultSaveDir: "/out", f0Path, f0MissingOpPath },
+  });
+  const text = visibleText(tree);
+  expect(text).not.toContain("Reference Workspaces");
+  expect(text).not.toContain(layeredLabel);
+  expect(text).not.toContain(protectedLabel);
+});
+
+it.each([
+  ["/samples/f0.xcf", "", layeredLabel, protectedLabel],
+  ["./f0.xcf", "C:\\samples\\f0-missing-op.xcf", protectedLabel, layeredLabel],
+])("Welcome shows only the available sample for %j and %j", async (f0Path, f0MissingOpPath, shown, hidden) => {
+  const tree = await welcomeTree({
+    fixtures: { repoRoot: "/repo", defaultSaveDir: "/out", f0Path, f0MissingOpPath },
+  });
+  const text = visibleText(tree);
+  expect(text).toContain("Reference Workspaces");
+  expect(text).toContain(shown);
+  expect(text).not.toContain(hidden);
+});
+
+it.each([
+  ["/samples/f0.xcf", "/samples/f0-missing-op.xcf"],
+  ["C:/samples/f0.xcf", "\\\\server\\share\\f0-missing-op.xcf"],
+])("Welcome opens both sample paths unchanged (%s, %s)", async (f0Path, f0MissingOpPath) => {
+  const onOpenPath = vi.fn();
+  const tree = await welcomeTree({
+    fixtures: { repoRoot: "/repo", defaultSaveDir: "/out", f0Path, f0MissingOpPath },
+    onOpenPath,
+  });
+  expect(visibleText(tree)).toContain("Reference Workspaces");
+  for (const label of [layeredLabel, protectedLabel]) {
+    const button = controls(tree).find((c) => c.onClick && visibleText(c.children).includes(label));
+    button!.onClick!();
+  }
+  expect(onOpenPath.mock.calls).toEqual([[f0Path], [f0MissingOpPath]]);
 });
 
 for (const control of ["label", "readout"]) {
