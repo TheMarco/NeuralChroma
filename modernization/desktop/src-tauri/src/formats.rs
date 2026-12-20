@@ -146,9 +146,10 @@ pub struct PsdWriteOptions {
     pub dpi_y: f64,
 }
 
-fn crc32(data: &[u8]) -> u32 {
+fn crc32(check: crate::vision::Check<'_>, data: &[u8]) -> Result<u32, String> {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
+    for (i, &b) in data.iter().enumerate() {
+        if i % 65536 == 0 { check()?; }
         crc ^= b as u32;
         for _ in 0..8 {
             if (crc & 1) != 0 {
@@ -158,23 +159,32 @@ fn crc32(data: &[u8]) -> u32 {
             }
         }
     }
-    !crc
+    Ok(!crc)
 }
 
-fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+fn push_png_chunk(check: crate::vision::Check<'_>, out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) -> Result<(), String> {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     let start = out.len();
     out.extend_from_slice(kind);
     out.extend_from_slice(payload);
-    let c = crc32(&out[start..]);
+    let c = crc32(check, &out[start..])?;
     out.extend_from_slice(&c.to_be_bytes());
+    Ok(())
 }
 
 /// Compressed standard RGBA8 PNG encoder using fast zlib deflate (reduces PNG payloads 5x-20x).
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    encode_rgba_png_checked(&|| Ok(()), width, height, rgba).expect("in-memory PNG encoding")
+}
+
+pub(crate) fn encode_rgba_png_checked(
+    check: crate::vision::Check<'_>, width: u32, height: u32, rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    check()?;
     let row_bytes = (width as usize).saturating_mul(4);
     let mut raw = Vec::with_capacity((row_bytes + 1).saturating_mul(height as usize));
     for y in 0..(height as usize) {
+        check()?;
         raw.push(0u8);
         let row_start = y * row_bytes;
         let row_end = (row_start + row_bytes).min(rgba.len());
@@ -187,8 +197,11 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     }
 
     let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), Compression::fast());
-    let _ = enc.write_all(&raw);
-    let zlib = enc.finish().unwrap_or_default();
+    for chunk in raw.chunks(256 * 1024) {
+        check()?;
+        enc.write_all(chunk).map_err(|e| e.to_string())?;
+    }
+    let zlib = enc.finish().map_err(|e| e.to_string())?;
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
     png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -201,16 +214,23 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     ihdr.push(0);
     ihdr.push(0);
     ihdr.push(0);
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
+    push_png_chunk(check, &mut png, b"IHDR", &ihdr)?;
+    push_png_chunk(check, &mut png, b"IDAT", &zlib)?;
+    push_png_chunk(check, &mut png, b"IEND", &[])?;
+    Ok(png)
 }
 
 /// Decodes standard images (PNG, JPEG, WebP, GIF, BMP) in pure Rust across all platforms,
 /// with automatic fallback to Apple ImageIO (`neuralchroma-macos-helper`) on macOS for HEIC/RAW/TIFF.
-pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+#[cfg(test)]
+fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_image_checked(path, &|| Ok(()))
+}
+
+pub(crate) fn decode_image_checked(path: &Path, check: crate::vision::Check<'_>) -> Result<(u32, u32, Vec<u8>), String> {
+    check()?;
     if let Ok(img) = image::open(path) {
+        check()?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         return Ok((w, h, rgba.into_raw()));
@@ -222,7 +242,8 @@ pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp = std::env::temp_dir().join(format!("neuralchroma-dec-{ts}.rgba"));
-        let meta = crate::vision::run_macos_helper(&[
+        let _cleanup = crate::TempFileGuard(vec![tmp.clone()]);
+        let meta = crate::vision::run_macos_helper(check, &[
             "decode-rgba",
             &path.to_string_lossy(),
             &tmp.to_string_lossy(),
@@ -230,7 +251,6 @@ pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         let w = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let h = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let bytes = std::fs::read(&tmp).map_err(|e| format!("Failed reading decoded RGBA: {e}"))?;
-        let _ = std::fs::remove_file(&tmp);
         return Ok((w, h, bytes));
     }
     #[cfg(not(target_os = "macos"))]
@@ -241,6 +261,12 @@ pub fn decode_png_to_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Zero-dependency standard RGBA8 PNG writer using valid zlib stored blocks.
 pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    write_rgba_png_checked(&|| Ok(()), path, width, height, rgba)
+}
+
+pub(crate) fn write_rgba_png_checked(
+    check: crate::vision::Check<'_>, path: &Path, width: u32, height: u32, rgba: &[u8],
+) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("PNG dimensions must be positive".into());
     }
@@ -252,7 +278,7 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
             expected
         ));
     }
-    let png = encode_rgba_png(width, height, &rgba[..expected]);
+    let png = encode_rgba_png_checked(check, width, height, &rgba[..expected])?;
 
     fs::write(path, &png).map_err(|e| format!("Failed to write PNG: {e}"))
 }
@@ -374,14 +400,15 @@ fn push_len_ver(dst: &mut Vec<u8>, val: usize, is_psb: bool) {
     }
 }
 
-fn encode_plane_bytes(plane: &[u8], row_bytes: usize, height: usize, is_psb: bool) -> Vec<u8> {
+fn encode_plane_bytes(check: crate::vision::Check<'_>, plane: &[u8], row_bytes: usize, height: usize, is_psb: bool) -> Result<Vec<u8>, String> {
     if row_bytes == 0 || height == 0 {
-        return vec![0u8, 0u8]; // Raw compression, 0 bytes
+        return Ok(vec![0u8, 0u8]); // Raw compression, 0 bytes
     }
     let mut row_lens: Vec<usize> = Vec::with_capacity(height);
     let mut encoded_rows = Vec::with_capacity(plane.len() / 2 + 64);
     let mut fits_rle = true;
     for y in 0..height {
+        check()?;
         let row = &plane[y * row_bytes..(y + 1) * row_bytes];
         let enc = packbits_encode(row);
         if !is_psb && enc.len() > u16::MAX as usize {
@@ -395,7 +422,7 @@ fn encode_plane_bytes(plane: &[u8], row_bytes: usize, height: usize, is_psb: boo
         let mut raw = Vec::with_capacity(2 + plane.len());
         raw.extend_from_slice(&0u16.to_be_bytes()); // Compression = 0 (Raw)
         raw.extend_from_slice(plane);
-        return raw;
+        return Ok(raw);
     }
     let table_entry = if is_psb { 4 } else { 2 };
     let mut out = Vec::with_capacity(2 + height * table_entry + encoded_rows.len());
@@ -408,7 +435,7 @@ fn encode_plane_bytes(plane: &[u8], row_bytes: usize, height: usize, is_psb: boo
         }
     }
     out.extend_from_slice(&encoded_rows);
-    out
+    Ok(out)
 }
 
 fn append_tagged_block(dst: &mut Vec<u8>, key: &[u8; 4], payload: &[u8]) {
@@ -517,7 +544,7 @@ pub fn write_psd_or_psb_multilayer(
     composite_rgba16: Option<&[u16]>,
 ) -> Result<(), String> {
     write_psd_multilayer_with_metadata(dest, width, height, opts, layers,
-        composite_rgba8, composite_rgba16, PsdMetadata::default())
+        composite_rgba8, composite_rgba16, PsdMetadata::default(), &|| Ok(()))
 }
 
 #[derive(Default)]
@@ -537,6 +564,7 @@ pub fn write_psd_multilayer_with_metadata(
     composite_rgba8: &[u8],
     composite_rgba16: Option<&[u16]>,
     metadata: PsdMetadata<'_>,
+    check: crate::vision::Check<'_>,
 ) -> Result<(), String> {
     let max_dim = if opts.is_psb { 300_000 } else { 30_000 };
     if width == 0 || height == 0 || width > max_dim || height > max_dim {
@@ -601,6 +629,7 @@ pub fn write_psd_multilayer_with_metadata(
 
     let mut all_channel_blobs: Vec<Vec<u8>> = Vec::with_capacity(layers.len() * 5);
     for layer in layers {
+        check()?;
         let is_divider = layer.kind != PsdLayerKind::Pixel;
         let (lw, lh, top, left, bottom, right) = if is_divider {
             (0usize, 0usize, 0i32, 0i32, 0i32, 0i32)
@@ -626,6 +655,7 @@ pub fn write_psd_multilayer_with_metadata(
             let mut a_plane = vec![0xFFu8; npix * 2];
             if let Some(ref src16) = layer.rgba16 {
                 for i in 0..npix {
+                    if i % 16384 == 0 { check()?; }
                     let base = i * 4;
                     if base + 3 < src16.len() {
                         r_plane[i * 2..i * 2 + 2].copy_from_slice(&src16[base].to_be_bytes());
@@ -636,6 +666,7 @@ pub fn write_psd_multilayer_with_metadata(
                 }
             } else {
                 for i in 0..npix {
+                    if i % 16384 == 0 { check()?; }
                     let base = i * 4;
                     if base + 3 < layer.rgba.len() {
                         let r16 = (layer.rgba[base] as u16) * 257;
@@ -650,10 +681,10 @@ pub fn write_psd_multilayer_with_metadata(
                 }
             }
             (
-                encode_plane_bytes(&a_plane, row_bytes, lh, is_psb),
-                encode_plane_bytes(&r_plane, row_bytes, lh, is_psb),
-                encode_plane_bytes(&g_plane, row_bytes, lh, is_psb),
-                encode_plane_bytes(&b_plane, row_bytes, lh, is_psb),
+                encode_plane_bytes(check, &a_plane, row_bytes, lh, is_psb)?,
+                encode_plane_bytes(check, &r_plane, row_bytes, lh, is_psb)?,
+                encode_plane_bytes(check, &g_plane, row_bytes, lh, is_psb)?,
+                encode_plane_bytes(check, &b_plane, row_bytes, lh, is_psb)?,
             )
         } else {
             let npix = lw * lh;
@@ -662,6 +693,7 @@ pub fn write_psd_multilayer_with_metadata(
             let mut b_plane = vec![0u8; npix];
             let mut a_plane = vec![255u8; npix];
             for i in 0..npix {
+                if i % 16384 == 0 { check()?; }
                 let base = i * 4;
                 if base + 3 < layer.rgba.len() {
                     r_plane[i] = layer.rgba[base];
@@ -671,44 +703,46 @@ pub fn write_psd_multilayer_with_metadata(
                 }
             }
             (
-                encode_plane_bytes(&a_plane, lw, lh, is_psb),
-                encode_plane_bytes(&r_plane, lw, lh, is_psb),
-                encode_plane_bytes(&g_plane, lw, lh, is_psb),
-                encode_plane_bytes(&b_plane, lw, lh, is_psb),
+                encode_plane_bytes(check, &a_plane, lw, lh, is_psb)?,
+                encode_plane_bytes(check, &r_plane, lw, lh, is_psb)?,
+                encode_plane_bytes(check, &g_plane, lw, lh, is_psb)?,
+                encode_plane_bytes(check, &b_plane, lw, lh, is_psb)?,
             )
         };
 
-        let mask_blob = layer.mask.as_ref().and_then(|m| {
+        let mask_blob = layer.mask.as_ref().map(|m| -> Result<_, String> {
             let mw = m.width as usize;
             let mh = m.height as usize;
             if mw == 0 || mh == 0 {
-                return None;
+                return Ok(None);
             }
             if bit_depth == 16 {
                 let mut m16_bytes = vec![0u8; mw * mh * 2];
                 if let Some(ref g16) = m.gray16 {
                     if g16.len() < mw * mh {
-                        return None;
+                        return Ok(None);
                     }
                     for i in 0..(mw * mh) {
+                        if i % 16384 == 0 { check()?; }
                         m16_bytes[i * 2..i * 2 + 2].copy_from_slice(&g16[i].to_be_bytes());
                     }
                 } else {
                     if m.gray.len() < mw * mh {
-                        return None;
+                        return Ok(None);
                     }
                     for i in 0..(mw * mh) {
+                        if i % 16384 == 0 { check()?; }
                         let v16 = (m.gray[i] as u16) * 257;
                         m16_bytes[i * 2..i * 2 + 2].copy_from_slice(&v16.to_be_bytes());
                     }
                 }
-                Some((m, encode_plane_bytes(&m16_bytes, mw * 2, mh, is_psb)))
+                Ok(Some((m, encode_plane_bytes(check, &m16_bytes, mw * 2, mh, is_psb)?)))
             } else if m.gray.len() >= mw * mh {
-                Some((m, encode_plane_bytes(&m.gray[..mw * mh], mw, mh, is_psb)))
+                Ok(Some((m, encode_plane_bytes(check, &m.gray[..mw * mh], mw, mh, is_psb)?)))
             } else {
-                None
+                Ok(None)
             }
-        });
+        }).transpose()?.flatten();
 
         layer_info.extend_from_slice(&top.to_be_bytes());
         layer_info.extend_from_slice(&left.to_be_bytes());
@@ -853,6 +887,7 @@ pub fn write_psd_multilayer_with_metadata(
     if bit_depth == 16 {
         if let Some(src16) = composite_rgba16 {
             for i in 0..total {
+                if i % 16384 == 0 { check()?; }
                 let base = i * 4;
                 comp_planes[0][i * 2..i * 2 + 2].copy_from_slice(&src16[base].to_be_bytes());
                 comp_planes[1][i * 2..i * 2 + 2].copy_from_slice(&src16[base + 1].to_be_bytes());
@@ -861,6 +896,7 @@ pub fn write_psd_multilayer_with_metadata(
             }
         } else {
             for i in 0..total {
+                if i % 16384 == 0 { check()?; }
                 let base = i * 4;
                 comp_planes[0][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base] as u16) * 257).to_be_bytes());
                 comp_planes[1][i * 2..i * 2 + 2].copy_from_slice(&((composite_rgba8[base + 1] as u16) * 257).to_be_bytes());
@@ -870,6 +906,7 @@ pub fn write_psd_multilayer_with_metadata(
         }
     } else {
         for i in 0..total {
+            if i % 16384 == 0 { check()?; }
             let base = i * 4;
             comp_planes[0][i] = composite_rgba8[base];
             comp_planes[1][i] = composite_rgba8[base + 1];
@@ -883,6 +920,7 @@ pub fn write_psd_multilayer_with_metadata(
     let mut comp_fits_rle = true;
     'outer: for plane in &comp_planes {
         for y in 0..h {
+            check()?;
             let enc = packbits_encode(&plane[y * row_bytes..(y + 1) * row_bytes]);
             if !is_psb && enc.len() > u16::MAX as usize {
                 comp_fits_rle = false;
@@ -909,6 +947,7 @@ pub fn write_psd_multilayer_with_metadata(
         }
     }
 
+    check()?;
     // Atomic write via sibling temp file
     let tmp = dest.with_extension(if is_psb { "psb.tmp" } else { "psd.tmp" });
     fs::write(&tmp, &psd).map_err(|e| format!("Failed writing PSD/PSB: {e}"))?;
@@ -1628,10 +1667,18 @@ fn read_psd_multilayer(path: &Path, dir: &Path) -> Result<(u32, u32, Vec<Importe
 /// - Nested layer groups (`lsct` / `lsdk`), layer masks (channels `-2` / `-3`), clipping masks,
 ///   and UTF-16BE Unicode layer names (`luni`)
 /// Returns nodes in creation order (groups emitted before children, siblings bottom-to-top).
+#[cfg(test)]
 fn read_psd_layers(
+    psd_path: &Path, out_dir: &Path, warnings: &mut Vec<String>,
+) -> Result<(u32, u32, u16, Vec<ImportedPsdLayer>, PsdResourceMeta), PsdLayerError> {
+    read_psd_layers_checked(psd_path, out_dir, warnings, &|| Ok(()))
+}
+
+fn read_psd_layers_checked(
     psd_path: &Path,
     out_dir: &Path,
     warnings: &mut Vec<String>,
+    check: crate::vision::Check<'_>,
 ) -> Result<(u32, u32, u16, Vec<ImportedPsdLayer>, PsdResourceMeta), PsdLayerError> {
     let data = fs::read(psd_path).map_err(|e| format!("Failed to read PSD: {e}"))?;
     if data.len() < 26 || &data[0..4] != b"8BPS" {
@@ -1736,6 +1783,7 @@ fn read_psd_layers(
 
     let mut recs = Vec::with_capacity(count.min(256));
     for idx in 0..count {
+        check()?;
         let top = read_i32_be(&data, &mut pos)?;
         let left = read_i32_be(&data, &mut pos)?;
         let bottom = read_i32_be(&data, &mut pos)?;
@@ -1944,6 +1992,7 @@ fn read_psd_layers(
     let bytes_per_sample = usize::from(effective_depth / 8);
     let colors = match color_mode { 1 => 1, 3 => 3, _ => 4 };
     for rec in &recs {
+        check()?;
         let lw = rec.right.saturating_sub(rec.left).max(0) as usize;
         let lh = rec.bottom.saturating_sub(rec.top).max(0) as usize;
         if lw > max_dim as usize || lh > max_dim as usize {
@@ -2044,6 +2093,7 @@ fn read_psd_layers(
 
     let mut decoded_recs: Vec<DecodedRec> = Vec::with_capacity(recs.len());
     for (idx, rec) in recs.iter().enumerate() {
+        check()?;
         let (lw, lh, npix, target_w, target_h, projected) = sizes[idx];
         let mut ch0: Option<Vec<u8>> = None;
         let mut ch1: Option<Vec<u8>> = None;
@@ -2055,6 +2105,7 @@ fn read_psd_layers(
         let mut decoded_pixels = false;
 
         for &(cid, clen) in &rec.channels {
+            check()?;
             let end_pos = pos
                 .checked_add(clen)
                 .ok_or_else(|| "PSD channel length overflow".to_string())?;
@@ -2130,6 +2181,7 @@ fn read_psd_layers(
                     let base_x = if relative || lw == 0 { 0 } else { rec.left };
                     let base_y = if relative || lh == 0 { 0 } else { rec.top };
                     for my in 0..mh {
+                        check()?;
                         let dy = i64::from(mi.top) - i64::from(base_y) + my as i64;
                         if dy < 0 || dy >= target_h as i64 {
                             continue;
@@ -2210,6 +2262,7 @@ fn read_psd_layers(
     let mut id_stack: Vec<String> = Vec::new();
 
     for rec in decoded_recs.into_iter().rev() {
+        check()?;
         match rec.divider_type {
             1 | 2 => {
                 // D9 fix: enforce group nesting depth limit to prevent stack overflow on malicious PSDs
@@ -2414,8 +2467,8 @@ pub fn decode_psd_composite_to_png(psd_path: &Path, dst_png: &Path) -> Result<(u
 }
 
 #[cfg(target_os = "macos")]
-fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
-    let out = crate::cli_command("/usr/bin/sips")
+fn sips_to_png(check: crate::vision::Check<'_>, src: &Path, dst_png: &Path) -> Result<(), String> {
+    let out = crate::vision::command_output(check, crate::cli_command("/usr/bin/sips")
         .args([
             "-s",
             "format",
@@ -2423,9 +2476,7 @@ fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
             src.to_string_lossy().as_ref(),
             "--out",
             dst_png.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .map_err(|e| format!("Failed invoking macOS sips: {e}"))?;
+        ]))?;
     if !out.status.success() || !dst_png.is_file() {
         return Err(format!(
             "macOS sips failed converting {}: {}",
@@ -2437,7 +2488,7 @@ fn sips_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn sips_to_png(src: &Path, _dst_png: &Path) -> Result<(), String> {
+fn sips_to_png(_check: crate::vision::Check<'_>, src: &Path, _dst_png: &Path) -> Result<(), String> {
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
@@ -2454,19 +2505,38 @@ fn png_depth(path: &Path) -> Result<u16, String> {
     Ok(if header[24] == 16 { 16 } else { 8 })
 }
 
-fn decode_with_image_crate_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
+fn decode_with_image_crate_to_png(check: crate::vision::Check<'_>, src: &Path, dst_png: &Path) -> Result<(), String> {
     let img = image::open(src)
         .map_err(|e| format!("Built-in decoder could not read {}: {e}", src.display()))?;
     if img.color().bytes_per_pixel() == img.color().channel_count() * 2 {
         return img.to_rgba16().save(dst_png).map_err(|e| e.to_string());
     }
     let rgba = img.to_rgba8();
-    write_rgba_png(dst_png, rgba.width(), rgba.height(), rgba.as_raw())
+    write_rgba_png_checked(check, dst_png, rgba.width(), rgba.height(), rgba.as_raw())
 }
 
 /// Convert any non-native external format (PSD, HEIC, AVIF, SVG, PDF, RAW, GIF, BMP)
 /// into either multi-layer PSD descriptors or a crisp lossless RGBA PNG ready for GIMP import.
+#[cfg(test)]
 pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalImportResult, String> {
+    prepare_external_import_checked(src, work_root, &|| Ok(()))
+}
+
+struct ImportStage {
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl Drop for ImportStage {
+    fn drop(&mut self) {
+        if !self.keep { let _ = fs::remove_dir_all(&self.dir); }
+    }
+}
+
+pub fn prepare_external_import_checked(
+    src: &Path, work_root: &Path, check: crate::vision::Check<'_>,
+) -> Result<ExternalImportResult, String> {
+    check()?;
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
@@ -2492,12 +2562,25 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         .unwrap_or(0);
     let seq = IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_dir = work_root.join(format!("import-{ts}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(work_root).map_err(|e| format!("Failed creating import root: {e}"))?;
+    fs::create_dir(&job_dir).map_err(|e| format!("Failed creating import dir: {e}"))?;
+    let mut stage = ImportStage { dir: job_dir, keep: false };
+    let result = decode_external_import(src, &ext, stem, &stage.dir, check)?;
+    check()?;
+    stage.keep = true;
+    Ok(result)
+}
+
+fn decode_external_import(
+    src: &Path, ext: &str, stem: String, job_dir: &Path, check: crate::vision::Check<'_>,
+) -> Result<ExternalImportResult, String> {
     let mut warnings = Vec::new();
-    fs::create_dir_all(&job_dir).map_err(|e| format!("Failed creating import dir: {e}"))?;
 
     if ext == "psd" || ext == "psb" {
         let mut fallback_meta: Option<PsdResourceMeta> = None;
-        match read_psd_layers(src, &job_dir, &mut warnings) {
+        let layers = read_psd_layers_checked(src, job_dir, &mut warnings, check);
+        check()?;
+        match layers {
             Ok((w, h, bit_depth, layers, res_meta)) if !layers.is_empty() => {
                 warnings.extend(res_meta.warnings);
                 let label = if ext == "psb" {
@@ -2529,13 +2612,13 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
             Err(PsdLayerError::CumulativeLimit(warning)) => warnings.push(warning.into()),
             Err(PsdLayerError::Decode(err)) => warnings.push(format!("PSD layers could not be imported. Using the flat composite. {err}")),
         }
-        let res_meta = fallback_meta.unwrap_or_else(|| extract_psd_resource_meta_from_file(src, &job_dir));
+        let res_meta = fallback_meta.unwrap_or_else(|| extract_psd_resource_meta_from_file(src, job_dir));
         warnings.extend(res_meta.warnings);
         // Pure-Rust merged composite fallback for flattened PSD/PSB (works on macOS, Linux, Windows!)
         let out_png = job_dir.join(format!("{stem}.png"));
         if decode_psd_composite_to_png(src, &out_png).is_err() {
             #[cfg(target_os = "macos")]
-            sips_to_png(src, &out_png)?;
+            sips_to_png(check, src, &out_png)?;
             #[cfg(not(target_os = "macos"))]
             return Err(format!("Could not decode PSD/PSB composite from {}", src.display()));
         }
@@ -2571,7 +2654,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         };
         #[cfg(not(target_os = "macos"))]
         let rsvg_bin = "rsvg-convert";
-        let status = crate::cli_command(rsvg_bin)
+        let status = crate::vision::command_output(check, crate::cli_command(rsvg_bin)
             .args([
                 "-w",
                 "2048",
@@ -2579,8 +2662,8 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                 "-o",
                 out_png.to_string_lossy().as_ref(),
                 src.to_string_lossy().as_ref(),
-            ])
-            .output();
+            ]));
+        check()?;
         if let Ok(out) = status {
             if out.status.success() && out_png.is_file() {
                 return Ok(ExternalImportResult {
@@ -2597,7 +2680,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                 });
             }
         }
-        sips_to_png(src, &out_png)?;
+        sips_to_png(check, src, &out_png)?;
         return Ok(ExternalImportResult {
             bit_depth: png_depth(&out_png)?,
             kind: "raster".into(),
@@ -2623,7 +2706,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
         };
         #[cfg(not(target_os = "macos"))]
         let pdftoppm = "pdftoppm";
-        let status = crate::cli_command(pdftoppm)
+        let status = crate::vision::command_output(check, crate::cli_command(pdftoppm)
             .args([
                 "-png",
                 "-r",
@@ -2635,8 +2718,8 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                 "-singlefile",
                 src.to_string_lossy().as_ref(),
                 prefix.to_string_lossy().as_ref(),
-            ])
-            .output();
+            ]));
+        check()?;
         if let Ok(out) = status {
             if out.status.success() && out_png.is_file() {
                 return Ok(ExternalImportResult {
@@ -2653,7 +2736,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
                 });
             }
         }
-        sips_to_png(src, &out_png)?;
+        sips_to_png(check, src, &out_png)?;
         return Ok(ExternalImportResult {
             bit_depth: png_depth(&out_png)?,
             kind: "raster".into(),
@@ -2671,8 +2754,9 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
     // Cross-platform pure-Rust decode first for GIF, BMP, PNG, JPEG, WebP;
     // macOS sips handles HEIC, HEIF, AVIF, and Camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RAF).
     let out_png = job_dir.join(format!("{stem}.png"));
-    if decode_with_image_crate_to_png(src, &out_png).is_err() {
-        sips_to_png(src, &out_png)?;
+    if decode_with_image_crate_to_png(check, src, &out_png).is_err() {
+        check()?;
+        sips_to_png(check, src, &out_png)?;
     }
     Ok(ExternalImportResult {
         bit_depth: png_depth(&out_png)?,
@@ -2690,6 +2774,7 @@ pub fn prepare_external_import(src: &Path, work_root: &Path) -> Result<ExternalI
 
 /// Convert a lossless PNG exported by GIMP worker into HEIC or PDF via macOS sips.
 pub fn convert_png_to_external_format(
+    check: crate::vision::Check<'_>,
     src_png: &Path,
     dest: &Path,
     format: &str,
@@ -2697,7 +2782,7 @@ pub fn convert_png_to_external_format(
 ) -> Result<u64, String> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (src_png, dest, quality);
+        let _ = (src_png, dest, quality, check);
         return Err(format!(
             "Exporting .{format} via Apple sips is only available on macOS; use PNG, JPEG, WebP, TIFF, PSD/PSB, or XCF on this platform."
         ));
@@ -2715,9 +2800,9 @@ pub fn convert_png_to_external_format(
             "--out",
             tmp.to_string_lossy().as_ref(),
         ]);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed invoking macOS sips for {format} export: {e}"))?;
+        let out = crate::vision::command_output(check, &mut cmd).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
         if !out.status.success() || !tmp.is_file() {
             let _ = fs::remove_file(&tmp);
             return Err(format!(
@@ -2807,6 +2892,7 @@ pub fn write_pure_rust_cmyk_tiff(
 /// Convert an opaque RGB image into a genuine 4-channel CMYK TIFF or JPEG via Apple ColorSync (`sips --matchTo`),
 /// with automatic pure-Rust CMYK TIFF fallback on non-Apple platforms!
 pub fn convert_rgb_to_cmyk_format(
+    check: crate::vision::Check<'_>,
     src_rgb: &Path,
     dest: &Path,
     target_format: &str,
@@ -2833,7 +2919,7 @@ pub fn convert_rgb_to_cmyk_format(
                 "--out",
                 tmp.to_string_lossy().as_ref(),
             ]);
-            if let Ok(out) = cmd.output() {
+            if let Ok(out) = crate::vision::command_output(check, &mut cmd) {
                 if out.status.success() && tmp.is_file() {
                     fs::rename(&tmp, dest)
                         .map_err(|e| format!("Failed finalizing CMYK {target_format}: {e}"))?;
@@ -2843,9 +2929,11 @@ pub fn convert_rgb_to_cmyk_format(
             let _ = fs::remove_file(&tmp);
         }
     }
+    check()?;
     let _ = (quality, icc_path);
     if target_format == "tiff" {
-        if let Ok((w, h, rgba)) = decode_png_to_rgba(src_rgb) {
+        if let Ok((w, h, rgba)) = decode_image_checked(src_rgb, check) {
+            check()?;
             return write_pure_rust_cmyk_tiff(dest, w, h, &rgba);
         }
     }
@@ -2857,7 +2945,7 @@ pub fn convert_rgb_to_cmyk_format(
 /// Pure-Rust Animated GIF89a encoder (6x6x6 RGB cube + 40 gray ramp, NETSCAPE2.0 loop, valid LZW).
 /// Works 100% offline on macOS, Linux, and Windows with zero external binaries or crates.
 pub fn write_animated_gif89a(
-    dest_path: &Path,
+    check: crate::vision::Check<'_>, dest_path: &Path,
     width: u16,
     height: u16,
     delay_cs: u16,
@@ -2891,9 +2979,10 @@ pub fn write_animated_gif89a(
         gct.push(v);
     }
 
-    let quantize_frame = |rgba: &[u8]| -> Vec<u8> {
+    let quantize_frame = |rgba: &[u8]| -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(pixel_count);
         for i in 0..pixel_count {
+            if i % 16384 == 0 { check()?; }
             let o = i * 4;
             let a = rgba[o + 3] as u32;
             // Matte semi-transparent pixels over deep studio dark
@@ -2912,11 +3001,11 @@ pub fn write_animated_gif89a(
                 out.push(ri * 36 + gi * 6 + bi);
             }
         }
-        out
+        Ok(out)
     };
 
     // Standard variable-width GIF LZW compressor (min_code_size = 8)
-    let lzw_compress = |indices: &[u8]| -> Vec<u8> {
+    let lzw_compress = |indices: &[u8]| -> Result<Vec<u8>, String> {
         let min_code_size: u8 = 8;
         let clear_code: u16 = 256;
         let eoi_code: u16 = 257;
@@ -2942,7 +3031,8 @@ pub fn write_animated_gif89a(
 
         if let Some(&first) = indices.first() {
             let mut prefix = first as u16;
-            for &k in &indices[1..] {
+            for (i, &k) in indices[1..].iter().enumerate() {
+                if i % 16384 == 0 { check()?; }
                 if let Some(&existing) = dict.get(&(prefix, k)) {
                     prefix = existing;
                 } else {
@@ -2977,7 +3067,7 @@ pub fn write_animated_gif89a(
             blocks.extend_from_slice(chunk);
         }
         blocks.push(0); // block terminator
-        blocks
+        Ok(blocks)
     };
 
     let mut gif = Vec::with_capacity(pixel_count * frames_rgba.len() / 2 + 1024);
@@ -3010,11 +3100,12 @@ pub fn write_animated_gif89a(
         gif.extend_from_slice(&width.to_le_bytes());
         gif.extend_from_slice(&height.to_le_bytes());
         gif.push(0x00); // no local color table, non-interlaced
-        let idx = quantize_frame(frame);
-        gif.extend_from_slice(&lzw_compress(&idx));
+        let idx = quantize_frame(frame)?;
+        gif.extend_from_slice(&lzw_compress(&idx)?);
     }
     gif.push(0x3B); // GIF Trailer
 
+    check()?;
     fs::write(dest_path, &gif).map_err(|e| format!("Failed writing animated GIF: {e}"))?;
     Ok(gif.len() as u64)
 }
@@ -3370,6 +3461,24 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_psd_import_removes_partially_decoded_layers() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-cancel-psd"));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("layers.psd");
+        fs::write(&path, solid_psd(4, 1, 2, None)).unwrap();
+        let check = || {
+            if fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().join("psd-layer-000.png").is_file()) {
+                return Err("Operation cancelled".into());
+            }
+            Ok(())
+        };
+        assert_eq!(prepare_external_import_checked(&path, &dir, &check).unwrap_err(), "Operation cancelled");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(path.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wave3b_psd_short_mask_uses_enclosing_rect_with_padding_or_parameters() {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("nc-short-mask"));
         fs::create_dir_all(&dir).unwrap();
@@ -3564,7 +3673,7 @@ mod tests {
         let out = dir.join("anim.gif");
         let f1 = vec![40u8, 120, 240, 255].repeat(32 * 24);
         let f2 = vec![240u8, 80, 140, 255].repeat(32 * 24);
-        let sz = write_animated_gif89a(&out, 32, 24, 10, &[f1, f2]).expect("write gif");
+        let sz = write_animated_gif89a(&|| Ok(()), &out, 32, 24, 10, &[f1, f2]).expect("write gif");
         assert!(sz > 800);
         let bytes = fs::read(&out).unwrap();
         assert_eq!(&bytes[..6], b"GIF89a");
@@ -3762,7 +3871,7 @@ mod tests {
                 .output()
                 .expect("rgb jpg");
             assert!(s1.status.success());
-            let bytes = convert_rgb_to_cmyk_format(&rgb_jpg, &cmyk_tif, "tiff", 95, None)
+            let bytes = convert_rgb_to_cmyk_format(&|| Ok(()), &rgb_jpg, &cmyk_tif, "tiff", 95, None)
                 .expect("CMYK TIFF export");
             assert!(bytes > 100);
             let probe = crate::cli_command("/usr/bin/sips")
@@ -4178,7 +4287,7 @@ mod tests {
             &layers,
             &comp,
             None,
-            PsdMetadata { icc: fake_icc, ..Default::default() },
+            PsdMetadata { icc: fake_icc, ..Default::default() }, &|| Ok(()),
         )
         .unwrap();
         let res = prepare_external_import(&psd_path, &dir.join("work")).unwrap();

@@ -129,7 +129,7 @@ impl Operation {
     }
 
     fn check(guard: &super::NativeDocumentGuard) -> Result<(), HostError> {
-        if matches!(guard.restart, Some(super::RestartKind::Full))
+        if matches!(guard.restart, Some(super::RestartKind::Full(_)))
             || guard.operations.current().is_some_and(|op| op.cancelled && (op.cleanup_depth == 0 || guard.restart.is_some()))
         {
             return Err(HostError::new("CANCELLED", "Engine operation cancelled"));
@@ -146,7 +146,7 @@ impl Operation {
 
     fn lock_active(&self) -> Result<std::sync::MutexGuard<'_, super::NativeDocumentGuard>, String> {
         let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(guard.restart, Some(super::RestartKind::Full)) || !guard.operations.running.iter().any(|op| op.id == self.id && !op.cancelled) {
+        if matches!(guard.restart, Some(super::RestartKind::Full(_))) || !guard.operations.running.iter().any(|op| op.id == self.id && !op.cancelled) {
             return Err("CANCELLED: Engine operation cancelled".into());
         }
         Ok(guard)
@@ -168,7 +168,7 @@ impl Operation {
         launch()
     }
 
-    // Both publication paths install a complete file without replacing a destination.
+    // false means AlreadyExists: publish_numbered can safely try the next suffix.
     pub(super) fn publish_new(&self, staged: &super::ExportStage, dest: &Path) -> Result<bool, String> {
         self.publish_with_link(staged, dest, |src, dst| std::fs::hard_link(src, dst))
     }
@@ -177,10 +177,27 @@ impl Operation {
         &self, staged: &super::ExportStage, dest: &Path,
         link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<bool, String> {
+        self.publish_with(staged, dest, link, rename_exclusive, |src, dst| {
+            let mut buf = vec![0; 128 * 1024];
+            loop {
+                self.check_active()?;
+                let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 { return Ok(()); }
+                dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+        })
+    }
+
+    fn publish_with(
+        &self, staged: &super::ExportStage, dest: &Path,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        mut copy: impl FnMut(&mut std::fs::File, &mut std::fs::File) -> Result<(), String>,
+    ) -> Result<bool, String> {
         use std::io::ErrorKind;
+        let failure = |e| format!("Failed publishing {}: {e}", dest.display());
         let guard = self.lock_active()?;
         let path = staged.verified_path()?;
-        let failure = |e| format!("Failed publishing {}: {e}", dest.display());
         match link(path, dest) {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
@@ -188,34 +205,54 @@ impl Operation {
             Err(e) => return Err(failure(e)),
         }
         drop(guard);
-        self.publish_copy(staged, dest, |src, dst| std::io::copy(src, dst))
-    }
 
-    // A pathname identity check followed by unlink still has a replacement
-    // race. Never create or clean up a partial file at the public path.
-    fn publish_copy(
-        &self, staged: &super::ExportStage, dest: &Path,
-        copy: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>,
-    ) -> Result<bool, String> {
-        let failure = |e| format!("Failed publishing {}: {e}", dest.display());
-        let mut source = std::fs::File::open(staged.verified_path()?).map_err(failure)?;
+        let mut source = std::fs::File::open(path).map_err(failure)?;
         if !staged.matches_file(&source.metadata().map_err(failure)?) {
             return Err("Export staging file was replaced".into());
         }
         let parent = dest.parent().unwrap_or(Path::new("."));
         let mut private = super::ExportStage::create(parent, dest.extension().and_then(|s| s.to_str()).unwrap_or("png"))?;
         let output = private.create_file()?;
-        // A slow network copy must not pin the document/cancellation mutex.
-        copy(&mut source, output)
-            .and_then(|_| output.flush())
-            .and_then(|_| output.sync_all())
-            .map_err(failure)?;
-        let _guard = self.lock_active()?;
-        match rename_exclusive(private.verified_path()?, dest) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(failure(e)),
+        let mut write = |src: &mut std::fs::File, dst: &mut std::fs::File| {
+            copy(src, dst).map_err(|e| format!("Failed publishing {}: {e}", dest.display()))?;
+            dst.flush().and_then(|_| dst.sync_all()).map_err(failure)?;
+            self.check_active()
+        };
+        write(&mut source, output)?;
+        let guard = self.lock_active()?;
+        match rename(private.verified_path()?, dest) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) if exclusive_unavailable(&e) => {}
+            Err(e) => return Err(failure(e)),
         }
+        drop(guard);
+
+        // exFAT may support neither links nor no-replace rename. Read back
+        // the verified private copy, and reserve the public name exclusively.
+        let mut src = std::fs::File::open(private.verified_path()?).map_err(failure)?;
+        if !private.matches_file(&src.metadata().map_err(failure)?) {
+            return Err("Export staging file was replaced".into());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // GENERIC_WRITE | DELETE, for deletion by handle on failure.
+            options.share_mode(0).access_mode(0x40000000 | 0x00010000);
+        }
+        self.check_active()?;
+        let mut dest_file = match options.open(dest) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(failure(e)),
+        };
+        if let Err(err) = write(&mut src, &mut dest_file) {
+            remove_partial(&dest_file, dest);
+            return Err(err);
+        }
+        Ok(true)
     }
 
     // Admission and the final atomic rename are serialized with cancellation.
@@ -226,8 +263,33 @@ impl Operation {
     }
 }
 
-// std::fs::rename can replace a concurrent writer. Use the OS no-replace
-// primitive on the destination filesystem, failing closed if unsupported.
+// Keep the newly created handle live so its inode cannot be reused.
+// Never follow a replacement symlink, even one pointing at our file.
+#[cfg(unix)]
+fn remove_partial(file: &std::fs::File, dest: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let (Ok(owned), Ok(current)) = (file.metadata(), dest.symlink_metadata()) {
+        if current.nlink() == 1 && (owned.dev(), owned.ino()) == (current.dev(), current.ino()) {
+            let _ = std::fs::remove_file(dest);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_partial(file: &std::fs::File, _: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(file: *mut std::ffi::c_void, class: u32, info: *const u8, size: u32) -> i32;
+    }
+    // SAFETY: FileDispositionInfo takes a FILE_DISPOSITION_INFO (one BOOLEAN).
+    unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, &1, 1); }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_partial(_: &std::fs::File, _: &Path) {}
+
+// std::fs::rename can replace a concurrent writer. Use the OS no-replace primitive.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_exclusive(src: &Path, dest: &Path) -> std::io::Result<()> {
     use std::ffi::{c_char, CString};
@@ -281,17 +343,23 @@ fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
 
 fn link_unavailable(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    if matches!(error.kind(), ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::CrossesDevices) {
+    error.kind() == ErrorKind::PermissionDenied || exclusive_unavailable(error)
+        || (cfg!(windows) && error.raw_os_error() == Some(1314))
+}
+
+fn exclusive_unavailable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(error.kind(), ErrorKind::Unsupported | ErrorKind::CrossesDevices) {
         return true;
     }
     // Some platforms map these to Uncategorized instead of Unsupported.
     match error.raw_os_error() {
         #[cfg(target_os = "macos")]
-        Some(45 | 78 | 102) => true, // ENOTSUP, ENOSYS, EOPNOTSUPP
+        Some(22 | 45 | 78 | 102) => true, // EINVAL, ENOTSUP, ENOSYS, EOPNOTSUPP
         #[cfg(target_os = "linux")]
-        Some(38 | 95) => true, // ENOSYS, EOPNOTSUPP
+        Some(22 | 38 | 95) => true, // EINVAL, ENOSYS, EOPNOTSUPP
         #[cfg(windows)]
-        Some(1 | 17 | 50 | 1314) => true, // invalid function, different device, unsupported, privilege
+        Some(1 | 17 | 50 | 87) => true, // invalid function, different device, unsupported, invalid parameter
         _ => false,
     }
 }
@@ -1529,16 +1597,16 @@ mod tests {
             let docs = crate::UncertainDocs::default();
             let op = Operation::begin(&docs, "export").unwrap();
             let dest = dir.join(format!("{case}.png"));
-            let result = op.publish_copy(&staged, &dest, |src, out| {
-                out.write_all(b"partial")?;
+            let result = op.publish_with(&staged, &dest, |_, _| Err(std::io::ErrorKind::Unsupported.into()), rename_exclusive, |src, out| {
+                out.write_all(b"partial").unwrap();
                 assert!(!dest.exists());
-                std::fs::write(&dest, b"other writer")?;
+                std::fs::write(&dest, b"other writer").unwrap();
                 match case {
-                    "failure" => return Err(std::io::ErrorKind::StorageFull.into()),
+                    "failure" => return Err(std::io::ErrorKind::StorageFull.to_string()),
                     "cancel" => docs.lock().unwrap().operations.cancel_all(),
                     _ => {}
                 }
-                std::io::copy(src, out)
+                std::io::copy(src, out).map(|_| ()).map_err(|e| e.to_string())
             });
             match case {
                 "failure" => assert!(result.unwrap_err().contains("Failed publishing")),
@@ -1550,6 +1618,76 @@ mod tests {
         drop(staged);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exfat_exclusive_create_handles_collisions_cancellation_and_replacement() {
+        use std::fs;
+        fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+            #[cfg(target_os = "macos")]
+            return Err(std::io::Error::from_raw_os_error(45));
+            #[cfg(not(target_os = "macos"))]
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        let dir = env::temp_dir().join(crate::unique_work_stem("exfat"));
+        fs::create_dir(&dir).unwrap();
+        for case in ["success", "collision", "failure", "cancel", "replacement", "linked"] {
+            let docs = crate::UncertainDocs::default();
+            let op = Operation::begin(&docs, "export").unwrap();
+            let mut staged = crate::ExportStage::new(&dir, "png").unwrap();
+            staged.create_file().unwrap().write_all(b"encoded").unwrap();
+            let dest = dir.join("image.png");
+            if case == "collision" { fs::write(&dest, b"existing").unwrap(); }
+            let mut copies = 0;
+            let result = op.publish_with(&staged, &dest, unsupported, unsupported, |src, out| {
+                copies += 1;
+                if copies == 2 && case != "success" {
+                    out.write_all(b"partial").unwrap();
+                    if case == "cancel" {
+                        docs.lock().unwrap().operations.cancel_all();
+                        return Ok(());
+                    }
+                    #[cfg(unix)]
+                    if case == "replacement" {
+                        fs::remove_file(&dest).unwrap();
+                        fs::write(&dest, b"replacement").unwrap();
+                    }
+                    #[cfg(unix)]
+                    if case == "linked" { fs::hard_link(&dest, dir.join("other.png")).unwrap(); }
+                    return Err("copy failed".into());
+                }
+                std::io::copy(src, out).unwrap();
+                Ok(())
+            });
+            drop(staged);
+            match case {
+                "success" => {
+                    assert!(result.unwrap());
+                    assert_eq!(copies, 2);
+                    assert_eq!(fs::read(&dest).unwrap(), b"encoded");
+                }
+                "collision" => {
+                    assert!(!result.unwrap());
+                    assert_eq!(fs::read(&dest).unwrap(), b"existing");
+                }
+                "replacement" if cfg!(unix) => {
+                    assert!(result.is_err());
+                    assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+                }
+                "linked" if cfg!(unix) => {
+                    assert!(result.is_err());
+                    assert_eq!(fs::read(&dest).unwrap(), b"partial");
+                    fs::remove_file(dir.join("other.png")).unwrap();
+                }
+                _ => {
+                    assert!(result.unwrap_err().contains(if case == "cancel" { "CANCELLED" } else { "copy failed" }));
+                    assert!(!dest.exists());
+                }
+            }
+            if dest.exists() { fs::remove_file(dest).unwrap(); }
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

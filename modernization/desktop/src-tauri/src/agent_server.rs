@@ -686,13 +686,15 @@ pub fn compact_scene_graph(snapshot: &Value) -> Value {
 /// Downscales RGBA8 image to fit `max_edge`, draws Set-of-Mark numbered bounding boxes onto pixels,
 /// and returns (out_w, out_h, png_bytes, legend_json).
 pub fn render_annotated_som_png(
+    check: crate::vision::Check<'_>,
     src_w: u32,
     src_h: u32,
     src_rgba: &[u8],
     layers: &[Value],
     max_edge: u32,
     annotate: bool,
-) -> (u32, u32, Vec<u8>, Vec<Value>) {
+) -> Result<(u32, u32, Vec<u8>, Vec<Value>), String> {
+    check()?;
     let max_e = max_edge.clamp(128, 2048);
     let scale = (max_e as f32 / src_w.max(src_h).max(1) as f32).min(1.0);
     let ow = ((src_w as f32 * scale).round() as u32).max(1);
@@ -700,6 +702,7 @@ pub fn render_annotated_som_png(
     let mut out = vec![0u8; (ow * oh * 4) as usize];
 
     for y in 0..oh {
+        check()?;
         let sy = ((y as f32 / oh as f32) * src_h as f32).min((src_h - 1) as f32) as u32;
         for x in 0..ow {
             let sx = ((x as f32 / ow as f32) * src_w as f32).min((src_w - 1) as f32) as u32;
@@ -734,6 +737,7 @@ pub fn render_annotated_som_png(
     collect_flat(layers, &mut flat);
 
     for (mark, node) in &flat {
+        check()?;
         let vis = node.get("visible").and_then(Value::as_bool).unwrap_or(true);
         let lx = node.get("offsetX").and_then(Value::as_i64).unwrap_or(0);
         let ly = node.get("offsetY").and_then(Value::as_i64).unwrap_or(0);
@@ -788,8 +792,8 @@ pub fn render_annotated_som_png(
         draw_tiny_number(&mut out, ow, oh, x0 + 3, y0 + 4, *mark);
     }
 
-    let png = crate::formats::encode_rgba_png(ow, oh, &out);
-    (ow, oh, png, legend)
+    let png = crate::formats::encode_rgba_png_checked(check, ow, oh, &out)?;
+    Ok((ow, oh, png, legend))
 }
 
 fn draw_tiny_number(buf: &mut [u8], w: u32, h: u32, x0: i32, y0: i32, num: usize) {
@@ -831,11 +835,13 @@ fn draw_tiny_number(buf: &mut [u8], w: u32, h: u32, x0: i32, y0: i32, num: usize
 
 /// Computes visual diff metrics + side-by-side Before | After PNG composite for agent self-verification!
 pub fn compute_visual_diff(
+    check: crate::vision::Check<'_>,
     w: u32,
     h: u32,
     before_rgba: &[u8],
     after_rgba: &[u8],
-) -> (f64, f64, [u32; 4], Vec<u8>) {
+) -> Result<(f64, f64, [u32; 4], Vec<u8>), String> {
+    check()?;
     let npix = (w as usize) * (h as usize);
     let mut changed = 0usize;
     let mut sum_delta = 0.0f64;
@@ -845,6 +851,7 @@ pub fn compute_visual_diff(
     let mut max_y = 0u32;
 
     for y in 0..h {
+        check()?;
         for x in 0..w {
             let i = ((y * w + x) * 4) as usize;
             if i + 4 > before_rgba.len() || i + 4 > after_rgba.len() {
@@ -881,6 +888,7 @@ pub fn compute_visual_diff(
     let out_w = hw * 2 + 2;
     let mut sbs = vec![255u8; (out_w * hh * 4) as usize];
     for y in 0..hh {
+        check()?;
         let sy = ((y as f32 / hh as f32) * h as f32).min((h - 1) as f32) as u32;
         for x in 0..hw {
             let sx = ((x as f32 / hw as f32) * w as f32).min((w - 1) as f32) as u32;
@@ -900,8 +908,8 @@ pub fn compute_visual_diff(
             sbs[ci..ci + 4].copy_from_slice(&[56, 189, 248, 255]);
         }
     }
-    let png = crate::formats::encode_rgba_png(out_w, hh, &sbs);
-    (changed_pct, mean_delta, bbox, png)
+    let png = crate::formats::encode_rgba_png_checked(check, out_w, hh, &sbs)?;
+    Ok((changed_pct, mean_delta, bbox, png))
 }
 
 pub fn encode_base64_str(input: &[u8]) -> String {
@@ -2208,12 +2216,14 @@ where
 /// Applies a normalized Vision-LLM bounding box [nx, ny, nw, nh] onto a foreground matte
 /// so only the named object inside the box stays masked cleanly with soft feathered edges.
 pub fn apply_semantic_box_to_matte(
+    check: crate::vision::Check<'_>,
     matte_rgba: &[u8],
     w: usize,
     h: usize,
     box_norm: [f32; 4],
     feather_px: f32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    check()?;
     let x0 = (box_norm[0].clamp(0.0, 1.0) * w as f32) as f32;
     let y0 = (box_norm[1].clamp(0.0, 1.0) * h as f32) as f32;
     let x1 = ((box_norm[0] + box_norm[2]).clamp(0.0, 1.0) * w as f32) as f32;
@@ -2221,6 +2231,7 @@ pub fn apply_semantic_box_to_matte(
     let f = feather_px.max(1.0);
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
+        check()?;
         let fy = y as f32;
         let wy = ((fy - y0) / f).clamp(0.0, 1.0).min(((y1 - fy) / f).clamp(0.0, 1.0));
         for x in 0..w {
@@ -2235,7 +2246,7 @@ pub fn apply_semantic_box_to_matte(
             out[i + 3] = v;
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn save_json_file(path: &Path, val: &Value) -> Result<(), String> {
@@ -2630,12 +2641,12 @@ mod tests {
             "id": "layer-1", "name": "Hero", "visible": true,
             "offsetX": 12, "offsetY": 10, "width": 28, "height": 20
         })];
-        let (ow, oh, som_png, legend) = render_annotated_som_png(w, h, &after, &layers, 256, true);
+        let (ow, oh, som_png, legend) = render_annotated_som_png(&|| Ok(()), w, h, &after, &layers, 256, true).unwrap();
         assert_eq!((ow, oh), (64, 48));
         assert!(som_png.starts_with(&[137, 80, 78, 71]));
         assert_eq!(legend.len(), 1);
 
-        let (pct, delta, bbox, diff_png) = compute_visual_diff(w, h, &before, &after);
+        let (pct, delta, bbox, diff_png) = compute_visual_diff(&|| Ok(()), w, h, &before, &after).unwrap();
         assert!(pct > 15.0 && delta > 5.0);
         assert_eq!(bbox, [12, 10, 28, 20]);
         assert!(diff_png.starts_with(&[137, 80, 78, 71]));

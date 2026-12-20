@@ -279,6 +279,10 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
     IDENTITY_CORNERS.map((p) => [p[0], p[1]])
   );
   const [mesh, setMesh] = useState<Array<[number, number]>>(() => makeIdentityMesh());
+  const meshRef = useRef({ mode, corners, mesh });
+  React.useLayoutEffect(() => {
+    meshRef.current = { mode, corners, mesh };
+  }, [mode, corners, mesh]);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [previewSize, setPreviewSize] = useState<{ w: number; h: number }>({ w: 680, h: 420 });
@@ -317,7 +321,8 @@ export const MeshWarpDialog: React.FC<MeshWarpDialogProps> = ({
         disposeCachedWarp(glCacheRef.current, false);
         glCacheRef.current = initCachedWarpGl(canvasRef.current, buf.previewCanvas);
         if (glCacheRef.current) {
-          drawCachedWarp(glCacheRef.current, pw, ph, mode, corners, mesh);
+          const live = meshRef.current;
+          drawCachedWarp(glCacheRef.current, pw, ph, live.mode, live.corners, live.mesh);
         }
       }
     }).catch(() => {});

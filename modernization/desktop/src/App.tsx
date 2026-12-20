@@ -946,7 +946,9 @@ export const App: React.FC = () => {
   const restartOperationRef = useRef<number | undefined>(undefined);
   const [restartReason, setRestartReason] = useState<string | null>(null);
   const restartConfirmRef = useRef<HTMLDialogElement | null>(null);
-  const [busyCmd, setBusyCmd] = useState(false);
+  const [commandRunning, setBusyCmd] = useState(false);
+  const [restartRunning, setRestartRunning] = useState(false);
+  const busyCmd = commandRunning || restartRunning;
   const [slowWorkerReq, setSlowWorkerReq] = useState<ActiveWorkerRequestInfo | null>(null);
   const [politeAnnouncement, setPoliteAnnouncement] = useState("");
   const [opacityDraft, setOpacityDraft] = useState<number | null>(null);
@@ -6229,6 +6231,7 @@ export const App: React.FC = () => {
   }, [restartConfirmOpen]);
 
   const handleRestartWorker = useCallback(async (confirmedDiscard = false, cancelActiveOnly?: boolean, operationId?: number) => {
+    if (restartingWorkerRef.current) return;
     // Capture currently open tabs so Restart Engine automatically reopens their latest
     // recovery checkpoints (or clean source files) without ever suggesting an internal recovery path!
     const safeUserPath = (p?: string) => (p && !isInternalRecoveryPath(p) ? p : "");
@@ -6262,14 +6265,17 @@ export const App: React.FC = () => {
       setRestartConfirmOpen(true);
       return;
     }
-    setSlowWorkerReq(null);
     setRestartConfirmOpen(false);
     restartingWorkerRef.current = true;
-    setBusyCmd(true);
+    // Recovery has its own busy lifetime. A failed cancel must leave the
+    // original command and its retry control alone until that command settles.
+    setRestartRunning(true);
     setBanner(null);
     try {
       const status = await restartWorker(confirmedDiscard, restartSessionRef.current, restartCancelOnlyRef.current, restartOperationRef.current);
       // Only a completed restart retires the old session's dialogs and print.
+      setSlowWorkerReq(null);
+      setBusyCmd(false);
       setCreativeFxOpen(false);
       printRequestRef.current += 1;
       creativePipelineRef.current = null;
@@ -6369,11 +6375,22 @@ export const App: React.FC = () => {
       setBanner({ severity: failedCount || lostCount ? "warning" : "info", message: report });
       announce(report);
     } catch (err) {
-      if (String(err) === "NO_ACTIVE_REQUEST" || String(err) === "OPERATION_CANCELLED") {
+      const code = (err instanceof Error ? err.message : String(err)).split(":", 1)[0];
+      if (code === "CANCEL_FAILED" || code === "CANCEL_IN_PROGRESS") {
+        restartCancelOnlyRef.current = false;
+        const failed = code === "CANCEL_FAILED";
+        const message = failed
+          ? "Could not cancel the operation. It may still be running. Try again."
+          : "Cancellation is still in progress. Wait a moment before retrying.";
+        setBanner({ severity: failed ? "error" : "info", message });
+        announce(message);
+        return;
+      }
+      if (code === "NO_ACTIVE_REQUEST" || code === "OPERATION_CANCELLED") {
         restartCancelOnlyRef.current = false;
         setSlowWorkerReq(null);
         setRestartConfirmOpen(false);
-        const msg = String(err) === "OPERATION_CANCELLED"
+        const msg = code === "OPERATION_CANCELLED"
           ? "Operation cancelled." : "Engine operation already finished. Worker left running.";
         setBanner({ severity: "info", message: msg });
         announce(msg);
@@ -6400,7 +6417,7 @@ export const App: React.FC = () => {
       });
     } finally {
       restartingWorkerRef.current = false;
-      setBusyCmd(creativePipelineRef.current !== null);
+      setRestartRunning(false);
     }
   }, [announce, markDocumentUncertain, openAnyPath, restorePreMaskColorsIfNeeded, worker?.session]);
 
@@ -9340,7 +9357,7 @@ export const App: React.FC = () => {
         setBanner({ severity: "error", message: `Print failed: ${String(err)}` });
       }
     } finally {
-      if (!restartingWorkerRef.current) setBusyCmd(false);
+      setBusyCmd(false);
     }
   }, [cancelBlendModePreview, doc]);
 
@@ -18004,7 +18021,7 @@ export const App: React.FC = () => {
             } finally {
               if (creativePipelineRef.current === run) {
                 creativePipelineRef.current = null;
-                if (!restartingWorkerRef.current) setBusyCmd(false);
+                setBusyCmd(false);
               }
             }
           }}

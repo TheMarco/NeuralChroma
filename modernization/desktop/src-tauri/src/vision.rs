@@ -69,14 +69,86 @@ pub fn find_macos_helper() -> Option<PathBuf> {
     }
 }
 
-pub fn run_macos_helper(args: &[&str]) -> Result<Value, String> {
+pub(crate) type Check<'a> = &'a dyn Fn() -> Result<(), String>;
+
+fn spawn_helper(check: Check<'_>, command: &mut std::process::Command) -> Result<std::process::Child, String> {
+    check()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn().map_err(|e| format!("Failed launching {}: {e}", command.get_program().to_string_lossy()))
+}
+
+fn wait_helper(check: Check<'_>, mut child: std::process::Child) -> Result<std::process::ExitStatus, String> {
+    loop {
+        match check().and_then(|_| child.try_wait().map_err(|e| e.to_string())) {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                #[cfg(unix)]
+                {
+                    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+                    // SAFETY: the unreaped child leads its own process group.
+                    unsafe { kill(-(child.id() as i32), 9); }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
+}
+
+// Clipboard owners can outlive their launcher. Preserve direct file redirection.
+#[cfg(target_os = "linux")]
+pub(crate) fn command_status(
+    check: Check<'_>, command: &mut std::process::Command,
+) -> Result<std::process::ExitStatus, String> {
+    wait_helper(check, spawn_helper(check, command)?)
+}
+
+// Drain both pipes concurrently for large OCR results. A descendant may hold
+// a pipe even after the child exits, so never join readers on cancellation.
+pub(crate) fn command_output(
+    check: Check<'_>, command: &mut std::process::Command,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = tx.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        rx
+    }
+    let mut child = spawn_helper(check, command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let out = drain(child.stdout.take().unwrap());
+    let err = drain(child.stderr.take().unwrap());
+    let status = wait_helper(check, child)?;
+    let receive = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| loop {
+        check()?;
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(result) => break result.map_err(|e| e.to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Err("Helper pipe reader stopped".into()),
+        }
+    };
+    let stdout = receive(out)?;
+    let stderr = receive(err)?;
+    check()?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+pub fn run_macos_helper(check: Check<'_>, args: &[&str]) -> Result<Value, String> {
+    check()?;
     let helper = find_macos_helper().ok_or_else(|| {
         "Apple Vision / Metal helper (neuralchroma-macos-helper) not found in bundle".to_string()
     })?;
-    let out = crate::cli_command(&helper)
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed launching neuralchroma-macos-helper: {e}"))?;
+    let out = command_output(check, crate::cli_command(&helper).args(args))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("neuralchroma-macos-helper failed: {}", stderr.trim()));
@@ -150,11 +222,13 @@ fn lab_to_rgb(l: f64, a: f64, b: f64) -> (u8, u8, u8) {
     )
 }
 
-fn lab_stats(rgba: &[u8]) -> ([f64; 3], [f64; 3]) {
+fn lab_stats(check: Check<'_>, rgba: &[u8]) -> Result<([f64; 3], [f64; 3]), String> {
+    check()?;
     let mut sum = [0.0f64; 3];
     let mut sum_sq = [0.0f64; 3];
     let mut count = 0.0f64;
-    for px in rgba.chunks_exact(4) {
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        if i % 4096 == 0 { check()?; }
         if px[3] < 16 {
             continue;
         }
@@ -168,7 +242,7 @@ fn lab_stats(rgba: &[u8]) -> ([f64; 3], [f64; 3]) {
         count += 1.0;
     }
     if count < 1.0 {
-        return ([50.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        return Ok(([50.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
     }
     let mut mean = [0.0; 3];
     let mut std = [1.0; 3];
@@ -177,14 +251,15 @@ fn lab_stats(rgba: &[u8]) -> ([f64; 3], [f64; 3]) {
         let var = (sum_sq[c] / count - mean[c] * mean[c]).max(1e-4);
         std[c] = var.sqrt();
     }
-    (mean, std)
+    Ok((mean, std))
 }
 
 /// Transfers CIE L*a*b* color mood (mean + spread) from `ref_rgba` onto `src_rgba` in-place.
-pub fn reinhard_match_color_rgba(src_rgba: &mut [u8], ref_rgba: &[u8], strength: f32) {
+pub fn reinhard_match_color_rgba(check: Check<'_>, src_rgba: &mut [u8], ref_rgba: &[u8], strength: f32) -> Result<(), String> {
+    check()?;
     let mix = (strength as f64).clamp(0.0, 1.0);
-    let (s_mean, s_std) = lab_stats(src_rgba);
-    let (r_mean, r_std) = lab_stats(ref_rgba);
+    let (s_mean, s_std) = lab_stats(check, src_rgba)?;
+    let (r_mean, r_std) = lab_stats(check, ref_rgba)?;
 
     // Prevent extreme chromatic blow-up on near-monochrome inputs
     let ratio = [
@@ -193,7 +268,8 @@ pub fn reinhard_match_color_rgba(src_rgba: &mut [u8], ref_rgba: &[u8], strength:
         (r_std[2] / s_std[2]).clamp(0.25, 2.5),
     ];
 
-    for px in src_rgba.chunks_exact_mut(4) {
+    for (i, px) in src_rgba.chunks_exact_mut(4).enumerate() {
+        if i % 4096 == 0 { check()?; }
         if px[3] == 0 {
             continue;
         }
@@ -206,13 +282,15 @@ pub fn reinhard_match_color_rgba(src_rgba: &mut [u8], ref_rgba: &[u8], strength:
         px[1] = (px[1] as f64 * (1.0 - mix) + tg as f64 * mix).round().clamp(0.0, 255.0) as u8;
         px[2] = (px[2] as f64 * (1.0 - mix) + tb as f64 * mix).round().clamp(0.0, 255.0) as u8;
     }
+    Ok(())
 }
 
 // --- Pure-Rust Select & Mask / Refine Edge & Foreground Color Decontamination ---
 
-fn blur_f32_separable(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+fn blur_f32_separable(check: Check<'_>, src: &[f32], w: usize, h: usize, radius: usize) -> Result<Vec<f32>, String> {
+    check()?;
     if radius == 0 || w <= 1 || h <= 1 {
-        return src.to_vec();
+        return Ok(src.to_vec());
     }
     let mut cur = src.to_vec();
     let mut tmp = vec![0.0f32; w * h];
@@ -222,6 +300,7 @@ fn blur_f32_separable(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
 
     for _pass in 0..3 {
         for y in 0..h {
+            check()?;
             let row = &cur[y * w..(y + 1) * w];
             let mut acc = 0.0f32;
             for x in -r..=r {
@@ -235,6 +314,7 @@ fn blur_f32_separable(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
             }
         }
         for x in 0..w {
+            check()?;
             let mut acc = 0.0f32;
             for y in -r..=r {
                 acc += tmp[y.clamp(0, h as isize - 1) as usize * w + x];
@@ -248,12 +328,13 @@ fn blur_f32_separable(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32
         }
         cur.copy_from_slice(&out);
     }
-    out
+    Ok(out)
 }
 
 /// Refines a 0..255 matte with Smooth, Shift Edge (-1..+1), Contrast (0..1), Feather (px),
 /// and optional foreground edge color decontamination on `src_rgba`.
 pub fn refine_matte_and_decontaminate(
+    check: Check<'_>,
     src_rgba: &mut [u8],
     matte_gray: &[u8],
     w: usize,
@@ -263,7 +344,8 @@ pub fn refine_matte_and_decontaminate(
     contrast: f32,
     shift_edge: f32,
     decontaminate: f32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    check()?;
     let n = w * h;
     let mut m: Vec<f32> = matte_gray.iter().take(n).map(|&v| v as f32 / 255.0).collect();
     if m.len() < n {
@@ -272,15 +354,16 @@ pub fn refine_matte_and_decontaminate(
 
     // 1. Smooth jagged mask edges
     if smooth_px >= 0.5 {
-        m = blur_f32_separable(&m, w, h, smooth_px.round() as usize);
+        m = blur_f32_separable(check, &m, w, h, smooth_px.round() as usize)?;
     }
 
     // 2. Shift Edge (-1.0 shrink / erode .. +1.0 expand / dilate)
     if shift_edge.abs() > 0.01 {
         let spread = (shift_edge.abs() * 14.0).round().max(1.0) as usize;
-        let blurred = blur_f32_separable(&m, w, h, spread);
+        let blurred = blur_f32_separable(check, &m, w, h, spread)?;
         let bias = shift_edge * 0.45;
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             m[i] = (blurred[i] + bias).clamp(0.0, 1.0);
         }
     }
@@ -288,14 +371,15 @@ pub fn refine_matte_and_decontaminate(
     // 3. Contrast push around 0.5 midpoint
     if contrast > 0.01 {
         let gain = 1.0 + contrast.clamp(0.0, 1.0) * 6.0;
-        for v in &mut m {
+        for (i, v) in m.iter_mut().enumerate() {
+            if i % 4096 == 0 { check()?; }
             *v = ((*v - 0.5) * gain + 0.5).clamp(0.0, 1.0);
         }
     }
 
     // 4. Feather
     if feather_px >= 0.5 {
-        m = blur_f32_separable(&m, w, h, feather_px.round() as usize);
+        m = blur_f32_separable(check, &m, w, h, feather_px.round() as usize)?;
     }
 
     // 5. Edge color decontamination: pull semi-transparent hair/edge RGB toward nearby opaque core
@@ -306,6 +390,7 @@ pub fn refine_matte_and_decontaminate(
         let mut core_b = vec![0.0f32; n];
         let mut core_w = vec![0.0f32; n];
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             let wt = if m[i] > 0.85 { 1.0 } else { 0.0 };
             core_w[i] = wt;
             core_r[i] = src_rgba[i * 4] as f32 * wt;
@@ -313,11 +398,12 @@ pub fn refine_matte_and_decontaminate(
             core_b[i] = src_rgba[i * 4 + 2] as f32 * wt;
         }
         let rad = 8usize;
-        let br = blur_f32_separable(&core_r, w, h, rad);
-        let bg = blur_f32_separable(&core_g, w, h, rad);
-        let bb = blur_f32_separable(&core_b, w, h, rad);
-        let bw = blur_f32_separable(&core_w, w, h, rad);
+        let br = blur_f32_separable(check, &core_r, w, h, rad)?;
+        let bg = blur_f32_separable(check, &core_g, w, h, rad)?;
+        let bb = blur_f32_separable(check, &core_b, w, h, rad)?;
+        let bw = blur_f32_separable(check, &core_w, w, h, rad)?;
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             if m[i] > 0.02 && m[i] < 0.88 && bw[i] > 0.01 {
                 let edge_factor = (1.0 - m[i]) * decon;
                 let nr = br[i] / bw[i];
@@ -336,9 +422,9 @@ pub fn refine_matte_and_decontaminate(
         }
     }
 
-    m.into_iter()
+    Ok(m.into_iter()
         .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
-        .collect()
+        .collect())
 }
 
 // --- Pure-Rust Adobe Photoshop .abr Brush Pack Parser (v1/v2 & v6+ 8BIM samp) ---
@@ -665,10 +751,11 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
 /// Offline Content-Aware Fill: fills masked pixels (`mask[i] == true`) cleanly using a multi-scale
 /// inward harmonic diffusion pyramid + boundary-ring texture patch synthesis so defects, text,
 /// wires, and photobombers vanish smoothly in milliseconds with zero cloud dependency.
-pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usize) {
+pub fn patchmatch_inpaint_rgba(check: Check<'_>, rgba: &mut [u8], mask: &[bool], w: usize, h: usize) -> Result<(), String> {
+    check()?;
     let n = w * h;
     if n == 0 || rgba.len() < n * 4 || mask.len() < n {
-        return;
+        return Ok(());
     }
     let mut min_x = w;
     let mut min_y = h;
@@ -676,6 +763,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
     let mut max_y = 0usize;
     let mut hole_count = 0usize;
     for y in 0..h {
+        check()?;
         for x in 0..w {
             if mask[y * w + x] {
                 hole_count += 1;
@@ -687,7 +775,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
         }
     }
     if hole_count == 0 {
-        return;
+        return Ok(());
     }
 
     // Work tightly around the hole ROI (+24px margin) for blazing speed even on 4K canvases!
@@ -704,6 +792,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
     let mut hole = vec![false; rw * rh];
 
     for y in 0..rh {
+        check()?;
         for x in 0..rw {
             let si = ((ry0 + y) * w + (rx0 + x)) * 4;
             let di = y * rw + x;
@@ -722,9 +811,11 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
     let mut frontier = Vec::with_capacity(rw + rh);
     let mut guard = 0usize;
     while remaining > 0 && guard < (rw + rh + 8) {
+        check()?;
         guard += 1;
         frontier.clear();
         for y in 0..rh {
+            check()?;
             for x in 0..rw {
                 let idx = y * rw + x;
                 if known[idx] {
@@ -779,7 +870,9 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
     // Phase 2: Iterative harmonic relaxation (Gauss-Seidel Laplace smoothing strictly inside hole)
     let iters = (rw.max(rh) / 2).clamp(16, 48);
     for _ in 0..iters {
+        check()?;
         for y in 1..rh.saturating_sub(1) {
+            check()?;
             for x in 1..rw.saturating_sub(1) {
                 let idx = y * rw + x;
                 if !hole[idx] {
@@ -799,6 +892,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
     // Phase 3: Texture-matched exemplar detail transfer from surrounding known ring (preserves grain!)
     let mut ring_samples: Vec<(usize, usize)> = Vec::new();
     for y in 2..rh.saturating_sub(2) {
+        check()?;
         for x in 2..rw.saturating_sub(2) {
             if !hole[y * rw + x] {
                 let near_hole = (y >= 4 && hole[(y - 4) * rw + x])
@@ -828,6 +922,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
             residuals.push(res);
         }
         for y in 0..rh {
+            check()?;
             for x in 0..rw {
                 let idx = y * rw + x;
                 if !hole[idx] {
@@ -844,6 +939,7 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
 
     // Write repaired pixels back into RGBA buffer
     for y in 0..rh {
+        check()?;
         for x in 0..rw {
             let idx = y * rw + x;
             if !hole[idx] {
@@ -856,12 +952,14 @@ pub fn patchmatch_inpaint_rgba(rgba: &mut [u8], mask: &[bool], w: usize, h: usiz
             rgba[di + 3] = work[idx * 4 + 3].round().clamp(0.0, 255.0) as u8;
         }
     }
+    Ok(())
 }
 
 /// On-device Apple Vision Face Landmarks Portrait Retouch:
 /// Edge-preserving skin smoothing strictly inside detected faces (preserving razor-sharp eyes & lips),
 /// subtle eye catchlight brightness boost, and natural lip vibrance.
 pub fn apply_portrait_retouch_rgba(
+    check: Check<'_>,
     rgba: &mut [u8],
     w: usize,
     h: usize,
@@ -869,10 +967,11 @@ pub fn apply_portrait_retouch_rgba(
     skin_smooth: f32,
     eye_brighten: f32,
     lip_vibrance: f32,
-) {
+) -> Result<(), String> {
+    check()?;
     let n = w * h;
     if n == 0 || rgba.len() < n * 4 || faces.is_empty() {
-        return;
+        return Ok(());
     }
     let smooth = skin_smooth.clamp(0.0, 1.0);
     let eyes = eye_brighten.clamp(0.0, 1.0);
@@ -909,21 +1008,23 @@ pub fn apply_portrait_retouch_rgba(
         let mut g = vec![0.0f32; n];
         let mut b = vec![0.0f32; n];
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             r[i] = rgba[i * 4] as f32;
             g[i] = rgba[i * 4 + 1] as f32;
             b[i] = rgba[i * 4 + 2] as f32;
         }
         let rad = ((w.min(h) as f32 * 0.006).round() as usize).clamp(2, 8);
         (
-            blur_f32_separable(&r, w, h, rad),
-            blur_f32_separable(&g, w, h, rad),
-            blur_f32_separable(&b, w, h, rad),
+            blur_f32_separable(check, &r, w, h, rad)?,
+            blur_f32_separable(check, &g, w, h, rad)?,
+            blur_f32_separable(check, &b, w, h, rad)?,
         )
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
 
     for face in faces {
+        check()?;
         let Some(fbox) = parse_box(face.get("faceBox")) else {
             continue;
         };
@@ -937,6 +1038,7 @@ pub fn apply_portrait_retouch_rgba(
         let y1 = ((fbox[1] + fbox[3] * 1.1).ceil() as usize).min(h);
 
         for y in y0..y1 {
+            check()?;
             for x in x0..x1 {
                 let fx = x as f32;
                 let fy = y as f32;
@@ -989,6 +1091,7 @@ pub fn apply_portrait_retouch_rgba(
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1004,10 +1107,11 @@ pub struct PlatformCapabilities {
     pub engine_label: String,
 }
 
-pub fn detect_platform_capabilities() -> PlatformCapabilities {
+pub fn detect_platform_capabilities(check: Check<'_>) -> PlatformCapabilities {
     let has_apple = cfg!(target_os = "macos") && find_macos_helper().is_some();
     let has_colorsync = cfg!(target_os = "macos") && Path::new("/usr/bin/sips").is_file();
-    let has_tesseract = crate::cli_command("tesseract").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_tesseract = command_output(check, crate::cli_command("tesseract").arg("--version"))
+        .is_ok_and(|o| o.status.success());
     let engine_label = if has_apple {
         "Apple Neural Engine & Metal".to_string()
     } else {
@@ -1028,10 +1132,12 @@ pub fn detect_platform_capabilities() -> PlatformCapabilities {
 }
 
 /// Cross-platform pure-Rust fallback for ML Auto-Enhance (percentile white-balance + contrast stretch).
-pub fn fallback_auto_enhance_rgba(rgba: &mut [u8]) {
+pub fn fallback_auto_enhance_rgba(check: Check<'_>, rgba: &mut [u8]) -> Result<(), String> {
+    check()?;
     let mut hist = [[0u32; 256]; 3];
     let mut count = 0u64;
-    for px in rgba.chunks_exact(4) {
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        if i % 4096 == 0 { check()?; }
         if px[3] < 16 {
             continue;
         }
@@ -1041,7 +1147,7 @@ pub fn fallback_auto_enhance_rgba(rgba: &mut [u8]) {
         count += 1;
     }
     if count < 16 {
-        return;
+        return Ok(());
     }
     let lo_t = (count as f64 * 0.015) as u64;
     let hi_t = (count as f64 * 0.985) as u64;
@@ -1069,16 +1175,19 @@ pub fn fallback_auto_enhance_rgba(rgba: &mut [u8]) {
             hi[c] = 255.0;
         }
     }
-    for px in rgba.chunks_exact_mut(4) {
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        if i % 4096 == 0 { check()?; }
         for c in 0..3 {
             let stretched = ((px[c] as f32 - lo[c]) / (hi[c] - lo[c])).clamp(0.0, 1.0) * 255.0;
             px[c] = (px[c] as f32 * 0.25 + stretched * 0.75).round().clamp(0.0, 255.0) as u8;
         }
     }
+    Ok(())
 }
 
 /// Cross-platform pure-Rust fallback for Super-Resolution (Catmull-Rom bicubic upscale + subtle edge crispness).
-pub fn fallback_super_res_rgba(src: &[u8], w: usize, h: usize, scale: f32) -> (usize, usize, Vec<u8>) {
+pub fn fallback_super_res_rgba(check: Check<'_>, src: &[u8], w: usize, h: usize, scale: f32) -> Result<(usize, usize, Vec<u8>), String> {
+    check()?;
     let sc = scale.clamp(1.25, 4.0);
     let ow = ((w as f32 * sc).round() as usize).clamp(1, 12288);
     let oh = ((h as f32 * sc).round() as usize).clamp(1, 12288);
@@ -1095,6 +1204,7 @@ pub fn fallback_super_res_rgba(src: &[u8], w: usize, h: usize, scale: f32) -> (u
         }
     };
     for y in 0..oh {
+        check()?;
         let fy = (y as f32 + 0.5) / sc - 0.5;
         let iy = fy.floor() as isize;
         let ty = fy - iy as f32;
@@ -1126,18 +1236,20 @@ pub fn fallback_super_res_rgba(src: &[u8], w: usize, h: usize, scale: f32) -> (u
             }
         }
     }
-    (ow, oh, out)
+    Ok((ow, oh, out))
 }
 
 /// Cross-platform pure-Rust border-saliency foreground matte (graceful fallback when Apple Vision unavailable).
-pub fn fallback_lift_subject_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub fn fallback_lift_subject_matte(check: Check<'_>, src: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    check()?;
     let n = w * h;
     if n == 0 || src.len() < n * 4 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut bg = [0.0f32; 3];
     let mut bn = 0.0f32;
     for x in 0..w {
+        check()?;
         for &y in &[0usize, h.saturating_sub(1)] {
             let i = (y * w + x) * 4;
             bg[0] += src[i] as f32;
@@ -1147,6 +1259,7 @@ pub fn fallback_lift_subject_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
         }
     }
     for y in 0..h {
+        check()?;
         for &x in &[0usize, w.saturating_sub(1)] {
             let i = (y * w + x) * 4;
             bg[0] += src[i] as f32;
@@ -1162,6 +1275,7 @@ pub fn fallback_lift_subject_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     }
     let mut m = vec![0.0f32; n];
     for y in 0..h {
+        check()?;
         let ny = (y as f32 / h.max(1) as f32 - 0.5) * 2.0;
         for x in 0..w {
             let nx = (x as f32 / w.max(1) as f32 - 0.5) * 2.0;
@@ -1175,28 +1289,31 @@ pub fn fallback_lift_subject_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
             m[y * w + x] = score;
         }
     }
-    let smooth = blur_f32_separable(&m, w, h, 3);
+    let smooth = blur_f32_separable(check, &m, w, h, 3)?;
     let mut out = vec![0u8; n * 4];
     for (i, &v) in smooth.iter().enumerate() {
+        if i % 4096 == 0 { check()?; }
         let b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
         out[i * 4] = b;
         out[i * 4 + 1] = b;
         out[i * 4 + 2] = b;
         out[i * 4 + 3] = b;
     }
-    out
+    Ok(out)
 }
 
 /// Cross-platform pure-Rust upper-horizon sky matte fallback.
-pub fn fallback_select_sky_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub fn fallback_select_sky_matte(check: Check<'_>, src: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    check()?;
     let n = w * h;
     if n == 0 || src.len() < n * 4 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let top_h = (h / 5).max(1);
     let mut sky = [0.0f32; 3];
     let mut sn = 0.0f32;
     for y in 0..top_h {
+        check()?;
         for x in 0..w {
             let i = (y * w + x) * 4;
             sky[0] += src[i] as f32;
@@ -1212,6 +1329,7 @@ pub fn fallback_select_sky_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     }
     let mut m = vec![0.0f32; n];
     for y in 0..h {
+        check()?;
         let yf = y as f32 / h.max(1) as f32;
         let vert_prior = (1.0 - ((yf - 0.15) / 0.65).clamp(0.0, 1.0)).clamp(0.0, 1.0);
         for x in 0..w {
@@ -1224,24 +1342,27 @@ pub fn fallback_select_sky_matte(src: &[u8], w: usize, h: usize) -> Vec<u8> {
             m[y * w + x] = (color_sim * vert_prior * 1.4).clamp(0.0, 1.0);
         }
     }
-    let smooth = blur_f32_separable(&m, w, h, 3);
+    let smooth = blur_f32_separable(check, &m, w, h, 3)?;
     let mut out = vec![0u8; n * 4];
     for (i, &v) in smooth.iter().enumerate() {
+        if i % 4096 == 0 { check()?; }
         let b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
         out[i * 4] = b;
         out[i * 4 + 1] = b;
         out[i * 4 + 2] = b;
         out[i * 4 + 3] = b;
     }
-    out
+    Ok(out)
 }
 
 /// Cross-platform pure-Rust synthetic depth map fallback (foreground saliency + ground plane + sharpness).
-pub fn fallback_depth_map_rgba(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let fg = fallback_lift_subject_matte(src, w, h);
+pub fn fallback_depth_map_rgba(check: Check<'_>, src: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    check()?;
+    let fg = fallback_lift_subject_matte(check, src, w, h)?;
     let n = w * h;
     let mut d = vec![0.0f32; n];
     for y in 0..h {
+        check()?;
         let ground = (y as f32 / h.max(1) as f32) * 0.45;
         for x in 0..w {
             let idx = y * w + x;
@@ -1249,20 +1370,22 @@ pub fn fallback_depth_map_rgba(src: &[u8], w: usize, h: usize) -> Vec<u8> {
             d[idx] = (fg_v * 0.72 + ground * (1.0 - fg_v * 0.45)).clamp(0.0, 1.0);
         }
     }
-    let smooth = blur_f32_separable(&d, w, h, (w.min(h) / 60).clamp(3, 12));
+    let smooth = blur_f32_separable(check, &d, w, h, (w.min(h) / 60).clamp(3, 12))?;
     let mut out = vec![255u8; n * 4];
     for (i, &v) in smooth.iter().enumerate() {
+        if i % 4096 == 0 { check()?; }
         let b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
         out[i * 4] = b;
         out[i * 4 + 1] = b;
         out[i * 4 + 2] = b;
         out[i * 4 + 3] = 255;
     }
-    out
+    Ok(out)
 }
 
 /// Pure-Rust Mertens HDR Exposure Fusion: fuses bracketed dark/mid/bright photos cleanly.
-pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+pub fn photo_merge_hdr_exposure_rgba(check: Check<'_>, frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    check()?;
     if frames.is_empty() || w == 0 || h == 0 {
         return Err("HDR exposure merge requires at least 1 frame".into());
     }
@@ -1278,13 +1401,16 @@ pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> 
     let mut w_acc = vec![0.0f32; n];
 
     for fr in frames {
+        check()?;
         let mut lum = vec![0.0f32; n];
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             let o = i * 4;
             lum[i] = (0.299 * fr[o] as f32 + 0.587 * fr[o + 1] as f32 + 0.114 * fr[o + 2] as f32) / 255.0;
         }
         let mut wt = vec![0.0f32; n];
         for y in 0..h {
+            check()?;
             let ym = y.saturating_sub(1);
             let yp = (y + 1).min(h - 1);
             for x in 0..w {
@@ -1305,8 +1431,9 @@ pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> 
                 wt[i] = (lap + 0.08) * (sat + 0.12) * (well_exp + 0.02);
             }
         }
-        let smooth_wt = blur_f32_separable(&wt, w, h, 2);
+        let smooth_wt = blur_f32_separable(check, &wt, w, h, 2)?;
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             let ww = smooth_wt[i].max(1e-5);
             let o = i * 4;
             r_acc[i] += fr[o] as f32 * ww;
@@ -1318,6 +1445,7 @@ pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> 
 
     let mut out = vec![255u8; n * 4];
     for i in 0..n {
+        if i % 4096 == 0 { check()?; }
         let inv = 1.0 / w_acc[i].max(1e-5);
         let o = i * 4;
         out[o] = (r_acc[i] * inv).round().clamp(0.0, 255.0) as u8;
@@ -1329,34 +1457,39 @@ pub fn photo_merge_hdr_exposure_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> 
 }
 
 /// Pure-Rust Macro Focus Stacking: selects sharpest in-focus pixels via smoothed Laplacian energy.
-pub fn photo_merge_focus_stack_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+pub fn photo_merge_focus_stack_rgba(check: Check<'_>, frames: &[Vec<u8>], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    check()?;
     if frames.is_empty() || w == 0 || h == 0 {
         return Err("Focus stack requires at least 1 frame".into());
     }
     let n = w * h;
     let mut energies: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
     for fr in frames {
+        check()?;
         if fr.len() < n * 4 {
             return Err("Focus stack frame size mismatch".into());
         }
         let mut lum = vec![0.0f32; n];
         for i in 0..n {
+            if i % 4096 == 0 { check()?; }
             let o = i * 4;
             lum[i] = 0.299 * fr[o] as f32 + 0.587 * fr[o + 1] as f32 + 0.114 * fr[o + 2] as f32;
         }
         let mut e = vec![0.0f32; n];
         for y in 1..h.saturating_sub(1) {
+            check()?;
             for x in 1..w.saturating_sub(1) {
                 let i = y * w + x;
                 let lap = (4.0 * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - w] - lum[i + w]).abs();
                 e[i] = lap * lap;
             }
         }
-        energies.push(blur_f32_separable(&e, w, h, 3));
+        energies.push(blur_f32_separable(check, &e, w, h, 3)?);
     }
 
     let mut out = vec![255u8; n * 4];
     for i in 0..n {
+        if i % 4096 == 0 { check()?; }
         let mut best_e = 0.0f32;
         for e in &energies {
             if e[i] > best_e {
@@ -1387,8 +1520,10 @@ pub fn photo_merge_focus_stack_rgba(frames: &[Vec<u8>], w: usize, h: usize) -> R
 
 /// Pure-Rust Auto Panorama Stitch: finds best horizontal overlap via strip SSD + cosine seam feathering.
 pub fn photo_merge_panorama_stitch_rgba(
+    check: Check<'_>,
     frames: &[(usize, usize, Vec<u8>)],
 ) -> Result<(usize, usize, Vec<u8>), String> {
+    check()?;
     if frames.is_empty() {
         return Err("Panorama stitch requires at least 1 image".into());
     }
@@ -1397,6 +1532,7 @@ pub fn photo_merge_panorama_stitch_rgba(
         return Err("Invalid base frame dimensions for panorama stitch".into());
     }
     for (nw, nh, nbuf) in &frames[1..] {
+        check()?;
         let h = cur_h.min(*nh);
         if h == 0 || *nw == 0 || nbuf.len() < nw.saturating_mul(*nh).saturating_mul(4) {
             continue;
@@ -1411,11 +1547,13 @@ pub fn photo_merge_panorama_stitch_rgba(
 
         let mut ov = min_ov;
         while ov < max_ov {
+            check()?;
             let x_step = (ov / 24).max(1);
             let mut err = 0.0f64;
             let mut cnt = 0.0f64;
             let mut y = 0usize;
             while y < h {
+                check()?;
                 let mut ox = 0usize;
                 while ox < ov {
                     let li = (y * cur_w + (cur_w - ov + ox)) * 4;
@@ -1441,6 +1579,7 @@ pub fn photo_merge_panorama_stitch_rgba(
         let mut merged = vec![255u8; out_w * h * 4];
         let x_right_start = cur_w - best_ov;
         for y in 0..h {
+            check()?;
             for x in 0..out_w {
                 let di = (y * out_w + x) * 4;
                 if x < x_right_start {
@@ -1480,14 +1619,14 @@ mod tests {
         let dark = vec![20u8, 30, 40, 255].repeat(w * h);
         let mid = vec![128u8, 132, 136, 255].repeat(w * h);
         let bright = vec![245u8, 240, 235, 255].repeat(w * h);
-        let hdr = photo_merge_hdr_exposure_rgba(&[dark, mid.clone(), bright], w, h).expect("hdr");
+        let hdr = photo_merge_hdr_exposure_rgba(&|| Ok(()), &[dark, mid.clone(), bright], w, h).expect("hdr");
         assert_eq!(hdr.len(), w * h * 4);
         assert!(hdr[0] > 90 && hdr[0] < 175, "fused exposure should favor well-exposed midtone, got {}", hdr[0]);
 
-        let focus = photo_merge_focus_stack_rgba(&[mid.clone(), mid.clone()], w, h).expect("focus");
+        let focus = photo_merge_focus_stack_rgba(&|| Ok(()), &[mid.clone(), mid.clone()], w, h).expect("focus");
         assert_eq!(focus.len(), w * h * 4);
 
-        let (pw, ph, pano) = photo_merge_panorama_stitch_rgba(&[(w, h, mid.clone()), (w, h, mid.clone())]).expect("pano");
+        let (pw, ph, pano) = photo_merge_panorama_stitch_rgba(&|| Ok(()), &[(w, h, mid.clone()), (w, h, mid.clone())]).expect("pano");
         assert!(pw > w && pw < w * 2);
         assert_eq!(ph, h);
         assert_eq!(pano.len(), pw * ph * 4);
@@ -1496,7 +1635,7 @@ mod tests {
         let tall = vec![100u8, 110, 120, 255].repeat(24 * 20);
         let short = vec![105u8, 112, 122, 255].repeat(24 * 12);
         let med = vec![110u8, 115, 125, 255].repeat(24 * 16);
-        let (pw3, ph3, pano3) = photo_merge_panorama_stitch_rgba(&[
+        let (pw3, ph3, pano3) = photo_merge_panorama_stitch_rgba(&|| Ok(()), &[
             (24, 20, tall),
             (24, 12, short),
             (24, 16, med),
@@ -1519,7 +1658,7 @@ mod tests {
         for px in reference.chunks_exact_mut(4) {
             px.copy_from_slice(&[220, 140, 45, 255]);
         }
-        reinhard_match_color_rgba(&mut src, &reference, 1.0);
+        reinhard_match_color_rgba(&|| Ok(()), &mut src, &reference, 1.0).unwrap();
         // After transfer, red must strongly exceed blue
         assert!(src[0] > src[2] + 80, "Expected warm shift, got {:?}", &src[..4]);
     }
@@ -1547,7 +1686,7 @@ mod tests {
                 }
             }
         }
-        let refined = refine_matte_and_decontaminate(&mut rgba, &matte, w, h, 1.0, 1.0, 0.2, 0.0, 0.9);
+        let refined = refine_matte_and_decontaminate(&|| Ok(()), &mut rgba, &matte, w, h, 1.0, 1.0, 0.2, 0.0, 0.9).unwrap();
         assert_eq!(refined.len(), w * h);
         // Check a border pixel lost green halo and shifted toward red subject
         let bi = (5 * w + 12) * 4;
@@ -1603,7 +1742,7 @@ mod tests {
                 }
             }
         }
-        patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+        patchmatch_inpaint_rgba(&|| Ok(()), &mut rgba, &mask, w, h).unwrap();
         let ci = (16 * w + 16) * 4;
         assert!(rgba[ci] < 110 && rgba[ci + 1] > 110 && rgba[ci + 2] > 180, "inpainted center={:?}", &rgba[ci..ci + 4]);
     }
@@ -1622,7 +1761,7 @@ mod tests {
             "rightEyeBox": [23, 14, 6, 4],
             "lipsBox": [15, 25, 10, 4]
         })];
-        apply_portrait_retouch_rgba(&mut rgba, w, h, &faces, 0.8, 0.9, 0.7);
+        apply_portrait_retouch_rgba(&|| Ok(()), &mut rgba, w, h, &faces, 0.8, 0.9, 0.7).unwrap();
         let eye_i = (16 * w + 14) * 4;
         assert!(rgba[eye_i] > 185, "expected brightened eye pixel, got {:?}", &rgba[eye_i..eye_i + 4]);
     }
@@ -1644,15 +1783,15 @@ mod tests {
             }
         }
         let mut enh = rgba.clone();
-        fallback_auto_enhance_rgba(&mut enh);
-        let (sw, sh, up) = fallback_super_res_rgba(&rgba, w, h, 2.0);
+        fallback_auto_enhance_rgba(&|| Ok(()), &mut enh).unwrap();
+        let (sw, sh, up) = fallback_super_res_rgba(&|| Ok(()), &rgba, w, h, 2.0).unwrap();
         assert_eq!((sw, sh), (48, 48));
         assert_eq!(up.len(), 48 * 48 * 4);
-        let fg = fallback_lift_subject_matte(&rgba, w, h);
+        let fg = fallback_lift_subject_matte(&|| Ok(()), &rgba, w, h).unwrap();
         assert!(fg[(12 * w + 12) * 4 + 3] > fg[3], "center subject should score higher than corner bg");
-        let sky = fallback_select_sky_matte(&rgba, w, h);
+        let sky = fallback_select_sky_matte(&|| Ok(()), &rgba, w, h).unwrap();
         assert!(sky[(1 * w + 12) * 4 + 3] > sky[(22 * w + 12) * 4 + 3]);
-        let depth = fallback_depth_map_rgba(&rgba, w, h);
+        let depth = fallback_depth_map_rgba(&|| Ok(()), &rgba, w, h).unwrap();
         assert_eq!(depth.len(), w * h * 4);
     }
 }

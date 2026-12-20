@@ -15,6 +15,22 @@ import {
   uploadRgba32FTexture,
 } from "../utils/studioPixelPipeline";
 
+// Compare the original full-resolution bytes, including HDR values and signed zero.
+function buffersEqual(prev: StudioSourceBuffer | null, next: StudioSourceBuffer) {
+  if (!prev || prev.w !== next.w || prev.h !== next.h || prev.bitDepth !== next.bitDepth ||
+      prev.linear !== next.linear || prev.session !== next.session || prev.component !== next.component ||
+      Boolean(prev.rgbaF32) !== Boolean(next.rgbaF32)) return false;
+  const a = prev.rgbaF32 ?? prev.rgba8;
+  const b = next.rgbaF32 ?? next.rgba8;
+  if (a.byteLength !== b.byteLength) return false;
+  const prevBytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  const nextBytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  for (let i = 0; i < prevBytes.length; i++) {
+    if (prevBytes[i] !== nextBytes[i]) return false;
+  }
+  return true;
+}
+
 function imagePixels(img: HTMLImageElement, width = img.width, height = img.height) {
   const cv = document.createElement("canvas");
   cv.width = width;
@@ -180,6 +196,10 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const srcImgRef = useRef<HTMLImageElement | null>(null);
   const srcStudioRef = useRef<StudioSourceBuffer | null>(null);
+  const pendingEstimateRef = useRef<{
+    source: StudioSourceBuffer;
+    result: ReturnType<typeof localDepthMapBytes>;
+  } | null>(null);
   const depthMetaRef = useRef<{ revision?: number; session?: string } | null>(null);
   const depthImgRef = useRef<HTMLImageElement | null>(null);
   const depthDataRef = useRef<{ w: number; h: number; data: Uint8ClampedArray } | null>(null);
@@ -352,12 +372,18 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     return gl;
   };
 
-  useEffect(() => {
+  useEffect(() => () => {
+    pendingEstimateRef.current = null;
     srcImgRef.current = null;
     srcStudioRef.current = null;
     depthMetaRef.current = null;
     depthImgRef.current = null;
     depthDataRef.current = null;
+    disposeDepthGl(previewGlRef.current, true);
+    previewGlRef.current = null;
+  }, [open, workerSession, documentId, incarnation, layer?.id, precision, targetComponent]);
+
+  useEffect(() => {
     setLoadedKey(null);
     setLoadError(null);
     if (!open || !documentId || !layer || !targetKey) return;
@@ -366,26 +392,40 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
     let alive = true;
     const urls: string[] = [];
     setLoading(true);
-    void Promise.all([
-      localDepthMapBytes({
-        document: documentId,
-        expectedSession: workerSession,
-        incarnation,
-        layerId: layer.id,
-      }),
-      loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 680, targetComponent)
-        .then((buf) => ({ buf, err: null as string | null }))
-        .catch((err) => ({ buf: null as StudioSourceBuffer | null, err: String(err) })),
-    ])
-      .then(([res, studioRes]) => {
+    void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 680, targetComponent)
+      .then((buf) => ({ buf, err: null as string | null }))
+      .catch((err) => ({ buf: null as StudioSourceBuffer | null, err: String(err) }))
+      .then(async (studioRes) => {
+        if (!alive) return;
+        const buf = studioRes.buf;
+        if (buf && depthImgRef.current && srcImgRef.current && (!requiresDeepBuffer || buf.rgbaF32)
+          && buffersEqual(srcStudioRef.current, buf)) {
+          srcStudioRef.current = buf;
+          depthMetaRef.current = { revision: buf.revision, session: buf.session };
+          setLoadedKey(targetKey);
+          setLoading(false);
+          return;
+        }
+        srcStudioRef.current = null;
+        const pending = pendingEstimateRef.current;
+        const reuse = buf && pending && buffersEqual(pending.source, buf) ? pending : null;
+        const result = reuse?.result ?? localDepthMapBytes({
+          document: documentId, expectedSession: workerSession, incarnation, layerId: layer.id,
+        });
+        pendingEstimateRef.current = reuse ?? (buf ? { source: buf, result } : null);
+        const res = await result;
         if (!alive || !res.depthPng.byteLength || !res.sourcePng.byteLength) {
-          if (alive) setLoading(false);
+          if (alive) {
+            pendingEstimateRef.current = null;
+            setLoading(false);
+          }
           return;
         }
         const depthRev = typeof res.meta?.revision === "number" ? res.meta.revision : undefined;
         const depthSess = typeof res.meta?.session === "string" && res.meta.session ? res.meta.session : undefined;
-        depthMetaRef.current = { revision: depthRev, session: depthSess };
+        depthMetaRef.current = { revision: buf?.revision ?? depthRev, session: buf?.session ?? depthSess };
         if (requiresDeepBuffer && (!studioRes.buf || !studioRes.buf.rgbaF32)) {
+          pendingEstimateRef.current = null;
           setLoadError(
             studioRes.err ||
               `Could not load high-bit-depth buffer for ${precision} document; refusing silent 8-bit downgrade.`
@@ -397,12 +437,14 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const revMismatch =
           depthRev !== undefined &&
           studioRes.buf?.revision !== undefined &&
-          depthRev !== studioRes.buf.revision;
+          depthRev !== studioRes.buf.revision &&
+          depthRev !== reuse?.source.revision;
         const sessionMismatch =
           depthSess !== undefined &&
           studioRes.buf?.session !== undefined &&
           depthSess !== studioRes.buf.session;
         if (revMismatch || sessionMismatch) {
+          pendingEstimateRef.current = null;
           setLoadError(
             "Layer or worker session changed while computing depth map — close and reopen 3D Depth Studio to stay synchronized."
           );
@@ -410,7 +452,6 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
           setLoading(false);
           return;
         }
-        srcStudioRef.current = studioRes.buf;
         const sArr = res.sourcePng;
         const dArr = res.depthPng;
         const sUrl =
@@ -426,6 +467,8 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         const done = () => {
           loaded += 1;
           if (loaded < 2 || !alive) return;
+          pendingEstimateRef.current = null;
+          srcStudioRef.current = buf;
           srcImgRef.current = sImg;
           depthImgRef.current = dImg;
           // Sample depth map into small offscreen buffer for click-to-focus
@@ -462,6 +505,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
         };
         const fail = () => {
           if (!alive) return;
+          pendingEstimateRef.current = null;
           srcImgRef.current = null;
           srcStudioRef.current = null;
           depthImgRef.current = null;
@@ -478,6 +522,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       })
       .catch(() => {
         if (alive) {
+          pendingEstimateRef.current = null;
           srcImgRef.current = null;
           srcStudioRef.current = null;
           depthImgRef.current = null;
@@ -488,13 +533,7 @@ export const DepthStudioDialog: React.FC<DepthStudioDialogProps> = ({
       });
     return () => {
       alive = false;
-      srcImgRef.current = null;
-      srcStudioRef.current = null;
-      depthImgRef.current = null;
-      depthDataRef.current = null;
       for (const u of urls) URL.revokeObjectURL(u);
-      disposeDepthGl(previewGlRef.current, true);
-      previewGlRef.current = null;
     };
   }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, precision, requiresDeepBuffer, targetKey, targetComponent]);
 

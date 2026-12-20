@@ -14,6 +14,8 @@ import { BlendPreviewQueue, SessionCheckpoints, assistMatchesDocument, checkpoin
 // One SpeechRecognition instance stays running during the tab change.
 const harness = vi.hoisted(() => ({
   semantic: false,
+  banner: vi.fn(),
+  stateWrites: new Map<unknown, unknown>(),
   handlers: new Map<string, (...args: any[]) => Promise<unknown>>(),
   mount: undefined as undefined | (() => void),
   dismiss: undefined as undefined | (() => void),
@@ -49,7 +51,12 @@ vi.mock("react", async (load) => {
         if (initial === "copilot") initial = "semantic";
         else if (!initial) initial = "subject";
       }
-      return react.useState(initial);
+      const [value, setValue] = react.useState(initial);
+      return [value, (next: unknown) => {
+        harness.stateWrites.set(setValue, next);
+        if (next && typeof next === "object" && "severity" in next && "message" in next) harness.banner(next);
+        setValue(next);
+      }];
     },
     useMemo(factory: () => unknown, deps: unknown[]) {
       if (harness.seed && factory.toString().includes("tabs.find") && factory.toString().includes("activeDocId")) {
@@ -93,6 +100,8 @@ afterEach(() => {
   harness.checkpoint = harness.save = undefined;
   harness.failure = undefined;
   harness.invoke.mockReset();
+  harness.banner.mockClear();
+  harness.stateWrites.clear();
   vi.unstubAllGlobals();
 });
 
@@ -812,6 +821,41 @@ it.each(["confirm", "NO_ACTIVE_REQUEST", "OPERATION_CANCELLED", "restarted"])(
   if (outcome !== "restarted") expect(tabs.current).toBe(original);
   if (outcome === "confirm") expect(harness.invoke).toHaveBeenCalledTimes(1);
 });
+
+it.each(["CANCEL_FAILED", "CANCEL_FAILED: Could not terminate engine process 42"])(
+  "shows a cancellation failure without reporting a restart failure (%s)", async (error) => {
+    liveApp();
+    harness.invoke.mockRejectedValueOnce(error);
+    await harness.handlers.get("PENDING_UNCERTAINTY")!(false, true, 42);
+    expect(harness.banner).toHaveBeenLastCalledWith({
+      severity: "error", message: "Could not cancel the operation. It may still be running. Try again.",
+    });
+  });
+
+it.each(["CANCEL_FAILED", "CANCEL_IN_PROGRESS"])(
+  "keeps an ordinary command busy and retryable after %s", async (code) => {
+    harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
+      layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+      history: {}, precision: "u8-non-linear", warnings: [], width: 1, height: 1, name: "A" } as unknown as DocumentSnapshot;
+    liveApp();
+    let finish!: () => void;
+    harness.invoke.mockImplementationOnce(() => new Promise((_, reject) => {
+      finish = () => reject(new Error("Print stopped"));
+    }));
+    const printing = harness.handlers.get("Print failed:")!();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    const busy = [...harness.stateWrites].find(([, value]) => value === true)![0];
+    const restart = harness.handlers.get("PENDING_UNCERTAINTY")!;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      harness.invoke.mockRejectedValueOnce(code);
+      await restart(false, true, 42);
+      expect(harness.stateWrites.get(busy)).toBe(true);
+      expect(harness.invoke).toHaveBeenLastCalledWith("worker_restart", expect.objectContaining({ operationId: 42 }));
+    }
+    finish();
+    await printing;
+    expect(harness.stateWrites.get(busy)).toBe(false);
+  });
 
 it("keeps the original worker operation ID across cancellation confirmation", async () => {
   const { a } = liveApp();

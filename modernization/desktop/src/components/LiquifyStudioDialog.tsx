@@ -114,8 +114,11 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
   const fieldRef = useRef<Float32Array>(new Float32Array(GRID_W * GRID_H * 4));
   const undoStackRef = useRef<Float32Array[]>([]);
   const [undoDepth, setUndoDepth] = useState(0);
-  const dragRef = useRef<{ active: boolean; lastU: number; lastV: number }>({
-    active: false,
+  const strokeActiveRef = useRef(false);
+  const reloadPendingRef = useRef(false);
+  const [reloadAfterStroke, setReloadAfterStroke] = useState(0);
+  const dragRef = useRef<{ pointerId: number; lastU: number; lastV: number }>({
+    pointerId: -1,
     lastU: 0,
     lastV: 0,
   });
@@ -185,14 +188,39 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
     gl.bindVertexArray(null);
   };
 
+  const drawFrameRef = useRef(drawFrame);
+  React.useLayoutEffect(() => { drawFrameRef.current = drawFrame; });
+
   useEffect(() => {
     drawFrame();
   }, [showMesh, showFreeze]);
+
+  useEffect(() => () => {
+    strokeActiveRef.current = false;
+    reloadPendingRef.current = false;
+    srcBufRef.current = null;
+    if (glRef.current) {
+      const { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao } = glRef.current;
+      gl.deleteTexture(imgTex);
+      gl.deleteTexture(dispTex);
+      gl.deleteBuffer(buf);
+      gl.deleteVertexArray(vao);
+      gl.deleteShader(vsh);
+      gl.deleteShader(fsh);
+      gl.deleteProgram(prog);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+    glRef.current = null;
+  }, [open, workerSession, documentId, incarnation, layer?.id, targetComponent]);
 
   useEffect(() => {
     if (!open || !documentId || !layer) return;
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri) return;
+    if (strokeActiveRef.current) {
+      reloadPendingRef.current = true;
+      return;
+    }
     let alive = true;
     srcBufRef.current = null;
     void loadStudioSourceBuffer(documentId, incarnation, workerSession, layer.id, 740, targetComponent).then((buf) => {
@@ -204,8 +232,22 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       const maxW = 740;
       const maxH = 480;
       const s = Math.min(maxW / Math.max(1, buf.w), maxH / Math.max(1, buf.h), 1);
-      cv.width = Math.max(120, Math.round(buf.w * s));
-      cv.height = Math.max(120, Math.round(buf.h * s));
+      const width = Math.max(120, Math.round(buf.w * s));
+      const height = Math.max(120, Math.round(buf.h * s));
+      if (cv.width !== width) cv.width = width;
+      if (cv.height !== height) cv.height = height;
+      const uploadSource = (gl: WebGL2RenderingContext, imgTex: WebGLTexture) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, imgTex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buf.previewCanvas);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      };
+      if (glRef.current) {
+        uploadSource(glRef.current.gl, glRef.current.imgTex);
+        drawFrameRef.current();
+        return;
+      }
       const gl = cv.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
       if (!gl) return;
       gl.getExtension("EXT_color_buffer_float");
@@ -239,9 +281,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buf.previewCanvas);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      uploadSource(gl, imgTex);
 
       const dispTex = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, dispTex);
@@ -252,25 +292,20 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_W, GRID_H, 0, gl.RGBA, gl.FLOAT, fieldRef.current);
 
       glRef.current = { gl, prog, vsh, fsh, buf: vbuf, imgTex, dispTex, vao };
-      drawFrame();
+      drawFrameRef.current();
     }).catch(() => {});
-    return () => {
-      alive = false;
-      srcBufRef.current = null;
-      if (glRef.current) {
-        const { gl, prog, vsh, fsh, buf, imgTex, dispTex, vao } = glRef.current;
-        gl.deleteTexture(imgTex);
-        gl.deleteTexture(dispTex);
-        gl.deleteBuffer(buf);
-        gl.deleteVertexArray(vao);
-        gl.deleteShader(vsh);
-        gl.deleteShader(fsh);
-        gl.deleteProgram(prog);
-        gl.getExtension("WEBGL_lose_context")?.loseContext();
-      }
-      glRef.current = null;
-    };
-  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, targetComponent]);
+    return () => { alive = false; };
+  }, [open, workerSession, documentId, documentRevision, incarnation, layer?.id, targetComponent, reloadAfterStroke]);
+
+  const endStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!strokeActiveRef.current || e.pointerId !== dragRef.current.pointerId) return;
+    strokeActiveRef.current = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    if (reloadPendingRef.current) {
+      reloadPendingRef.current = false;
+      setReloadAfterStroke((n) => n + 1);
+    }
+  };
 
   const applyBrushAt = (u: number, v: number, du: number, dv: number) => {
     const f = fieldRef.current;
@@ -337,7 +372,7 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
 
   const handleCommit = async () => {
     const src = srcBufRef.current;
-    if (!src || dims.w < 1 || dims.h < 1) return;
+    if (strokeActiveRef.current || reloadPendingRef.current || !src || dims.w < 1 || dims.h < 1) return;
     setCommitError(null);
     const commitMeta: StudioCommitMeta = {
       expectedSession: src.session,
@@ -635,13 +670,15 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
           }}
         >
           <canvas
-            key={documentRevision}
+            key={JSON.stringify([workerSession, documentId, incarnation, layer.id, targetComponent])}
             ref={canvasRef}
             style={{ maxWidth: "100%", maxHeight: 480, cursor: "crosshair", touchAction: "none" }}
             onPointerDown={(e) => {
+              if (!srcBufRef.current || strokeActiveRef.current) return;
               pushUndoSnapshot();
               const uv = toUv(e);
-              dragRef.current = { active: true, lastU: uv.u, lastV: uv.v };
+              strokeActiveRef.current = true;
+              dragRef.current = { pointerId: e.pointerId, lastU: uv.u, lastV: uv.v };
               e.currentTarget.setPointerCapture(e.pointerId);
               setCursorUv(uv);
               if (tool !== "push") applyBrushAt(uv.u, uv.v, 0, 0);
@@ -649,27 +686,18 @@ export const LiquifyStudioDialog: React.FC<LiquifyStudioDialogProps> = ({
             onPointerMove={(e) => {
               const uv = toUv(e);
               setCursorUv(uv);
-              if (!dragRef.current.active) return;
+              if (!strokeActiveRef.current || e.pointerId !== dragRef.current.pointerId) return;
               const du = uv.u - dragRef.current.lastU;
               const dv = uv.v - dragRef.current.lastV;
               dragRef.current.lastU = uv.u;
               dragRef.current.lastV = uv.v;
               applyBrushAt(uv.u, uv.v, du, dv);
             }}
-            onPointerUp={(e) => {
-              dragRef.current.active = false;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                e.currentTarget.releasePointerCapture(e.pointerId);
-              }
-            }}
-            onPointerCancel={(e) => {
-              dragRef.current.active = false;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                e.currentTarget.releasePointerCapture(e.pointerId);
-              }
-            }}
+            onPointerUp={endStroke}
+            onPointerCancel={endStroke}
+            onLostPointerCapture={endStroke}
             onPointerLeave={() => {
-              if (!dragRef.current.active) setCursorUv(null);
+              if (!strokeActiveRef.current) setCursorUv(null);
             }}
           />
           {cursorUv && canvasRef.current && (

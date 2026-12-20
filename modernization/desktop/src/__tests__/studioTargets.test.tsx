@@ -3,6 +3,7 @@ import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChannelsStudioDialog } from "../components/ChannelsStudioDialog";
+import { localDepthMapBytes } from "../protocol";
 import { DepthStudioDialog } from "../components/DepthStudioDialog";
 import { LiquifyStudioDialog } from "../components/LiquifyStudioDialog";
 import { MeshWarpDialog } from "../components/MeshWarpDialog";
@@ -20,7 +21,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: async () => "/reference.png"
 vi.mock("../protocol", async (load) => ({
   ...await load<typeof import("../protocol")>(),
   pluginsList: async () => [],
-  localDepthMapBytes: async () => ({ depthPng: new Uint8Array(), sourcePng: new Uint8Array() }),
+  localDepthMapBytes: vi.fn(async () => ({ meta: {}, depthPng: new Uint8Array(), sourcePng: new Uint8Array() })),
 }));
 
 const layer = {
@@ -118,12 +119,153 @@ for (const [name, Dialog] of [
     expect(load).toHaveBeenCalledTimes(2);
     expect(load.mock.calls[1]).toEqual(load.mock.calls[0]);
     if (webgl) {
-      // Reload cleanup loses the previous canvas's WebGL context.
+      if (name === "Liquify") {
+        expect(container.querySelector("canvas")).toBe(canvas);
+        expect(draw).toHaveBeenCalled();
+        draw.mockClear();
+        await act(async () => root.render(<Dialog {...props} layer={{ ...layer, id: "other" }}
+          documentRevision={169} onClose={vi.fn()} onCommit={vi.fn()} />));
+      }
+      // Replacing the GL context must also replace the canvas.
       expect(container.querySelector("canvas")).not.toBe(canvas);
       expect(draw).toHaveBeenCalled();
     }
   });
 }
+
+function stubDepthImages() {
+  vi.mocked(localDepthMapBytes).mockClear();
+  vi.stubGlobal("Image", class {
+    width = 2;
+    height = 2;
+    onload?: () => void;
+    set src(_: string) { this.onload?.(); }
+  });
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:image", revokeObjectURL: vi.fn() });
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(((kind: string) => kind === "2d" ? {
+    drawImage: vi.fn(), getImageData: () => ({ data: new Uint8ClampedArray(16) }),
+    createImageData: () => ({ data: new Uint8ClampedArray(16) }), putImageData: vi.fn(),
+  } : null) as HTMLCanvasElement["getContext"]);
+  return { meta: {}, sourcePng: new Uint8Array([1]), depthPng: new Uint8Array([2]) };
+}
+
+it("Depth reuses an estimate across unchanged revisions but sees full-resolution float edits", async () => {
+  const result = stubDepthImages();
+  const estimate = vi.mocked(localDepthMapBytes);
+  estimate.mockResolvedValueOnce(result).mockResolvedValueOnce(result);
+  const commit = vi.fn();
+  const render = (rev: number) => root.render(<DepthStudioDialog {...props}
+    documentRevision={rev} onClose={vi.fn()} onCommit={commit} />);
+  await act(async () => render(168));
+  load.mockResolvedValueOnce({ ...buffer("layer"), revision: 169 });
+  await act(async () => render(169));
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(estimate).toHaveBeenCalledTimes(1);
+  await act(async () => button("Commit 3D Depth FX as New Layer")!.click());
+  expect(commit).toHaveBeenCalledWith(expect.any(Float32Array), 2, 2, expect.any(String),
+    { baseRevision: 169, expectedSession: "W1", component: "layer" });
+  const changed = buffer("layer");
+  changed.rgbaF32![0] += 0.0001;
+  load.mockResolvedValueOnce({ ...changed, revision: 170 });
+  await act(async () => render(170));
+  expect(estimate).toHaveBeenCalledTimes(2);
+});
+
+it("Depth distinguishes the 16×16 #62110c and #baf3f8 FNV collision", async () => {
+  const result = stubDepthImages();
+  const estimate = vi.mocked(localDepthMapBytes).mockResolvedValueOnce(result).mockResolvedValueOnce(result);
+  const renderColor = async (revision: number, rgb: number[]) => {
+    const rgba8 = new Uint8ClampedArray(16 * 16 * 4);
+    for (let i = 0; i < rgba8.length; i += 4) rgba8.set([...rgb, 255], i);
+    load.mockResolvedValueOnce({ ...buffer("layer"), w: 16, h: 16, revision, bitDepth: 8, rgbaF32: null, rgba8 });
+    await act(async () => root.render(<DepthStudioDialog {...props} documentRevision={revision}
+      onClose={vi.fn()} onCommit={vi.fn()} />));
+  };
+  await renderColor(168, [0x62, 0x11, 0x0c]);
+  await renderColor(169, [0xba, 0xf3, 0xf8]);
+  expect(estimate).toHaveBeenCalledTimes(2);
+});
+
+it("Depth joins an identical pending estimate and commits against the latest revision", async () => {
+  const result = stubDepthImages();
+  const commit = vi.fn();
+  let finish!: (result: Awaited<ReturnType<typeof localDepthMapBytes>>) => void;
+  const estimate = vi.mocked(localDepthMapBytes).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const render = (rev: number) => root.render(<DepthStudioDialog {...props}
+    documentRevision={rev} onClose={vi.fn()} onCommit={commit} />);
+  await act(async () => render(168));
+  load.mockResolvedValueOnce({ ...buffer("layer"), revision: 169 });
+  await act(async () => render(169));
+  expect(estimate).toHaveBeenCalledTimes(1);
+  await act(async () => finish({ ...result, meta: { revision: 168, session: "W1" } }));
+  await act(async () => button("Commit 3D Depth FX as New Layer")!.click());
+  expect(commit).toHaveBeenCalledWith(expect.any(Float32Array), 2, 2, expect.any(String),
+    { baseRevision: 169, expectedSession: "W1", component: "layer" });
+});
+
+function trackWebGL() {
+  const calls = { bufferData: vi.fn(), texImage2D: vi.fn(), texSubImage2D: vi.fn(),
+    uniform1i: vi.fn(), getUniformLocation: (_program: unknown, name: string) => name,
+    NO_ERROR: 0, getError: () => 0, isContextLost: () => false,
+    getExtension: () => ({ loseContext: vi.fn() }) };
+  const gl = new Proxy(calls, { get: (obj, key) => Reflect.get(obj, key) ?? (() => ({})) });
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(gl as unknown as WebGL2RenderingContext);
+  return calls;
+}
+
+it("Liquify keeps painting on the captured canvas and refreshes the texture only after pointerup", async () => {
+  const gl = trackWebGL();
+  const render = (revision: number) => root.render(<LiquifyStudioDialog {...props}
+    documentRevision={revision} onClose={vi.fn()} onCommit={vi.fn()} />);
+  await act(async () => render(168));
+  const canvas = container.querySelector("canvas")!;
+  Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => true,
+    releasePointerCapture: vi.fn(), getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) });
+  const pointer = (type: string, x: number) => act(async () => {
+    canvas.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 50 }));
+  });
+  await pointer("pointerdown", 20);
+  await pointer("pointermove", 25);
+  await act(async () => render(169));
+  await act(async () => render(170));
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("canvas")).toBe(canvas);
+  gl.texSubImage2D.mockClear();
+  gl.texImage2D.mockClear();
+  await pointer("pointermove", 75);
+  const field = gl.texSubImage2D.mock.lastCall!.at(-1) as Float32Array;
+  expect(field.some((value) => value !== 0)).toBe(true);
+  const before = field.slice();
+  const refreshed = { ...buffer("layer"), revision: 170 };
+  let finish!: (buf: StudioSourceBuffer) => void;
+  load.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await pointer("pointerup", 75);
+  expect(load).toHaveBeenCalledTimes(2);
+  const mesh = Array.from(container.querySelectorAll("label")).find(l => l.textContent?.includes("Show Displacement Mesh"))!;
+  await act(async () => mesh.querySelector("input")!.click());
+  gl.uniform1i.mockClear();
+  await act(async () => finish(refreshed));
+  expect(gl.uniform1i).toHaveBeenCalledWith("u_showMesh", 1);
+  expect(gl.texImage2D).toHaveBeenCalledTimes(1);
+  expect(gl.texImage2D.mock.lastCall!.at(-1)).toBe(refreshed.previewCanvas);
+  expect(gl.texSubImage2D.mock.lastCall!.at(-1)).toEqual(before);
+  expect(container.querySelector("canvas")).toBe(canvas);
+});
+
+it("Mesh Warp uses the live mesh on the first draw after an asynchronous revision reload", async () => {
+  const gl = trackWebGL();
+  const render = (revision: number) => root.render(<MeshWarpDialog {...props}
+    documentRevision={revision} onClose={vi.fn()} onCommit={vi.fn()} />);
+  await act(async () => render(168));
+  let finish!: (buf: StudioSourceBuffer) => void;
+  load.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  await act(async () => render(169));
+  await act(async () => button("Arch")!.click());
+  gl.bufferData.mockClear();
+  await act(async () => finish({ ...buffer("layer"), revision: 169 }));
+  const vertices = gl.bufferData.mock.calls[0][1] as Float32Array;
+  expect(vertices[1]).toBeCloseTo(0.08);
+});
 
 for (const [name, Dialog, label, size] of [
   ["Develop", DevelopStudioDialog, "Commit as New Layer", 520],

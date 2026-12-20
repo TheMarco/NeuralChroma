@@ -39,7 +39,7 @@ use automation::{
 };
 use commands::registry::{self, AliasEffect, PluginCapability};
 use formats::{
-    convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import,
+    convert_png_to_external_format, convert_rgb_to_cmyk_format, prepare_external_import_checked,
     write_psd_multilayer_with_metadata, PsdMetadata, ExternalImportResult, PsdExportLayer, PsdExportMask,
     PsdLayerKind, PsdWriteOptions,
 };
@@ -78,8 +78,30 @@ type DocumentKey = (String, String, u64);
 type UncertainDocs = Arc<Mutex<NativeDocumentGuard>>;
 
 enum RestartKind {
-    Full,
+    Full(Arc<WorkerRestart>),
     InterruptedExchange(Arc<WorkerRestart>),
+}
+
+impl RestartKind {
+    fn owner(&self) -> &Arc<WorkerRestart> {
+        match self { Self::Full(owner) | Self::InterruptedExchange(owner) => owner }
+    }
+}
+
+// Only retire this attempt. An interrupted exchange may already have been
+// restarted by a queued caller, and a later attempt may own the slot.
+struct RestartWait<'a> {
+    docs: &'a UncertainDocs,
+    owner: &'a Arc<WorkerRestart>,
+}
+
+impl Drop for RestartWait<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.restart.as_ref().is_some_and(|r| Arc::ptr_eq(r.owner(), self.owner)) {
+            guard.restart = None;
+        }
+    }
 }
 
 // A queued request may win the worker mutex after an interrupted exchange.
@@ -93,10 +115,23 @@ struct WorkerRestart {
 }
 
 impl WorkerRestart {
+    // Compete for the same slot as finish(). Either the timeout wins and
+    // prevents a later swap, or we wait for the handshake already underway.
+    fn timeout(&self, cancel_active_only: bool) -> Result<WorkerStatus, String> {
+        self.result.get_or_init(|| Err(if cancel_active_only {
+            "CANCEL_IN_PROGRESS: Engine is still busy cleaning up. Retry shortly."
+        } else {
+            "Engine is still busy. Retry the restart shortly."
+        }.into())).clone()
+    }
+
     fn finish(&self, host: &mut WorkerHost) -> Result<WorkerStatus, String> {
         self.result.get_or_init(|| {
             {
                 let mut guard = host.uncertain_docs.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.restart.as_ref().is_some_and(|r| std::ptr::eq(r.owner().as_ref(), self)) {
+                    return Err("Engine restart timed out. Please retry.".into());
+                }
                 guard.restart = None;
                 guard.check_restart(self.force, self.acknowledged_session.as_deref(), false)?;
                 guard.enter(None);
@@ -727,9 +762,11 @@ async fn local_generative_expand(
 const MAX_OUTPAINT_PIXELS: usize = 128 * 1024 * 1024;
 
 fn outpaint_border(
+    check: vision::Check<'_>,
     src: &[u8], (sw, sh): (usize, usize), (cw, ch): (usize, usize),
     (nw, nh): (usize, usize), (cx, cy): (i32, i32), (lx, ly): (i32, i32),
 ) -> Result<(Vec<u8>, Vec<bool>), String> {
+    check()?;
     let pixels = nw
         .checked_mul(nh)
         .ok_or_else(|| "Expanded canvas pixel count overflows".to_string())?;
@@ -744,6 +781,7 @@ fn outpaint_border(
     let mut expanded = vec![0; byte_len];
     let mut mask = vec![false; pixels];
     for y in 0..nh {
+        check()?;
         for x in 0..nw {
             let sx = x as i64 - i64::from(lx);
             let sy = y as i64 - i64::from(ly);
@@ -798,7 +836,7 @@ fn local_generative_expand_sync(
         &in_png,
         false,
     )?;
-    let (_, _, src_rgba) = formats::decode_png_to_rgba(&in_png)?;
+    let (_, _, src_rgba) = formats::decode_image_checked(&in_png, &|| export.operation.check_active())?;
     let (nw, nh) = (width as usize, height as usize);
     let off_x = x.checked_neg().ok_or("Invalid canvas X offset")?;
     let off_y = y.checked_neg().ok_or("Invalid canvas Y offset")?;
@@ -807,11 +845,11 @@ fn local_generative_expand_sync(
     if !(-32768..=32768).contains(&layer_x) || !(-32768..=32768).contains(&layer_y) {
         return Err("Expanded layer offset out of range".into());
     }
-    let (mut expanded, mask) = outpaint_border(&src_rgba, (export.width, export.height),
+    let (mut expanded, mask) = outpaint_border(&|| export.operation.check_active(), &src_rgba, (export.width, export.height),
         (export.canvas_width, export.canvas_height), (nw, nh), (off_x, off_y), (layer_x, layer_y))?;
-    vision::patchmatch_inpaint_rgba(&mut expanded, &mask, nw, nh);
+    vision::patchmatch_inpaint_rgba(&|| export.operation.check_active(), &mut expanded, &mask, nw, nh)?;
 
-    let png_bytes = formats::encode_rgba_png(nw as u32, nh as u32, &expanded);
+    let png_bytes = formats::encode_rgba_png_checked(&|| export.operation.check_active(), nw as u32, nh as u32, &expanded)?;
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("Failed writing expanded PNG: {e}"))?;
 
     // Resize and align the expanded layer at the canvas origin.
@@ -835,20 +873,26 @@ fn local_generative_expand_sync(
 
 #[tauri::command]
 async fn export_animated_gif(
+    state: State<'_, AppState>,
     dest_path: String,
     width: u16,
     height: u16,
     delay_cs: u16,
     frames_rgba: Vec<Vec<u8>>,
 ) -> Result<Value, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "export_animated_gif").map_err(host_error)?;
+        let dest = Path::new(&dest_path);
+        let staged = ExportStage::new(dest.parent().unwrap_or(Path::new(".")), "gif")?;
         let bytes = formats::write_animated_gif89a(
-            Path::new(&dest_path),
+            &|| op.check_active(), &staged.path,
             width,
             height,
             delay_cs,
             &frames_rgba,
         )?;
+        op.publish(staged.verified_path()?, dest)?;
         Ok(json!({
             "path": dest_path,
             "bytes": bytes,
@@ -869,8 +913,8 @@ async fn photo_merge_files(
 ) -> Result<Value, String> {
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
-        let _operation = worker::Operation::begin(&state.uncertain_docs, "photo_merge_files").map_err(host_error)?;
-        photo_merge_files_sync(app, state, mode, paths, output_name)
+        let op = worker::Operation::begin(&state.uncertain_docs, "photo_merge_files").map_err(host_error)?;
+        photo_merge_files_sync(&op, app, state, mode, paths, output_name)
     })
     .await
     .map_err(|e| format!("Photo merge task failed: {e}"))?
@@ -888,6 +932,7 @@ fn decode_oriented_photo(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 fn photo_merge_files_sync(
+    op: &worker::Operation,
     app: AppHandle,
     state: AsyncHandles,
     mode: String,
@@ -902,6 +947,7 @@ fn photo_merge_files_sync(
 
     let mut decoded_frames: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(paths.len());
     for p in &paths {
+        op.check_active()?;
         let pb = PathBuf::from(p);
         let ext = pb
             .extension()
@@ -913,11 +959,11 @@ fn photo_merge_files_sync(
         } else if matches!(ext.as_str(), "psd" | "psb") {
             let tmp_comp = work_dir.join(unique_work_stem("pm-psd")).with_extension("png");
             formats::decode_psd_composite_to_png(&pb, &tmp_comp)?;
-            let res = formats::decode_png_to_rgba(&tmp_comp);
+            let res = formats::decode_image_checked(&tmp_comp, &|| op.check_active());
             let _ = std::fs::remove_file(&tmp_comp);
             res?
         } else {
-            let imp = prepare_external_import(&pb, &work_dir)?;
+            let imp = prepare_external_import_checked(&pb, &work_dir, &|| op.check_active())?;
             let rpath = imp
                 .raster_path
                 .or_else(|| imp.layers.first().map(|l| l.png_path.clone()))
@@ -943,13 +989,15 @@ fn photo_merge_files_sync(
             let aligned: Vec<Vec<u8>> = decoded_frames
                 .into_iter()
                 .map(|(w, h, b)| {
+                    op.check_active()?;
                     if w == bw && h == bh {
-                        b
+                        Ok(b)
                     } else {
-                        let (_, _, scaled) = vision::fallback_super_res_rgba(&b, w, h, bw as f32 / w.max(1) as f32);
+                        let (_, _, scaled) = vision::fallback_super_res_rgba(&|| op.check_active(), &b, w, h, bw as f32 / w.max(1) as f32)?;
                         let mut cropped = vec![255u8; bw * bh * 4];
                         let sw = (w as f32 * (bw as f32 / w.max(1) as f32)).round().max(1.0) as usize;
                         for y in 0..bh {
+                            op.check_active()?;
                             for x in 0..bw {
                                 let sy = y.min(scaled.len() / (sw.max(1) * 4) - 1);
                                 let sx = x.min(sw - 1);
@@ -960,15 +1008,15 @@ fn photo_merge_files_sync(
                                 }
                             }
                         }
-                        cropped
+                        Ok(cropped)
                     }
                 })
-                .collect();
-            let merged = vision::photo_merge_focus_stack_rgba(&aligned, bw, bh)?;
+                .collect::<Result<_, String>>()?;
+            let merged = vision::photo_merge_focus_stack_rgba(&|| op.check_active(), &aligned, bw, bh)?;
             (bw, bh, merged, "Macro Focus Stack")
         }
         "panorama" => {
-            let (pw, ph, merged) = vision::photo_merge_panorama_stitch_rgba(&decoded_frames)?;
+            let (pw, ph, merged) = vision::photo_merge_panorama_stitch_rgba(&|| op.check_active(), &decoded_frames)?;
             (pw, ph, merged, "Auto Panorama Stitch")
         }
         _ => {
@@ -981,20 +1029,24 @@ fn photo_merge_files_sync(
             if aligned.len() < 2 {
                 return Err("HDR Exposure Bracket frames must share the same dimensions.".into());
             }
-            let merged = vision::photo_merge_hdr_exposure_rgba(&aligned, bw, bh)?;
+            let merged = vision::photo_merge_hdr_exposure_rgba(&|| op.check_active(), &aligned, bw, bh)?;
             (bw, bh, merged, "32-Bit HDR Exposure Bracket Fusion")
         }
     };
 
+    op.check_active()?;
     let name = output_name.unwrap_or_else(|| format!("neuralchroma-merge-{mode}"));
-    let stem = unique_work_stem(&name);
-    let out_png = work_dir.join(format!("{stem}.png"));
-    let png = formats::encode_rgba_png(out_w as u32, out_h as u32, &out_rgba);
-    std::fs::write(&out_png, png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
+    let mut temps = TempFileGuard::default();
+    let png = formats::encode_rgba_png_checked(&|| op.check_active(), out_w as u32, out_h as u32, &out_rgba)?;
+    op.check_active()?;
+    let out_png = save_photo_merge(&mut temps, &work_dir, &name, &png)?;
 
     // Import merged PNG as a new document (document.open is XCF-only) and upgrade HDR Merge to float-linear!
     let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
+    op.check_active()?;
     let open_env = open_photo_merge(&mut host, &out_png, mode == "hdr-bracket")?;
+    drop(host);
+    temps.keep(&out_png);
 
     Ok(json!({
         "mode": mode_label,
@@ -1003,6 +1055,20 @@ fn photo_merge_files_sync(
         "path": out_png.to_string_lossy(),
         "envelope": open_env
     }))
+}
+
+fn save_photo_merge(temps: &mut TempFileGuard, dir: &Path, name: &str, png: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem: String = base.split('.').next().unwrap_or_default().chars().take(96)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let stem = stem.trim_matches('-');
+    let path = dir.join(format!("{}.png", unique_work_stem(if stem.is_empty() { "merge" } else { stem })));
+    // Register only files we created, even if a stale name happens to collide.
+    let mut file = std::fs::File::create_new(&path).map_err(|e| format!("Failed creating merged PNG: {e}"))?;
+    temps.0.push(path.clone());
+    file.write_all(png).map_err(|e| format!("Failed saving merged PNG: {e}"))?;
+    Ok(path)
 }
 
 fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<Value, String> {
@@ -1038,13 +1104,17 @@ fn open_photo_merge(host: &mut WorkerHost, out_png: &Path, hdr: bool) -> Result<
 }
 
 #[tauri::command]
-async fn tether_poll_folder(folder_path: String, known_files: Vec<String>) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || tether_poll_folder_sync(folder_path, known_files))
+async fn tether_poll_folder(state: State<'_, AppState>, folder_path: String, known_files: Vec<String>) -> Result<Vec<String>, String> {
+    let docs = state.uncertain_docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "tether_poll_folder").map_err(host_error)?;
+        op.finish(tether_poll_folder_sync(&op, folder_path, known_files)?)
+    })
         .await
         .map_err(|e| format!("Background task failed: {e}"))?
 }
 
-fn tether_poll_folder_sync(folder_path: String, known_files: Vec<String>) -> Result<Vec<String>, String> {
+fn tether_poll_folder_sync(op: &worker::Operation, folder_path: String, known_files: Vec<String>) -> Result<Vec<String>, String> {
     let dir = PathBuf::from(&folder_path);
     if !dir.is_dir() {
         return Err(format!("Tether folder not found: {folder_path}"));
@@ -1052,6 +1122,7 @@ fn tether_poll_folder_sync(folder_path: String, known_files: Vec<String>) -> Res
     let known: std::collections::HashSet<String> = known_files.into_iter().collect();
     let mut arrived: Vec<String> = std::fs::read_dir(&dir)
         .map_err(|e| format!("Failed reading tether folder: {e}"))?
+        .take_while(|_| op.check_active().is_ok())
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
@@ -1064,6 +1135,7 @@ fn tether_poll_folder_sync(folder_path: String, known_files: Vec<String>) -> Res
         .map(|p| p.to_string_lossy().to_string())
         .filter(|s| !known.contains(s))
         .collect();
+    op.check_active()?;
     arrived.sort();
     Ok(arrived)
 }
@@ -1566,7 +1638,8 @@ fn ai_batch_folder_run_sync(
         None
     };
 
-    let caps = vision::detect_platform_capabilities();
+    let caps = vision::detect_platform_capabilities(&|| operation.check_active());
+    operation.check_active()?;
     let work_dir = resolve_config_dir(&app).join("ai-batch-tmp");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
@@ -1611,7 +1684,7 @@ fn ai_batch_folder_run_sync(
                 }
             }
         } else if matches!(ext_in.as_str(), "heic" | "heif" | "avif") {
-            match prepare_external_import(&file_path, &work_dir) {
+            match prepare_external_import_checked(&file_path, &work_dir, &|| operation.check_active()) {
                 Ok(imp) => {
                     if let Some(rp) = imp.raster_path {
                         let pb = PathBuf::from(&rp);
@@ -1763,29 +1836,29 @@ fn ai_batch_folder_run_sync(
                 let in_s = in_p.to_string_lossy().to_string();
                 let out_s = out_p.to_string_lossy().to_string();
                 let helper_ok = match act {
-                    "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s]).is_ok(),
-                    "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s]).is_ok(),
+                    "lift-subject" => vision::run_macos_helper(&|| operation.check_active(), &["lift-subject", &in_s, &out_s]).is_ok(),
+                    "auto-enhance" => vision::run_macos_helper(&|| operation.check_active(), &["auto-enhance", &in_s, &out_s]).is_ok(),
                     "super-res" => {
                         let sc_s = format!("{:.2}", sc.unwrap_or(2.0));
-                        vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc_s, "0.35"]).is_ok()
+                        vision::run_macos_helper(&|| operation.check_active(), &["super-res", &in_s, &out_s, &sc_s, "0.35"]).is_ok()
                     }
                     _ => false,
                 };
                 if !helper_ok {
-                    let (w, h, mut rgba) = formats::decode_png_to_rgba(&in_p)?;
+                    let (w, h, mut rgba) = formats::decode_image_checked(&in_p, &|| operation.check_active())?;
                     let (ow, oh, out_rgba) = match act {
-                        "lift-subject" => (w, h, vision::fallback_lift_subject_matte(&rgba, w as usize, h as usize)),
+                        "lift-subject" => (w, h, vision::fallback_lift_subject_matte(&|| operation.check_active(), &rgba, w as usize, h as usize)?),
                         "auto-enhance" => {
-                            vision::fallback_auto_enhance_rgba(&mut rgba);
+                            vision::fallback_auto_enhance_rgba(&|| operation.check_active(), &mut rgba)?;
                             (w, h, rgba)
                         }
                         "super-res" => {
-                            let (sw, sh, sbytes) = vision::fallback_super_res_rgba(&rgba, w as usize, h as usize, sc.unwrap_or(2.0));
+                            let (sw, sh, sbytes) = vision::fallback_super_res_rgba(&|| operation.check_active(), &rgba, w as usize, h as usize, sc.unwrap_or(2.0))?;
                             (sw as u32, sh as u32, sbytes)
                         }
                         _ => (w, h, rgba),
                     };
-                    let png = formats::encode_rgba_png(ow, oh, &out_rgba);
+                    let png = formats::encode_rgba_png_checked(&|| operation.check_active(), ow, oh, &out_rgba)?;
                     std::fs::write(&out_p, png).map_err(|e| format!("write fallback png: {e}"))?;
                 }
                 if act == "lift-subject" {
@@ -1848,7 +1921,7 @@ fn ai_batch_folder_run_sync(
                     "matteHex": "#ffffff"
                 }));
                 let res = flat_ok.and_then(|_| {
-                    convert_rgb_to_cmyk_format(&tmp_flat, output, "tiff", q, None).map(|_| ())
+                    convert_rgb_to_cmyk_format(&|| operation.check_active(), &tmp_flat, output, "tiff", q, None).map(|_| ())
                 });
                 let _ = std::fs::remove_file(&tmp_flat);
                 res
@@ -1890,6 +1963,7 @@ fn ai_batch_folder_run_sync(
         }
     }
 
+    operation.check_active()?;
     Ok(AiBatchFolderReport {
         total: items.len(),
         succeeded,
@@ -2609,34 +2683,38 @@ fn mcp_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<Option<M
 
 #[tauri::command]
 async fn mcp_fit_candidate(
+    state: State<'_, AppState>,
     app: AppHandle,
     asset_path: String,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<String, String> {
-    let info = mcp_fit_candidate_info(app, asset_path, width, height, mode).await?;
+    let info = mcp_fit_candidate_info(state, app, asset_path, width, height, mode).await?;
     info["path"].as_str().map(str::to_owned).ok_or_else(|| "Invalid fitted path".into())
 }
 
 #[tauri::command]
 async fn mcp_fit_candidate_info(
+    state: State<'_, AppState>,
     app: AppHandle,
     asset_path: String,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<Value, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "mcp_fit_candidate_info").map_err(host_error)?;
         let root = McpManager::jobs_root(&resolve_config_dir(&app));
-        fit_candidate_in_jobs(&root, &asset_path, width, height, mode.as_deref())
+        fit_candidate_in_jobs(Some(&op), &root, &asset_path, width, height, mode.as_deref())
     })
     .await
     .map_err(|e| format!("MCP image fitting task failed: {e}"))?
 }
 
 fn fit_candidate_in_jobs(
-    root: &Path, asset_path: &str, width: u32, height: u32, mode: Option<&str>,
+    op: Option<&worker::Operation>, root: &Path, asset_path: &str, width: u32, height: u32, mode: Option<&str>,
 ) -> Result<Value, String> {
     let canon_root = std::fs::canonicalize(root)
         .map_err(|_| "MCP jobs root not initialized".to_string())?;
@@ -2654,14 +2732,19 @@ fn fit_candidate_in_jobs(
         .unwrap_or("output");
     let mut temps = TempFileGuard::default();
     let tmp = temps.path(parent, "fit", "png");
+    let check = || op.map_or(Ok(()), worker::Operation::check_active);
     let (dst, w, h) = if mode == Some("contain") {
-        let (w, h) = mcp::fit_image_to_png_dimensions_with_mode(&canon_src, &tmp, width, height, true)?;
+        let (w, h) = mcp::fit_image_to_png_dimensions_with_mode(&check, &canon_src, &tmp, width, height, true)?;
         (parent.join(format!("{stem}_contain_{w}x{h}.png")), w, h)
     } else {
-        fit_image_to_png_dimensions(&canon_src, &tmp, width, height)?;
+        fit_image_to_png_dimensions(&check, &canon_src, &tmp, width, height)?;
         (parent.join(format!("{stem}_fit_{width}x{height}.png")), width.clamp(1, 16384), height.clamp(1, 16384))
     };
-    std::fs::rename(tmp, &dst).map_err(|e| format!("Saving fitted image: {e}"))?;
+    if let Some(op) = op {
+        op.publish(&tmp, &dst)?;
+    } else {
+        std::fs::rename(tmp, &dst).map_err(|e| format!("Saving fitted image: {e}"))?;
+    }
     Ok(json!({"path":dst, "width":w, "height":h}))
 }
 
@@ -3128,6 +3211,7 @@ async fn recovery_checkpoint(
             return Err(worker_step_error(&resp));
         }
 
+        drop(host);
         let (saved_revision, width, height) = checkpoint_metadata(&resp, &session, revision, width, height)?;
         if saved_revision != revision {
             return Err("STALE_REVISION: Recovery copy does not match the requested revision".into());
@@ -3215,16 +3299,26 @@ fn restart_worker_with_kill(
         RestartKind::InterruptedExchange(restart.clone())
     } else {
         guard.operations.cancel_all();
-        RestartKind::Full
+        RestartKind::Full(restart.clone())
     });
     drop(guard);
-
+    let _wait = RestartWait { docs: &uncertain_docs, owner: &restart };
+    // Allow normal post-kill cleanup (including slow document rollback), but
+    // never leave the UI waiting on a wedged non-exchange lock holder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut host = match locked {
         Some(host) => host,
-        None => worker.lock().map_err(|_| {
-            uncertain_docs.lock().unwrap_or_else(|e| e.into_inner()).restart = None;
-            "Worker host lock poisoned"
-        })?,
+        None => loop {
+            if let Some(result) = restart.result.get() { return result.clone(); }
+            match worker.try_lock() {
+                Ok(host) => break host,
+                Err(TryLockError::Poisoned(_)) => return Err("Worker host lock poisoned".into()),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => {
+                    return restart.timeout(cancel_active_only);
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        },
     };
     restart.finish(&mut host)
 }
@@ -3492,6 +3586,7 @@ async fn projection_tile(
             )
             .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
+        drop(host);
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(serde_json::to_string(&resp)
                 .unwrap_or_else(|_| "Worker projection.readRect failed".to_string()));
@@ -3545,6 +3640,7 @@ async fn layer_thumbnail(
             )
             .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
 
+        drop(host);
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(serde_json::to_string(&resp)
                 .unwrap_or_else(|_| "Worker layer.thumbnail failed".to_string()));
@@ -3564,12 +3660,14 @@ async fn layer_thumbnail(
 }
 
 #[tauri::command]
-async fn import_external_image(app: AppHandle, path: String) -> Result<ExternalImportResult, String> {
+async fn import_external_image(state: State<'_, AppState>, app: AppHandle, path: String) -> Result<ExternalImportResult, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "import_external_image").map_err(host_error)?;
         let work_root = resolve_config_dir(&app).join("external-imports");
         std::fs::create_dir_all(&work_root)
             .map_err(|e| format!("Failed creating external import directory: {e}"))?;
-        prepare_external_import(std::path::Path::new(&path), &work_root)
+        prepare_external_import_checked(std::path::Path::new(&path), &work_root, &|| op.check_active())
     })
     .await
     .map_err(|e| format!("External import task failed: {e}"))?
@@ -3606,11 +3704,30 @@ fn bytes_to_u16_ne(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn export_layer_mask_for_psd(
-    host: &mut WorkerHost,
-    document: &str,
+// Bind every layer, mask and projection tile to the same snapshot while
+// allowing other commands to use the worker during file reads and encoding.
+struct PsdSource<'a> {
+    worker: &'a Mutex<WorkerHost>,
+    document: &'a str,
     incarnation: u64,
-    expected_session: &str,
+    session: &'a str,
+    revision: i64,
+}
+
+impl PsdSource<'_> {
+    fn read(&self, command: &str, args: Value) -> Result<(Value, Vec<u8>, u64), String> {
+        let mut host = self.worker.lock().map_err(|_| "Worker lock poisoned")?;
+        self.read_locked(&mut host, command, args)
+    }
+
+    fn read_locked(&self, host: &mut WorkerHost, command: &str, args: Value) -> Result<(Value, Vec<u8>, u64), String> {
+        host.request_bound(command, Some(self.session), Some(self.document), Some(self.incarnation),
+            Some(self.revision), args).map_err(host_error)
+    }
+}
+
+fn export_layer_mask_for_psd(
+    source: &PsdSource<'_>,
     layer_id: &str,
     bit_depth: u16,
     work_dir: &Path,
@@ -3618,12 +3735,7 @@ fn export_layer_mask_for_psd(
     seq: usize,
 ) -> Option<PsdExportMask> {
     let mask_path = work_dir.join(format!("psd-m-{stem}-{seq}.gray"));
-    let res = host.request_bound(
-        "layer.exportPng",
-        Some(expected_session),
-        Some(document),
-        Some(incarnation),
-        None,
+    let res = source.read("layer.exportPng",
         json!({
             "layerId": layer_id,
             "path": mask_path.to_string_lossy(),
@@ -3678,10 +3790,7 @@ fn export_layer_mask_for_psd(
 }
 
 fn export_psd_nodes_bottom_up(
-    host: &mut WorkerHost,
-    document: &str,
-    incarnation: u64,
-    expected_session: &str,
+    source: &PsdSource<'_>,
     nodes: &[Value],
     bit_depth: u16,
     work_dir: &Path,
@@ -3721,11 +3830,11 @@ fn export_psd_nodes_bottom_up(
                 mask: None,
             });
             if let Some(children) = node.get("children").and_then(Value::as_array) {
-                export_psd_nodes_bottom_up(host, document, incarnation, expected_session, children, bit_depth, work_dir, stem, seq, out)?;
+                export_psd_nodes_bottom_up(source, children, bit_depth, work_dir, stem, seq, out)?;
             }
             let mask = if has_mask {
                 *seq += 1;
-                Some(export_layer_mask_for_psd(host, document, incarnation, expected_session, lid, bit_depth, work_dir, stem, *seq)
+                Some(export_layer_mask_for_psd(source, lid, bit_depth, work_dir, stem, *seq)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
             } else {
                 None
@@ -3751,22 +3860,10 @@ fn export_psd_nodes_bottom_up(
         *seq += 1;
         let idx = *seq;
         let raw_path = work_dir.join(format!("psd-l-{stem}-{idx}.rgba"));
-        let (exp_env, _, _) = host
-            .request_bound(
-                "layer.exportPng",
-                Some(expected_session),
-                Some(document),
-                Some(incarnation),
-                None,
-                json!({
-                    "layerId": lid,
-                    "path": raw_path.to_string_lossy(),
-                    "raw": true,
-                    "psd": true,
-                    "bitDepth": bit_depth
-                }),
-            )
-            .map_err(|e| e.message)?;
+        let (exp_env, _, _) = source.read("layer.exportPng", json!({
+            "layerId": lid, "path": raw_path.to_string_lossy(),
+            "raw": true, "psd": true, "bitDepth": bit_depth
+        }))?;
         if exp_env.get("ok").and_then(Value::as_bool) != Some(true) {
             let _ = std::fs::remove_file(&raw_path);
             return Err(format!("Failed exporting PSD layer '{name}' ({lid}): {}", worker_step_error(&exp_env)));
@@ -3779,7 +3876,7 @@ fn export_psd_nodes_bottom_up(
         let raw = std::fs::read(&raw_path).unwrap_or_default();
         let _ = std::fs::remove_file(&raw_path);
         let mask = if has_mask {
-            Some(export_layer_mask_for_psd(host, document, incarnation, expected_session, lid, bit_depth, work_dir, stem, idx)
+            Some(export_layer_mask_for_psd(source, lid, bit_depth, work_dir, stem, idx)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
         } else {
             None
@@ -3814,7 +3911,7 @@ fn export_psd_nodes_bottom_up(
 }
 
 fn export_document_psd_internal(
-    host: &mut WorkerHost,
+    worker: &Mutex<WorkerHost>,
     document: &str,
     incarnation: u64,
     expected_session: &str,
@@ -3824,10 +3921,12 @@ fn export_document_psd_internal(
     work_dir: &Path,
     stem: &str,
 ) -> Result<Value, String> {
+    let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
     let operation = worker::Operation::begin(&host.uncertain_docs, "document.exportPsd").map_err(host_error)?;
     let (snap_env, metadata, _) = host
         .request_bound("document.snapshot", Some(expected_session), Some(document), Some(incarnation), None, json!({"psdMetadata":true}))
         .map_err(host_error)?;
+    drop(host);
     if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("Cannot read PSD/PSB export snapshot: {}", worker_step_error(&snap_env)));
     }
@@ -3871,8 +3970,9 @@ fn export_document_psd_internal(
     let mut psd_layers = Vec::new();
     let mut seq = 0usize;
     let nodes = snap["layers"].as_array().ok_or("Missing PSD layer list")?;
+    let source = PsdSource { worker, document, incarnation, session: expected_session, revision: snapshot_revision(snap)? };
     export_psd_nodes_bottom_up(
-        host, document, incarnation, expected_session, nodes, bit_depth, work_dir, stem, &mut seq, &mut psd_layers,
+        &source, nodes, bit_depth, work_dir, stem, &mut seq, &mut psd_layers,
     )?;
 
     // Read composite projection RGBA in tiled chunks at 8-bit or 16-bit
@@ -3886,6 +3986,9 @@ fn export_document_psd_internal(
     } else {
         Vec::new()
     };
+    // A live opacity gesture can change the projection without a revision bump.
+    // Keep it from interleaving with any tile in this capture.
+    let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
     let tile = 1024u32;
     let mut ty = 0u32;
     while ty < doc_h {
@@ -3893,16 +3996,10 @@ fn export_document_psd_internal(
         let mut tx = 0u32;
         while tx < doc_w {
             let tw = tile.min(doc_w - tx);
-            let (tile_env, bin, _) = host
-                .request_bound(
-                    "projection.readRect",
-                    Some(expected_session),
-                    Some(document),
-                    Some(incarnation),
-                    None,
-                    json!({ "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0, "bitDepth": bit_depth, "psd": true }),
-                )
-                .map_err(|e| e.message)?;
+            operation.check_active()?;
+            let (tile_env, bin, _) = source.read_locked(&mut host, "projection.readRect", json!({
+                "x": tx, "y": ty, "width": tw, "height": th, "scale": 1.0, "bitDepth": bit_depth, "psd": true
+            }))?;
             if tile_env["ok"] != true {
                 return Err(format!("Failed exporting PSD composite at ({tx}, {ty}): {}", worker_step_error(&tile_env)));
             }
@@ -3927,7 +4024,9 @@ fn export_document_psd_internal(
         }
         ty += th;
     }
+    drop(host);
 
+    operation.check_active()?;
     let exported_count = psd_layers
         .iter()
         .filter(|l| l.kind != PsdLayerKind::GroupEnd)
@@ -3952,7 +4051,7 @@ fn export_document_psd_internal(
         &psd_layers,
         &composite8,
         if bit_depth == 16 { Some(&composite16) } else { None },
-        PsdMetadata { icc, exif, xmp },
+        PsdMetadata { icc, exif, xmp }, &|| operation.check_active(),
     )?;
     operation.publish(staged.verified_path()?, dest)?;
     let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
@@ -4027,10 +4126,9 @@ fn export_external_format_sync(
     let stem = unique_work_stem("work");
 
     if fmt == "psd" || fmt == "psb" {
-        let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
         let dest = std::path::Path::new(&dest_path);
         return export_document_psd_internal(
-            &mut host,
+            &state.worker,
             &document,
             incarnation,
             &expected_session,
@@ -4044,11 +4142,12 @@ fn export_external_format_sync(
 
     let operation = worker::Operation::begin(&state.uncertain_docs, "document.exportImage").map_err(host_error)?;
     let dest = Path::new(&dest_path);
+    let mut temps = TempFileGuard::default();
     let staged = ExportStage::new(dest.parent().unwrap_or(Path::new(".")),
         dest.extension().and_then(|ext| ext.to_str()).unwrap_or(&fmt))?;
     if matches!(fmt.as_str(), "cmyk-tiff" | "cmyk" | "cmyk-jpeg") {
         // Export opaque matte-flattened RGB first (lossless BMP/high-Q JPEG), then match to CMYK ICC via Apple ColorSync
-        let tmp_rgb = work_dir.join(format!("export-cmyk-src-{stem}.jpg"));
+        let tmp_rgb = temps.path(&work_dir, "export-cmyk-src", "jpg");
         {
             let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
             let env = export_intermediate(&mut host, &expected_session, &document, incarnation, json!({
@@ -4063,8 +4162,7 @@ fn export_external_format_sync(
             }
         }
         let target_fmt = if fmt == "cmyk-jpeg" { "jpeg" } else { "tiff" };
-        let bytes = convert_rgb_to_cmyk_format(&tmp_rgb, &staged.path, target_fmt, quality.unwrap_or(95), None)?;
-        let _ = std::fs::remove_file(&tmp_rgb);
+        let bytes = convert_rgb_to_cmyk_format(&|| operation.check_active(), &tmp_rgb, &staged.path, target_fmt, quality.unwrap_or(95), None)?;
         operation.publish(staged.verified_path()?, dest)?;
         return Ok(json!({
             "path": dest_path,
@@ -4075,7 +4173,7 @@ fn export_external_format_sync(
     }
 
     if fmt == "heic" || fmt == "pdf" {
-        let tmp_png = work_dir.join(format!("export-{stem}.png"));
+        let tmp_png = temps.path(&work_dir, "export", "png");
         {
             let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
             let env = export_intermediate(&mut host, &expected_session, &document, incarnation, json!({
@@ -4088,8 +4186,7 @@ fn export_external_format_sync(
                 return Err("GIMP worker failed exporting intermediate PNG".into());
             }
         }
-        let bytes = convert_png_to_external_format(&tmp_png, &staged.path, &fmt, quality.unwrap_or(92))?;
-        let _ = std::fs::remove_file(&tmp_png);
+        let bytes = convert_png_to_external_format(&|| operation.check_active(), &tmp_png, &staged.path, &fmt, quality.unwrap_or(92))?;
         operation.publish(staged.verified_path()?, dest)?;
         return Ok(json!({
             "path": dest_path,
@@ -4146,8 +4243,12 @@ async fn prepare_print_png(
 // --- Pillars 2, 4, 5, 6 Native macOS Vision / Metal / LAB / Refine Edge / .abr / Capture Commands ---
 
 #[tauri::command]
-fn get_platform_capabilities() -> vision::PlatformCapabilities {
-    vision::detect_platform_capabilities()
+async fn get_platform_capabilities(state: State<'_, AppState>) -> Result<vision::PlatformCapabilities, String> {
+    let docs = state.uncertain_docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "get_platform_capabilities").map_err(host_error)?;
+        op.finish(vision::detect_platform_capabilities(&|| op.check_active()))
+    }).await.map_err(|e| format!("Platform capability check failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4213,16 +4314,16 @@ fn capture_depth_map(
     let bytes = std::fs::read(&src).map_err(|e| format!("Read depth source: {e}"))?;
     let mut map = if native {
         let out = temps.path(dir, "depth", "png");
-        let meta = vision::run_macos_helper(&["depth-map", &src.to_string_lossy(), &out.to_string_lossy()])?;
+        let meta = vision::run_macos_helper(&|| export.operation.check_active(), &["depth-map", &src.to_string_lossy(), &out.to_string_lossy()])?;
         let depth = std::fs::read(out).map_err(|e| format!("Read depth PNG: {e}"))?;
         DepthMap {meta, depth, source: bytes}
     } else {
         let (w, h) = (export.width, export.height);
-        let d = vision::fallback_depth_map_rgba(&bytes, w, h);
+        let d = vision::fallback_depth_map_rgba(&|| export.operation.check_active(), &bytes, w, h)?;
         DepthMap {
             meta: json!({"ok":true,"engine":"Offline Cross-Platform Engine"}),
-            depth: formats::encode_rgba_png(w as u32, h as u32, &d),
-            source: formats::encode_rgba_png(w as u32, h as u32, &bytes),
+            depth: formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &d)?,
+            source: formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &bytes)?,
         }
     };
     // Use the source export's identity, even if the worker changed during inference.
@@ -4296,13 +4397,13 @@ fn local_vision_action_sync(
     // Run the native helper or the cross-platform Rust fallback outside the worker lock.
     let meta = if has_apple {
         match action.as_str() {
-            "lift-subject" => vision::run_macos_helper(&["lift-subject", &in_s, &out_s])?,
-            "select-sky" => vision::run_macos_helper(&["select-sky", &in_s, &out_s])?,
-            "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
+            "lift-subject" => vision::run_macos_helper(&|| export.operation.check_active(), &["lift-subject", &in_s, &out_s])?,
+            "select-sky" => vision::run_macos_helper(&|| export.operation.check_active(), &["select-sky", &in_s, &out_s])?,
+            "auto-enhance" => vision::run_macos_helper(&|| export.operation.check_active(), &["auto-enhance", &in_s, &out_s])?,
             "super-res" => {
                 let sc = format!("{:.2}", scale.unwrap_or(2.0));
                 let dn = format!("{:.2}", denoise.unwrap_or(0.35));
-                vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+                vision::run_macos_helper(&|| export.operation.check_active(), &["super-res", &in_s, &out_s, &sc, &dn])?
             }
             _ => return Err(format!("Unsupported local Vision action: {action}")),
         }
@@ -4310,26 +4411,26 @@ fn local_vision_action_sync(
         let mut rgba = std::fs::read(&in_raw).map_err(|e| format!("Failed reading raw layer: {e}"))?;
         match action.as_str() {
             "lift-subject" => {
-                let m = vision::fallback_lift_subject_matte(&rgba, lw, lh);
-                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &m))
+                let m = vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &rgba, lw, lh)?;
+                std::fs::write(&out_png, formats::encode_rgba_png_checked(&|| export.operation.check_active(), lw as u32, lh as u32, &m)?)
                     .map_err(|e| format!("write matte: {e}"))?;
                 json!({ "ok": true, "engine": "cross-platform-rust", "note": "Offline saliency matte" })
             }
             "select-sky" => {
-                let m = vision::fallback_select_sky_matte(&rgba, lw, lh);
-                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &m))
+                let m = vision::fallback_select_sky_matte(&|| export.operation.check_active(), &rgba, lw, lh)?;
+                std::fs::write(&out_png, formats::encode_rgba_png_checked(&|| export.operation.check_active(), lw as u32, lh as u32, &m)?)
                     .map_err(|e| format!("write sky matte: {e}"))?;
                 json!({ "ok": true, "engine": "cross-platform-rust" })
             }
             "auto-enhance" => {
-                vision::fallback_auto_enhance_rgba(&mut rgba);
-                std::fs::write(&out_png, formats::encode_rgba_png(lw as u32, lh as u32, &rgba))
+                vision::fallback_auto_enhance_rgba(&|| export.operation.check_active(), &mut rgba)?;
+                std::fs::write(&out_png, formats::encode_rgba_png_checked(&|| export.operation.check_active(), lw as u32, lh as u32, &rgba)?)
                     .map_err(|e| format!("write enhanced: {e}"))?;
                 json!({ "ok": true, "engine": "cross-platform-rust" })
             }
             "super-res" => {
-                let (sw, sh, up) = vision::fallback_super_res_rgba(&rgba, lw, lh, scale.unwrap_or(2.0));
-                std::fs::write(&out_png, formats::encode_rgba_png(sw as u32, sh as u32, &up))
+                let (sw, sh, up) = vision::fallback_super_res_rgba(&|| export.operation.check_active(), &rgba, lw, lh, scale.unwrap_or(2.0))?;
+                std::fs::write(&out_png, formats::encode_rgba_png_checked(&|| export.operation.check_active(), sw as u32, sh as u32, &up)?)
                     .map_err(|e| format!("write upscaled: {e}"))?;
                 json!({ "ok": true, "engine": "cross-platform-rust", "width": sw, "height": sh })
             }
@@ -4715,11 +4816,12 @@ async fn local_content_aware_fill(
         let lx1 = x.saturating_add(width).saturating_sub(ox).clamp(0, w as i32) as usize;
         let ly1 = y.saturating_add(height).saturating_sub(oy).clamp(0, h as i32) as usize;
         for y in ly0..ly1 {
+            export.operation.check_active()?;
             for x in lx0..lx1 {
                 mask[y * w + x] = true;
             }
         }
-        vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+        vision::patchmatch_inpaint_rgba(&|| export.operation.check_active(), &mut rgba, &mask, w, h)?;
         std::fs::write(&out_raw, &rgba).map_err(|e| format!("write raw failed: {e}"))?;
 
         let env = export.commit(&app,
@@ -4841,15 +4943,15 @@ async fn local_ocr_derasterize_text(
 
         // Cross-platform OCR pipeline: Apple Vision (macOS) -> Tesseract CLI (Linux/Windows) -> Vision-LLM fallback
         let (engine_label, ocr_res) = if vision::find_macos_helper().is_some() {
-            ("apple-vision", vision::run_macos_helper(&["ocr-text", &in_png.to_string_lossy()])?)
-        } else if let Ok(out) = crate::cli_command("tesseract")
-            .args([in_png.to_string_lossy().as_ref(), "stdout", "tsv"])
-            .output()
+            ("apple-vision", vision::run_macos_helper(&|| export.operation.check_active(), &["ocr-text", &in_png.to_string_lossy()])?)
+        } else if let Ok(out) = vision::command_output(&|| op.check_active(), crate::cli_command("tesseract")
+            .args([in_png.to_string_lossy().as_ref(), "stdout", "tsv"]))
         {
             if out.status.success() {
                 let tsv = String::from_utf8_lossy(&out.stdout);
                 let mut parsed_blocks = Vec::new();
                 for line in tsv.lines().skip(1) {
+                    op.check_active()?;
                     let cols: Vec<&str> = line.split('\t').collect();
                     if cols.len() >= 12 {
                         let txt = cols[11].trim();
@@ -4872,6 +4974,7 @@ async fn local_ocr_derasterize_text(
                 return Err("OCR De-Rasterize uses Apple Vision on macOS, Tesseract CLI on Linux/Windows, or a configured Vision-LLM.".into());
             }
         } else {
+            op.check_active()?;
             let cfg = llm::load_llm_config(&resolve_config_dir(&app));
             let allow_cloud = allow_cloud_fallback.unwrap_or(false);
             let can_use_local_ollama = is_loopback_llm_endpoint(&cfg);
@@ -4901,12 +5004,13 @@ async fn local_ocr_derasterize_text(
 
         let inpaint = inpaint_background.unwrap_or(true);
         if inpaint {
-            let (dw, dh, mut rgba) = formats::decode_png_to_rgba(&in_png)?;
+            let (dw, dh, mut rgba) = formats::decode_image_checked(&in_png, &|| export.operation.check_active())?;
             if (dw as usize, dh as usize) != (w, h) {
                 return Err("OCR layer dimensions changed".into());
             }
             let mut mask = vec![false; w * h];
             for (block, _) in &layers {
+                op.check_active()?;
                 let x = block["x"].as_u64().unwrap() as usize;
                 let y = block["y"].as_u64().unwrap() as usize;
                 let x1 = (x + block["width"].as_u64().unwrap() as usize + 3).min(w);
@@ -4915,7 +5019,7 @@ async fn local_ocr_derasterize_text(
                     mask[row * w + x.saturating_sub(3)..row * w + x1].fill(true);
                 }
             }
-            vision::patchmatch_inpaint_rgba(&mut rgba, &mask, w, h);
+            vision::patchmatch_inpaint_rgba(&|| export.operation.check_active(), &mut rgba, &mask, w, h)?;
             std::fs::write(&out_raw, &rgba).map_err(|e| format!("write clean raw: {e}"))?;
         }
 
@@ -4995,35 +5099,37 @@ async fn local_explode_to_layers(
 
         let has_apple = vision::find_macos_helper().is_some();
         let has_fg = if has_apple {
-            vision::run_macos_helper(&["lift-subject", &src_s, &fg_s]).is_ok() && fg_matte_png.is_file()
+            vision::run_macos_helper(&|| export.operation.check_active(), &["lift-subject", &src_s, &fg_s]).is_ok() && fg_matte_png.is_file()
         } else {
             // Use the same exported pixels for both mattes, including on non-Apple hosts.
-            let (_, _, rgba) = formats::decode_png_to_rgba(&src_png)?;
-            let fg = vision::fallback_lift_subject_matte(&rgba, w, h);
-            formats::write_rgba_png(&fg_matte_png, w as u32, h as u32, &fg)?;
-            let sky = vision::fallback_select_sky_matte(&rgba, w, h);
-            formats::write_rgba_png(&sky_matte_png, w as u32, h as u32, &sky)?;
+            let (_, _, rgba) = formats::decode_image_checked(&src_png, &|| export.operation.check_active())?;
+            let fg = vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &rgba, w, h)?;
+            formats::write_rgba_png_checked(&|| export.operation.check_active(), &fg_matte_png, w as u32, h as u32, &fg)?;
+            let sky = vision::fallback_select_sky_matte(&|| export.operation.check_active(), &rgba, w, h)?;
+            formats::write_rgba_png_checked(&|| export.operation.check_active(), &sky_matte_png, w as u32, h as u32, &sky)?;
             fg_matte_png.is_file()
         };
+        export.operation.check_active()?;
         let has_sky = if has_apple {
-            vision::run_macos_helper(&["select-sky", &src_s, &sky_s]).is_ok() && sky_matte_png.is_file()
+            vision::run_macos_helper(&|| export.operation.check_active(), &["select-sky", &src_s, &sky_s]).is_ok() && sky_matte_png.is_file()
         } else {
             sky_matte_png.is_file()
         };
 
+        export.operation.check_active()?;
         // Finish all image processing and OCR before taking the worker lock for the edits.
         let mut layers = Vec::new();
         // Inpaint the background when the foreground mask leaves enough context.
         if has_fg {
             if let (Ok((sw, sh, mut bg_rgba)), Ok((mw, mh, fg_rgba))) =
-                (formats::decode_png_to_rgba(&src_png), formats::decode_png_to_rgba(&fg_matte_png))
+                (formats::decode_image_checked(&src_png, &|| export.operation.check_active()), formats::decode_image_checked(&fg_matte_png, &|| export.operation.check_active()))
             {
                 if sw == mw && sh == mh && sw as usize == w && sh as usize == h {
                     let mask: Vec<bool> = fg_rgba.chunks_exact(4).map(|px| px[3] > 64).collect();
                     let fg_pix = mask.iter().filter(|&&b| b).count();
                     if fg_pix > 32 && fg_pix < (w * h * 9 / 10) {
-                        vision::patchmatch_inpaint_rgba(&mut bg_rgba, &mask, w, h);
-                        formats::write_rgba_png(&bg_clean_png, sw, sh, &bg_rgba)?;
+                        vision::patchmatch_inpaint_rgba(&|| export.operation.check_active(), &mut bg_rgba, &mask, w, h)?;
+                        formats::write_rgba_png_checked(&|| export.operation.check_active(), &bg_clean_png, sw, sh, &bg_rgba)?;
                         layers.push(("Clean Background (Inpainted)", &bg_clean_png, None));
                     }
                 }
@@ -5031,7 +5137,7 @@ async fn local_explode_to_layers(
         }
 
         if has_sky {
-            if let Ok((_, _, sky_rgba)) = formats::decode_png_to_rgba(&sky_matte_png) {
+            if let Ok((_, _, sky_rgba)) = formats::decode_image_checked(&sky_matte_png, &|| export.operation.check_active()) {
                 let sky_pix = sky_rgba.chunks_exact(4).filter(|px| px[3] > 128).count();
                 if sky_pix > w * h / 40 {
                     layers.push(("Sky Layer", &src_png, Some(&sky_matte_png)));
@@ -5043,9 +5149,10 @@ async fn local_explode_to_layers(
         }
         let ocr = include_ocr
             .unwrap_or(true)
-            .then(|| vision::run_macos_helper(&["ocr-text", &src_s]).ok())
+            .then(|| vision::run_macos_helper(&|| export.operation.check_active(), &["ocr-text", &src_s]).ok())
             .flatten();
 
+        export.operation.check_active()?;
         let mut created_layers = Vec::new();
         let mut latest_snap = None;
         export.begin_batch()?.transaction_emitting(&app, "local-explode", |batch| {
@@ -5128,7 +5235,7 @@ async fn local_portrait_retouch(
     let (w, h, ox, oy) = (export.width, export.height, export.x, export.y);
 
     let (faces, portrait_engine, portrait_detail) = if vision::find_macos_helper().is_some() {
-        let lm = vision::run_macos_helper(&["face-landmarks", &in_png.to_string_lossy()])?;
+        let lm = vision::run_macos_helper(&|| export.operation.check_active(), &["face-landmarks", &in_png.to_string_lossy()])?;
         let detected = lm.get("faces").and_then(Value::as_array).cloned().unwrap_or_default();
         let detail = format!("Detected {} face(s) via Apple Vision VNDetectFaceLandmarksRequest", detected.len());
         (detected, "apple-vision".to_string(), detail)
@@ -5175,9 +5282,9 @@ async fn local_portrait_retouch(
         return Err("No faces detected in this layer.".into());
     }
 
-    let (_, _, mut rgba) = formats::decode_png_to_rgba(&in_png)?;
-    vision::apply_portrait_retouch_rgba(&mut rgba, w, h, &faces, skin_smooth, eye_brighten, lip_vibrance);
-    let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &rgba);
+    let (_, _, mut rgba) = formats::decode_image_checked(&in_png, &|| export.operation.check_active())?;
+    vision::apply_portrait_retouch_rgba(&|| export.operation.check_active(), &mut rgba, w, h, &faces, skin_smooth, eye_brighten, lip_vibrance)?;
+    let png_bytes = formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &rgba)?;
     std::fs::write(&out_png, &png_bytes).map_err(|e| format!("write portrait PNG: {e}"))?;
 
     let env = export.commit(&app, "layer.pastePng", json!({
@@ -5237,8 +5344,8 @@ async fn local_match_color(
         let (w, h) = (export.width, export.height);
 
         let mut src_rgba = std::fs::read(&src_raw).map_err(|e| format!("Failed reading src raw: {e}"))?;
-        let ref_rgba = formats::decode_png_to_rgba(std::path::Path::new(&reference_path))?;
-        vision::reinhard_match_color_rgba(&mut src_rgba, &ref_rgba.2, strength);
+        let ref_rgba = formats::decode_image_checked(std::path::Path::new(&reference_path), &|| export.operation.check_active())?;
+        vision::reinhard_match_color_rgba(&|| export.operation.check_active(), &mut src_rgba, &ref_rgba.2, strength)?;
         std::fs::write(&out_raw, &src_rgba).map_err(|e| format!("Failed writing matched pixels: {e}"))?;
 
         export.commit(&app,
@@ -5289,18 +5396,18 @@ async fn local_refine_mask(
         )?;
         let (w, h) = (export.width, export.height);
 
-        let (_, _, mut src_rgba) = formats::decode_png_to_rgba(&src_png)?;
-        let matte_rgba = vision::run_macos_helper(&[
+        let (_, _, mut src_rgba) = formats::decode_image_checked(&src_png, &|| export.operation.check_active())?;
+        let matte_rgba = vision::run_macos_helper(&|| export.operation.check_active(), &[
             "lift-subject",
             &src_png.to_string_lossy(),
             &raw_matte.to_string_lossy(),
-        ]).and_then(|_| formats::decode_png_to_rgba(&raw_matte))
+        ]).and_then(|_| formats::decode_image_checked(&raw_matte, &|| export.operation.check_active()))
             .ok()
             .filter(|(mw, mh, _)| *mw as usize == w && *mh as usize == h)
             .map(|(_, _, bytes)| bytes)
-            .unwrap_or_else(|| vision::fallback_lift_subject_matte(&src_rgba, w, h));
+            .map_or_else(|| vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &src_rgba, w, h), Ok)?;
         let matte_gray: Vec<u8> = matte_rgba.chunks_exact(4).map(|px| px[3]).collect();
-        let refined = vision::refine_matte_and_decontaminate(
+        let refined = vision::refine_matte_and_decontaminate(&|| export.operation.check_active(),
             &mut src_rgba,
             &matte_gray,
             w,
@@ -5310,15 +5417,16 @@ async fn local_refine_mask(
             contrast,
             shift_edge,
             decontaminate,
-        );
+        )?;
         let mut out_matte_rgba = vec![255u8; w * h * 4];
         for (i, &v) in refined.iter().enumerate() {
+            if i % 4096 == 0 { export.operation.check_active()?; }
             out_matte_rgba[i * 4] = v;
             out_matte_rgba[i * 4 + 1] = v;
             out_matte_rgba[i * 4 + 2] = v;
             out_matte_rgba[i * 4 + 3] = v;
         }
-        let matte_png_bytes = formats::encode_rgba_png(w as u32, h as u32, &out_matte_rgba);
+        let matte_png_bytes = formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &out_matte_rgba)?;
         std::fs::write(&final_matte, &matte_png_bytes).map_err(|e| format!("write matte failed: {e}"))?;
 
         if decontaminate > 0.01 {
@@ -5365,7 +5473,7 @@ async fn layer_export_png_bytes(
             &layer_id, &tmp, false)?;
         let meta = json!({"width":layer.width, "height":layer.height, "offsetX":layer.x, "offsetY":layer.y});
         let bytes = std::fs::read(tmp).map_err(|e| format!("Failed reading layer PNG: {e}"))?;
-        worker::pack_binary_frame(&meta, &bytes).map(Response::new).map_err(host_error)
+        layer.operation.finish(Response::new(worker::pack_binary_frame(&meta, &bytes).map_err(host_error)?))
     })
     .await
     .map_err(|e| format!("Layer export PNG task failed: {e}"))?
@@ -5392,9 +5500,10 @@ async fn layer_export_studio_buffer(
     let target_mask = parse_studio_component(component.as_deref())?;
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&state.uncertain_docs, "layer_export_studio_buffer").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("vision-work");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
-        export_studio_frame_component(&state.worker, &dir, &expected_session, &document, incarnation, &layer_id, target_mask).map(Response::new)
+        op.finish(Response::new(export_studio_frame_component(&state.worker, &dir, &expected_session, &document, incarnation, &layer_id, target_mask)?))
     })
     .await
     .map_err(|e| format!("Studio export failed: {e}"))?
@@ -5547,22 +5656,27 @@ fn commit_studio_pixels(
     };
     let (env, _, _) = host.request_bound(cmd, Some(&expected_session), Some(&document), Some(incarnation), base_revision, args)
         .map_err(host_error)?;
+    drop(host);
     Ok(vision_commit_result(env, &expected_session, &document, incarnation, emit))
 }
 
 #[tauri::command]
-async fn import_abr_brushes(path: String) -> Result<adobe_assets::ImportedBrushSet, String> {
+async fn import_abr_brushes(state: State<'_, AppState>, path: String) -> Result<adobe_assets::ImportedBrushSet, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        adobe_assets::parse_abr_presets_with_report(std::path::Path::new(&path))
+        let op = worker::Operation::begin(&docs, "import_abr_brushes").map_err(host_error)?;
+        op.finish(adobe_assets::parse_abr_presets_with_report(std::path::Path::new(&path))?)
     })
     .await
     .map_err(|e| format!("ABR import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn import_adobe_swatches(path: String) -> Result<adobe_assets::ImportedSwatchPalette, String> {
+async fn import_adobe_swatches(state: State<'_, AppState>, path: String) -> Result<adobe_assets::ImportedSwatchPalette, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        adobe_assets::import_swatches_from_path(std::path::Path::new(&path))
+        let op = worker::Operation::begin(&docs, "import_adobe_swatches").map_err(host_error)?;
+        op.finish(adobe_assets::import_swatches_from_path(std::path::Path::new(&path))?)
     })
     .await
     .map_err(|e| format!("Swatch import task failed: {e}"))?
@@ -5570,12 +5684,15 @@ async fn import_adobe_swatches(path: String) -> Result<adobe_assets::ImportedSwa
 
 #[tauri::command]
 async fn export_adobe_swatches(
+    state: State<'_, AppState>,
     dest_path: String,
     name: String,
     format: String,
     swatches: Vec<adobe_assets::ImportedSwatch>,
 ) -> Result<u64, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "export_adobe_swatches").map_err(host_error)?;
         let dest = Path::new(&dest_path);
         if !dest.is_absolute() {
             return Err("Export destination path must be absolute".into());
@@ -5588,6 +5705,7 @@ async fn export_adobe_swatches(
             "gpl" => adobe_assets::encode_gpl_text(&name, &swatches).into_bytes(),
             _ => adobe_assets::encode_aco_bytes(&swatches),
         };
+        op.check_active()?;
         std::fs::write(dest, &bytes).map_err(|e| format!("Failed writing swatches: {e}"))?;
         Ok(bytes.len() as u64)
     })
@@ -5596,17 +5714,21 @@ async fn export_adobe_swatches(
 }
 
 #[tauri::command]
-async fn import_xmp_presets(path: String) -> Result<Vec<adobe_assets::ImportedXmpPreset>, String> {
+async fn import_xmp_presets(state: State<'_, AppState>, path: String) -> Result<Vec<adobe_assets::ImportedXmpPreset>, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        adobe_assets::import_xmp_presets_from_path(std::path::Path::new(&path))
+        let op = worker::Operation::begin(&docs, "import_xmp_presets").map_err(host_error)?;
+        op.finish(adobe_assets::import_xmp_presets_from_path(std::path::Path::new(&path))?)
     })
     .await
     .map_err(|e| format!("XMP import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpPreset) -> Result<u64, String> {
+async fn export_xmp_preset(state: State<'_, AppState>, dest_path: String, preset: adobe_assets::ImportedXmpPreset) -> Result<u64, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "export_xmp_preset").map_err(host_error)?;
         let dest = Path::new(&dest_path);
         if !dest.is_absolute() {
             return Err("Export destination path must be absolute".into());
@@ -5615,6 +5737,7 @@ async fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpP
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
         }
         let xml = adobe_assets::encode_xmp_preset(&preset);
+        op.check_active()?;
         std::fs::write(dest, xml.as_bytes()).map_err(|e| format!("Failed writing .xmp preset: {e}"))?;
         Ok(xml.len() as u64)
     })
@@ -5623,68 +5746,85 @@ async fn export_xmp_preset(dest_path: String, preset: adobe_assets::ImportedXmpP
 }
 
 #[tauri::command]
-async fn import_adobe_gradients(path: String) -> Result<Vec<adobe_assets::ImportedGradient>, String> {
+async fn import_adobe_gradients(state: State<'_, AppState>, path: String) -> Result<Vec<adobe_assets::ImportedGradient>, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "import_adobe_gradients").map_err(host_error)?;
         let p = Path::new(&path);
         let data = std::fs::read(p).map_err(|e| format!("Failed reading .grd file: {e}"))?;
+        op.check_active()?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Gradient");
-        adobe_assets::parse_grd_bytes(&data, stem)
+        op.finish(adobe_assets::parse_grd_bytes(&data, stem)?)
     })
     .await
     .map_err(|e| format!("Gradient import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn import_adobe_patterns(path: String) -> Result<adobe_assets::ImportedPatternSet, String> {
+async fn import_adobe_patterns(state: State<'_, AppState>, path: String) -> Result<adobe_assets::ImportedPatternSet, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "import_adobe_patterns").map_err(host_error)?;
         let p = Path::new(&path);
         let data = std::fs::read(p).map_err(|e| format!("Failed reading .pat file: {e}"))?;
+        op.check_active()?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Pattern");
-        adobe_assets::parse_pat_bytes_with_report(&data, stem)
+        op.finish(adobe_assets::parse_pat_bytes_with_report(&data, stem)?)
     })
     .await
     .map_err(|e| format!("Pattern import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn import_adobe_styles(path: String) -> Result<Vec<adobe_assets::ImportedLayerStyle>, String> {
+async fn import_adobe_styles(state: State<'_, AppState>, path: String) -> Result<Vec<adobe_assets::ImportedLayerStyle>, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "import_adobe_styles").map_err(host_error)?;
         let p = Path::new(&path);
         let data = std::fs::read(p).map_err(|e| format!("Failed reading .asl file: {e}"))?;
+        op.check_active()?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Layer Style");
-        adobe_assets::parse_asl_bytes(&data, stem)
+        op.finish(adobe_assets::parse_asl_bytes(&data, stem)?)
     })
     .await
     .map_err(|e| format!("Layer style import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn import_adobe_actions(path: String) -> Result<Vec<adobe_assets::CompiledPhotoshopAction>, String> {
+async fn import_adobe_actions(state: State<'_, AppState>, path: String) -> Result<Vec<adobe_assets::CompiledPhotoshopAction>, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "import_adobe_actions").map_err(host_error)?;
         let p = Path::new(&path);
         let data = std::fs::read(p).map_err(|e| format!("Failed reading .atn file: {e}"))?;
+        op.check_active()?;
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Action Set");
-        adobe_assets::parse_atn_bytes(&data, stem)
+        op.finish(adobe_assets::parse_atn_bytes(&data, stem)?)
     })
     .await
     .map_err(|e| format!("Action import task failed: {e}"))?
 }
 
 #[tauri::command]
-async fn capture_macos_layered_windows(app: AppHandle) -> Result<vision::CapturedDesktopResult, String> {
-    tauri::async_runtime::spawn_blocking(move || capture_macos_layered_windows_sync(app))
+async fn capture_macos_layered_windows(app: AppHandle, state: State<'_, AppState>) -> Result<vision::CapturedDesktopResult, String> {
+    let docs = state.uncertain_docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "capture_macos_layered_windows").map_err(host_error)?;
+        op.finish(capture_macos_layered_windows_sync(app, &op)?)
+    })
         .await
         .map_err(|e| format!("Background task failed: {e}"))?
 }
 
-fn capture_macos_layered_windows_sync(app: AppHandle) -> Result<vision::CapturedDesktopResult, String> {
+fn capture_macos_layered_windows_sync(app: AppHandle, op: &worker::Operation) -> Result<vision::CapturedDesktopResult, String> {
     if vision::find_macos_helper().is_none() {
         return Err("Layered Desktop Window Capture requires macOS ScreenCapture integration. On Linux/Windows, paste screenshots from clipboard (⌘V / Ctrl+V) or drag images directly onto the canvas.".into());
     }
     let stem = unique_work_stem("work");
     let out_dir = resolve_config_dir(&app).join(format!("capture-{stem}"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir capture dir: {e}"))?;
-    let val = vision::run_macos_helper(&["capture-windows", &out_dir.to_string_lossy()])?;
+    std::fs::create_dir(&out_dir).map_err(|e| format!("mkdir capture dir: {e}"))?;
+    let val = vision::run_macos_helper(&|| op.check_active(), &["capture-windows", &out_dir.to_string_lossy()])
+        .inspect_err(|_| { let _ = std::fs::remove_dir_all(&out_dir); })?;
     serde_json::from_value::<vision::CapturedDesktopResult>(val)
         .map_err(|e| format!("Failed parsing captured windows manifest: {e}"))
 }
@@ -5716,8 +5856,8 @@ async fn export_artboards_batch(
     let work_dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
-    let stem = unique_work_stem("work");
-    let full_png = work_dir.join(format!("ab-full-{stem}.png"));
+    let mut temps = TempFileGuard::default();
+    let full_png = temps.path(&work_dir, "ab-full", "png");
     {
         let mut host = state.worker.lock().map_err(|_| "Worker lock poisoned".to_string())?;
         let env = export_intermediate(&mut host, &expected_session, &document, incarnation, json!({
@@ -5730,8 +5870,8 @@ async fn export_artboards_batch(
             return Err("Failed exporting canvas for artboards batch".into());
         }
     }
-    let (img_w, img_h, rgba) = formats::decode_png_to_rgba(&full_png)?;
-    let _ = std::fs::remove_file(&full_png);
+    let (img_w, img_h, rgba) = formats::decode_image_checked(&full_png, &|| operation.check_active())?;
+    drop(temps);
 
     let ext = match format.to_lowercase().as_str() {
         "jpeg" | "jpg" => "jpg",
@@ -5742,10 +5882,12 @@ async fn export_artboards_batch(
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stage_output = ExportStage::batch(Path::new(&dest_dir));
     for (idx, ab) in artboards.iter().enumerate() {
+        operation.check_active()?;
         let aw = ab.width.max(1) as usize;
         let ah = ab.height.max(1) as usize;
         let mut crop = vec![0u8; aw * ah * 4];
         for row in 0..ah {
+            operation.check_active()?;
             let sy = ab.y + row as i32;
             if sy < 0 || sy >= img_h as i32 {
                 continue;
@@ -5774,7 +5916,7 @@ async fn export_artboards_batch(
         let mut staged = stage_output(ext)?;
         let output = staged.create_file()?;
         if ext == "png" {
-            let bytes = formats::encode_rgba_png(ab.width.max(1), ab.height.max(1), &crop);
+            let bytes = formats::encode_rgba_png_checked(&|| operation.check_active(), ab.width.max(1), ab.height.max(1), &crop)?;
             output.write_all(&bytes).map_err(|e| format!("write artboard failed: {e}"))?;
         } else {
             let img_buf = image::RgbaImage::from_raw(ab.width.max(1), ab.height.max(1), crop)
@@ -5809,12 +5951,16 @@ fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn clipboard_write_png(app: AppHandle, path: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || clipboard_write_png_sync(app, path))
+async fn clipboard_write_png(state: State<'_, AppState>, app: AppHandle, path: String) -> Result<bool, String> {
+    let docs = state.uncertain_docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "clipboard_write_png").map_err(host_error)?;
+        clipboard_write_png_sync(&op, app, path)
+    })
         .await.map_err(|e| format!("Clipboard write task failed: {e}"))?
 }
 
-fn clipboard_write_png_sync(app: AppHandle, path: String) -> Result<bool, String> {
+fn clipboard_write_png_sync(op: &worker::Operation, app: AppHandle, path: String) -> Result<bool, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
     let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -5826,27 +5972,30 @@ fn clipboard_write_png_sync(app: AppHandle, path: String) -> Result<bool, String
     if !canon_path.is_file() {
         return Err("Clipboard PNG must be a file".into());
     }
-    transfer_clipboard_png(&canon_path, true)
+    transfer_clipboard_png(op, &canon_path, true)
 }
 
 #[tauri::command]
-async fn clipboard_read_png(app: AppHandle) -> Result<Option<String>, String> {
+async fn clipboard_read_png(state: State<'_, AppState>, app: AppHandle) -> Result<Option<String>, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "clipboard_read_png").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("clipboard");
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
         let mut temps = TempFileGuard::default();
         let png = temps.path(&dir, "paste", "png");
-        if !transfer_clipboard_png(&png, false)? {
+        if !transfer_clipboard_png(&op, &png, false)? {
             return Ok(None);
         }
         image::image_dimensions(&png).map_err(|e| format!("Invalid clipboard PNG: {e}"))?;
+        op.check_active()?;
         temps.keep(&png);
         Ok(Some(png.to_string_lossy().into_owned()))
     }).await.map_err(|e| format!("Clipboard read task failed: {e}"))?
 }
 
 #[cfg(target_os = "windows")]
-fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+fn transfer_clipboard_png(op: &worker::Operation, path: &Path, write: bool) -> Result<bool, String> {
     let script = r#"
         $ErrorActionPreference = 'Stop'
         Add-Type -AssemblyName System.Windows.Forms
@@ -5861,11 +6010,10 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
             finally { $image.Dispose() }
         }
     "#;
-    let output = crate::cli_command("powershell")
+    let output = vision::command_output(&|| op.check_active(), crate::cli_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .env("NC_CLIPBOARD_PNG", path)
-        .env("NC_COPY", if write { "1" } else { "0" })
-        .output().map_err(|e| format!("Cannot launch PowerShell for clipboard access: {e}"))?;
+        .env("NC_COPY", if write { "1" } else { "0" })).map_err(|e| format!("Cannot launch PowerShell for clipboard access: {e}"))?;
     if !write && output.status.code() == Some(3) {
         return Ok(false);
     }
@@ -5876,7 +6024,7 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+fn transfer_clipboard_png(op: &worker::Operation, path: &Path, write: bool) -> Result<bool, String> {
     use std::process::Stdio;
     let mut commands: Vec<(&str, &[&str])> = Vec::new();
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
@@ -5890,6 +6038,7 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
     commands.push(("xclip", &xclip_args));
     let mut errors = Vec::new();
     for (utility, args) in commands {
+        op.check_active()?;
         let mut cmd = crate::cli_command(utility);
         cmd.args(args);
         // Direct file redirection avoids waiting on pipes held by the X11 clipboard owner.
@@ -5900,7 +6049,9 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
             cmd.stdin(Stdio::null())
                 .stdout(std::fs::File::create(path).map_err(|e| format!("Create clipboard PNG: {e}"))?);
         }
-        match cmd.status() {
+        let result = vision::command_status(&|| op.check_active(), &mut cmd);
+        op.check_active()?;
+        match result {
             Ok(status) if status.success() && (write || image::image_dimensions(path).is_ok()) => return Ok(true),
             Ok(status) => errors.push(format!("{utility} returned {status} without a usable image")),
             Err(e) => errors.push(format!("{utility}: {e}")),
@@ -5910,7 +6061,7 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
+fn transfer_clipboard_png(op: &worker::Operation, path: &Path, write: bool) -> Result<bool, String> {
     let script = if write {
         r#"on run argv
             set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)
@@ -5936,8 +6087,8 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
             return kind
         end run"#
     };
-    let out = crate::cli_command("/usr/bin/osascript").args(["-e", script]).arg(path)
-        .output().map_err(|e| format!("Cannot launch osascript: {e}"))?;
+    let out = vision::command_output(&|| op.check_active(), crate::cli_command("/usr/bin/osascript")
+        .args(["-e", script]).arg(path)).map_err(|e| format!("Cannot launch osascript: {e}"))?;
     if !out.status.success() {
         return Err(format!("Clipboard operation failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
@@ -5946,8 +6097,8 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
         "tiff" => {
             let tmp = path.with_extension("tiff");
             std::fs::rename(path, &tmp).map_err(|e| format!("Stage clipboard TIFF: {e}"))?;
-            let result = crate::cli_command("/usr/bin/sips")
-                .args(["-s", "format", "png"]).arg(&tmp).arg("--out").arg(path).output();
+            let result = vision::command_output(&|| op.check_active(), crate::cli_command("/usr/bin/sips")
+                .args(["-s", "format", "png"]).arg(&tmp).arg("--out").arg(path));
             let _ = std::fs::remove_file(tmp);
             let result = result.map_err(|e| format!("Cannot launch sips: {e}"))?;
             if !result.status.success() {
@@ -5960,7 +6111,7 @@ fn transfer_clipboard_png(path: &Path, write: bool) -> Result<bool, String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn transfer_clipboard_png(_: &Path, _: bool) -> Result<bool, String> {
+fn transfer_clipboard_png(_: &worker::Operation, _: &Path, _: bool) -> Result<bool, String> {
     Err("Image clipboard is unavailable on this platform".into())
 }
 
@@ -6298,8 +6449,9 @@ fn capture_document_rgba_bound(
     std::fs::create_dir_all(work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let mut temps = TempFileGuard::default();
     let tmp_png = temps.path(work_dir, "agent-cap", "png");
-    {
+    let op = {
         let mut host = worker.lock().map_err(|_| "Worker host lock poisoned".to_string())?;
+        let op = worker::Operation::begin(&host.uncertain_docs, "document.exportImage").map_err(host_error)?;
         let (env, _, _) = host
             .request_bound(
                 "document.exportImage",
@@ -6319,8 +6471,9 @@ fn capture_document_rgba_bound(
         if env["ok"] != true {
             return Err(worker_step_error(&env));
         }
-    }
-    formats::decode_png_to_rgba(&tmp_png)
+        op
+    };
+    formats::decode_image_checked(&tmp_png, &|| op.check_active())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6345,24 +6498,24 @@ fn run_vision_action_impl(
     let in_s = in_png.to_string_lossy().to_string();
     let out_s = out_png.to_string_lossy().to_string();
     let _meta = match action {
-        "lift-subject" | "select-sky" => match vision::run_macos_helper(&[action, &in_s, &out_s]) {
+        "lift-subject" | "select-sky" => match vision::run_macos_helper(&|| export.operation.check_active(), &[action, &in_s, &out_s]) {
             Ok(meta) => meta,
             Err(_) => {
-                let (w, h, src) = formats::decode_png_to_rgba(&in_png)?;
+                let (w, h, src) = formats::decode_image_checked(&in_png, &|| export.operation.check_active())?;
                 let matte = if action == "lift-subject" {
-                    vision::fallback_lift_subject_matte(&src, w as usize, h as usize)
+                    vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &src, w as usize, h as usize)?
                 } else {
-                    vision::fallback_select_sky_matte(&src, w as usize, h as usize)
+                    vision::fallback_select_sky_matte(&|| export.operation.check_active(), &src, w as usize, h as usize)?
                 };
-                std::fs::write(&out_png, formats::encode_rgba_png(w, h, &matte)).map_err(|e| e.to_string())?;
+                std::fs::write(&out_png, formats::encode_rgba_png_checked(&|| export.operation.check_active(), w, h, &matte)?).map_err(|e| e.to_string())?;
                 Value::Null
             }
         },
-        "auto-enhance" => vision::run_macos_helper(&["auto-enhance", &in_s, &out_s])?,
+        "auto-enhance" => vision::run_macos_helper(&|| export.operation.check_active(), &["auto-enhance", &in_s, &out_s])?,
         "super-res" => {
             let sc = format!("{:.2}", scale.unwrap_or(2.0));
             let dn = format!("{:.2}", denoise.unwrap_or(0.35));
-            vision::run_macos_helper(&["super-res", &in_s, &out_s, &sc, &dn])?
+            vision::run_macos_helper(&|| export.operation.check_active(), &["super-res", &in_s, &out_s, &sc, &dn])?
         }
         _ => return Err(format!("Unsupported Vision action '{action}'")),
     };
@@ -6409,27 +6562,28 @@ fn run_semantic_mask_impl(
 
     // Intersect Apple Vision Neural foreground matte with the Vision-LLM object box;
     // if neural foreground matte is unavailable or empty inside box, fall back cleanly to feathered box mask.
-    let base_matte = match vision::run_macos_helper(&[
+    let base_matte = match vision::run_macos_helper(&|| export.operation.check_active(), &[
         "lift-subject",
         &in_png.to_string_lossy(),
         &raw_matte.to_string_lossy(),
     ]) {
-        Ok(_) => match formats::decode_png_to_rgba(&raw_matte) {
+        Ok(_) => match formats::decode_image_checked(&raw_matte, &|| export.operation.check_active()) {
             Ok((mw, mh, bytes)) if mw as usize == w && mh as usize == h => bytes,
             _ => vec![255u8; w * h * 4],
         },
         Err(_) => vec![255u8; w * h * 4],
     };
 
-    let mut masked = agent_server::apply_semantic_box_to_matte(&base_matte, w, h, box_norm, feather);
+    export.operation.check_active()?;
+    let mut masked = agent_server::apply_semantic_box_to_matte(&|| export.operation.check_active(), &base_matte, w, h, box_norm, feather)?;
     // If foreground matte happened to be empty inside the grounded box (e.g. background object), use pure feathered box
     let non_zero = masked.iter().skip(3).step_by(4).filter(|&&a| a > 16).count();
     if non_zero < 16 {
         let solid = vec![255u8; w * h * 4];
-        masked = agent_server::apply_semantic_box_to_matte(&solid, w, h, box_norm, feather);
+        masked = agent_server::apply_semantic_box_to_matte(&|| export.operation.check_active(), &solid, w, h, box_norm, feather)?;
     }
 
-    let png_bytes = formats::encode_rgba_png(w as u32, h as u32, &masked);
+    let png_bytes = formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &masked)?;
     std::fs::write(&final_matte, &png_bytes).map_err(|e| format!("Failed writing semantic matte: {e}"))?;
 
     export.request(
@@ -7679,8 +7833,8 @@ fn attach_optional_preview(
         return content;
     }
     if let Ok((w, h, rgba)) = binding.capture(worker, work_dir) {
-        let (_ow, _oh, png, _legend) =
-            agent_server::render_annotated_som_png(w, h, &rgba, &[], 768, false);
+        let Ok((_ow, _oh, png, _legend)) =
+            agent_server::render_annotated_som_png(&|| Ok(()), w, h, &rgba, &[], 768, false) else { return content };
         let b64 = agent_server::encode_base64_str(&png);
         content.insert(
             0,
@@ -7944,7 +8098,7 @@ fn handle_neuralchroma_mcp_rpc(
                 "neuralchroma://canvas/preview.png" => resolve_doc().and_then(|binding| {
                     let (w, h, rgba) = binding.capture(worker, &work_dir)?;
                     let (_ow, _oh, png, _legend) =
-                        agent_server::render_annotated_som_png(w, h, &rgba, &[], 1024, false);
+                        agent_server::render_annotated_som_png(&|| Ok(()), w, h, &rgba, &[], 1024, false)?;
                     Ok(json!({
                         "contents": [{
                             "uri": uri,
@@ -9030,7 +9184,7 @@ fn handle_neuralchroma_mcp_rpc(
                     let snap = binding.snapshot(worker)?;
                     let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
                     let (w, h, rgba) = binding.capture(worker, &work_dir)?;
-                    let (ow, oh, png, legend) = agent_server::render_annotated_som_png(w, h, &rgba, &layers, max_edge, annotate);
+                    let (ow, oh, png, legend) = agent_server::render_annotated_som_png(&|| Ok(()), w, h, &rgba, &layers, max_edge, annotate)?;
                     let b64 = agent_server::encode_base64_str(&png);
                     Ok(vec![
                         json!({ "type": "image", "mimeType": "image/png", "data": b64 }),
@@ -9048,22 +9202,29 @@ fn handle_neuralchroma_mcp_rpc(
                     Ok(attach_optional_preview(base, &args, worker, &work_dir, &binding))
                 }),
                 "neuralchroma_visual_diff" | "aimp_visual_diff" => resolve_doc().and_then(|binding| {
+                    // Nested captures and batch execution inherit this thread's operation.
+                    let op = {
+                        let host = worker.lock().map_err(|_| "Worker lock poisoned")?;
+                        worker::Operation::begin(&host.uncertain_docs, "neuralchroma_visual_diff").map_err(host_error)?
+                    };
                     let steps = args
                         .get("steps")
                         .and_then(Value::as_array)
                         .ok_or_else(|| "Missing 'steps' array".to_string())?;
                     let (bw, bh, before_rgba) = binding.capture(worker, &work_dir)?;
+                    op.check_active()?;
                     let exec_out = execute_steps(&binding, steps, false)?;
+                    op.check_active()?;
                     let (aw, ah, after_rgba) = binding.capture(worker, &work_dir)?;
                     if (bw, bh) != (aw, ah) {
-                        return Ok(vec![json!({
+                        return op.finish(vec![json!({
                             "type": "text",
                             "text": json!({ "resized": true, "before": [bw, bh], "after": [aw, ah], "execution": exec_out }).to_string()
                         })]);
                     }
-                    let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(bw, bh, &before_rgba, &after_rgba);
+                    let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(&|| op.check_active(), bw, bh, &before_rgba, &after_rgba)?;
                     let b64 = agent_server::encode_base64_str(&diff_png);
-                    Ok(vec![
+                    op.finish(vec![
                         json!({ "type": "image", "mimeType": "image/png", "data": b64 }),
                         json!({ "type": "text", "text": json!({
                             "changedPercent": (pct * 100.0).round() / 100.0,
@@ -9476,13 +9637,13 @@ async fn agent_render_annotated_preview(
         let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
         let (w, h, rgba) = capture_document_rgba_bound(&state.worker, &work_dir, &document, incarnation, Some(&expected_session), Some(snapshot_revision(&snap)?))?;
         let (ow, oh, png, legend) = agent_server::render_annotated_som_png(
-            w,
+            &|| op.check_active(), w,
             h,
             &rgba,
             &layers,
             max_edge.unwrap_or(1024),
             annotate.unwrap_or(true),
-        );
+        )?;
         op.finish(json!({
             "width": ow,
             "height": oh,
@@ -9509,11 +9670,13 @@ fn llm_save_config(
 }
 
 #[tauri::command]
-async fn llm_test_connection(app: AppHandle) -> Result<Value, String> {
+async fn llm_test_connection(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "llm_test_connection").map_err(host_error)?;
         let cfg = llm::load_llm_config(&resolve_config_dir(&app));
         let reply = llm::call_vision_llm(
-            None, &cfg,
+            Some(&op), &cfg,
             "Respond strictly with JSON: {\"ok\": true, \"model\": \"ready\"}",
             "Ping from NeuralChroma Vision-LLM Studio",
             &[],
@@ -9573,7 +9736,7 @@ fn llm_art_director_plan_sync(
             &state.worker, &work_dir, &document, incarnation, Some(&worker_session), Some(snapshot_revision(&snap)?),
         )?;
         let (_ow, _oh, png, _legend) =
-            agent_server::render_annotated_som_png(w, h, &rgba, &layers, 1024, true);
+            agent_server::render_annotated_som_png(&|| op.check_active(), w, h, &rgba, &layers, 1024, true)?;
         img_holder.push(agent_server::encode_base64_str(&png));
     }
     let img_refs: Vec<&str> = img_holder.iter().map(String::as_str).collect();
@@ -9651,7 +9814,7 @@ fn llm_execute_and_verify_sync(
             &state.worker, &work_dir, &document, incarnation, Some(&worker_session), None,
         )?;
         if (bw, bh) == (aw, ah) {
-            let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(bw, bh, &before_rgba, &after_rgba);
+            let (pct, delta, bbox, diff_png) = agent_server::compute_visual_diff(&|| op.check_active(), bw, bh, &before_rgba, &after_rgba)?;
             changed_pct = (pct * 100.0).round() / 100.0;
             let b64 = agent_server::encode_base64_str(&diff_png);
             diff_preview_b64 = Some(b64.clone());
@@ -9725,7 +9888,7 @@ fn llm_semantic_select_sync(
         Some(session),
         Some(base_revision),
     )?;
-    let (_ow, _oh, png, _) = agent_server::render_annotated_som_png(w, h, &rgba, &[], 1024, false);
+    let (_ow, _oh, png, _) = agent_server::render_annotated_som_png(&|| op.check_active(), w, h, &rgba, &[], 1024, false)?;
     let b64 = agent_server::encode_base64_str(&png);
 
     let msg = format!("Find the exact object: \"{description}\"");
@@ -9827,7 +9990,7 @@ fn llm_auto_name_layers_sync(
         Some(base_revision),
     )?;
     let layers = snap.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
-    let (_ow, _oh, png, legend) = agent_server::render_annotated_som_png(w, h, &rgba, &layers, 1024, true);
+    let (_ow, _oh, png, legend) = agent_server::render_annotated_som_png(&|| op.check_active(), w, h, &rgba, &layers, 1024, true)?;
     let b64 = agent_server::encode_base64_str(&png);
 
     let msg = format!(
@@ -9922,11 +10085,11 @@ fn llm_reverse_engineer_look_sync(
     let (cw, ch, cur_rgba) = capture_document_rgba_bound(
         &state.worker, &work_dir, &document, incarnation, Some(&worker_session), None,
     )?;
-    let (_ow, _oh, cur_png, _) = agent_server::render_annotated_som_png(cw, ch, &cur_rgba, &[], 768, false);
+    let (_ow, _oh, cur_png, _) = agent_server::render_annotated_som_png(&|| op.check_active(), cw, ch, &cur_rgba, &[], 768, false)?;
     let cur_b64 = agent_server::encode_base64_str(&cur_png);
 
-    let (rw, rh, ref_rgba) = formats::decode_png_to_rgba(Path::new(&reference_path))?;
-    let (_row, _roh, ref_png, _) = agent_server::render_annotated_som_png(rw, rh, &ref_rgba, &[], 768, false);
+    let (rw, rh, ref_rgba) = formats::decode_image_checked(Path::new(&reference_path), &|| op.check_active())?;
+    let (_row, _roh, ref_png, _) = agent_server::render_annotated_som_png(&|| op.check_active(), rw, rh, &ref_rgba, &[], 768, false)?;
     let ref_b64 = agent_server::encode_base64_str(&ref_png);
 
     let msg = format!(
@@ -11428,8 +11591,9 @@ mod m3_recovery_rehearsal {
         // Export full layered 16-bit PSD and 16-bit PSB from live worker
         let psd_out = work_dir.join("exported-16bit.psd");
         let session = host.session_id().unwrap().to_owned();
+        let worker = Mutex::new(host);
         let info = export_document_psd_internal(
-            &mut host,
+            &worker,
             &doc,
             inc, &session,
             &psd_out,
@@ -11439,6 +11603,7 @@ mod m3_recovery_rehearsal {
             &unique_work_stem("test"),
         )
         .expect("export layered 16-bit PSD");
+        host = worker.into_inner().unwrap();
         assert_eq!(info["bitDepth"], json!(16));
         assert_eq!(info["groupCount"], json!(1));
         assert_eq!(info["maskCount"], json!(1));
@@ -11446,8 +11611,9 @@ mod m3_recovery_rehearsal {
 
         let psb_out = work_dir.join("exported-16bit.psb");
         let session = host.session_id().unwrap().to_owned();
+        let worker = Mutex::new(host);
         let psb_info = export_document_psd_internal(
-            &mut host,
+            &worker,
             &doc,
             inc, &session,
             &psb_out,
@@ -11457,13 +11623,14 @@ mod m3_recovery_rehearsal {
             &unique_work_stem("test"),
         )
         .expect("export layered 16-bit PSB");
+        host = worker.into_inner().unwrap();
         assert_eq!(psb_info["format"], json!("psb"));
         assert_eq!(psb_info["bitDepth"], json!(16));
         assert!(psb_out.is_file());
 
         // Re-import BOTH 16-bit PSD and 16-bit PSB via prepare_external_import and verify groups, masks & clipping survive
         for path in [&psd_out, &psb_out] {
-            let reimp = prepare_external_import(path, &work_dir).expect("reimport 16-bit PSD/PSB");
+            let reimp = formats::prepare_external_import(path, &work_dir).expect("reimport 16-bit PSD/PSB");
             assert_eq!(reimp.kind, "psd-layers");
             let g = reimp
                 .layers
@@ -11502,7 +11669,7 @@ mod unit_tests {
         let src = root.join("candidate.png");
         image::RgbImage::new(4, 3).save(&src).unwrap();
         for (mode, expected) in [(Some("contain"), (12, 9)), (None, (16, 9))] {
-            let info = fit_candidate_in_jobs(&root, src.to_str().unwrap(), 16, 9, mode).unwrap();
+            let info = fit_candidate_in_jobs(None, &root, src.to_str().unwrap(), 16, 9, mode).unwrap();
             let path = Path::new(info["path"].as_str().unwrap());
             assert_eq!(path.parent().unwrap(), root.canonicalize().unwrap());
             assert_eq!(image::image_dimensions(path).unwrap(), expected);
@@ -11510,11 +11677,11 @@ mod unit_tests {
             assert_eq!(info["height"], expected.1);
         }
         let mut temps = TempFileGuard::default();
-        let capped = fit_candidate_in_jobs(&root, src.to_str().unwrap(), 6000, 4000, Some("contain")).unwrap();
+        let capped = fit_candidate_in_jobs(None, &root, src.to_str().unwrap(), 6000, 4000, Some("contain")).unwrap();
         assert_eq!(image::image_dimensions(capped["path"].as_str().unwrap()).unwrap(), (16, 12));
         let outside = temps.path(&std::env::temp_dir(), "outside-mcp-jobs", "png");
         std::fs::copy(&src, &outside).unwrap();
-        assert!(fit_candidate_in_jobs(&root, outside.to_str().unwrap(), 16, 9, None)
+        assert!(fit_candidate_in_jobs(None, &root, outside.to_str().unwrap(), 16, 9, None)
             .unwrap_err().contains("outside mcp-jobs"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -12599,7 +12766,7 @@ mod real_worker_tests {
             assert!(!output.exists());
         }
         let psd = temps.path(&std::env::temp_dir(), "stale", "psd");
-        let result = export_document_psd_internal(&mut worker.lock().unwrap(), "doc-1", 1, &session1,
+        let result = export_document_psd_internal(&worker, "doc-1", 1, &session1,
             &psd, false, None, &std::env::temp_dir(), "unused");
         assert!(result.unwrap_err().starts_with("STALE_SESSION"));
         assert!(!psd.exists());
@@ -13364,11 +13531,33 @@ mod real_worker_tests {
     #[test]
     fn wave2_expand_protects_offset_transparency_and_gaps() {
         let src = [1, 2, 3, 0, 10, 20, 30, 255];
-        let (mut data, mask) = outpaint_border(&src, (2, 1), (6, 4), (10, 8), (2, 2), (4, 3)).unwrap();
+        let (mut data, mask) = outpaint_border(&|| Ok(()), &src, (2, 1), (6, 4), (10, 8), (2, 2), (4, 3)).unwrap();
         assert_eq!(mask.iter().filter(|&&m| m).count(), 80 - 24);
-        vision::patchmatch_inpaint_rgba(&mut data, &mask, 10, 8);
+        vision::patchmatch_inpaint_rgba(&|| Ok(()), &mut data, &mask, 10, 8).unwrap();
         assert_eq!(data[34*4..36*4], src);
         assert_eq!(data[32*4+3], 0);
+    }
+
+    #[test]
+    fn photo_merge_names_stay_private_and_cancel_preserves_existing_files() {
+        let root = std::env::temp_dir().join(unique_work_stem("photo-merge"));
+        let dir = root.join("photo-merge-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = root.join("existing.png");
+        let trip = dir.join("trip.png");
+        for path in [&existing, &trip] { std::fs::write(path, b"original").unwrap(); }
+        let mut temps = TempFileGuard::default();
+        for name in ["/tmp/existing.png", existing.to_str().unwrap(), r"C:\tmp\existing.png", "trip.v1", "trip.v2"] {
+            let path = save_photo_merge(&mut temps, &dir, name, b"merged").unwrap();
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert_eq!(path.extension().unwrap(), "png");
+            assert_eq!(std::fs::read(&path).unwrap(), b"merged");
+        }
+        assert_ne!(temps.0[3], temps.0[4]);
+        drop(temps); // cancellation before import
+        for path in [existing, trip] { assert_eq!(std::fs::read(path).unwrap(), b"original"); }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -13392,7 +13581,7 @@ mod real_worker_tests {
         let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
         hdr.extend([128, 64, 32, 130].repeat(8));
         std::fs::write(&path, hdr).unwrap();
-        let import = prepare_external_import(&path, &dir).unwrap();
+        let import = formats::prepare_external_import(&path, &dir).unwrap();
         assert_eq!(import.bit_depth, 32);
         assert_eq!(import.raster_path.as_deref(), path.to_str());
         let mut host = require_worker_for_integration_test().expect("build gimp-next-worker");
@@ -14014,9 +14203,10 @@ mod real_worker_tests {
     fn wave1_psd_export_rejects_missing_layer() {
         let Some((worker, snap)) = protected_test_document() else { return };
         let bad = json!({"id":"layer-999999","name":"Lost layer"});
-        let err = export_psd_nodes_bottom_up(&mut worker.lock().unwrap(),
-            snap["document"].as_str().unwrap(), snap["incarnation"].as_u64().unwrap(),
-            snap["session"].as_str().unwrap(), &[bad], 8, &std::env::temp_dir(), &unique_work_stem("test"), &mut 0, &mut Vec::new()).unwrap_err();
+        let source = PsdSource { worker: &worker, document: snap["document"].as_str().unwrap(),
+            incarnation: snap["incarnation"].as_u64().unwrap(), session: snap["session"].as_str().unwrap(),
+            revision: snapshot_revision(&snap).unwrap() };
+        let err = export_psd_nodes_bottom_up(&source, &[bad], 8, &std::env::temp_dir(), &unique_work_stem("test"), &mut 0, &mut Vec::new()).unwrap_err();
         assert!(err.contains("Lost layer"), "{err}");
     }
 
@@ -16210,9 +16400,11 @@ mod real_worker_tests {
         for (ext, depth) in [("psd", 8), ("psb", 16)] {
             let path = dir.join(format!("original.{ext}"));
             let session = host.session_id().unwrap().to_owned();
-            export_document_psd_internal(&mut host, doc, inc, &session, &path, ext == "psb",
+            let worker = Mutex::new(host);
+            export_document_psd_internal(&worker, doc, inc, &session, &path, ext == "psb",
                 Some(depth), &dir, &unique_work_stem("test")).unwrap();
-            let imported = prepare_external_import(&path, &dir.join(ext)).unwrap();
+            host = worker.into_inner().unwrap();
+            let imported = formats::prepare_external_import(&path, &dir.join(ext)).unwrap();
             assert_eq!(imported.kind, "psd-layers");
             assert_eq!(imported.layers.len(), 2);
             let icc = std::fs::read(imported.icc_path.as_ref().unwrap()).unwrap();
@@ -16244,9 +16436,11 @@ mod real_worker_tests {
             std::fs::remove_dir_all(dir.join(ext)).unwrap();
             let output = dir.join(format!("rebuilt.{ext}"));
             let session = host.session_id().unwrap().to_owned();
-            export_document_psd_internal(&mut host, id, epoch, &session, &output, ext == "psb",
+            let worker = Mutex::new(host);
+            export_document_psd_internal(&worker, id, epoch, &session, &output, ext == "psb",
                 Some(depth), &dir, &unique_work_stem("test")).unwrap();
-            let result = prepare_external_import(&output, &dir.join("verify")).unwrap();
+            host = worker.into_inner().unwrap();
+            let result = formats::prepare_external_import(&output, &dir.join("verify")).unwrap();
             assert_eq!(result.layers.len(), 2);
             assert!((result.dpi_x.unwrap() - 144.0).abs() < 0.01);
             assert!((result.dpi_y.unwrap() - 72.0).abs() < 0.01);
@@ -16437,9 +16631,11 @@ mod real_worker_tests {
         for (ext, depth) in [("psd", 8), ("psb", 16)] {
             let dest = dir.join(format!("tagged.{ext}"));
             let session = host.session_id().unwrap().to_owned();
-            export_document_psd_internal(&mut host, &doc_id, inc, &session, &dest, ext == "psb",
+            let worker = Mutex::new(host);
+            export_document_psd_internal(&worker, &doc_id, inc, &session, &dest, ext == "psb",
                 Some(depth), &dir, &unique_work_stem("test")).unwrap();
-            let imported = prepare_external_import(&dest, &dir.join(ext)).unwrap();
+            host = worker.into_inner().unwrap();
+            let imported = formats::prepare_external_import(&dest, &dir.join(ext)).unwrap();
             assert!((imported.dpi_x.unwrap() - 144.0).abs() < 0.5);
             assert!((imported.dpi_y.unwrap() - 72.0).abs() < 0.5);
             let icc = std::fs::read(imported.icc_path.unwrap()).unwrap();
@@ -16692,8 +16888,8 @@ mod real_worker_tests {
     fn wave6_outpaint_overflow_and_instance_lock_checks() {
         // 1. outpaint_border rejects integer overflow and >128 MP allocations cleanly without panicking!
         let src = vec![255u8; 4 * 4 * 4];
-        assert!(outpaint_border(&src, (4, 4), (4, 4), (usize::MAX, 2), (0, 0), (0, 0)).is_err());
-        assert!(outpaint_border(&src, (4, 4), (4, 4), (20000, 20000), (0, 0), (0, 0)).is_err());
+        assert!(outpaint_border(&|| Ok(()), &src, (4, 4), (4, 4), (usize::MAX, 2), (0, 0), (0, 0)).is_err());
+        assert!(outpaint_border(&|| Ok(()), &src, (4, 4), (4, 4), (20000, 20000), (0, 0), (0, 0)).is_err());
 
         // 2. AppInstanceLock holds exclusive cross-process OS lock and detects secondary instance
         let dir = std::env::temp_dir().join(format!("nc-wave6-lock-{}", std::process::id()));
@@ -17706,6 +17902,102 @@ mod real_worker_tests {
         drop(op);
         let next = worker::Operation::begin(&handles.uncertain_docs, "next").unwrap();
         next.check_active().unwrap();
+    }
+
+    #[test]
+    fn host_inference_stops_mid_stage_on_operation_cancel() {
+        use std::cell::Cell;
+        for command in ["local_generative_expand", "local_content_aware_fill", "photo_merge_files"] {
+            let docs = UncertainDocs::default();
+            let op = worker::Operation::begin(&docs, command).unwrap();
+            let visits = Cell::new(0);
+            // Reach the diffusion pass, after the mask and ROI scans.
+            let stop_at = if command == "local_content_aware_fill" { 150 } else { 10 };
+            let check = || {
+                visits.set(visits.get() + 1);
+                if visits.get() == stop_at { docs.lock().unwrap().operations.cancel_all(); }
+                op.check_active()
+            };
+            let mut pixels = vec![127; 64 * 64 * 4];
+            let err = match command {
+                "local_generative_expand" => outpaint_border(&check, &pixels, (64,64), (64,64),
+                    (96,96), (16,16), (16,16)).unwrap_err(),
+                "local_content_aware_fill" => vision::patchmatch_inpaint_rgba(&check, &mut pixels,
+                    &vec![true; 64 * 64], 64, 64).unwrap_err(),
+                _ => vision::photo_merge_hdr_exposure_rgba(&check, &[pixels.clone(), pixels], 64, 64).unwrap_err(),
+            };
+            assert!(err.contains("CANCELLED"), "{command}: {err}");
+            assert_eq!(visits.get(), stop_at);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_helper_does_not_wait_for_inherited_pipes() {
+        let start = std::time::Instant::now();
+        let check = || {
+            if start.elapsed().as_millis() >= 80 { return Err("Operation cancelled".into()); }
+            Ok(())
+        };
+        let err = vision::command_output(&check, cli_command("/bin/sh").args(["-c", "sleep 30 & wait"])).unwrap_err();
+        assert_eq!(err, "Operation cancelled");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_helper_is_killed_and_reaped_while_pipes_are_open() {
+        let docs = UncertainDocs::default();
+        let op = worker::Operation::begin(&docs, "vision").unwrap();
+        let started = std::time::Instant::now();
+        let check = || {
+            if started.elapsed().as_millis() >= 80 { docs.lock().unwrap().operations.cancel_all(); }
+            op.check_active()
+        };
+        let error = vision::command_output(&check, cli_command("/bin/sleep").arg("10")).unwrap_err();
+        assert!(error.contains("CANCELLED"), "{error}");
+        assert!(started.elapsed().as_secs() < 3);
+    }
+
+    #[test]
+    fn restart_deadline_joins_a_claimed_handshake_or_prevents_a_late_swap() {
+        let restart = || Arc::new(WorkerRestart {
+            agent: Arc::new(agent_server::AgentServerManager::new()),
+            force: true, acknowledged_session: None, result: Default::default(),
+        });
+        let pending = restart();
+        let queued = pending.clone();
+        let (claimed, wait) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            queued.result.get_or_init(|| {
+                claimed.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok(WorkerHost::new().status())
+            }).clone()
+        });
+        wait.recv().unwrap();
+        pending.timeout(true).unwrap();
+        join.join().unwrap().unwrap();
+
+        let late = restart();
+        let err = late.timeout(true).unwrap_err();
+        assert!(err.starts_with("CANCEL_IN_PROGRESS"));
+        assert_eq!(late.finish(&mut WorkerHost::new()).unwrap_err(), err);
+    }
+
+    #[test]
+    fn restart_timeout_releases_its_reservation_for_retry() {
+        let handles = cancellation_handles(Arc::new(Mutex::new(WorkerHost::new())));
+        let _held = handles.worker.lock().unwrap();
+        let op = worker::Operation::begin(&handles.uncertain_docs, "busy").unwrap();
+        op.start_exchange(Some(123)).unwrap();
+        let start = std::time::Instant::now();
+        let err = restart_worker_with_kill(handles.clone(), true, None, true, None, |_| true).unwrap_err();
+        assert!(err.starts_with("CANCEL_IN_PROGRESS"), "{err}");
+        assert!(start.elapsed().as_secs() < 8);
+        assert!(handles.uncertain_docs.lock().unwrap().restart.is_none());
+        assert!(op.check_active().is_err());
+        assert!(restart_worker(handles.clone(), false, None, false, None).unwrap_err().starts_with("PENDING_UNCERTAINTY"));
     }
 
     #[test]

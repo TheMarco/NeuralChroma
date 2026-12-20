@@ -3762,7 +3762,7 @@ fn reply_has_direct_output(
                 return true;
             }
             if item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str)
-                .is_some_and(|u| !action_path(u) && !submitted_uri(submitted_uris, u))
+                .is_some_and(|u| !control_path(u, true) && !submitted_uri(submitted_uris, u))
             {
                 return true;
             }
@@ -3997,15 +3997,17 @@ fn collect_asset_ids(val: &Value, context: AssetContext, submitted_ids: &HashSet
 /// Converts and resizes any image (PNG/JPEG/WebP/GIF/BMP) into a guaranteed valid PNG at exact
 /// `(target_w, target_h)` dimensions so masked selection placement (`assist.insertCandidate`) always succeeds.
 pub fn fit_image_to_png_dimensions(
+    check: crate::vision::Check<'_>,
     src: &Path,
     dst: &Path,
     target_w: u32,
     target_h: u32,
 ) -> Result<(), String> {
-    fit_image_to_png_dimensions_with_mode(src, dst, target_w, target_h, false).map(|_| ())
+    fit_image_to_png_dimensions_with_mode(check, src, dst, target_w, target_h, false).map(|_| ())
 }
 
 pub fn fit_image_to_png_dimensions_with_mode(
+    check: crate::vision::Check<'_>,
     src: &Path, dst: &Path, target_w: u32, target_h: u32, contain: bool,
 ) -> Result<(u32, u32), String> {
     let mut w = target_w.clamp(1, 16384);
@@ -4017,9 +4019,8 @@ pub fn fit_image_to_png_dimensions_with_mode(
             // Decode platform-only formats first so they follow the same fit rules.
             let mut temps = crate::TempFileGuard::default();
             let png = temps.path(&std::env::temp_dir(), "mcp-convert", "png");
-            let out = crate::cli_command("/usr/bin/sips")
-                .args(["-s", "format", "png"]).arg(src).arg("--out").arg(&png)
-                .output().map_err(|e| format!("Failed converting generated image: {e}"))?;
+            let out = crate::vision::command_output(check, crate::cli_command("/usr/bin/sips")
+                .args(["-s", "format", "png"]).arg(src).arg("--out").arg(&png)).map_err(|e| format!("Failed converting generated image: {e}"))?;
             if !out.status.success() {
                 return Err(format!("Image conversion failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
@@ -4028,6 +4029,7 @@ pub fn fit_image_to_png_dimensions_with_mode(
         #[cfg(not(target_os = "macos"))]
         Err(e) => return Err(format!("Failed decoding image for resize: {e}")),
     };
+    check()?;
     let (sw, sh) = (img.width(), img.height());
     if contain {
         // Cap automatic upscaling at 4.0x so standard 1024/1536 AI outputs still fill 6000x4000
@@ -4042,7 +4044,8 @@ pub fn fit_image_to_png_dimensions_with_mode(
     } else {
         img.resize_exact(w, h, image::imageops::FilterType::Lanczos3).into_rgba8()
     };
-    crate::formats::write_rgba_png(dst, w, h, pixels.as_raw())?;
+    check()?;
+    crate::formats::write_rgba_png_checked(check, dst, w, h, pixels.as_raw())?;
     Ok((w, h))
 }
 
@@ -5902,7 +5905,7 @@ fn collect_ordered_slots_with_uris(
                     }
                 } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
                     let image = mime.is_some_and(|mime| mime.starts_with("image/"));
-                    if image || kind == "resource" {
+                    if (image || kind == "resource") && !action_path(uri) {
                         collect_uri_slot(uri, image, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                     }
                 }
@@ -5991,6 +5994,8 @@ fn visit_json_outputs(
     #[derive(Clone, Copy, Default)]
     struct Context {
         image: bool,
+        primary_image: bool,
+        in_job_record: bool,
         in_links: bool,
         allow_same: bool,
         output_object: bool,
@@ -6013,7 +6018,7 @@ fn visit_json_outputs(
         selection: &mut Selection<'a>,
         slots: &mut Vec<JsonSlot<'a>>,
     ) {
-        let Context { image: image_context, in_links, allow_same: allow_same_as_input,
+        let Context { image: image_context, primary_image, in_job_record, in_links, allow_same: allow_same_as_input,
             output_object, scalar_id, include_ids, emit_uri } = ctx;
         let Selection { submitted_ids, submitted_uris, .. } = *selection;
         match val {
@@ -6026,7 +6031,7 @@ fn visit_json_outputs(
                 if !allow_same_as_input && submitted_uri(submitted_uris, s) {
                     return;
                 }
-                let is_uri_like = is_candidate_uri_str(s);
+                let is_uri_like = candidate_uri(s, primary_image);
                 let effective_image = image_context || (!in_links && (is_direct_image_string(s) || (result_scope && selection.single)));
                 if emit_uri && ((effective_image && s.starts_with("data:image/")) || is_uri_like) {
                     slots.push(JsonSlot::Uri(s, effective_image, allow_same_as_input));
@@ -6059,6 +6064,7 @@ fn visit_json_outputs(
                     return;
                 }
                 if is_non_job_type(val) && !is_explicit_job_type(val) { return; }
+                let in_job_record = in_job_record || (lifecycle_status(val).is_some() && job_owner(val, false).is_some());
                 let typed_output = (in_links && result_relation(val))
                     || matches!(val["type"].as_str(), Some("image" | "asset" | "output"))
                     || val["mimeType"].as_str().is_some_and(|mime| mime.starts_with("image/"));
@@ -6070,7 +6076,8 @@ fn visit_json_outputs(
                     match output_field(&name, v) {
                         OutputField::Metadata => false,
                         OutputField::Base64Image => v.as_str().is_some_and(|s| !s.trim().is_empty()),
-                        _ => candidate_count(v, submitted_uris, allow_same_as_input || is_explicit_output_key(&name)) > 0,
+                        _ => candidate_count(v, submitted_uris, allow_same_as_input || is_explicit_output_key(&name),
+                            primary_image_field(&name, primary_image)) > 0,
                     }
                 });
                 // Visit direct URLs before their download aliases. The shared
@@ -6093,12 +6100,27 @@ fn visit_json_outputs(
                         }
                         continue;
                     }
-                    // Only scalar results qualify. A thumbnail nested in an
-                    // image descriptor is metadata, as are catalog previews.
+                    // Defer every secondary candidate until primary outputs across
+                    // the entire reply are known. Job previews are never final assets.
                     if is_secondary_image(&name) {
-                        if result_scope && emit_uri && gate == OutputGate::Open {
-                            if let Some(uri) = v.as_str().filter(|s| is_candidate_uri_str(s) || s.starts_with("data:image/")) {
-                                slots.push(JsonSlot::Secondary { uri, removal: is_removal_result(&name) });
+                        if result_scope && emit_uri && gate == OutputGate::Open
+                            && !(in_job_record && matches!(name.as_str(), "preview" | "previewurl" | "previews"))
+                        {
+                            for item in v.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(v)) {
+                                // Segmentation tools also return arrays of image descriptors.
+                                // Keep their URLs secondary and apply the same object gates.
+                                let uri = if v.is_array() && item.is_object() {
+                                    if action_object(item) || is_non_job_type(item) || submitted_object(item, submitted_ids)
+                                        || selection.gates.get(item, submitted_ids) != OutputGate::Open
+                                    { continue; }
+                                    ["url", "uri", "image_url", "imageUrl", "image", "src"].into_iter()
+                                        .find_map(|key| item[key].as_str())
+                                } else {
+                                    item.as_str()
+                                };
+                                if let Some(uri) = uri.filter(|s| is_candidate_uri_str(s) || s.starts_with("data:image/")) {
+                                    slots.push(JsonSlot::Secondary { uri, removal: is_removal_result(&name) });
+                                }
                             }
                         }
                         continue;
@@ -6159,6 +6181,10 @@ fn visit_json_outputs(
                     let (child_out_obj, child_scalar) = asset_field_context(&name, out_obj);
                     walk(v, Context {
                         image: child_image,
+                        // The structured URLs array is an image field too. Do not
+                        // pass this exception down into arbitrary nested fields.
+                        primary_image: primary_image_field(&name, primary_image),
+                        in_job_record,
                         in_links: child_in_links,
                         allow_same: child_allow_same,
                         output_object: child_out_obj,
@@ -6166,7 +6192,7 @@ fn visit_json_outputs(
                         include_ids: include_ids && !skip_id,
                         emit_uri: !skip_uri,
                     }, result_scope && gate == OutputGate::Open && (matches!(field, OutputField::Container)
-                        || matches!(name.as_str(), "output" | "outputs" | "jobs" | "images")), selection, slots);
+                        || matches!(name.as_str(), "output" | "outputs" | "job" | "jobs" | "response" | "images")), selection, slots);
                 }
                 if gate == OutputGate::SoftSubmit && !slots[start..].iter().any(JsonSlot::is_output) {
                     slots.truncate(start);
@@ -6177,13 +6203,14 @@ fn visit_json_outputs(
     }
     let mut selection = Selection {
         gates: OutputGates::default(),
-        single: candidate_count(val, submitted_uris, false) == 1,
+        single: candidate_count(val, submitted_uris, false, false) == 1,
         submitted_ids,
         submitted_uris,
     };
     let mut slots = Vec::new();
     let mut ctx = Context { include_ids: true, emit_uri: true, ..Context::default() };
     if let Some((key, parent)) = container {
+        ctx.primary_image = primary_image_field(key, false);
         ctx.image = is_primary_output(key) || matches!(output_field(key, parent), OutputField::Image);
         (ctx.output_object, ctx.scalar_id) = asset_field_context(key, false);
     }
@@ -6412,7 +6439,11 @@ fn http_uri(s: &str) -> bool {
 }
 
 fn is_candidate_uri_str(s: &str) -> bool {
-    (http_uri(s) && !action_path(s))
+    candidate_uri(s, false)
+}
+
+fn candidate_uri(s: &str, primary_image: bool) -> bool {
+    (http_uri(s) && !control_path(s, primary_image))
         || s.starts_with("file://")
         || ((s.starts_with('/') || is_windows_drive_path(s)) && has_image_extension(s))
 }
@@ -6517,19 +6548,20 @@ fn action_key(key: &str, name: &str) -> bool {
 }
 
 fn action_path(uri: &str) -> bool {
+    control_path(uri, false)
+}
+
+fn control_path(uri: &str, primary_image: bool) -> bool {
     http_uri(uri) && tauri::Url::parse(uri).is_ok_and(|url| {
         // Decode before splitting so escaped separators cannot hide a control segment.
         crate::percent_decode_path(url.path()).is_none_or(|path| {
             let path = path.to_ascii_lowercase();
-            if path.rsplit_once('.').is_some_and(|(_, ext)|
+            if primary_image && path.rsplit_once('.').is_some_and(|(_, ext)|
                 matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif"))
             {
                 return false;
             }
-            let mut segments = path.rsplit(['/', '\\']).filter(|part| !part.is_empty());
-            segments.next().is_some_and(control_word) || segments.any(|part| matches!(part,
-                "cancel" | "delete" | "unsubscribe" | "revoke" | "webhook" | "callback" | "report"
-                | "upgrade" | "share" | "status" | "poll" | "stream" | "logout"))
+            path.split(['/', '\\']).any(control_word)
         })
     })
 }
@@ -6549,6 +6581,8 @@ fn download_identity(uri: &str) -> String {
 fn is_secondary_image(name: &str) -> bool {
     matches!(name, "mask" | "depthmap" | "normalmap" | "preview" | "previewurl"
         | "thumbnail" | "thumbnailurl" | "before" | "watermarkedimage" | "cover"
+        | "masks" | "thumbnails" | "previews" | "depthmaps" | "normalmaps"
+        | "covers" | "watermarks" | "thumbs"
         | "removedbackground" | "backgrounddeletedimage")
 }
 
@@ -6570,6 +6604,18 @@ fn is_primary_output(name: &str) -> bool {
             | "imagebase64" | "imageb64" | "b64image")
 }
 
+fn primary_image_field(name: &str, parent_is_image: bool) -> bool {
+    // A generic result container (or e.g. result_details) can contain arbitrary
+    // links. Only explicit image keys and the structured image URL array qualify.
+    let stem = name.strip_suffix("urls").or_else(|| name.strip_suffix("url"))
+        .or_else(|| name.strip_suffix("uri")).unwrap_or(name);
+    name == "urls"
+        || ((stem.ends_with("image") || stem.ends_with("picture")) && !is_secondary_image(stem))
+        || (is_primary_output(name) && (stem.ends_with("images")
+            || matches!(name, "after" | "afterurl" | "imagepath" | "imagefile") || is_removal_result(name)))
+        || (parent_is_image && matches!(name, "url" | "uri" | "src"))
+}
+
 fn is_image_key(name: &str) -> bool {
     is_primary_output(name) || name.ends_with("image") || name.ends_with("picture")
         || matches!(name, "download" | "downloadlink" | "publicurl" | "render" | "artifact" | "photo")
@@ -6577,7 +6623,7 @@ fn is_image_key(name: &str) -> bool {
 
 // Count only enough leaves to distinguish a sole unlabelled output from
 // several ambiguous links. Ignore input echoes and entire non-output trees.
-fn candidate_count(value: &Value, submitted: &HashSet<String>, allow_same: bool) -> usize {
+fn candidate_count(value: &Value, submitted: &HashSet<String>, allow_same: bool, primary_image: bool) -> usize {
     fn capped(counts: impl Iterator<Item = usize>) -> usize {
         let mut total = 0;
         for count in counts {
@@ -6588,8 +6634,8 @@ fn candidate_count(value: &Value, submitted: &HashSet<String>, allow_same: bool)
     }
     match value {
         Value::String(s) => usize::from((allow_same || !submitted_uri(submitted, s))
-            && (is_candidate_uri_str(s) || s.starts_with("data:image/"))),
-        Value::Array(items) => capped(items.iter().map(|v| candidate_count(v, submitted, allow_same))),
+            && (candidate_uri(s, primary_image) || s.starts_with("data:image/"))),
+        Value::Array(items) => capped(items.iter().map(|v| candidate_count(v, submitted, allow_same, primary_image))),
         Value::Object(_) if action_object(value) => 0,
         Value::Object(map) => capped(map.iter().map(|(key, v)| {
             let name = normalized_output_key(key);
@@ -6598,7 +6644,7 @@ fn candidate_count(value: &Value, submitted: &HashSet<String>, allow_same: bool)
                 OutputField::Metadata | OutputField::Links => 0,
                 OutputField::Base64Image => 1,
                 _ if matches!(name.as_str(), "base64" | "b64") => 1,
-                _ => candidate_count(v, submitted, allow_same || is_explicit_output_key(&name)),
+                _ => candidate_count(v, submitted, allow_same || is_explicit_output_key(&name), primary_image_field(&name, primary_image)),
             }
         })),
         _ => 0,
@@ -6718,7 +6764,9 @@ fn collect_uri_slot(
     local_saved: &mut usize,
     local_cap: usize,
 ) {
-    if action_path(uri) || (!allow_same_as_input && submitted_uri(submitted_uris, uri)) {
+    // JSON and prose have already applied their key-specific directory
+    // policy. Always recheck terminal controls, including native image blocks.
+    if control_path(uri, image_expected) || (!allow_same_as_input && submitted_uri(submitted_uris, uri)) {
         return;
     }
     let is_http = http_uri(uri);
@@ -6849,7 +6897,7 @@ fn download_image_until(url: &str, server: &McpServerConfig, deadline: Instant) 
         let remaining = remaining_http(deadline)?;
         let agent = chain.agent()?.timeout(remaining).timeout_connect(remaining)
             .timeout_read(remaining).build();
-        if action_path(chain.target.as_str()) {
+        if control_path(chain.target.as_str(), chain.hops == 0) {
             return Err("Refusing to download a control endpoint".into());
         }
         let request = image_download_request(&agent, &chain, server);
@@ -7567,7 +7615,7 @@ for line in sys.stdin:
             (1, 1, 0, 100, (1, 1)),
         ] {
             image::RgbImage::new(w, h).save(&src).unwrap();
-            let size = fit_image_to_png_dimensions_with_mode(&src, &dst, tw, th, true).unwrap();
+            let size = fit_image_to_png_dimensions_with_mode(&|| Ok(()), &src, &dst, tw, th, true).unwrap();
             assert_eq!(size, expected);
             assert_eq!(image::image_dimensions(&dst).unwrap(), expected);
         }
@@ -7582,7 +7630,7 @@ for line in sys.stdin:
         let dst = tmp.join("fitted_64x48.png");
         fs::write(&src, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
 
-        fit_image_to_png_dimensions(&src, &dst, 64, 48).expect("fit image to 64x48 PNG");
+        fit_image_to_png_dimensions(&|| Ok(()), &src, &dst, 64, 48).expect("fit image to 64x48 PNG");
         let bytes = fs::read(&dst).unwrap();
         assert_eq!(&bytes[..8], PNG_MAGIC);
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -12319,6 +12367,106 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn plural_secondaries_are_deferred_as_a_group() {
+        let a = "https://cdn.example/a.png";
+        let b = "https://cdn.example/b.png";
+        let main = "https://cdn.example/main.png";
+        for key in ["masks", "thumbnails", "previews", "depth_maps", "normal_maps", "covers", "watermarks", "thumbs"] {
+            let side = json!({"status":"completed",(key):[a,b]});
+            assert_eq!(round10_selected_urls(side.clone(), &[]), [a,b], "{key}");
+            let descriptors = json!({(key):[{"url":a},{"image_url":b},
+                {"rel":"cancel","url":"https://cdn.example/action.png"},{"type":"model","url":main}]});
+            assert_eq!(round10_selected_urls(descriptors.clone(), &[]), [a,b], "{key}");
+            assert_eq!(round10_selected_urls(json!({"results":[descriptors,{"image":main}]}), &[]), [main]);
+            assert!(round10_selected_urls(json!({"models":[side]}), &[]).is_empty());
+            assert_eq!(round10_selected_urls(json!({"results":[side,{"image_url":main}]}), &[]), [main]);
+        }
+    }
+
+    #[test]
+    fn plural_masks_download_all_or_none_when_a_primary_arrives_later() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("plural-masks"));
+        fs::create_dir_all(&dir).unwrap();
+        let masks = json!({"masks":["https://cdn.example/a.png",format!("data:image/png;base64,{SAMPLE_PNG_B64}")]});
+        NEXT_IMAGE_DOWNLOAD.set(Some(|url, _, _| {
+            assert_eq!(url, "https://cdn.example/a.png");
+            base64_decode(SAMPLE_PNG_B64)
+        }));
+        let out = round9_stdio(&dir, json!({}), json!({"structuredContent":masks})).unwrap();
+        assert_eq!((out.assets.len(), out.download_attempts), (2, 1));
+        NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| panic!("secondary GET")));
+        let out = round9_stdio(&dir, json!({}), json!({"structuredContent":masks,
+            "content":[{"type":"image","data":SAMPLE_PNG_B64,"mimeType":"image/png"}]})).unwrap();
+        assert_eq!((out.assets.len(), out.download_attempts), (1, 0));
+        assert!(NEXT_IMAGE_DOWNLOAD.take().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_filename_exemption_requires_a_structured_primary() {
+        let main = "https://cdn.example/out.png";
+        for segment in ["cancel", "%63ancel", "delete", "abort", "remove", "stop", "retry", "unsubscribe", "revoke", "webhook",
+            "callback", "report", "upgrade", "share", "status", "poll", "stream", "logout"] {
+            let control = format!("https://cdn.example/api/{segment}/1.png");
+            let prose = json!({"content":[{"type":"text","text":format!("{control} {main}")}]});
+            assert_eq!(round10_selected_urls(prose, &[]), [main]);
+            assert!(round10_selected_urls(json!({"result":{"url":control}}), &[]).is_empty());
+            for key in ["url", "preview_url", "download_url", "result", "output_details"] {
+                assert!(round10_selected_urls(json!({(key):control}), &[]).is_empty());
+            }
+            for key in ["image_url", "image", "output_image", "result_image"] {
+                assert_eq!(round10_selected_urls(json!({(key):control}), &[]), [control.as_str()]);
+            }
+        }
+    }
+
+    #[test]
+    fn structured_primary_image_aliases_allow_share_directories() {
+        let image = "https://cdn.example/share/out.png";
+        for key in ["image_url", "refined_image", "generated_image", "edited_image", "output_image",
+            "result_image", "rendered_image", "processed_image", "final_image", "after_image", "custom_picture"] {
+            assert_eq!(round10_selected_urls(json!({(key):image}), &[]), [image], "{key}");
+        }
+        for key in ["source_image", "input_image", "preview_url", "watermarked_image", "result_details"] {
+            assert!(round10_selected_urls(json!({(key):image}), &[]).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn completed_job_wrappers_skip_nested_previews_but_keep_masks() {
+        let url = "https://cdn.example/p.png";
+        for key in ["result", "data", "output", "payload", "response"] {
+            let nested = json!({(key):{"preview_url":url}});
+            assert_eq!(round10_selected_urls(nested, &[]), [url]);
+            let job = json!({"job_id":"J","status":"completed",(key):{"preview_url":url}});
+            assert!(round10_selected_urls(job, &[]).is_empty(), "{key}");
+        }
+        let mask = "https://cdn.example/m.png";
+        let job = json!({"job":{"id":"J","status":"completed","masks":[mask],"result":{"preview_url":url}}});
+        assert_eq!(round10_selected_urls(job, &[]), [mask]);
+    }
+
+    #[test]
+    fn only_standalone_previews_are_final_images() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("job-preview"));
+        fs::create_dir_all(&dir).unwrap();
+        let url = "https://cdn.example/p.png";
+        for key in ["preview", "preview_url"] {
+            NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| base64_decode(SAMPLE_PNG_B64)));
+            let out = round9_stdio(&dir, json!({}), json!({"structuredContent":{(key):url}})).unwrap();
+            assert_eq!((out.assets.len(), out.download_attempts), (1,1));
+            NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| panic!("job preview fetched")));
+            let out = round9_stdio(&dir, json!({}), json!({"structuredContent":{
+                "job_id":"J","status":"completed",(key):url
+            }})).unwrap();
+            assert_eq!((out.assets.len(), out.download_attempts), (0,0));
+            assert!(!out.warnings.is_empty());
+            NEXT_IMAGE_DOWNLOAD.take();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn round12_nested_rejection_retires_all_previews_for_that_owner() {
         let dir = std::env::temp_dir().join(crate::unique_work_stem("nested-owner"));
         fs::create_dir_all(&dir).unwrap();
@@ -12481,8 +12629,11 @@ for line in sys.stdin:
         assert!(out.warnings.iter().any(|w| w.contains("job B") && w.contains("v2 failed")));
         for key in ["mask", "depth_map", "normal_map", "preview", "preview_url", "thumbnail_url",
             "before", "watermarked_image", "cover", "removed_background", "background_deleted_image"] {
+            // Secondary images remain eligible on ordinary paths. The share
+            // directory exemption above applies only to explicit primary images.
+            assert!(round10_selected_urls(json!({(key):image}), &[]).is_empty(), "{key}");
             NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| base64_decode(SAMPLE_PNG_B64)));
-            let out = round9_stdio(&dir, json!({}), json!({"structuredContent":{(key):image}})).unwrap();
+            let out = round9_stdio(&dir, json!({}), json!({"structuredContent":{(key):"https://cdn.example/assets/a.png"}})).unwrap();
             assert_eq!((out.assets.len(), out.download_attempts), (1, 1), "{key}");
         }
         NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| panic!("must not fetch")));
