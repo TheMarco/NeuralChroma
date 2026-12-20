@@ -150,6 +150,7 @@ li code {
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid var(--border);
   color: var(--ink);
+  white-space: nowrap;
 }
 
 .kbd {
@@ -397,33 +398,97 @@ li code {
 }
 
 /* ==========================================================================
-   Section 1: Hero Stage (Fits Cleanly Inside 1440x900 Above-the-Fold)
+   Section 1: Cinematic Chromatic-Optics Hero & Live Studio Stage
    ========================================================================== */
 
 .hero {
-  padding-top: calc(var(--nav-h) + 34px);
-  padding-bottom: 56px;
+  padding-top: 0;
+  padding-bottom: 64px;
+}
+
+.hero-banner {
+  position: relative;
+  min-height: clamp(580px, 76dvh, 730px);
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  background: #020306;
+}
+
+.hero-art-stage {
+  position: absolute;
+  inset: var(--nav-h) 0 0 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #020306;
+}
+
+.hero-art-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(2, 3, 6, 0.96) 0%,
+      rgba(2, 3, 6, 0.84) 30%,
+      rgba(2, 3, 6, 0.34) 48%,
+      rgba(2, 3, 6, 0) 64%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(2, 3, 6, 0.25) 0%,
+      rgba(2, 3, 6, 0) 10%,
+      rgba(8, 10, 15, 0) 76%,
+      var(--bg) 100%
+    );
+  pointer-events: none;
+}
+
+.hero-art-picture {
+  display: block;
+  width: 100%;
+  max-width: 1760px;
+  height: 100%;
+  margin-inline: auto;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 5%, #000 95%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 5%, #000 95%, transparent 100%);
+}
+
+.hero-art-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 68% 46%;
+}
+
+.hero-banner-inner {
+  position: relative;
+  z-index: 2;
+  padding-top: calc(var(--nav-h) + 48px);
+  padding-bottom: 68px;
 }
 
 .hero-copy {
-  max-width: 780px;
+  max-width: 580px;
 }
 
 .hero-title {
-  margin: 0 0 14px;
-  font-size: clamp(2.45rem, 4.6vw, 4rem);
+  margin: 0 0 16px;
+  font-size: clamp(2.55rem, 4.7vw, 4.15rem);
   font-weight: 700;
   line-height: 1.03;
   letter-spacing: -0.04em;
   color: var(--ink);
+  text-shadow: 0 8px 32px rgba(0, 0, 0, 0.7);
 }
 
 .hero-sub {
-  margin: 0 0 22px;
-  max-width: 56ch;
-  font-size: clamp(1.02rem, 1.35vw, 1.18rem);
-  line-height: 1.5;
-  color: var(--ink-secondary);
+  margin: 0 0 26px;
+  max-width: 50ch;
+  font-size: clamp(1rem, 1.25vw, 1.13rem);
+  line-height: 1.56;
+  color: #bcc5d4;
 }
 
 .hero-actions {
@@ -431,7 +496,7 @@ li code {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  margin-bottom: 28px;
+  margin-bottom: 0;
 }
 
 .hero-meta {
@@ -439,6 +504,12 @@ li code {
   font-size: 0.78rem;
   color: var(--ink-muted);
   margin-left: 6px;
+}
+
+.hero-stage-wrap {
+  position: relative;
+  z-index: 3;
+  margin-top: -28px;
 }
 
 .hero-stage {
@@ -1535,6 +1606,53 @@ dialog.lightbox::backdrop {
   }
 }
 
+@media (max-width: 960px) {
+  .hero-banner {
+    min-height: 0;
+    display: block;
+    background: var(--bg);
+  }
+
+  .hero-art-stage {
+    position: relative;
+    inset: auto;
+    height: clamp(290px, 72vw, 420px);
+    margin-top: var(--nav-h);
+  }
+
+  .hero-art-stage::after {
+    background: linear-gradient(
+      180deg,
+      rgba(2, 3, 6, 0.2) 0%,
+      rgba(2, 3, 6, 0) 14%,
+      rgba(8, 10, 15, 0) 68%,
+      var(--bg) 100%
+    );
+  }
+
+  .hero-art-picture {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .hero-art-img {
+    object-position: 78% 50%;
+  }
+
+  .hero-banner-inner {
+    padding-top: 12px;
+    padding-bottom: 36px;
+  }
+
+  .hero-copy {
+    max-width: 100%;
+  }
+
+  .hero-stage-wrap {
+    margin-top: 0;
+  }
+}
+
 @media (max-width: 768px) {
   .container {
     width: min(var(--container), calc(100% - 32px));
@@ -1551,8 +1669,12 @@ dialog.lightbox::backdrop {
   }
 
   .hero {
-    padding-top: calc(var(--nav-h) + 28px);
+    padding-top: 0;
     padding-bottom: 44px;
+  }
+
+  .hero-art-stage {
+    height: clamp(270px, 76vw, 350px);
   }
 
   .hero-meta {
