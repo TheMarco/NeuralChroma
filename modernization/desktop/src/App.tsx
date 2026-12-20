@@ -1056,6 +1056,10 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const toggleLayerBoundary = useCallback(() => {
+    updatePrefs((p) => ({ ...p, showLayerBoundary: !p.showLayerBoundary }));
+  }, [updatePrefs]);
+
   // Apply theme & UI density to root element and notify WebGL surround
   useEffect(() => {
     const root = document.documentElement;
@@ -3307,6 +3311,7 @@ export const App: React.FC = () => {
     });
 
     controllerRef.current = ctrl;
+    ctrl.setShowLayerBoundary(stateRef.current.prefs.showLayerBoundary);
     return () => {
       ctrl.destroy();
       controllerRef.current = null;
@@ -5674,11 +5679,12 @@ export const App: React.FC = () => {
       try {
         if (masked && job.capturedRegion?.maskPath) {
           const region = job.capturedRegion;
-          // Normalize & resize any AI output (1024x1024, JPEG, WebP, etc.) to exact PNG selection crop bounds!
+          // Keep the captured bounds even when the model snaps to a different aspect ratio.
           const fittedPath = await fitMcpCandidate({
             assetPath: asset.path,
             width: Math.max(1, region.width),
             height: Math.max(1, region.height),
+            mode: "smart-mask",
           });
           const env = await docCommand<{
             layerId: string;
@@ -11549,6 +11555,14 @@ export const App: React.FC = () => {
         run: () => setGamutWarning((v) => !v),
       },
       {
+        id: "view.layerBoundary",
+        label: prefs.showLayerBoundary ? "Hide Layer Boundary" : "Show Layer Boundary",
+        category: "View",
+        synonyms: ["layer boundary", "layer bounds", "layer box", "layer outline", "amber"],
+        enabled: !!doc,
+        run: toggleLayerBoundary,
+      },
+      {
         id: "view.hdrHud",
         label: hdrHudOpen ? "Hide HDR Display EV Scrubber" : "Show HDR Display EV Scrubber (-4 to +4 EV)",
         category: "View",
@@ -12634,6 +12648,8 @@ export const App: React.FC = () => {
       handleToggleSplitCompare,
       handleUndo,
       mcpServers,
+      prefs.showLayerBoundary,
+      toggleLayerBoundary,
       prefs.theme,
       selectedIds.length,
       showTelemetry,
@@ -13533,6 +13549,11 @@ export const App: React.FC = () => {
     controllerRef.current?.setGamutWarning(gamutWarning);
   }, [gamutWarning]);
 
+  // Keep optional non-Move layer boundary overlay synchronized (Move keeps its solid box + handles)
+  useEffect(() => {
+    controllerRef.current?.setShowLayerBoundary(prefs.showLayerBoundary);
+  }, [prefs.showLayerBoundary]);
+
   // Detect platform capabilities & handle OS "Open With -> NeuralChroma" / startup CLI paths
   useEffect(() => {
     const isTauri =
@@ -13750,6 +13771,7 @@ export const App: React.FC = () => {
         });
       } else if (id === "view.clipping") setClippingOverlay((v) => !v);
       else if (id === "view.gamutWarn") setGamutWarning((v) => !v);
+      else if (id === "view.layerBoundary") toggleLayerBoundary();
       else if (id === "view.hdrHud") {
         setHdrHudDismissed(false);
         setHdrHudOpen((v) => !v);
@@ -13946,6 +13968,7 @@ export const App: React.FC = () => {
     handleUndo,
     openPaths,
     secondaryColor,
+    toggleLayerBoundary,
     updatePrefs,
   ]);
 
@@ -16259,6 +16282,9 @@ export const App: React.FC = () => {
                     }}
                     onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
                     onDiscardLayer={(id) => handleDeleteLayer(id, true)}
+                    onClearSelection={() => {
+                      if (hasActiveSelection) return handleSelectAction("select.clear");
+                    }}
                     onTogglePreviewVisibility={(layerId, visible) =>
                       handleToggleVisibility(layerId, visible)
                     }

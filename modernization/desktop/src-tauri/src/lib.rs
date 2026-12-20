@@ -2240,7 +2240,7 @@ fn assist_read_image(app: AppHandle, path: String) -> Result<Response, String> {
 #[serde(rename_all = "camelCase")]
 struct McpCanvasBinding {
     source: String, // "full-canvas" | "active-layer" | "selection-crop" | "selection-mask" | "disk-file"
-    format: String, // "data-uri" | "base64" | "file-path"
+    format: String, // McpImageFormat in protocol.ts
     disk_path: Option<String>,
 }
 
@@ -2625,7 +2625,8 @@ fn resolve_mcp_bindings(
                 };
 
                 match binding.format.as_str() {
-                    "scenario-asset" | "scenario-asset-array" | "scenario-alpha-mask" => {
+                    "scenario-asset" | "scenario-asset-array" | "scenario-alpha-mask"
+                    | "prepared-upload-url" | "prepared-upload-url-array" => {
                         // Queue upload to execute inside background thread so UI gets instant shimmer feedback!
                         deferred_uploads.push(McpDeferredUpload {
                             param_name,
@@ -2636,19 +2637,15 @@ fn resolve_mcp_bindings(
                     }
                     other_fmt => {
                         let is_mask_binding = binding.source == "selection-mask";
-                        let encoded_val: Value = match other_fmt {
-                            "file-path" => Value::String(png_path.display().to_string()),
-                            "base64" => Value::String(mcp::encode_bound_image_for_mcp(
-                                &png_path,
-                                is_mask_binding,
-                                false,
-                            )?),
-                            _ => Value::String(mcp::encode_bound_image_for_mcp(
-                                &png_path,
-                                is_mask_binding,
-                                true,
-                            )?),
+                        let format = other_fmt.strip_suffix("-array").unwrap_or(other_fmt);
+                        let image = match format {
+                            "file-path" => png_path.display().to_string(),
+                            "base64" | "data-uri" => mcp::encode_bound_image_for_mcp(
+                                &png_path, is_mask_binding, format == "data-uri",
+                            )?,
+                            _ => return Err(format!("Unsupported MCP image format '{other_fmt}'")),
                         };
+                        let encoded_val = if format != other_fmt { json!([image]) } else { Value::String(image) };
                         if let Some((parent_key, child_key)) = param_name.split_once('.') {
                             let entry = args_obj
                                 .entry(parent_key.to_string())
@@ -2733,9 +2730,15 @@ fn fit_candidate_in_jobs(
     let mut temps = TempFileGuard::default();
     let tmp = temps.path(parent, "fit", "png");
     let check = || op.map_or(Ok(()), worker::Operation::check_active);
-    let (dst, w, h) = if mode == Some("contain") {
-        let (w, h) = mcp::fit_image_to_png_dimensions_with_mode(&check, &canon_src, &tmp, width, height, true)?;
-        (parent.join(format!("{stem}_contain_{w}x{h}.png")), w, h)
+    let fit = match mode {
+        Some("contain") => Some((mcp::ImageFit::Contain, "contain")),
+        Some("cover") => Some((mcp::ImageFit::Cover, "cover")),
+        Some("smart-mask") => Some((mcp::ImageFit::SmartMask, "smart-mask")),
+        _ => None,
+    };
+    let (dst, w, h) = if let Some((fit, label)) = fit {
+        let (w, h) = mcp::fit_image_to_png_dimensions_with_mode(&check, &canon_src, &tmp, width, height, fit)?;
+        (parent.join(format!("{stem}_{label}_{w}x{h}.png")), w, h)
     } else {
         fit_image_to_png_dimensions(&check, &canon_src, &tmp, width, height)?;
         (parent.join(format!("{stem}_fit_{width}x{height}.png")), width.clamp(1, 16384), height.clamp(1, 16384))
@@ -10326,6 +10329,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("view.histogram", "Live RGB Histogram & Scopes", None)?)
         .item(&item("view.clipping", "Show Shadow / Highlight Clipping Warnings", None)?)
         .item(&item("view.gamutWarn", "Show CMYK Out-of-Gamut Neon Warning", None)?)
+        .item(&item("view.layerBoundary", "Show Layer Boundary", None)?)
         .item(&item("view.hdrHud", "Toggle HDR Display EV Exposure Preview", None)?)
         .item(&item("view.splitCompare", "Split-Screen Before / After Wipe", None)?)
         .item(&item("view.rotateCW", "Rotate Canvas View +15° (⌥])", None)?)
@@ -11661,6 +11665,53 @@ mod m3_recovery_rehearsal {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn smart_mask_fits_centered_features_without_stretching_or_gaps() {
+        let root = std::env::temp_dir().join(unique_work_stem("nc-smart-mask"));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("candidate.png");
+        // The centered square must stay square and the background must reach every edge.
+        for (sw, sh, side, w, h, expected) in [
+            (1600, 900, 240, 600, 200, 90),
+            (900, 1600, 240, 200, 600, 90),
+            (300, 100, 40, 600, 200, 80),
+        ] {
+            image::RgbImage::from_fn(sw, sh, |x, y| {
+                let inside = (2 * x + 1).abs_diff(sw) < side && (2 * y + 1).abs_diff(sh) < side;
+                image::Rgb([255u8, if inside { 255 } else { 0 }, 0])
+            }).save(&src).unwrap();
+            let info = fit_candidate_in_jobs(None, &root, src.to_str().unwrap(), w, h, Some("smart-mask")).unwrap();
+            let img = image::open(info["path"].as_str().unwrap()).unwrap().to_rgb8();
+            assert_eq!(img.dimensions(), (w, h));
+            assert!(img.pixels().all(|p| p[0] == 255));
+            let horizontal = (0..w).filter(|&x| img.get_pixel(x, h / 2)[1] > 127);
+            let vertical = (0..h).filter(|&y| img.get_pixel(w / 2, y)[1] > 127);
+            assert!(horizontal.eq((w - expected) / 2..(w + expected) / 2));
+            assert!(vertical.eq((h - expected) / 2..(h + expected) / 2));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn smart_mask_keeps_the_full_frame_through_eight_percent() {
+        let root = std::env::temp_dir().join(unique_work_stem("nc-mask-threshold"));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("candidate.png");
+        for sw in [276, 300, 324, 330] {
+            image::RgbImage::from_fn(sw, 100, |x, y| {
+                image::Rgb([if x < 6 || y < 2 { 255u8 } else { 0 }, 0, 0])
+            }).save(&src).unwrap();
+            let fit = |mode| {
+                let info = fit_candidate_in_jobs(None, &root, src.to_str().unwrap(), 600, 200, Some(mode)).unwrap();
+                image::open(info["path"].as_str().unwrap()).unwrap().to_rgb8()
+            };
+            let smart = fit("smart-mask");
+            assert_eq!(smart, fit(if sw == 330 { "cover" } else { "exact" }));
+            assert_eq!(smart.get_pixel(0, 100)[0] > 127, sw != 330);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn wave4_fit_candidate_returns_the_saved_size_and_stays_in_jobs() {
@@ -13047,6 +13098,40 @@ mod real_worker_tests {
         assert_eq!((canvas.x, canvas.y, canvas.width, canvas.height), (0, 0, 64, 48));
         assert_eq!(canvas.source_revision, layer.source_revision);
         assert_eq!(canvas.source_layer_id, layer.source_layer_id);
+    }
+
+    #[test]
+    fn direct_mcp_array_bindings_preserve_bytes_and_defer_uploads() {
+        let dir = std::env::temp_dir().join(unique_work_stem("mcp-array"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("input.png");
+        crate::formats::write_rgba_png(&png, 1, 1, &[1, 2, 3, 255]).unwrap();
+        let path = png.display().to_string();
+        let encoded = mcp::base64_encode(&std::fs::read(&png).unwrap());
+        let worker = Mutex::new(WorkerHost::new());
+        let context = McpBindingContext {
+            worker: &worker, session: None, document: None, incarnation: 0,
+            active_layer_id: None, scope: None,
+        };
+        let bindings = [
+            ("urls", "data-uri-array"), ("pngs", "base64-array"),
+            ("parameters.files", "file-path-array"), ("reference", "prepared-upload-url-array"),
+            ("mask", "prepared-upload-url"),
+        ].into_iter().map(|(name, format)| (name.to_owned(), McpCanvasBinding {
+            source: "disk-file".into(), format: format.into(), disk_path: Some(path.clone()),
+        })).collect();
+        let mut args = json!({});
+        let (_, uploads, stage) = resolve_mcp_bindings(context, &dir, Some(bindings), &mut args).unwrap();
+        assert_eq!(args, json!({
+            "urls": [format!("data:image/png;base64,{encoded}")],
+            "pngs": [encoded], "parameters": {"files": [path]},
+        }));
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].format, "prepared-upload-url");
+        assert_eq!(uploads[1].format, "prepared-upload-url-array");
+        assert!(uploads.iter().all(|upload| upload.file_path == png));
+        drop(stage);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

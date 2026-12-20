@@ -660,6 +660,34 @@ export interface McpFieldClassification {
   maskNeedsAlpha: boolean;
 }
 
+/** Nullable Pydantic fields keep annotations/defaults on the outer schema. */
+export function effectiveMcpFieldSchema(def: Record<string, unknown>): Record<string, unknown> {
+  const variants = def.anyOf ?? def.oneOf;
+  if (!Array.isArray(variants)) return def;
+  const choices = variants.filter((v) => v && typeof v === "object" && v.type !== "null");
+  // A tool accepting both a single image and a list has always used list bindings.
+  const branch = choices.find((v) => v.type === "array") ?? choices[0];
+  if (!branch) return def;
+  const { anyOf, oneOf, ...outer } = def;
+  return { ...effectiveMcpFieldSchema(branch), ...outer };
+}
+
+export function defaultMcpImageFormat(
+  field: { key: string; isArray: boolean; format?: unknown; items?: unknown },
+  supportsPreparedUpload: boolean
+): McpImageFormat {
+  const { key, isArray, items } = field;
+  const itemFormat = items && typeof items === "object"
+    ? effectiveMcpFieldSchema(items as Record<string, unknown>).format
+    : undefined;
+  const expectsUrl = /ur[il]s?$/i.test(key) ||
+    [field.format, itemFormat].some((format) => format === "uri" || format === "url" || format === "uri-reference");
+  if (supportsPreparedUpload && expectsUrl && !/_ids?$/i.test(key)) {
+    return isArray ? "prepared-upload-url-array" : "prepared-upload-url";
+  }
+  return isArray ? "data-uri-array" : "data-uri";
+}
+
 const NON_IMAGE_SETTING_KEYS = new Set([
   "image_size",
   "image_format",
@@ -697,8 +725,9 @@ const NON_IMAGE_SETTING_SUFFIX =
  */
 export function classifyMcpField(
   key: string,
-  def: Record<string, unknown>
+  schema: Record<string, unknown>
 ): McpFieldClassification {
+  const def = effectiveMcpFieldSchema(schema);
   const rawType = Array.isArray(def.type)
     ? String(def.type.find((t) => t !== "null") ?? "string").toLowerCase()
     : String(def.type ?? "string").toLowerCase();
@@ -757,6 +786,14 @@ export function classifyMcpField(
     !explicitFileType &&
     (NON_IMAGE_SETTING_KEYS.has(k) || NON_IMAGE_SETTING_SUFFIX.test(k) || hasEnum || isScalarNonString);
 
+  // A reference to a server asset is a last resort, even if marked kind=image.
+  // Do not promote unrelated identifiers like model_id or project_id.
+  const idField = /_ids?$/.test(k);
+  if (idField && !k.includes("mask") &&
+      (explicitFileType || /(?:^|_)(?:image|asset|photo|img|reference|file)_ids?$/.test(k))) {
+    return { role: "image", priority: 55, isArray, maskNeedsAlpha: false };
+  }
+
   // Mask inputs
   if (!isSettingKey && (k === "mask" || k === "mask_url" || k === "mask_image" || k === "inpaint_mask" || k === "alpha_mask" || k.includes("mask") || desc.includes("inpaint mask"))) {
     const maskNeedsAlpha =
@@ -765,13 +802,14 @@ export function classifyMcpField(
       desc.includes("transparent pixels are edited");
     const prio =
       k === "mask_url" || k === "mask_image" || k === "mask" || k === "inpaint_mask" ? 100 : 75;
-    return { role: "mask", priority: prio, isArray, maskNeedsAlpha };
+    return { role: "mask", priority: idField ? 55 : prio, isArray, maskNeedsAlpha };
   }
 
   // Image / canvas inputs
   if (!isSettingKey) {
     const exactImageKeys: Record<string, number> = {
       image_url: 100,
+      image_input: 96,
       image: 98,
       input_image: 96,
       source_image: 94,
@@ -802,7 +840,7 @@ export function classifyMcpField(
     ) {
       return {
         role: "image",
-        priority: explicitFileType ? 85 : 70,
+        priority: idField ? 55 : explicitFileType ? 85 : 70,
         isArray,
         maskNeedsAlpha: false,
       };

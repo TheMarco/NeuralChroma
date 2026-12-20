@@ -6,7 +6,7 @@ import {
   queryMcpTool,
   runMcpTool,
 } from "../protocol";
-import { classifyMcpField } from "./mcpIntelligence";
+import { classifyMcpField, defaultMcpImageFormat, effectiveMcpFieldSchema } from "./mcpIntelligence";
 
 export type InlineAiScope = "selection" | "canvas" | "layer" | "generate";
 
@@ -20,6 +20,9 @@ export interface InlineAiTarget {
   description: string;
   /** For direct-tool targets */
   tool?: McpToolSpec;
+  supportsPreparedUpload?: boolean;
+  /** Promptless tools may require an explicit model with no schema default. */
+  modelInputKey?: string;
   /** For scenario-model targets */
   modelId?: string;
   teamId?: string;
@@ -56,39 +59,27 @@ export function isCatalogModelServer(server: McpServerConfig): boolean {
 }
 
 function isCreativeDirectTool(tool: McpToolSpec): boolean {
-  const n = tool.name.toLowerCase();
-  if (
-    n.includes("tools_search") ||
-    n.includes("tools_list") ||
-    n.includes("tool_execute") ||
-    n.startsWith("diagnostics") ||
-    n.startsWith("feedback") ||
-    n === "usage" ||
-    n.startsWith("memory_") ||
-    n.startsWith("skill_") ||
-    n.startsWith("teams_") ||
-    n.startsWith("projects_") ||
-    n.startsWith("jobs_") ||
-    n.startsWith("job_") ||
-    n.endsWith("_list") ||
-    n.endsWith("_get") ||
-    n.endsWith("_delete") ||
-    n.startsWith("upload_") ||
-    n.startsWith("asset_") ||
-    n === "search" ||
-    n === "recommend" ||
-    n === "prompt_spark"
-  ) {
+  // Only the inline image picker is filtered. Studio retains the full catalog.
+  const name = tool.name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[.:-]+/g, "_");
+  const [verb] = name.split("_");
+  if (["list", "get", "set", "query", "prepare", "show", "estimate", "cancel", "delete",
+    "check", "poll", "fetch", "search", "recommend", "diagnostics", "feedback", "memory",
+    "skill", "team", "teams", "project", "projects", "job", "jobs", "asset"].includes(verb)) {
     return false;
   }
-  return true;
+  const management = /(?:^|_)(?:usage|billing|account|balance|credits|pricing|quota|workspace|status|upload|list|get|delete|cancel|estimate|poll|tools_search|tool_execute|prompt_spark)(?:_|$)/;
+  const otherMedia = /(?:^|_)(?:videos?|speech|music|sounds?|audio|voices?|tts|3d)(?:_|$)/;
+  return !management.test(name) && !otherMedia.test(name);
 }
 
-function inspectDirectToolSchema(tool: McpToolSpec): {
+function inspectDirectToolSchema(tool: McpToolSpec, supportsPreparedUpload = false): {
   promptKey: string | null;
   promptRequired: boolean;
+  modelInputKey?: string;
   imageKey: string | null;
+  imageFormat: McpCanvasBinding["format"];
   maskKey: string | null;
+  maskFormat: McpCanvasBinding["format"];
   defaults: Record<string, unknown>;
 } {
   const schema = tool.inputSchema ?? {};
@@ -105,20 +96,25 @@ function inspectDirectToolSchema(tool: McpToolSpec): {
   let promptKey: string | null = null;
   let promptPrio = -1;
   let imageKey: string | null = null;
+  let imageFormat: McpCanvasBinding["format"] = "data-uri";
   let imagePrio = -1;
   let maskKey: string | null = null;
+  let maskFormat: McpCanvasBinding["format"] = "data-uri";
   let maskPrio = -1;
   const defaults: Record<string, unknown> = {};
 
-  for (const [key, def] of Object.entries(propsObj)) {
-    const cls = classifyMcpField(key, def ?? {});
+  for (const [key, schema] of Object.entries(propsObj)) {
+    const def = effectiveMcpFieldSchema(schema ?? {});
+    const cls = classifyMcpField(key, def);
     if (cls.role === "mask" && cls.priority > maskPrio) {
       maskKey = key;
+      maskFormat = defaultMcpImageFormat({ ...def, key, isArray: cls.isArray }, supportsPreparedUpload);
       maskPrio = cls.priority;
       continue;
     }
     if (cls.role === "image" && cls.priority > imagePrio) {
       imageKey = key;
+      imageFormat = defaultMcpImageFormat({ ...def, key, isArray: cls.isArray }, supportsPreparedUpload);
       imagePrio = cls.priority;
       continue;
     }
@@ -127,22 +123,28 @@ function inspectDirectToolSchema(tool: McpToolSpec): {
       promptPrio = cls.priority;
       continue;
     }
-    if (cls.role === "negative-prompt") {
+    if (cls.role !== "other" || def.default === null) {
       continue;
     }
 
     if (def.default !== undefined) {
       defaults[key] = def.default;
     } else if (Array.isArray(def.enum) && def.enum.length > 0 && requiredSet.has(key)) {
-      defaults[key] = def.enum[0];
+      const choice = def.enum.find((value) => value !== null);
+      if (choice !== undefined) defaults[key] = choice;
     }
   }
 
   return {
     promptKey,
     promptRequired: promptKey ? requiredSet.has(promptKey) : false,
+    modelInputKey: promptKey ? undefined : ["model", "model_id"].find((key) =>
+      requiredSet.has(key) && propsObj[key]?.type === "string" && defaults[key] === undefined
+    ),
     imageKey,
+    imageFormat,
     maskKey,
+    maskFormat,
     defaults,
   };
 }
@@ -383,6 +385,7 @@ export function buildDirectInlineTargets(servers: McpServerConfig[]): InlineAiTa
     // Catalog servers (like Scenario) contribute model targets asynchronously via loadScenarioInlineCatalog
     if (isCatalogModelServer(srv)) continue;
 
+    const supportsPreparedUpload = srv.cachedTools.some((t) => t.name === "prepare_upload");
     for (const tool of srv.cachedTools) {
       if (!isCreativeDirectTool(tool)) continue;
       const meta = inspectDirectToolSchema(tool);
@@ -396,6 +399,8 @@ export function buildDirectInlineTargets(servers: McpServerConfig[]): InlineAiTa
         shortLabel: niceTitle,
         description: tool.description,
         tool,
+        supportsPreparedUpload,
+        modelInputKey: meta.modelInputKey,
         promptOptional: !meta.promptRequired,
         acceptsImage: Boolean(meta.imageKey),
       });
@@ -510,23 +515,24 @@ export async function executeInlineAiTarget(params: {
 
   // Direct MCP tool (Magnific, Hedra, Higgsfield, fal.ai, Replicate, custom)
   const tool = target.tool!;
-  const meta = inspectDirectToolSchema(tool);
+  const meta = inspectDirectToolSchema(tool, target.supportsPreparedUpload);
   const args: Record<string, unknown> = { ...meta.defaults };
+  if (meta.modelInputKey && target.modelId) {
+    args[meta.modelInputKey] = target.modelId;
+  }
   if (trimmedPrompt && meta.promptKey) {
     args[meta.promptKey] = trimmedPrompt;
   }
 
   const bindings: Record<string, McpCanvasBinding> = {};
   if (scope !== "generate" && documentId && meta.imageKey) {
-    if (scope === "selection" && hasSelection) {
-      bindings[meta.imageKey] = { source: "selection-crop", format: "data-uri" };
-      if (meta.maskKey) {
-        bindings[meta.maskKey] = { source: "selection-mask", format: "data-uri" };
-      }
-    } else if (scope === "layer") {
-      bindings[meta.imageKey] = { source: "active-layer", format: "data-uri" };
-    } else {
-      bindings[meta.imageKey] = { source: "full-canvas", format: "data-uri" };
+    const selection = scope === "selection" && hasSelection;
+    bindings[meta.imageKey] = {
+      source: selection ? "selection-crop" : scope === "layer" ? "active-layer" : "full-canvas",
+      format: meta.imageFormat,
+    };
+    if (selection && meta.maskKey) {
+      bindings[meta.maskKey] = { source: "selection-mask", format: meta.maskFormat };
     }
   }
 

@@ -7620,12 +7620,24 @@ input[type="range"].studio-range.has-gradient::-moz-range-thumb {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   max-width: 100%;
   padding: 6px 12px;
   border-radius: 999px;
   font-size: 11.5px;
   backdrop-filter: blur(16px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+}
+
+.inline-ai-status-pill > svg,
+.inline-ai-status-pill .icon-btn {
+  flex-shrink: 0;
+}
+
+.inline-ai-status-pill > .truncate {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .inline-ai-status-pill.is-running {

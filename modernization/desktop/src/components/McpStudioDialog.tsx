@@ -68,6 +68,7 @@ import {
   startMcpOAuth,
   upsertMcpServer,
 } from "../protocol";
+import { sanitizeInlineError } from "../utils/inlineError";
 import { StudioSlider } from "./StudioSlider";
 import { ScenarioGuidedStudio } from "./ScenarioGuidedStudio";
 import { McpWorkflowChainsTab } from "./McpWorkflowChainsTab";
@@ -77,7 +78,10 @@ import {
   MARKETPLACE_PROVIDERS,
   MarketplaceCategory,
   MarketplaceProvider,
+  ContextAiRecommendation,
   classifyMcpField,
+  defaultMcpImageFormat,
+  effectiveMcpFieldSchema,
   estimateToolCost,
   extractUnifiedParams,
   formatUsd,
@@ -242,16 +246,20 @@ interface SchemaPropMeta {
   description: string;
   required: boolean;
   minLength?: number;
-  enumValues?: string[];
+  enumValues?: (string | number | boolean)[];
   minimum?: number;
   maximum?: number;
   defaultValue?: unknown;
+  format?: string;
+  items?: Record<string, unknown>;
+  isArray: boolean;
+  imagePriority: number;
   isImageLike: boolean;
   isMaskLike: boolean;
   isPromptLike: boolean;
 }
 
-function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMeta[] {
+export function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMeta[] {
   const propsObj =
     schema && typeof schema.properties === "object" && schema.properties !== null
       ? (schema.properties as Record<string, Record<string, unknown>>)
@@ -262,18 +270,19 @@ function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMe
       : []
   );
 
-  return Object.entries(propsObj).map(([key, def]) => {
+  return Object.entries(propsObj).map(([key, schema]) => {
+    const def = effectiveMcpFieldSchema(schema ?? {});
     const rawType = Array.isArray(def.type)
       ? String(def.type.find((t) => t !== "null") ?? "string")
       : String(def.type ?? "string");
     const desc = typeof def.description === "string" ? def.description : "";
-    const cls = classifyMcpField(key, def ?? {});
+    const cls = classifyMcpField(key, def);
     const isMaskLike = cls.role === "mask";
     const isImageLike = cls.role === "image";
     const isPromptLike = cls.role === "prompt";
 
     const enumValues = Array.isArray(def.enum)
-      ? def.enum.map((v) => String(v))
+      ? def.enum.filter((v) => typeof v === "string" || typeof v === "number" || typeof v === "boolean")
       : undefined;
 
     return {
@@ -292,11 +301,46 @@ function classifySchemaProperties(schema: Record<string, unknown>): SchemaPropMe
       minimum: typeof def.minimum === "number" ? def.minimum : undefined,
       maximum: typeof def.maximum === "number" ? def.maximum : undefined,
       defaultValue: def.default,
+      format: typeof def.format === "string" ? def.format : undefined,
+      items: def.items && typeof def.items === "object" && !Array.isArray(def.items)
+        ? effectiveMcpFieldSchema(def.items as Record<string, unknown>)
+        : undefined,
+      isArray: cls.isArray,
+      imagePriority: cls.priority,
       isImageLike,
       isMaskLike,
       isPromptLike,
     };
   });
+}
+
+function preferredField(props: SchemaPropMeta[], role: "isImageLike" | "isMaskLike") {
+  return props.reduce<SchemaPropMeta | undefined>((best, prop) =>
+    prop[role] && (!best || prop.imagePriority > best.imagePriority) ? prop : best, undefined);
+}
+
+function StudioError({ message }: { message: string }) {
+  const { visible, full } = sanitizeInlineError(message);
+  return <span title={full}>{visible}</span>;
+}
+
+function JobMessages({ job }: { job: McpRunJob }) {
+  return (
+    <>
+      {job.error && <p className="mcp-job-error"><StudioError message={job.error} /></p>}
+      {!!job.warnings?.length && (
+        <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
+          <StudioError message={job.warnings.join(" · ")} />
+        </p>
+      )}
+    </>
+  );
+}
+
+function rawFormArguments(values: Record<string, unknown>) {
+  return JSON.stringify(Object.fromEntries(
+    Object.entries(values).filter(([, value]) => value != null && value !== "")
+  ), null, 2);
 }
 
 const AssetPreviewThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
@@ -527,6 +571,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   // Dynamic tool form state
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [bindings, setBindings] = useState<Record<string, McpCanvasBinding>>({});
+  const [recommendation, setRecommendation] = useState<ContextAiRecommendation | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [showFullDocs, setShowFullDocs] = useState(false);
   const [showMetaTools, setShowMetaTools] = useState(false);
@@ -542,6 +587,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   );
 
   const activeTools = activeServer?.cachedTools ?? [];
+  const supportsPreparedUpload = activeTools.some((tool) => tool.name === "prepare_upload");
   const supportsGuided = useMemo(
     () => serverSupportsGuidedStudio(activeTools),
     [activeTools]
@@ -658,14 +704,24 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     }
     const defaults: Record<string, unknown> = {};
     const autoBind: Record<string, McpCanvasBinding> = {};
+    const image = doc && preferredField(schemaProps, "isImageLike");
+    const mask = hasSelection && preferredField(schemaProps, "isMaskLike");
+    if (image) {
+      autoBind[image.key] = {
+        source: hasSelection ? "selection-crop" : "full-canvas",
+        format: defaultMcpImageFormat(image, supportsPreparedUpload),
+      };
+    }
+    if (mask) {
+      autoBind[mask.key] = {
+        source: "selection-mask",
+        format: defaultMcpImageFormat(mask, supportsPreparedUpload),
+      };
+    }
     for (const prop of schemaProps) {
-      if (prop.isMaskLike && doc && hasSelection) {
-        autoBind[prop.key] = { source: "selection-mask", format: "data-uri" };
-      } else if (prop.isImageLike && doc) {
-        autoBind[prop.key] = {
-          source: hasSelection ? "selection-crop" : "full-canvas",
-          format: "data-uri",
-        };
+      if (autoBind[prop.key]) continue;
+      if (prop.defaultValue === null || prop.isImageLike || prop.isMaskLike) {
+        defaults[prop.key] = "";
       } else if (prop.type === "object") {
         defaults[prop.key] =
           prop.defaultValue !== undefined
@@ -690,8 +746,29 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
     }
     setFormValues(defaults);
     setBindings(autoBind);
-    setRawArgsText(JSON.stringify(defaults, null, 2));
-  }, [activeTool?.name, activeServer?.id, doc?.document, hasSelection]); // eslint-disable-line react-hooks/exhaustive-deps
+    setRawArgsText(rawFormArguments(defaults));
+  }, [activeTool?.name, activeServer?.id, doc?.document, hasSelection, supportsPreparedUpload]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Apply suggestions after switching tools so the form reset cannot overwrite them.
+  useEffect(() => {
+    if (!recommendation || activeServer?.id !== recommendation.matchedServerId ||
+        activeTool?.name !== recommendation.matchedToolName) return;
+    const { promptKey } = extractUnifiedParams(activeTool.inputSchema);
+    if (promptKey) {
+      setFormValues((prev) => ({ ...prev, [promptKey]: prev[promptKey] || recommendation.promptHint }));
+    }
+    const image = doc && preferredField(schemaProps, "isImageLike");
+    if (image) {
+      setBindings((prev) => ({
+        ...prev,
+        [image.key]: {
+          source: recommendation.bindingSource,
+          format: prev[image.key]?.format ?? defaultMcpImageFormat(image, supportsPreparedUpload),
+        },
+      }));
+    }
+    setRecommendation(null);
+  }, [recommendation, activeServer?.id, activeTool, doc, schemaProps, supportsPreparedUpload]);
 
   // Poll background MCP generation jobs while running
   useEffect(() => {
@@ -1235,7 +1312,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   );
 
   const handleBindDiskFile = useCallback(
-    async (propKey: string) => {
+    async (prop: SchemaPropMeta) => {
       if (!isTauri) return;
       const picked = await openDialog({
         multiple: false,
@@ -1249,14 +1326,14 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
       if (!picked || Array.isArray(picked)) return;
       setBindings((prev) => ({
         ...prev,
-        [propKey]: {
+        [prop.key]: {
           source: "disk-file",
-          format: prev[propKey]?.format ?? "data-uri",
+          format: prev[prop.key]?.format ?? defaultMcpImageFormat(prop, supportsPreparedUpload),
           diskPath: picked,
         },
       }));
     },
-    [isTauri]
+    [isTauri, supportsPreparedUpload]
   );
 
   const handleRunTool = useCallback(async () => {
@@ -1346,7 +1423,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           continue;
         }
 
-        if (val !== undefined && val !== "") {
+        if (val != null && val !== "") {
           payloadArgs[prop.key] = val;
         } else if (prop.required) {
           nextErrors[prop.key] = `Required — enter a ${prop.title.toLowerCase()}`;
@@ -1605,7 +1682,9 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
           ) : (
             <Lightning size={14} weight="fill" aria-hidden="true" />
           )}
-          <span style={{ flex: 1 }}>{statusMsg.text}</span>
+          <span style={{ flex: 1 }}>
+            {statusMsg.tone === "err" ? <StudioError message={statusMsg.text} /> : statusMsg.text}
+          </span>
           <button
             type="button"
             className="icon-btn mini-btn"
@@ -2462,7 +2541,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   <div className="mcp-empty-rail">
                     <p>
                       {activeServer.lastError
-                        ? activeServer.lastError
+                        ? <StudioError message={activeServer.lastError} />
                         : `Sign in to ${activeServer.name} to load its AI tools.`}
                     </p>
                     <button
@@ -2597,24 +2676,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                         if (rec.matchedServerId && rec.matchedToolName) {
                           setSelectedServerId(rec.matchedServerId);
                           setSelectedToolName(rec.matchedToolName);
-                          const srv = servers.find((s) => s.id === rec.matchedServerId);
-                          const t = srv?.cachedTools.find((x) => x.name === rec.matchedToolName);
-                          const u = extractUnifiedParams(t?.inputSchema);
-                          if (u.promptKey) {
-                            setFormValues((prev) => ({
-                              ...prev,
-                              [u.promptKey!]: prev[u.promptKey!] || rec.promptHint,
-                            }));
-                          }
-                          if (u.imageKey && doc) {
-                            setBindings((prev) => ({
-                              ...prev,
-                              [u.imageKey!]: {
-                                source: rec.bindingSource,
-                                format: prev[u.imageKey!]?.format ?? "data-uri",
-                              },
-                            }));
-                          }
+                          setRecommendation(rec);
                           setStatusMsg({
                             tone: "info",
                             text: `Configured ${rec.matchedServerName} → ${rec.matchedToolName} for ${rec.badge.toLowerCase()}.`,
@@ -2718,12 +2780,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               <div className="mcp-unified-progress-bar" />
                             </div>
                           )}
-                          {job.error && <p className="mcp-job-error">{job.error}</p>}
-{job.warnings && job.warnings.length > 0 && (
-  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
-    {job.warnings.join(" · ")}
-  </p>
-)}
+                          <JobMessages job={job} />
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
                               {job.assets.map((asset) => (
@@ -2806,7 +2863,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                     className={`pill-toggle ${rawJsonMode ? "is-active" : ""}`}
                     onClick={() => {
                       if (!rawJsonMode) {
-                        setRawArgsText(JSON.stringify(formValues, null, 2));
+                        setRawArgsText(rawFormArguments(formValues));
                       }
                       setRawJsonMode((v) => !v);
                     }}
@@ -2888,9 +2945,14 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                       }))
                                     }
                                   >
-                                    <option value="data-uri">Data URI</option>
-                                    <option value="base64">Raw Base64</option>
-                                    <option value="file-path">Local File Path</option>
+                                    <option value={prop.isArray ? "data-uri-array" : "data-uri"}>Data URI</option>
+                                    <option value={prop.isArray ? "base64-array" : "base64"}>Raw Base64</option>
+                                    <option value={prop.isArray ? "file-path-array" : "file-path"}>Local File Path</option>
+                                    {supportsPreparedUpload && (
+                                      <option value={prop.isArray ? "prepared-upload-url-array" : "prepared-upload-url"}>
+                                        Prepared Upload URL
+                                      </option>
+                                    )}
                                   </select>
                                 </div>
                               )}
@@ -2910,7 +2972,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                         ...prev,
                                         [prop.key]: {
                                           source: opt.id,
-                                          format: prev[prop.key]?.format ?? "data-uri",
+                                          format: prev[prop.key]?.format ?? defaultMcpImageFormat(prop, supportsPreparedUpload),
                                         },
                                       }))
                                     }
@@ -2924,7 +2986,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                 className={`mcp-src-chip ${
                                   bound?.source === "disk-file" ? "is-active" : ""
                                 }`}
-                                onClick={() => void handleBindDiskFile(prop.key)}
+                                onClick={() => void handleBindDiskFile(prop)}
                               >
                                 <FileImage size={11} aria-hidden="true" />
                                 File…
@@ -2982,25 +3044,26 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                       }
 
                       if (prop.enumValues && prop.enumValues.length > 0) {
-                        const cur = String(formValues[prop.key] ?? prop.enumValues[0]);
+                        const choices = prop.enumValues;
+                        const cur = formValues[prop.key] ?? "";
                         return (
                           <div key={prop.key} className="mcp-field-row">
                             <label className="mcp-field-label" htmlFor={`mcp-f-${prop.key}`}>
                               {prop.title}
                               {prop.required && <span className="mcp-req">*</span>}
                             </label>
-                            {prop.enumValues.length <= 5 ? (
+                            {choices.length <= 5 ? (
                               <div className="segmented-mini">
-                                {prop.enumValues.map((v) => (
+                                {choices.map((v) => (
                                   <button
-                                    key={v}
+                                    key={String(v)}
                                     type="button"
                                     className={cur === v ? "is-active" : ""}
                                     onClick={() =>
                                       setFormValues((prev) => ({ ...prev, [prop.key]: v }))
                                     }
                                   >
-                                    {v}
+                                    {String(v)}
                                   </button>
                                 ))}
                               </div>
@@ -3008,17 +3071,18 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               <select
                                 id={`mcp-f-${prop.key}`}
                                 className="select-input"
-                                value={cur}
+                                value={String(cur)}
                                 onChange={(e) =>
                                   setFormValues((prev) => ({
                                     ...prev,
-                                    [prop.key]: e.target.value,
+                                    [prop.key]: choices.find((v) => String(v) === e.target.value) ?? "",
                                   }))
                                 }
                               >
-                                {prop.enumValues.map((v) => (
-                                  <option key={v} value={v}>
-                                    {v}
+                                {!prop.required && <option value="">Default</option>}
+                                {choices.map((v) => (
+                                  <option key={String(v)} value={String(v)}>
+                                    {String(v)}
                                   </option>
                                 ))}
                               </select>
@@ -3095,11 +3159,14 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                   id={`mcp-f-${prop.key}`}
                                   type="number"
                                   className="text-input tabular"
-                                  value={Number.isFinite(numVal) ? numVal : 0}
+                                  min={prop.minimum}
+                                  max={prop.maximum}
+                                  step={prop.type === "integer" ? 1 : "any"}
+                                  value={formValues[prop.key] === "" ? "" : numVal}
                                   onChange={(e) =>
                                     setFormValues((prev) => ({
                                       ...prev,
-                                      [prop.key]:
+                                      [prop.key]: e.target.value === "" ? "" :
                                         prop.type === "integer"
                                           ? Math.round(Number(e.target.value) || 0)
                                           : Number(e.target.value) || 0,
@@ -3153,7 +3220,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               }}
                             />
                             {err ? (
-                              <span className="mcp-err-inline">{err}</span>
+                              <span className="mcp-err-inline"><StudioError message={err} /></span>
                             ) : (
                               prop.description && (
                                 <p className="mcp-field-help">
@@ -3198,7 +3265,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                                 }));
                               }}
                             />
-                            {err && <span className="mcp-err-inline">{err}</span>}
+                            {err && <span className="mcp-err-inline"><StudioError message={err} /></span>}
                           </div>
                         );
                       }
@@ -3232,7 +3299,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               }));
                             }}
                           />
-                          {err && <span className="mcp-err-inline">{err}</span>}
+                          {err && <span className="mcp-err-inline"><StudioError message={err} /></span>}
                         </div>
                       );
                     })}
@@ -3285,12 +3352,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                               <div className="mcp-unified-progress-bar" />
                             </div>
                           )}
-                          {job.error && <p className="mcp-job-error">{job.error}</p>}
-{job.warnings && job.warnings.length > 0 && (
-  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
-    {job.warnings.join(" · ")}
-  </p>
-)}
+                          <JobMessages job={job} />
                           {job.assets.length > 0 && (
                             <div className="mcp-asset-grid">
                               {job.assets.map((asset) => (
@@ -3334,7 +3396,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                             </div>
                           )}
                           {job.textOutput && job.assets.length === 0 && (
-                            <pre className="diag-pre">{job.textOutput}</pre>
+                            <pre className="diag-pre">{job.state === "failed" ? <StudioError message={job.textOutput} /> : job.textOutput}</pre>
                           )}
                         </div>
                       ))}
@@ -3492,12 +3554,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                       </button>
                     </div>
                   </div>
-                  {job.error && <p className="mcp-job-error">{job.error}</p>}
-{job.warnings && job.warnings.length > 0 && (
-  <p className="mcp-job-error" style={{ color: "#fbbf24" }}>
-    {job.warnings.join(" · ")}
-  </p>
-)}
+                  <JobMessages job={job} />
                   {job.assets.length > 0 && (
                     <div className="mcp-asset-grid">
                       {job.assets.map((asset) => (
@@ -3541,7 +3598,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
                   )}
                   {job.textOutput && (
                     <pre className="diag-pre" style={{ marginTop: 6 }}>
-                      {job.textOutput}
+                      {job.state === "failed" ? <StudioError message={job.textOutput} /> : job.textOutput}
                     </pre>
                   )}
                 </div>

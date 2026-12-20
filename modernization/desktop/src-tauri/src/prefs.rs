@@ -79,6 +79,8 @@ pub struct WorkspacePrefs {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub show_layer_boundary: bool,
+    #[serde(default)]
     pub skipped_update_version: String,
     pub inspector_width: u32,
     pub properties_split_pct: u32,
@@ -99,6 +101,7 @@ impl Default for WorkspacePrefs {
             auto_expand_layer: true,
             auto_start_agent_mcp: false,
             auto_check_updates: true,
+            show_layer_boundary: false,
             skipped_update_version: String::new(),
             inspector_width: 320,
             properties_split_pct: 58,
@@ -297,6 +300,7 @@ mod tests {
         let mut p = WorkspacePrefs::default();
         p.theme = "bogus".into();
         p.locale = "xx".into();
+        p.show_layer_boundary = true;
         p.inspector_width = 999;
         p.properties_split_pct = 5;
         let saved = save_prefs(&dir, p).expect("save prefs");
@@ -307,6 +311,7 @@ mod tests {
         assert_eq!(saved.properties_split_pct, 22);
 
         let loaded = load_prefs(&dir);
+        assert!(loaded.show_layer_boundary);
         assert_eq!(loaded.inspector_width, 480);
         assert_eq!(loaded.properties_split_pct, 22);
         let _ = fs::remove_dir_all(&dir);
@@ -337,6 +342,7 @@ mod tests {
         fs::write(prefs_file_path(&dir), legacy).unwrap();
         let migrated = load_prefs(&dir);
         assert_eq!(migrated.schema_version, 1);
+        assert!(!migrated.show_layer_boundary);
         assert_eq!(migrated.theme, "light");
         assert_eq!(migrated.locale, "system");
         assert_eq!(migrated.inspector_width, 360);

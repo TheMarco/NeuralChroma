@@ -588,6 +588,7 @@ export interface WorkspacePrefs {
   autoExpandLayer?: boolean;
   autoStartAgentMcp?: boolean;
   autoCheckUpdates?: boolean;
+  showLayerBoundary: boolean;
   skippedUpdateVersion?: string;
   inspectorWidth: number;
   propertiesSplitPct: number;
@@ -612,6 +613,7 @@ export const DEFAULT_PREFS: WorkspacePrefs = {
   density: "comfortable",
   layoutLocked: false,
   autoExpandLayer: true,
+  showLayerBoundary: false,
   inspectorWidth: 320,
   propertiesSplitPct: 58,
   recentEnabled: true,
@@ -1430,8 +1432,13 @@ export type McpCanvasSource =
 
 export type McpImageFormat =
   | "data-uri"
+  | "data-uri-array"
   | "base64"
+  | "base64-array"
   | "file-path"
+  | "file-path-array"
+  | "prepared-upload-url"
+  | "prepared-upload-url-array"
   | "scenario-asset"
   | "scenario-asset-array"
   | "scenario-alpha-mask";
@@ -1553,7 +1560,7 @@ export async function fitMcpCandidate(params: {
   assetPath: string;
   width: number;
   height: number;
-  mode?: "exact" | "contain";
+  mode?: "exact" | "contain" | "cover" | "smart-mask";
 }): Promise<string> {
   return invoke<string>("mcp_fit_candidate", {
     assetPath: params.assetPath,
@@ -1567,7 +1574,7 @@ export async function fitMcpCandidateInfo(params: {
   assetPath: string;
   width: number;
   height: number;
-  mode?: "exact" | "contain";
+  mode?: "exact" | "contain" | "cover" | "smart-mask";
 }): Promise<{ path: string; width: number; height: number }> {
   return invoke<{ path: string; width: number; height: number }>(
     "mcp_fit_candidate_info",

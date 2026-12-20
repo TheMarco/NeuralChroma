@@ -34,6 +34,7 @@ import {
   loadScenarioInlineCatalog,
   resolveInlineSourceLayerId,
 } from "../utils/inlineMcp";
+import { sanitizeInlineError } from "../utils/inlineError";
 import { estimateToolCost, recordSessionSpend } from "../utils/mcpIntelligence";
 
 export interface InlineAiLiveProgress {
@@ -73,6 +74,8 @@ interface InlineAiBarProps {
   ) => Promise<string | null>;
   onDiscardLayer: (layerId: string) => Promise<void>;
   onTogglePreviewVisibility?: (layerId: string, visible: boolean) => Promise<void> | void;
+  /** Clears the canvas selection after Keep for masked generations. */
+  onClearSelection?: () => Promise<void> | void;
   onOpenAssetAsDocument: (asset: McpOutputAsset) => void;
   onLiveProgressChange?: (progress: InlineAiLiveProgress | null) => void;
 }
@@ -131,6 +134,35 @@ const InlineAssetThumb: React.FC<{ asset: McpOutputAsset }> = ({ asset }) => {
   return <img src={url} alt={asset.sourceLabel} className="inline-ai-thumb-img" />;
 };
 
+export const InlineAiStatusPill: React.FC<{
+  kind: "error" | "info";
+  message: string;
+  onDismiss: () => void;
+}> = ({ kind, message, onDismiss }) => {
+  const { visible, full } = useMemo(() => sanitizeInlineError(message), [message]);
+  const error = kind === "error";
+  return (
+    <div
+      className={`inline-ai-status-pill is-${kind}`}
+      role={error ? "alert" : "status"}
+      title={full}
+    >
+      {error
+        ? <WarningCircle size={14} weight="fill" aria-hidden="true" />
+        : <Sparkle size={13} weight="fill" aria-hidden="true" />}
+      <span className="truncate">{visible}</span>
+      <button
+        type="button"
+        className="icon-btn mini-btn"
+        aria-label={error ? "Dismiss AI notice" : "Dismiss AI output"}
+        onClick={onDismiss}
+      >
+        <X size={11} aria-hidden="true" />
+      </button>
+    </div>
+  );
+};
+
 export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   open,
   hideCollapsedLauncher = false,
@@ -143,6 +175,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   onInsertAssetAsLayer,
   onDiscardLayer,
   onTogglePreviewVisibility,
+  onClearSelection,
   onOpenAssetAsDocument,
   onLiveProgressChange,
 }) => {
@@ -155,6 +188,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     hasSelection ? "selection" : "canvas"
   );
   const [prompt, setPrompt] = useState("");
+  const [modelInput, setModelInput] = useState({ key: "", value: "" });
   const [scenarioTargets, setScenarioTargets] = useState<InlineAiTarget[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>(() => {
@@ -275,6 +309,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     return allTargets.find((t) => t.key === selectedKey) ?? allTargets[0];
   }, [allTargets, selectedKey]);
 
+  const modelId = selectedTarget?.modelInputKey && modelInput.key === selectedTarget.key
+    ? modelInput.value.trim() : "";
+
   const selectTargetKey = useCallback((k: string) => {
     setSelectedKey(k);
     try {
@@ -353,16 +390,16 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
           ) {
             autoAppliedJobIdRef.current = fresh.jobId;
             if (fresh.warnings && fresh.warnings.length > 0) {
-              setInlineError(fresh.warnings.join(" · ").slice(0, 220));
+              setInlineError(fresh.warnings.join(" · "));
             }
             void applyCompletedJobAsset(fresh, 0, genId);
           } else if (fresh.state === "completed" && fresh.assets.length === 0) {
             setStartedAtMs(null);
             setInlineError(
               fresh.warnings && fresh.warnings.length > 0
-                ? fresh.warnings.join(" · ").slice(0, 220)
+                ? fresh.warnings.join(" · ")
                 : fresh.textOutput
-                ? fresh.textOutput.slice(0, 180)
+                ? fresh.textOutput
                 : "Tool finished but returned no image output."
             );
           }
@@ -386,6 +423,11 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     );
     if (scope === "layer" && !preResolvedSourceLayerId) {
       setInlineError("Select a layer before running AI in Active Layer scope.");
+      return;
+    }
+    if (selectedTarget.modelInputKey && !modelId) {
+      setInlineError("Enter a model ID to run this tool.");
+      inputRef.current?.focus();
       return;
     }
     if (!selectedTarget.promptOptional && !prompt.trim()) {
@@ -488,7 +530,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         await onDiscardLayer(oldId).catch(() => {});
       }
       const styleLock = getActiveBrandStylePrompt();
-      const effectivePrompt = styleLock
+      const effectivePrompt = selectedTarget.modelInputKey ? "" : styleLock
         ? `${prompt.trim()}${prompt.trim() ? ". " : ""}Brand style guidelines: ${styleLock}`
         : prompt;
       const targetSrv = servers.find((s) => s.id === selectedTarget.serverId);
@@ -498,11 +540,11 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       const costEst = estimateToolCost(targetSrv, targetTool);
       lastRunRecipeRef.current = {
         prompt: effectivePrompt.trim() || selectedTarget.label,
-        modelId: selectedTarget.modelId ?? null,
+        modelId: selectedTarget.modelId ?? (modelId || null),
         costLabel: costEst.label,
       };
       const job = await executeInlineAiTarget({
-        target: selectedTarget,
+        target: modelId ? { ...selectedTarget, modelId } : selectedTarget,
         prompt: effectivePrompt,
         scope,
         workerSession: doc.session,
@@ -542,6 +584,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     onDiscardLayer,
     previewLayerId,
     prompt,
+    modelId,
     scope,
     selectedTarget,
   ]);
@@ -575,6 +618,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     if (comparingOriginal && previewLayerId && onTogglePreviewVisibility) {
       await onTogglePreviewVisibility(previewLayerId, true);
     }
+    if (activeJob?.capturedRegion?.maskPath) {
+      await onClearSelection?.();
+    }
     setComparingOriginal(false);
     setEditingPrompt(false);
     setPreviewLayerId(null);
@@ -582,7 +628,7 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
     setActiveJob(null);
     setPrompt("");
     onToggleOpen(false);
-  }, [comparingOriginal, onToggleOpen, onTogglePreviewVisibility, previewLayerId]);
+  }, [activeJob?.capturedRegion?.maskPath, comparingOriginal, onClearSelection, onToggleOpen, onTogglePreviewVisibility, previewLayerId]);
 
   const handleDiscard = useCallback(async () => {
     setComparingOriginal(false);
@@ -756,7 +802,9 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
   }
 
   const placeholderText =
-    scope === "selection"
+    selectedTarget?.modelInputKey
+      ? "Enter the model ID for this tool… (Enter)"
+      : scope === "selection"
       ? "Describe what to generate or change inside selection… (Enter)"
       : scope === "generate"
       ? "Describe an image to generate onto a new layer… (Enter)"
@@ -773,21 +821,12 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
       aria-label="Inline AI Generative Bar"
     >
       {/* Inline Error Chip (only appears if a run actually fails) */}
-      {inlineError && !isRunning && (
-        <div className="inline-ai-status-pill is-error" role="alert">
-          <WarningCircle size={14} weight="fill" aria-hidden="true" />
-          <span className="truncate" style={{ flex: 1 }}>
-            {inlineError}
-          </span>
-          <button
-            type="button"
-            className="icon-btn mini-btn"
-            aria-label="Dismiss AI notice"
-            onClick={() => setInlineError(null)}
-          >
-            <X size={11} aria-hidden="true" />
-          </button>
-        </div>
+      {inlineError !== null && !isRunning && (
+        <InlineAiStatusPill
+          kind="error"
+          message={inlineError}
+          onDismiss={() => setInlineError(null)}
+        />
       )}
 
       {/* Non-image text notice (for non-image MCP tools) */}
@@ -795,22 +834,13 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
         activeJob.state === "completed" &&
         activeJob.assets.length === 0 &&
         activeJob.textOutput &&
-        !inlineError &&
+        inlineError === null &&
         !isRunning && (
-          <div className="inline-ai-status-pill is-info" role="status">
-            <Sparkle size={13} weight="fill" aria-hidden="true" />
-            <span className="truncate" style={{ flex: 1 }}>
-              {activeJob.textOutput}
-            </span>
-            <button
-              type="button"
-              className="icon-btn mini-btn"
-              aria-label="Dismiss AI output"
-              onClick={() => setActiveJob(null)}
-            >
-              <X size={11} aria-hidden="true" />
-            </button>
-          </div>
+          <InlineAiStatusPill
+            kind="info"
+            message={activeJob.textOutput}
+            onDismiss={() => setActiveJob(null)}
+          />
         )}
 
       {/* SINGLE CONTEXTUAL BAR: morphs cleanly between Progress → Review → Prompt */}
@@ -1026,10 +1056,17 @@ export const InlineAiBar: React.FC<InlineAiBarProps> = ({
                 type="text"
                 className="inline-ai-input"
                 placeholder={placeholderText}
-                value={prompt}
+                aria-label={selectedTarget?.modelInputKey ? "Model ID" : "AI prompt"}
+                value={selectedTarget?.modelInputKey
+                  ? (modelInput.key === selectedTarget.key ? modelInput.value : "")
+                  : prompt}
                 onChange={(e) => {
-                  if (inlineError) setInlineError(null);
-                  setPrompt(e.target.value);
+                  if (inlineError !== null) setInlineError(null);
+                  if (selectedTarget?.modelInputKey) {
+                    setModelInput({ key: selectedTarget.key, value: e.target.value });
+                  } else {
+                    setPrompt(e.target.value);
+                  }
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {

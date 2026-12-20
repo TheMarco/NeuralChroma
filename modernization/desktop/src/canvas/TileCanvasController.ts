@@ -557,6 +557,7 @@ export class TileCanvasController {
   private gradientStart: { x: number; y: number } | null = null;
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
+  private showLayerBoundary = false;
   private showClippingOverlay = false;
   private hdrExposureEv = 0;
   private showGamutWarning = false;
@@ -1271,6 +1272,12 @@ export class TileCanvasController {
     if (this.zoomMode === mode) return;
     this.zoomMode = mode;
     this.updateCursorStyle();
+  }
+
+  public setShowLayerBoundary(enabled: boolean): void {
+    if (this.showLayerBoundary === enabled) return;
+    this.showLayerBoundary = enabled;
+    this.scheduleDraw();
   }
 
   public setShowRulers(show: boolean): void {
@@ -5637,14 +5644,14 @@ export class TileCanvasController {
           }
         : null;
 
-    if (displayBounds) {
+    const transforming = this.tool === "move" || this.isMoving || this.isResizingLayer || this.isRotatingLayer;
+    if (displayBounds && (transforming || this.showLayerBoundary)) {
       const lx = this.panX + displayBounds.x * this.zoom;
       const ly = this.panY + displayBounds.y * this.zoom;
       const lw = displayBounds.width * this.zoom;
       const lh = displayBounds.height * this.zoom;
-      const isSelectTool = this.tool === "move";
       ctx.save();
-      if (isSelectTool) {
+      if (transforming) {
         ctx.strokeStyle =
           this.isMoving || this.isResizingLayer
             ? "#5EA3FF"
@@ -5678,8 +5685,8 @@ export class TileCanvasController {
           }
         }
       } else {
-        ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = "rgba(145, 191, 255, 0.35)";
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = "rgba(245, 185, 72, 0.45)";
         ctx.lineWidth = 1;
         ctx.strokeRect(lx + 0.5, ly + 0.5, lw, lh);
       }
