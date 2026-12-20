@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.4.5)
+# NeuralChroma — The Complete Manual (v1.5.0)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 

@@ -1,4 +1,4 @@
-# NeuralChroma 1.4.5 — The AI-Age Image Studio
+# NeuralChroma 1.5.0 — The AI-Age Image Studio
 ## Third-Party Notices, GNU GPLv3 Licensing & Bill of Materials
 
 ## License — GNU General Public License v3.0 or later (`GPL-3.0-or-later`)

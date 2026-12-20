@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 NeuralChroma 1.4.5 release bundle
+# Packages a self-contained, verified macOS arm64 NeuralChroma 1.5.0 release bundle
 # (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.4.5"
+VERSION="1.5.0"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
