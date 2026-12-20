@@ -246,13 +246,13 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         keywords: ["github actions", "ci", "release", "dmg", "appimage", "deb", "msi", "windows", "linux", "homebrew", "brew", "install"],
         paragraphs: [
           "NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.",
-          "Built-In Automatic Update Checker: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls.",
+          "Built-In Automatic Update Checker & In-App Bug Reporter: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with formatted release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls. Hit a bug? Open **Help → Report a Bug…** (or click **Report…** on any error banner, Welcome Studio, Workspace popover, or About dialog) to launch the In-App Bug Report Composer with auto-sanitized OS/GPU/document/error diagnostics (redacting usernames and secrets) pre-filled into GitHub Issue Forms.",
           "macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`)."
         ],
         codeBlock: {
           title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",
           lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.4.0 && git push origin v1.4.0\n\n# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
+          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.5.0 && git push origin v1.5.0\n\n# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
         }
       }
     ]

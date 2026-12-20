@@ -1,8 +1,8 @@
-# NeuralChroma — The Complete Manual (v1.3.1)
+# NeuralChroma — The Complete Manual (v1.5.0)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **18 Chapters · 27 Real High-Resolution Screenshots · 204 A–Z Master Index Entries**  
+> **18 Chapters · 27 Real High-Resolution Screenshots · 215 A–Z Master Index Entries**  
 > Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.
 
 ## Table of Contents
@@ -49,7 +49,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (v1.5.0 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -75,7 +75,7 @@
    - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-19. **[A–Z Master Index (204 Entries)](#a-z-master-index)**
+19. **[A–Z Master Index (215 Entries)](#a-z-master-index)**
 
 ---
 
@@ -93,9 +93,9 @@
 
 NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
 
-Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up.
+Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up. Application icon artwork by Synthetic Beef (https://xp9.com/).
 
-NeuralChroma is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources.
+NeuralChroma is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources. Hit an issue? Open Help → Report a Bug… (or click Report… on any error banner) to generate a pre-filled, privacy-redacted GitHub bug report.
 
 ![NeuralChroma About dialog showing custom editorial hero artwork, Marco van Hylckama Vlieg credits, and GPLv3 licensing.](images/17-about-origin-story.jpg)
 *About NeuralChroma — Creator credits, origin story, GPL-3.0-or-later license, and quick links to Engine Diagnostics and Keyboard Shortcuts.*
@@ -114,7 +114,7 @@ When no document is open, NeuralChroma greets you with the Welcome Studio: one-c
 
 NeuralChroma registers native OS file associations (CFBundleDocumentTypes on macOS) for .xcf, .psd, .psb, .hdr, .png, .jpg, .jpeg, .webp, .heic, .heif, .tif, .tiff, .svg, and .pdf. Double-clicking any associated file in Finder or passing a file path on the command line launches NeuralChroma and opens the document automatically.
 
-Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discrete layers, nested layer groups, layer masks, clipping masks, blend modes, opacity, offsets, visibility, Unicode layer names, DPI, PackBits RLE & ZIP/ZIP-Predicted channels, 8/16/32-bit depth (including Adobe Lr16/Lr32 global layer blocks), and RGB/Grayscale/CMYK color modes. Native .xcf files open with full non-destructive GEGL filter stacks, vector paths, text layers, and exact compatibility checks.
+Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discrete layers, nested layer groups (including Pass Through and group masks), layer masks (including real user masks), clipping masks, extended blend modes, opacity, offsets, visibility, Unicode layer names, DPI, EXIF, XMP, ICC profiles, PackBits RLE & ZIP/ZIP-Predicted channels, 8/16/32-bit depth (including Adobe Lr16/Lr32 global layer blocks), and RGB/Grayscale/CMYK color modes — with bounded flat-composite fallback for damaged channels and honest warnings for non-pixel Photoshop features. Standard JPEG (including Motion Photos with trailing data), PNG, TIFF, and WebP files preserve EXIF, XMP (UTF-8/16/32), DPI, and ICC profiles end-to-end. Native .xcf files open with full non-destructive GEGL filter stacks, vector paths, text layers, and exact compatibility checks.
 
 ![NeuralChroma Welcome Studio home screen showing recent files and new document presets.](images/01-welcome-studio.jpg)
 *Welcome Studio — Recent projects, quick canvas presets, and instant access to studio workflows.*
@@ -128,7 +128,7 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 
 Dragging an image or layered project (.xcf, .psd, .psb) onto an empty NeuralChroma window opens it immediately as a new document tab. Dragging one or more images onto an already-open canvas triggers the Drop Choice Overlay, letting you pick between Place as New Layer (retaining full resolution as a smart linked layer) or Open as New Tab (preserving full layer hierarchy for .xcf, .psd, and .psb files).
 
-NeuralChroma continuously writes atomic SHA-256 recovery checkpoints in the background without modifying your original source file on disk. If the worker or host exits unexpectedly, the next launch automatically offers one-click checkpoint recovery and warns if the original file was edited independently outside NeuralChroma.
+NeuralChroma continuously writes atomic SHA-256 recovery checkpoints in the background under a single-instance manifest lock (with live-PID and CAS ownership guards so multiple windows never clobber each other's checkpoints) without modifying your original source file on disk. Long host inference, studio, and worker operations can be canceled cleanly without restarting a healthy engine; if you ever need Restart Engine, recovery checkpoints are preserved and native quit guards protect unsaved or uncertain edits across Cmd+Q, Dock Quit, and Window Close.
 
 If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⇧⌘S) without ever overwriting the original.
 
@@ -151,7 +151,7 @@ If a legacy .xcf file references an unavailable third-party GEGL operation, Neur
 
 NeuralChroma replaces cluttered multi-window floating palettes with five cohesive dark-glass surfaces: (1) Top Floating Tab & Action Bar (open documents, Undo/Redo, Histogram, Save, Export, AI/MCP status, Agent Hub, Voice Studio, Workspace Switcher, Search ⌘K, and Help), (2) Left Vertical Tool Rail with single-letter shortcuts, (3) Center Hardware-Accelerated WebGL2 Tile Viewport, (4) Right Unified Properties + Layers/Paths/History Inspector, and (5) Bottom Contextual Bar & Zoom/Document Telemetry Pill.
 
-Press Tab to enter Focus Mode (hiding side chrome so your image commands 100% of the display). Switch between Comfortable and Compact Pro density from View → Toggle Compact Pro Mode, or choose a curated Workspace Preset (Essentials, Photography, Graphic Design, Illustration, Retouching) from the top bar.
+Press Tab to enter Focus Mode (hiding side chrome so your image commands 100% of the display). Switch between Comfortable and Compact Pro density from View → Toggle Compact Pro Mode, choose a curated Workspace Preset (Essentials, Photography, Graphic Design, Illustration, Retouching) from the top bar, or enable GPU Safe Mode (Solid Panels) in the Workspace popover if you want opaque non-blur panels on sensitive Windows 10/11 & NVIDIA RTX drivers.
 
 Need a fresh start? Choose View → Reset Workspace & Panels to restore every panel width, split ratio, and dock immediately — never lose a tool panel again.
 
@@ -191,7 +191,7 @@ Power users and AI agents can type a leading '>' character inside ⌘K to switch
 
 **Fluid zoom/pan, non-destructive canvas rotation, mirror preview, 3×3 wrap tiling, rulers, guides, and split compare.**
 
-Hold Space and drag anywhere to pan fluidly at 60fps; scroll or pinch to zoom smoothly around the cursor. Press ⌘0 for Zoom to Fit and ⌘1 for Actual Pixels (100%). At 200%+ zoom, the WebGL2 renderer automatically switches to nearest-neighbor sampling so individual pixel boundaries remain razor sharp.
+Hold Space and drag anywhere to pan fluidly at 60fps. Mouse wheel zoom (`Ctrl+Wheel` / `Option+Scroll`), `⌘+`/`⌘−`, and HUD zoom buttons step cleanly through canonical Photoshop/GIMP stops (`100% → 125% → 150% → 200% → 300% → 400%`), while trackpad pinch and Scrubby Zoom (`Z` + drag) remain silky smooth around the cursor. Press ⌘0 for Zoom to Fit and ⌘1 for Actual Pixels (100%). At 200%+ zoom, the WebGL2 renderer automatically switches to nearest-neighbor sampling so individual pixel boundaries remain razor sharp. Holding `Option` or `Shift` updates tool cursors live (Zoom `+`/`−`, Selection `+`/`−`/`×`, Clone/Heal bullseye reticle).
 
 Illustrators and retouchers can rotate the viewport non-destructively in 15° steps with ⌥[ and ⌥] (reset with ⌥0), horizontally mirror the view to check drawing proportions (View → Mirror Canvas View), or enable Seamless 3×3 Wrap-Around Tiling for game textures and repeating surface patterns.
 
@@ -241,7 +241,7 @@ NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lass
 
 Every active selection renders with classic dual-contrast animated Marching Ants that smoothly march along exact rectangular, elliptical, or polygonal contours. Just like Photoshop, clicking once inside or outside an active selection without dragging immediately deselects it (you can also press ⌘D or Esc).
 
-Hold Shift while drawing to Add to selection, Alt to Subtract, and Shift+Alt to Intersect. Whenever a selection is active, the floating Selection Action Bar appears below the canvas with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect.
+Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect.
 
 ![NeuralChroma canvas with an active marching-ants selection around the cobalt coupe and the floating Selection Action Bar beneath.](images/03-selection-marching-ants.jpg)
 *Active Selection with Animated Marching Ants — Contextual Selection Bar offering one-click Generative Fill, Mask Background, Feather, Grow, Shrink, and Deselect.*
@@ -604,11 +604,11 @@ Every local AI feature in NeuralChroma is engineered with clean cross-platform g
 
 **Discover compatible MCP studios, get canvas-aware tool suggestions, chain multiple providers, inspect estimated costs, and edit/re-roll AI layers non-destructively.**
 
-NeuralChroma is built natively around the Model Context Protocol (MCP) with a curated Provider Marketplace featuring category filters, capability badges, and transparent pricing tiers across fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face Spaces, Black Forest Labs, and free local ComfyUI — plus one-click import from Claude Desktop, Cursor, Windsurf, or Antigravity.
+NeuralChroma is built natively around the Model Context Protocol (MCP) with a curated Provider Marketplace featuring category filters, capability badges, and transparent pricing tiers across fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face Spaces, Black Forest Labs, and free local ComfyUI — plus opt-in Scan Local AI Apps import from Claude Desktop, Cursor, Windsurf, or Antigravity (with explicit Connect confirmation before executing any command). Local stdio MCP servers maintain stateful sessions across submit, poll, and download so in-memory ComfyUI wrappers work seamlessly, while remote HTTP servers are protected by a DNS-rebinding-safe SSRF resolver with an explicit per-server Allow Private Network (LAN / Tailscale / Docker) opt-in.
 
-Context-Aware AI Recommendations automatically inspect your active document, layer size, text layers, mask state, and marching-ants selection to surface the most relevant AI operation (Generative Fill inside a selection, 4× Creative Upscale on low-res layers, 3D typography stylization, or subject cutout) with one-click parameter binding.
+Context-Aware AI Recommendations automatically inspect your active document, layer size, text layers, mask state, and marching-ants selection to surface the most relevant AI operation (Generative Fill inside a selection, 4× Creative Upscale on low-res layers, 3D typography stylization, or subject cutout) with one-click parameter binding and aspect-preserving upscale/downscale placement that respects Active Layer offsets.
 
-Every provider shares a unified studio experience with normalized prompt/seed controls, upfront cost transparency badges (provider-stated or clearly labeled estimates + session spend meter), live progress bars, and 1-click job cancellation. Switch to the Workflows tab to chain multiple providers together (for example, fal.ai Flux Generate → Free Local Subject Cutout → Magnific 4× Upscale) and save reusable `.neuralchroma-chain.json` pipelines.
+Every provider shares a unified studio experience with normalized prompt/seed controls, upfront cost transparency badges (provider-stated or clearly labeled estimates + session spend meter), live progress bars, 1-click job cancellation, and a Stale-Work Conflict Banner if you edit the canvas while an async AI job finishes (Place as New Layer, Re-run on Latest, or Discard). Switch to the Workflows tab to chain multiple providers together (for example, fal.ai Flux Generate → Free Local Subject Cutout → Magnific 4× Upscale) and save reusable `.neuralchroma-chain.json` pipelines.
 
 Non-Destructive AI Layers: every generated or edited AI layer receives a glowing ✦ AI badge in the Layers panel and opens a dedicated Non-Destructive AI Layer Inspector where you can edit the prompt, tweak or lock the seed, regenerate in-place while preserving masks/blend modes, flip between reversible take variations (v1/v2/v3), or copy the reproducible JSON recipe.
 
@@ -650,31 +650,31 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (Agent DX 2.0 · --mcp-stdio), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (v1.5.0 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
-**Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio or persistent Keychain HTTP, with 19 semantic tools, live Resources, and Prompts.**
+**Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with session-bound document isolation, 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.**
 
-Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your 256-bit Bearer token is persisted securely in your OS Keychain (and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.
+Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your CSPRNG 256-bit Bearer token is persisted securely in your OS Keychain (failing closed if Keychain is unavailable on cold start, and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.
 
-Zero-Token `--mcp-stdio` Bridge & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag automatically discovers your active port and persisted OS Keychain token, forwarding MCP JSON-RPC 2.0 over stdio without pasting secrets into config files.
+Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag (exposed cleanly via `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio` and on PATH via Homebrew) automatically discovers your active port and OS Keychain token without pasting secrets into config files. Every external MCP session stays bound to its target document and live worker session (so clicking another tab never misroutes agent edits, and agents cannot undo your own manual edits).
 
-19 Semantic & Power Tools + Resources & Prompts: Agents receive an automatic `initialize.instructions` quickstart cheat sheet, 11 high-level typed tools (`neuralchroma_create_document`, `neuralchroma_add_text`, `neuralchroma_add_shape`, `neuralchroma_add_image_layer`, `neuralchroma_apply_filter`, `neuralchroma_adjust_layer`, `neuralchroma_select_and_mask`, `neuralchroma_undo_redo`, `neuralchroma_sample_and_histogram`, `neuralchroma_describe_command`, `neuralchroma_export_preview`), 8 inspection/batch/vision power tools (`neuralchroma_scene_graph`, `neuralchroma_render_annotated`, `neuralchroma_batch_execute`, `neuralchroma_visual_diff`, `neuralchroma_vision_action`, `neuralchroma_semantic_mask`, `neuralchroma_list_commands`, `neuralchroma_provenance_report`), 4 live MCP Resources (`neuralchroma://canvas/scene-graph.json`, `preview.png`, `reference/commands.json`, `provenance.json`), and 5 workflow Prompts.
+29 High-Level Native Authoring & Power Tools + 100% Command Schema Coverage: Agents author genuine non-destructive layered PSD/XCF artwork instead of flat PNG cutouts using vector shapes (`neuralchroma_add_shape`: rect, ellipse, explicit `(x1,y1,x2,y2)` line/arrow, polygon, polyline, arbitrary SVG Bezier `path`, rotation, linear/radial `fillGradient`, CAD `fillPattern`, dashed strokes), one-shot native SVG-to-Layers import (`neuralchroma_import_svg_as_layers`: `<g>` → Layer Groups, `<path>/<rect>/<circle>` → vector shapes/gradients, `<text>` → live text), Photoshop workflows (`neuralchroma_fill_gradient` onto layers or masks, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_group_layers`), typography & multi-document controls (`neuralchroma_add_text` with anchor/rotation/letterSpacing/boxWidth, `neuralchroma_list_fonts`, `neuralchroma_list_documents`, `neuralchroma_activate_document`), plus 4 live MCP Resources and 5 workflow Prompts.
 
-Human-Friendly Layer Targeting, Single-Turn Previews & Atomic Rollback: Every layer tool accepts exact `layerId`, case-insensitive layer names (e.g. `"Background"`), `"active"`, `"top"`, or `"bottom"`. Pass `"returnPreview": true` on any edit tool to inspect the resulting PNG in the same turn, or `"atomic": true` on `neuralchroma_batch_execute` to automatically roll back earlier steps if a later step fails. Arbitrary host filesystem read/write paths remain strictly sandboxed (images transfer safely via base64).
+122/122 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 122 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.
 
 Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
 
 ![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub (Agent DX 2.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, 19 semantic & power MCP tools, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+*Agent Hub (v1.5.0) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
 
 **Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
 {
   "mcpServers": {
     "neuralchroma": {
-      "command": "/Applications/NeuralChroma.app/Contents/MacOS/gimp-next-desktop",
+      "command": "/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma",
       "args": ["--mcp-stdio"]
     }
   }
@@ -711,9 +711,11 @@ Explore color directions visually with Filter → A/B Visual Variant Contact She
 
 **Zero adversarial close warnings, real-time byte-size estimation, layered XCF, 8/16-bit PSD & 64-bit PSB (groups, masks, clipping), genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.**
 
-NeuralChroma preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image.
+NeuralChroma preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image. Opened raster files (JPEG, PNG, WebP, TIFF) also offer **Overwrite Source** right inside Export Studio (blocked on internal staging/clipboard paths so temporary files are never overwritten).
 
-The Export Studio (⌥⇧⌘W) displays live estimated file sizes and supports every modern web, photography, cinema, and print press format: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD & Large Document .PSB (8-bit and 16-bit Lr16, preserving layers, nested groups, layer masks, clipping masks, Unicode names, DPI, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.
+The Export Studio (⌥⇧⌘W) validates file extensions against encoders, displays live estimated file sizes, preserves **EXIF, XMP (UTF-8/16/32), DPI, and ICC color profiles** across JPEG, PNG, TIFF, WebP, PSD, and PSB, and uses safe atomic / ExFAT- & FAT32-compatible publishing for single and numbered batch/artboard exports. Supported formats: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD & Large Document .PSB (8-bit and 16-bit Lr16, preserving layers, nested groups, Pass Through, layer masks, clipping masks, Unicode names, DPI, EXIF, XMP, ICC, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.
+
+End-to-End 16-Bit & 32-Bit Float Precision: All 8 creative studios (Develop, Liquify, Mesh Warp, Channels, Relight, Depth, Color Wheels, Creative FX) plus Cmd+J (Layer via Copy/Cut), 3D LUTs, Frequency Separation, Adjustments, and Layer Styles process and commit native 16-bit / Float32 buffers with automatic CPU Float32 fallbacks if GPU WebGL shaders or texture uploads fail — eliminating silent 8-bit banding.
 
 ![NeuralChroma Export Image dialog showing format options, quality slider, bit depth, and live size readout.](images/15-export-studio.jpg)
 *Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer 8/16-bit PSD & 64-bit PSB, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.*
@@ -983,16 +985,16 @@ return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.
 
 NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
 
-Built-In Automatic Update Checker: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls.
+Built-In Automatic Update Checker & In-App Bug Reporter: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with formatted release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls. Hit a bug? Open **Help → Report a Bug…** (or click **Report…** on any error banner, Welcome Studio, Workspace popover, or About dialog) to launch the In-App Bug Report Composer with auto-sanitized OS/GPU/document/error diagnostics (redacting usernames and secrets) pre-filled into GitHub Issue Forms.
 
 macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`).
 
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.3.1 && git push origin v1.3.1
+git tag v1.5.0 && git push origin v1.5.0
 
-# Install on macOS via Homebrew Tap & Cask
+# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
 brew install --cask themarco/neuralchroma/neuralchroma
 ```
@@ -1065,15 +1067,20 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 | Painting hides pixels instead of applying color | Editing Layer Mask instead of Pixels | Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels |
 | Colors look duller than expected on screen | CMYK Print Soft-Proofing is active | Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off) |
 | Exported JPEG didn't save layers | JPEG is a flat raster format | Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD / .PSB (8/16-bit) to preserve layers, groups & masks |
-| External MCP server asks for authentication | OAuth token expired or API key missing | Open AI & MCP Studio → click Sign In (OAuth 2.1) or paste API key |
+| External MCP server asks for authentication | OAuth token expired or API key missing | Open AI & MCP Studio → click Sign In (OAuth 2.1) or paste API key (enable Allow Private Network for LAN/Tailscale/Docker hosts) |
+| Viewport blinks black on Windows 10/11 + NVIDIA RTX | GPU driver blur compositor conflict | Open the Workspace popover (top bar) and enable GPU Safe Mode (Solid Panels) |
+| A long filter, AI job, or batch is taking too long | Active host or worker operation in flight | Click Cancel on the progress pill (host-only cancellations leave the engine running; Restart Engine preserves recovery checkpoints) |
+| Canvas edited while an async AI job was running | Stale-work revision protection | Choose Place as New Layer, Re-run on Latest, or Discard on the non-blocking AI Conflict Banner |
+| Want to report a bug or share GPU diagnostics | In-App Bug Report Composer | Open Help → Report a Bug… (or click Report… on any error toast) to open a pre-filled, privacy-redacted GitHub Issue |
 
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (204 Entries)
+## A–Z Master Index (215 Entries)
 
 ### #
 
+- **[16-Bit & 32-Bit Float HDR Studios (CPU Fallback)](#save-vs-export-and-pro-formats)** — All 8 creative studios + Cmd+J/LUTs/Freq-Sep preserve native 16/32-bit float precision with automatic CPU fallback
 - **[16-bit Integer / Half-Float HDR](#color-modes-bit-depths-and-profiles)** — High-precision and half-float linear color pipelines
 - **[3-Way Color Grading Wheels](#luts-color-wheels-and-color-match)** — DaVinci-style Lift, Gamma, and Gain color wheels
 - **[32-bit Float Linear HDR](#color-modes-bit-depths-and-profiles)** — Unclamped VFX/cinema float precision & Radiance .hdr export
@@ -1119,15 +1126,18 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Blueprint Technical Schematic FX](#pro-creative-fx-and-plugin-sandbox)** — Edge-detected cyanotype architectural blueprint grid filter
 - **[Brand Kit & Design Tokens Drawer](#brand-kit-and-ai-style-lock)** — Multi-brand swatches, fonts, and AI Style Lock management
 - **[Brush Tool & Dynamics](#brush-retouch-and-vector-tools)** (`B`) — Pressure-sensitive painting with [ / ] sizing and stabilizer
+- **[Bug Report Composer (In-App Sanitized Diagnostics)](#cross-platform-ci-and-homebrew)** — Help → Report a Bug… with redacted OS/GPU/error diagnostics and pre-filled GitHub Issue Forms
 ### C
 
 - **[C2PA Edit & AI Provenance Ledger](#built-in-local-mcp-server)** — Auditable record of human, local AI, and MCP edits with JSON export
 - **[Camera RAW & Develop Studio](#develop-studio-panels)** — Lightroom-style Basic, Dehaze, Clarity, 8-Ch HSL, Split Toning & HDR
+- **[Cancel & Recover (Long Operation Cancellation)](#drag-and-drop-and-recovery)** — Cancel host inference, studio, or worker operations cleanly without restarting a healthy engine
+- **[Canonical Zoom Stops & Live Modifier Cursors](#canvas-navigation-and-view-modes)** — Crisp 100→125→150→200→300→400% wheel/keyboard zoom steps and live Shift/Option cursor glyphs
 - **[Canvas Rotation & Mirror View](#canvas-navigation-and-view-modes)** (`⌥[ / ⌥]`) — Non-destructive GPU viewport rotation and horizontal flip
 - **[Canvas Source Binder (MCP)](#connecting-any-mcp-server)** — Send Full Canvas, Active Layer, Selection Crop, or Mask to any MCP tool
 - **[Capture Layered macOS Windows](#recipes-artboards-window-capture-and-ai-batch)** — Acorn-style desktop capture placing each window on its own layer
 - **[Channels Inspector (R/G/B/A & C/M/Y/K)](#cmyk-plates-and-tac-heatmap)** — Inspect and extract individual color and print separation plates
-- **[Check for Updates (Automatic GitHub Release Notifier)](#cross-platform-ci-and-homebrew)** — Zero-telemetry startup update check, top-bar badge, release notes & OS-matched installer link
+- **[Check for Updates (Automatic GitHub Release Notifier)](#cross-platform-ci-and-homebrew)** — Zero-telemetry startup update check, top-bar badge, formatted release notes & OS-matched installer link
 - **[Chromatic Aberration FX](#pro-creative-fx-and-plugin-sandbox)** — Radial optical RGB channel lens fringing
 - **[Circle Emblem / Curved Path Text](#typography-and-text-warp)** — Bend typography along circular emblems, arcs, waves, and flags
 - **[Clarity & Atmospheric Dehaze](#develop-studio-panels)** — Edge-aware midtone punch and atmospheric haze removal
@@ -1168,6 +1178,8 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### E
 
 - **[Elliptical & Rectangular Marquee](#marquees-marching-ants-and-deselect)** (`M`) — Geometric selections with Shift/Alt boolean modifiers
+- **[ExFAT & FAT32 Safe Numbered Exports](#save-vs-export-and-pro-formats)** — Zero-recopy exclusive publishing for batch, AI batch & artboard exports on ExFAT/FAT32/SMB volumes
+- **[EXIF, XMP & ICC Metadata Preservation](#save-vs-export-and-pro-formats)** — Full EXIF, UTF-8/16/32 XMP, DPI & ICC round-trips across JPEG, PNG, TIFF, WebP, PSD & PSB
 - **[Expand Layer to Canvas](#layer-types-and-photoshop-operations)** — Grow layer bounds to match full document dimensions
 - **[Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)** — 1-click separation into Clean BG + Sky + Subject + OCR Text layers
 - **[Export Image Studio](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — Export PNG, JPEG, WebP, 8/16-bit PSD & PSB, CMYK TIFF/JPEG, HDR, HEIC, PDF
@@ -1192,6 +1204,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Generative Fill (Inline Selection AI)](#inline-generative-fill-and-live-sketch)** (`⇧⌘G`) — Prompt any connected MCP model inline inside active selections
 - **[GIF89a Pure-Rust Animated Export](#animation-and-motion-timeline)** — Zero-dependency LZW looping animated GIF encoder on all OSes
 - **[GIMP 3.2.8 Core & GPL-3.0-or-later](#about-neuralchroma-origin)** — Full XCF fidelity and GPLv3 licensing compliance
+- **[GPU Safe Mode (Solid Panels)](#studio-ui-anatomy)** — Persisted Workspace toggle disabling glass blur for rock-solid Windows 10/11 & NVIDIA RTX rendering
 - **[Gradient Map & Split Toning](#develop-studio-panels)** — 3-stop tonal color remapping and shadow/highlight tinting
 - **[Grayscale & Indexed 256-Color Modes](#color-modes-bit-depths-and-profiles)** — Monochrome and quantized palette document modes
 - **[Group & Ungroup Layers](#layer-types-and-photoshop-operations)** (`⌘G / ⇧⌘G`) — Organize layer hierarchies in pass-through folders
@@ -1230,7 +1243,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
 - **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
-- **[Local MCP Server — Agent DX 2.0 (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, 19 semantic tools, Resources & Prompts
+- **[Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 122/122 documented commands, SVG-to-layers, Resources & Prompts
 - **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive NeuralChroma
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
@@ -1259,17 +1272,19 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Onion Skinning (Frame Animation)](#animation-and-motion-timeline)** — Ghost previous and next layers while previewing cel animations
 - **[OpenAI Vision-LLM Copilot](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — GPT-4o / GPT-4.1 visual critique, planning, and verification
 - **[Outpainting (Offline Rust / MCP AI)](#crop-generative-expand)** (`C`) — Seamlessly extend images beyond original borders from Crop Tool
+- **[Overwrite Source (Save Back JPEG / PNG)](#save-vs-export-and-pro-formats)** — Save opened raster images back cleanly while protecting internal staging & clipboard files
 ### P
 
 - **[PatchMatch Offline Inpainting](#content-aware-fill-offline)** (`⇧⌫`) — Multi-scale pure-Rust texture synthesis for Content-Aware Fill
 - **[Pen / Vector Path Tool](#brush-retouch-and-vector-tools)** (`P`) — Place anchor paths and convert paths cleanly into selections
-- **[Persistent Keychain MCP Token & Live Rotation](#built-in-local-mcp-server)** — Survives app restarts with instant Rotate Token and Auto-Start toggle
+- **[Persistent Keychain MCP Token & Live Rotation](#built-in-local-mcp-server)** — CSPRNG 256-bit token surviving app restarts with instant Rotate Token and Auto-Start toggle
 - **[Photo Merge Studio](#photo-merge-hdr-focus-panorama)** — Unified HDR Bracket Fusion, Macro Focus Stack & Panorama Stitch
 - **[Photoshop → NeuralChroma Migration Table](#photoshop-and-gimp-rosetta-stone)** — Exact mapping of Photoshop features and shortcuts inside NeuralChroma
 - **[Photoshop Actions (.atn) → Macro Skills Compiler](#adobe-creative-assets-migration-hub)** — Compile .atn actions into native Macro Skills with step compatibility report
 - **[Photoshop Brushes (.abr v6+ Dynamics)](#adobe-creative-assets-migration-hub)** — Decode 8BIMsamp tips and 8BIMdesc spacing/hardness/angle/scatter metadata
 - **[Portrait Retouch Studio](#portrait-retouch-and-cross-platform-matrix)** — Edge-preserving skin smoothing, eye catchlights, and lip vibrance
 - **[Print & PDF Export](#save-vs-export-and-pro-formats)** (`⌘P`) — Native print sheet rendering and PDF output
+- **[Private Network / LAN MCP Server Opt-In](#connecting-any-mcp-server)** — Per-server LAN/Tailscale/Docker opt-in paired with DNS-rebinding-safe SSRF protection and stateful stdio sessions
 - **[Pro Creative FX Suite (10 Effects)](#pro-creative-fx-and-plugin-sandbox)** — 10 built-in optical, retro, 3D, and artistic creative effects
 - **[ProPhoto RGB & Rec.2020 Profiles](#color-modes-bit-depths-and-profiles)** — Ultra-wide archival photography and HDR broadcast color spaces
 - **[PSB (Photoshop Large Document 64-Bit)](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — 8/16-bit layered read & write with 64-bit headers up to 300,000 × 300,000 px
@@ -1293,8 +1308,10 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Smart Mockup (Perspective & Cylinder)](#live-smart-object-mockups)** — 4-corner perspective and bottle-wrap mockups with specular sheen
 - **[Solo Layer Visibility](#layer-types-and-photoshop-operations)** (`⌥Click Eye`) — Isolate one layer instantly; Option-click again to restore all
 - **[Stabilizer (Brush Ink Smoothing)](#krita-engine-symmetry-and-abr)** — 0%–92% weighted stroke smoothing for clean linework
+- **[Stale-Work AI Conflict Banner](#connecting-any-mcp-server)** — Place as New Layer, Re-run on Latest, or Discard when canvas edits happen during an async AI job
 - **[Super Resolution (2× / 4× Upscale)](#portrait-retouch-and-cross-platform-matrix)** — Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen
 - **[SVG True Vector Export](#bezier-vector-pathfinder-svg)** — Download clean standalone .svg vector paths from Boolean Pathfinder
+- **[SVG-to-Layers Native Importer (MCP)](#built-in-local-mcp-server)** — Convert SVG <g>, <path>/<rect>/<circle>, gradients & <text> into native GIMP layer groups, vector shapes & live text
 - **[Swatches (.aco / .ase / .gpl Read & Write)](#adobe-creative-assets-migration-hub)** — Import and export Photoshop/Adobe/GIMP color swatch palettes
 ### T
 

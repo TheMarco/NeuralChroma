@@ -17,8 +17,8 @@
       alt: 'NeuralChroma Real-Time 3D WebGL2 Relighting Rig illuminating an architectural twilight photograph with draggable 3D Key, Rim, and Fill light orbs.',
       title: 'Real-Time 3D WebGL2 Relighting Rig',
       summary:
-        'Synthesizes multi-scale surface normal maps from any 2D photograph so you can drag Key, Rim, and Fill light orbs across 3D elevation at 60fps and commit directly as a non-destructive layer.',
-      specs: ['3× 3D Lights', 'Normal Map Inspector', 'Non-Destructive Layer'],
+        'Synthesizes multi-scale surface normal maps from any 2D photograph so you can drag Key, Rim, and Fill light orbs across 3D elevation at 60fps — preserving full 16/32-bit Float HDR precision with automatic CPU fallback and Layer/Mask targeting.',
+      specs: ['3× 3D Lights', '16/32-Bit HDR + CPU Fallback', 'Layer / Mask Target'],
     },
     nodes: {
       src: 'manual/images/20-node-graph-compositor.jpg',
@@ -33,8 +33,8 @@
       alt: 'NeuralChroma Camera RAW and Develop Studio displaying Lightroom .xmp preset import/export, 8-channel HSL Color Mixer, Dehaze, Clarity, Split Toning, and ACES HDR tone mapping.',
       title: 'Camera RAW, Lightroom .xmp & 32-Bit Develop Studio',
       summary:
-        'Import single or folder Lightroom/ACR .xmp presets (or export your own), import .grd Gradient Maps, and grade with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, and ACES Filmic / Reinhard / Drago HDR tone mapping.',
-      specs: ['Lightroom .xmp R/W', '8-Ch HSL Mixer', 'ACES Filmic HDR'],
+        'Import single or folder Lightroom/ACR .xmp presets (or export your own), import .grd Gradient Maps, and grade in linear-light Float32 precision with an 8-channel HSL color mixer, Dehaze, Clarity, Split Toning, and ACES Filmic / Reinhard / Drago HDR tone mapping.',
+      specs: ['Lightroom .xmp R/W', 'Linear-Light Float32', 'ACES Filmic HDR'],
     },
     cmyk: {
       src: 'manual/images/07-channels-cmyk-prepress.jpg',
@@ -76,7 +76,7 @@
       alt: 'NeuralChroma selection marquee with animated marching ants and contextual Generative Fill and Mask Background action bar.',
       title: 'Animated Marching Ants & Contextual Selection Bar',
       caption:
-        'Photoshop-style marching ants with a floating contextual bar for Generative Fill (⇧⌘G), Mask Background, Feather, and single-click deselect.',
+        'Photoshop-style multi-contour Shift/Option boolean marching ants with cached contours (zero edit stalls), live modifier cursors, and a floating bar for Generative Fill (⇧⌘G), Mask Background, and Feather.',
     },
     palette: {
       src: 'manual/images/04-command-palette.jpg',
@@ -90,7 +90,7 @@
       alt: 'NeuralChroma Export Studio offering native XCF, layered 8/16-bit PSD & PSB, 4-channel CMYK TIFF, 32-bit Float HDR TIFF, WebP, HEIC, and PDF exports.',
       title: 'Honest Save vs. Layered PSD/PSB & Print Export Studio',
       caption:
-        'Read & write native .xcf, multi-layer 8/16-bit .psd (Lr16) & 64-bit .psb with nested groups, masks & clipping, 4-channel CMYK TIFF/JPEG, 32-bit HDR TIFF, Radiance .hdr, WebP, HEIC, or PDF.',
+        'Read & write native .xcf, multi-layer 8/16/32-bit .psd & 64-bit .psb with full EXIF/XMP/DPI/ICC preservation, Overwrite Source, ExFAT/FAT32 safe exports, 4-channel CMYK TIFF/JPEG, 32-bit HDR TIFF, WebP, HEIC & PDF.',
     },
   };
 

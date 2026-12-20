@@ -82,7 +82,7 @@
           </p>
           <h1 class="hero-title">The image editor GIMP refused to become.</h1>
           <p class="hero-sub">
-            Hardware-accelerated WebGL2, 32-bit HDR, layered .xcf / 16-bit .psd &amp; .psb, full Adobe asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern Plugin SDK 2.0, CMYK prepress, local AI, and 1-click Local MCP (<code>--mcp-stdio</code>) — zero subscriptions, forever free.
+            Hardware-accelerated WebGL2, end-to-end 16/32-bit Float HDR studios, full EXIF/XMP/ICC &amp; layered .xcf / .psd / .psb, Adobe asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), sandboxed Plugin SDK 2.0, CMYK prepress, offline AI, and session-bound Local MCP (<code>--mcp-stdio</code>) — zero subscriptions, forever free.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#download">Download NeuralChroma</a>
@@ -131,15 +131,15 @@
           </li>
           <li class="telemetry-item">
             <span class="telemetry-value">32-bit HDR</span>
-            <span class="telemetry-label">Float linear + live EV scrub</span>
+            <span class="telemetry-label">End-to-end 16/32-bit + EV scrub</span>
           </li>
           <li class="telemetry-item">
             <span class="telemetry-value">4-Ch CMYK</span>
             <span class="telemetry-label">ICC proof + TAC % heatmap</span>
           </li>
           <li class="telemetry-item">
-            <span class="telemetry-value">120 Ops</span>
-            <span class="telemetry-label">GEGL / Babl worker core</span>
+            <span class="telemetry-value">122 Ops</span>
+            <span class="telemetry-label">Zero-GTK GEGL / Babl core</span>
           </li>
           <li class="telemetry-item">
             <span class="telemetry-value">2-Way MCP</span>
@@ -161,7 +161,7 @@
         <div class="section-header">
           <h2 class="section-title">Seven specialist studios inside one native canvas.</h2>
           <p class="section-desc">
-            Switch between 3D GPU relighting, visual node-graph compositing, Camera RAW development, print prepress, smart mockups, motion, and custom pixel shaders — without leaving your <code>.xcf</code>, <code>.psd</code>, or <code>.psb</code> document.
+            Switch between 3D GPU relighting, visual node-graph compositing, Camera RAW development, print prepress, smart mockups, motion, and custom pixel shaders — preserving true 16-bit &amp; 32-bit Float HDR precision (with automatic CPU Float32 fallbacks) inside your <code>.xcf</code>, <code>.psd</code>, or <code>.psb</code> document.
           </p>
         </div>
 
@@ -294,7 +294,7 @@
               </div>
               <h3 class="bento-title">Curated MCP Marketplace, Multi-Provider Chains &amp; Non-Destructive AI</h3>
               <p class="bento-copy">
-                Discover fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face, BFL, or free local ComfyUI with OAuth 2.1 + upfront cost transparency. Get canvas-aware tool suggestions, chain multiple providers into reusable workflows, stop waiting or cancel supported async remote jobs, and edit prompts, seeds, or take variations (v1/v2/v3) on any ✦ AI layer non-destructively.
+                Discover fal.ai, Scenario, Magnific, Replicate, Hedra, Higgsfield, Hugging Face, BFL, or stateful local ComfyUI with OAuth 2.1, per-server LAN opt-in, and DNS-rebinding-safe SSRF guards. Get canvas-aware tool suggestions, aspect-preserving upscale/downscale placement, Stale-Work Conflict resolution, multi-provider workflow chains, and non-destructive ✦ AI layers with editable prompts, seeds, and take variations (v1/v2/v3).
               </p>
             </div>
             <button
@@ -341,16 +341,16 @@
             </button>
           </article>
 
-          <!-- Tile 3: Built-In Local MCP Server (v1.4.0 — 29 Tools, 120 Documented Ops, Native Vector/SVG Authoring) -->
+          <!-- Tile 3: Built-In Local MCP Server (v1.5.0 — 29 Tools, 122 Documented Ops, Session-Bound Native Vector/SVG Authoring) -->
           <article class="bento-tile span-5">
             <div class="bento-body">
               <div class="bento-kicker">
-                <span>New in v1.4.0 · Local MCP Studio</span>
+                <span>Local MCP Studio · v1.5.0</span>
                 <span class="mono">--mcp-stdio</span>
               </div>
               <h3 class="bento-title">Native Vector, SVG &amp; PSD Workflows for Claude, Cursor, Windsurf, Codex &amp; Antigravity</h3>
               <p class="bento-copy">
-                Zero token copy-pasting via <code>neuralchroma --mcp-stdio</code> (reads Keychain automatically). Exposes <strong>29 native tools</strong> &amp; <strong>120/120 documented commands</strong>: Bezier/SVG vector shapes, CAD hatches, multi-stop gradients &amp; mask fills, Layer Styles, Adjustment Layers, one-shot <strong>SVG-to-Layers</strong> import, multi-doc switcher, and <code>atomic</code> rollback.
+                Zero token copy-pasting via <code>neuralchroma --mcp-stdio</code> (reads Keychain automatically) with strict <strong>session-bound document isolation</strong>. Exposes <strong>29 native tools</strong> &amp; <strong>122/122 documented commands</strong>: Bezier/SVG vector shapes, CAD hatches, multi-stop gradients &amp; mask fills, Layer Styles, Adjustment Layers, one-shot <strong>SVG-to-Layers</strong> import, multi-doc switcher, and exact-depth <code>atomic</code> rollback.
               </p>
             </div>
             <div class="code-panel">
@@ -473,22 +473,22 @@
             <div class="ux-row">
               <span class="ux-num">01</span>
               <div>
-                <h3>Universal Select, Transform Handles &amp; Smart Guides</h3>
-                <p>Click to select, drag to move with live magenta alignment hairlines and spacing pills, animated Photoshop-style marching ants, and single-click deselect.</p>
+                <h3>Universal Select, Multi-Contour Booleans &amp; Canonical Zoom</h3>
+                <p>Pixel-accurate Move picking, live magenta Smart Guides, Shift/Option multi-contour marching ants with cached contours (zero edit stalls), live modifier cursors, and crisp Photoshop zoom stops (<code>100→400%</code>).</p>
               </div>
             </div>
             <div class="ux-row">
               <span class="ux-num">02</span>
               <div>
-                <h3>Zero Silent Failures (“Never Get Stuck”)</h3>
-                <p>When a layer is locked, masked, outside an active selection, or missing transparency, NeuralChroma tells you directly on the canvas with a 1-click fix button.</p>
+                <h3>Zero Silent Failures, GPU Safe Mode &amp; Crash-Safe Recovery</h3>
+                <p>Actionable canvas banners with 1-click fixes, enforced Lock Pixels, cancellable long operations, single-instance recovery checkpoints, Windows/RTX <strong>GPU Safe Mode</strong>, and 1-click <strong>In-App Bug Reporting</strong>.</p>
               </div>
             </div>
             <div class="ux-row">
               <span class="ux-num">03</span>
               <div>
-                <h3>Photoshop-Native Shortcuts &amp; Layer Merging</h3>
-                <p>Use <span class="kbd">⌘E</span> Merge Down, <span class="kbd">⇧⌘E</span> Merge Visible, <span class="kbd">⌥⇧⌘E</span> Stamp Visible, <span class="kbd">⌘J</span> Layer via Copy, Clipping Masks, and live Adjustment Layers.</p>
+                <h3>Photoshop-Native Shortcuts, Mask-Aware Studios &amp; Single-Undo Ops</h3>
+                <p>Use <span class="kbd">⌘E</span> Merge Down, <span class="kbd">⇧⌘E</span> Merge Visible, <span class="kbd">⌥⇧⌘E</span> Stamp Visible, <span class="kbd">⌘J</span> 16/32-bit Layer via Copy, Clipping Masks, mask-aware filters/studios, and single-undo multi-layer transforms.</p>
               </div>
             </div>
             <div class="ux-row">
@@ -508,8 +508,8 @@
             <div class="ux-row">
               <span class="ux-num">06</span>
               <div>
-                <h3>Honest Save vs. Export + Layered XCF, PSD &amp; PSB</h3>
-                <p>Read &amp; write native <code>.xcf</code>, layered 8/16-bit <code>.psd</code> (<code>Lr16</code>) &amp; 64-bit <code>.psb</code> (groups, masks, clipping), 4-channel CMYK TIFF/JPEG, 32-bit HDR TIFF, Radiance <code>.hdr</code>, WebP, HEIC, or PDF.</p>
+                <h3>Honest Save, Full Metadata &amp; Layered XCF, PSD &amp; PSB</h3>
+                <p>Read &amp; write native <code>.xcf</code>, layered 8/16/32-bit <code>.psd</code> &amp; 64-bit <code>.psb</code> (groups, Pass Through, masks, clipping), with full <strong>EXIF, XMP, DPI &amp; ICC</strong> preservation, Overwrite Source, ExFAT/FAT32 safe exports, CMYK TIFF/JPEG, 32-bit HDR TIFF, <code>.hdr</code>, WebP, HEIC &amp; PDF.</p>
               </div>
             </div>
           </div>
@@ -573,6 +573,10 @@
               <span>ai-created.com</span>
               <span aria-hidden="true">↗</span>
             </a>
+            <a class="creator-chip" href="https://xp9.com/" target="_blank" rel="noopener noreferrer">
+              <span>Icon by Synthetic Beef</span>
+              <span aria-hidden="true">↗</span>
+            </a>
           </div>
         </div>
 
@@ -624,11 +628,11 @@
                 <td class="compare-muted">Free · GNU GPL-3.0</td>
               </tr>
               <tr>
-                <td class="compare-feature">Layered .XCF, .PSD &amp; .PSB (8/16-Bit)</td>
+                <td class="compare-feature">Layered .XCF, .PSD &amp; .PSB + Full Metadata</td>
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    Native XCF + 8/16-bit PSD/PSB R/W (groups, masks, clipping)
+                    Native XCF + 8/16/32-bit PSD/PSB R/W + EXIF/XMP/DPI/ICC
                   </span>
                 </td>
                 <td class="compare-muted">Native PSD/PSB (no XCF)</td>
@@ -646,11 +650,11 @@
                 <td class="compare-muted">GTK3 desktop widgets</td>
               </tr>
               <tr>
-                <td class="compare-feature">32-Bit HDR + Live 4-Ch CMYK Print</td>
+                <td class="compare-feature">32-Bit HDR Studios + Live 4-Ch CMYK Print</td>
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    HDR EV scrub + TAC % heatmap
+                    End-to-end 16/32-bit Float studios + EV scrub + TAC %
                   </span>
                 </td>
                 <td class="compare-muted">Full CMYK &amp; 32-bit</td>
@@ -672,7 +676,7 @@
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 29 tools + 120/120 schemas + SVG-to-Layers
+                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 29 tools + 122/122 schemas + session-bound SVG-to-Layers
                   </span>
                 </td>
                 <td class="compare-muted">Not built-in</td>
@@ -781,7 +785,7 @@ brew install --cask themarco/neuralchroma/neuralchroma</code></pre>
                   <span>Live Captures</span>
                 </div>
                 <div class="manual-stat">
-                  <strong>195</strong>
+                  <strong>215</strong>
                   <span>A–Z Entries</span>
                 </div>
               </div>
@@ -810,6 +814,7 @@ brew install --cask themarco/neuralchroma/neuralchroma</code></pre>
         <p class="footer-note">
           Created by <a href="https://x.com/aianddesign" target="_blank" rel="noopener noreferrer">Marco van Hylckama Vlieg (@AIandDesign)</a> ·
           <a href="https://ai-created.com" target="_blank" rel="noopener noreferrer">ai-created.com</a> ·
+          Icon by <a href="https://xp9.com/" target="_blank" rel="noopener noreferrer">Synthetic Beef</a> ·
           Forked from GNU GIMP 3.2.8 under <a href="https://github.com/TheMarco/NeuralChroma/blob/main/COPYING" target="_blank" rel="noopener noreferrer">GNU GPL-3.0-or-later</a>.
         </p>
       </div>

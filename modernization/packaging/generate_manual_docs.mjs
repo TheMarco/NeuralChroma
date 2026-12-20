@@ -12,6 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const DATA_DIR = path.join(REPO_ROOT, "modernization/desktop/src/data");
 const OUT_DIR = path.join(REPO_ROOT, "docs/manual");
+const WEBSITE_OUT_DIR = path.join(REPO_ROOT, "website/manual");
 
 function loadTsArray(fileName, exportName) {
   let src = fs.readFileSync(path.join(DATA_DIR, fileName), "utf8");
@@ -41,6 +42,7 @@ vm.runInNewContext(idxSrc, idxCtx);
 const indexEntries = idxCtx.MANUAL_INDEX.sort((a, b) => a.term.localeCompare(b.term));
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
+fs.mkdirSync(WEBSITE_OUT_DIR, { recursive: true });
 
 // ---------------------------------------------------------------------------
 // 1. Emit GitHub-native Markdown Manual (docs/manual/MANUAL.md)
@@ -143,7 +145,9 @@ for (const entry of indexEntries) {
 }
 md.push("");
 
-fs.writeFileSync(path.join(OUT_DIR, "MANUAL.md"), md.join("\n"), "utf8");
+const mdContent = md.join("\n");
+fs.writeFileSync(path.join(OUT_DIR, "MANUAL.md"), mdContent, "utf8");
+fs.writeFileSync(path.join(WEBSITE_OUT_DIR, "MANUAL.md"), mdContent, "utf8");
 
 // ---------------------------------------------------------------------------
 // 2. Emit Standalone Offline Searchable Web Manual (docs/manual/index.html)
@@ -546,4 +550,5 @@ renderAll();
 `;
 
 fs.writeFileSync(path.join(OUT_DIR, "index.html"), html, "utf8");
-console.log(`Generated docs/manual/MANUAL.md (${chapters.length} chapters, ${indexEntries.length} index entries) and docs/manual/index.html`);
+fs.writeFileSync(path.join(WEBSITE_OUT_DIR, "index.html"), html, "utf8");
+console.log(`Generated docs/manual & website/manual (MANUAL.md + index.html: ${chapters.length} chapters, ${indexEntries.length} index entries)`);
