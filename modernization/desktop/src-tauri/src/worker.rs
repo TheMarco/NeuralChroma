@@ -49,7 +49,7 @@ impl Operations {
         // During I/O only the owner of that exchange can be interrupted.
         let op = match self.exchange {
             Some((id, _)) => self.running.iter().find(|op| op.id == id),
-            None => self.running.iter().rev().find(|op| !op.cancelled),
+            None => self.running.iter().find(|op| !op.cancelled),
         }?;
         self.target(op.id)
     }
@@ -192,7 +192,7 @@ impl Operation {
         &self, staged: &super::ExportStage, dest: &Path,
         link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
         rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-        mut copy: impl FnMut(&mut std::fs::File, &mut std::fs::File) -> Result<(), String>,
+        copy: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> Result<(), String>,
     ) -> Result<bool, String> {
         use std::io::ErrorKind;
         let failure = |e| format!("Failed publishing {}: {e}", dest.display());
@@ -204,23 +204,8 @@ impl Operation {
             Err(e) if link_unavailable(&e) => {}
             Err(e) => return Err(failure(e)),
         }
-        drop(guard);
-
-        let mut source = std::fs::File::open(path).map_err(failure)?;
-        if !staged.matches_file(&source.metadata().map_err(failure)?) {
-            return Err("Export staging file was replaced".into());
-        }
-        let parent = dest.parent().unwrap_or(Path::new("."));
-        let mut private = super::ExportStage::create(parent, dest.extension().and_then(|s| s.to_str()).unwrap_or("png"))?;
-        let output = private.create_file()?;
-        let mut write = |src: &mut std::fs::File, dst: &mut std::fs::File| {
-            copy(src, dst).map_err(|e| format!("Failed publishing {}: {e}", dest.display()))?;
-            dst.flush().and_then(|_| dst.sync_all()).map_err(failure)?;
-            self.check_active()
-        };
-        write(&mut source, output)?;
-        let guard = self.lock_active()?;
-        match rename(private.verified_path()?, dest) {
+        // The verified stage is already private and on the destination filesystem.
+        match rename(staged.verified_path()?, dest) {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(e) if exclusive_unavailable(&e) => {}
@@ -228,12 +213,7 @@ impl Operation {
         }
         drop(guard);
 
-        // exFAT may support neither links nor no-replace rename. Read back
-        // the verified private copy, and reserve the public name exclusively.
-        let mut src = std::fs::File::open(private.verified_path()?).map_err(failure)?;
-        if !private.matches_file(&src.metadata().map_err(failure)?) {
-            return Err("Export staging file was replaced".into());
-        }
+        // exFAT may support neither primitive. Reserve the name before copying.
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -248,7 +228,16 @@ impl Operation {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(e) => return Err(failure(e)),
         };
-        if let Err(err) = write(&mut src, &mut dest_file) {
+        let write = |dst: &mut std::fs::File| {
+            let mut src = std::fs::File::open(staged.verified_path()?).map_err(failure)?;
+            if !staged.matches_file(&src.metadata().map_err(failure)?) {
+                return Err("Export staging file was replaced".into());
+            }
+            copy(&mut src, dst).map_err(|e| format!("Failed publishing {}: {e}", dest.display()))?;
+            dst.flush().and_then(|_| dst.sync_all()).map_err(failure)?;
+            self.check_active()
+        };
+        if let Err(err) = write(&mut dest_file) {
             remove_partial(&dest_file, dest);
             return Err(err);
         }
@@ -1588,6 +1577,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_keeps_oldest_operation_until_exchange_or_cancel() {
+        let docs = crate::UncertainDocs::default();
+        let long = Operation::begin(&docs, "batch").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let short = Operation::begin(&docs, "tether_poll_folder").unwrap();
+                let active = || docs.lock().unwrap().operations.active().unwrap().operation_id;
+                assert_eq!(active(), long.id);
+                short.start_exchange(Some(42)).unwrap();
+                assert_eq!(active(), short.id);
+                short.start_exchange(None).unwrap();
+                assert_eq!(active(), long.id);
+                docs.lock().unwrap().operations.cancel(long.id);
+                assert_eq!(active(), short.id);
+            });
+        });
+    }
+
+    fn exfat_unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        return Err(std::io::Error::from_raw_os_error(45));
+        #[cfg(not(target_os = "macos"))]
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[test]
+    fn exfat_numbered_collisions_copy_only_the_winning_file() {
+        use std::fs;
+        let dir = env::temp_dir().join(crate::unique_work_stem("exfat-numbered"));
+        fs::create_dir(&dir).unwrap();
+        let op = Operation::begin(&Default::default(), "export").unwrap();
+        let mut staged = crate::ExportStage::new(&dir, "png").unwrap();
+        staged.create_file().unwrap().write_all(b"encoded").unwrap();
+        let mut copies = 0;
+        for (i, dest) in crate::batch_output_candidates(Path::new("photo.jpg"), &dir, "png").take(4).enumerate() {
+            if i < 3 { fs::write(&dest, b"existing").unwrap(); }
+            let published = op.publish_with(&staged, &dest, exfat_unsupported, exfat_unsupported, |src, out| {
+                copies += 1;
+                std::io::copy(src, out).map(|_| ()).map_err(|e| e.to_string())
+            }).unwrap();
+            assert_eq!((published, copies), (i == 3, usize::from(i == 3)));
+            assert_eq!(fs::read(dest).unwrap(), if published { &b"encoded"[..] } else { b"existing" });
+        }
+        drop(staged);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn round12_failed_cancelled_and_racing_copies_never_unlink_the_destination() {
         let dir = env::temp_dir().join(crate::unique_work_stem("private-copy"));
         std::fs::create_dir(&dir).unwrap();
@@ -1597,38 +1634,36 @@ mod tests {
             let docs = crate::UncertainDocs::default();
             let op = Operation::begin(&docs, "export").unwrap();
             let dest = dir.join(format!("{case}.png"));
-            let result = op.publish_with(&staged, &dest, |_, _| Err(std::io::ErrorKind::Unsupported.into()), rename_exclusive, |src, out| {
+            let result = op.publish_with(&staged, &dest, exfat_unsupported, |src, dst| {
+                if case == "collision" { std::fs::write(dst, b"other writer")?; }
+                exfat_unsupported(src, dst)
+            }, |_, out| {
                 out.write_all(b"partial").unwrap();
-                assert!(!dest.exists());
-                std::fs::write(&dest, b"other writer").unwrap();
-                match case {
-                    "failure" => return Err(std::io::ErrorKind::StorageFull.to_string()),
-                    "cancel" => docs.lock().unwrap().operations.cancel_all(),
-                    _ => {}
+                #[cfg(unix)]
+                {
+                    std::fs::remove_file(&dest).unwrap();
+                    std::fs::write(&dest, b"other writer").unwrap();
                 }
-                std::io::copy(src, out).map(|_| ()).map_err(|e| e.to_string())
+                if case == "failure" { return Err(std::io::ErrorKind::StorageFull.to_string()); }
+                docs.lock().unwrap().operations.cancel_all();
+                Ok(())
             });
             match case {
                 "failure" => assert!(result.unwrap_err().contains("Failed publishing")),
                 "cancel" => assert!(result.unwrap_err().contains("CANCELLED")),
                 _ => assert!(!result.unwrap()),
             }
-            assert_eq!(std::fs::read(dest).unwrap(), b"other writer");
+            if cfg!(unix) || case == "collision" { assert_eq!(std::fs::read(dest).unwrap(), b"other writer"); }
+            else { assert!(!dest.exists()); }
         }
         drop(staged);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), if cfg!(unix) { 3 } else { 1 });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn exfat_exclusive_create_handles_collisions_cancellation_and_replacement() {
         use std::fs;
-        fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
-            #[cfg(target_os = "macos")]
-            return Err(std::io::Error::from_raw_os_error(45));
-            #[cfg(not(target_os = "macos"))]
-            Err(std::io::ErrorKind::Unsupported.into())
-        }
         let dir = env::temp_dir().join(crate::unique_work_stem("exfat"));
         fs::create_dir(&dir).unwrap();
         for case in ["success", "collision", "failure", "cancel", "replacement", "linked"] {
@@ -1639,9 +1674,9 @@ mod tests {
             let dest = dir.join("image.png");
             if case == "collision" { fs::write(&dest, b"existing").unwrap(); }
             let mut copies = 0;
-            let result = op.publish_with(&staged, &dest, unsupported, unsupported, |src, out| {
+            let result = op.publish_with(&staged, &dest, exfat_unsupported, exfat_unsupported, |src, out| {
                 copies += 1;
-                if copies == 2 && case != "success" {
+                if case != "success" {
                     out.write_all(b"partial").unwrap();
                     if case == "cancel" {
                         docs.lock().unwrap().operations.cancel_all();
@@ -1663,11 +1698,12 @@ mod tests {
             match case {
                 "success" => {
                     assert!(result.unwrap());
-                    assert_eq!(copies, 2);
+                    assert_eq!(copies, 1);
                     assert_eq!(fs::read(&dest).unwrap(), b"encoded");
                 }
                 "collision" => {
                     assert!(!result.unwrap());
+                    assert_eq!(copies, 0);
                     assert_eq!(fs::read(&dest).unwrap(), b"existing");
                 }
                 "replacement" if cfg!(unix) => {
@@ -1705,6 +1741,8 @@ mod tests {
         }).unwrap());
         assert_eq!(std::fs::read(taken).unwrap(), b"intervening");
         for kind in [ErrorKind::Unsupported, ErrorKind::PermissionDenied, ErrorKind::CrossesDevices] {
+            let mut staged = crate::ExportStage::new(&dir, "png").unwrap();
+            staged.create_file().unwrap().write_all(b"encoded").unwrap();
             let dest = dir.join(format!("image-{kind:?}.png"));
             assert!(op.publish_with_link(&staged, &dest, |_, _| Err(kind.into())).unwrap());
             assert_eq!(std::fs::read(dest).unwrap(), b"encoded");

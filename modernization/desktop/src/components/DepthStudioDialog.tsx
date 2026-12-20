@@ -23,9 +23,18 @@ function buffersEqual(prev: StudioSourceBuffer | null, next: StudioSourceBuffer)
   const a = prev.rgbaF32 ?? prev.rgba8;
   const b = next.rgbaF32 ?? next.rgba8;
   if (a.byteLength !== b.byteLength) return false;
+  const words = a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0 ? Math.floor(a.byteLength / 4) : 0;
+  if (words) {
+    const prevWords = new Uint32Array(a.buffer, a.byteOffset, words);
+    const nextWords = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let i = 0; i < words; i++) {
+      if (prevWords[i] !== nextWords[i]) return false;
+    }
+    if (words * 4 === a.byteLength) return true;
+  }
   const prevBytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
   const nextBytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-  for (let i = 0; i < prevBytes.length; i++) {
+  for (let i = words * 4; i < prevBytes.length; i++) {
     if (prevBytes[i] !== nextBytes[i]) return false;
   }
   return true;

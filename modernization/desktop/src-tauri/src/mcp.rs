@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -3740,10 +3740,22 @@ fn object_has_direct_output(
     found
 }
 
+// Only embedded resources can fall back to URI checks without an image MIME type.
+fn resource_uri<'a>(kind: &str, res: &'a Value, mime: Option<&str>) -> Option<(&'a str, bool)> {
+    let uri = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str)?;
+    let image = match mime.map(str::trim) {
+        None | Some("") if kind == "resource" && res.get("text").and_then(Value::as_str).is_none() => false,
+        Some(m) if m.to_ascii_lowercase().starts_with("image/") => true,
+        _ => return None,
+    };
+    Some((uri, image))
+}
+
 fn reply_has_direct_output(
     reply: &Value,
     blocks: &[Value],
     text_slots: &[ContentTextSlot],
+    server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
     submitted_uris: &HashSet<String>,
 ) -> bool {
@@ -3754,6 +3766,7 @@ fn reply_has_direct_output(
     } else if reply.get("content").is_none() && object_has_direct_output(reply, submitted_ids, submitted_uris) {
         return true;
     }
+    let mut checked_paths = HashSet::<&str>::new();
     for (item, slot) in blocks.iter().zip(text_slots) {
         if submitted_object(item, submitted_ids) || action_object(item) { continue; }
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3769,13 +3782,24 @@ fn reply_has_direct_output(
         } else if matches!(kind, "resource" | "resource_link") {
             let res = item.get("resource").unwrap_or(item);
             if submitted_object(res, submitted_ids) || action_object(res) { continue; }
-            if res.get("blob").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
-                return true;
-            }
-            if res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str)
-                .is_some_and(|u| !action_path(u) && !submitted_uri(submitted_uris, u))
-            {
-                return true;
+            let mime = res.get("mimeType").or_else(|| item.get("mimeType")).and_then(Value::as_str);
+            if let Some(blob) = res.get("blob").and_then(Value::as_str) {
+                if base64_decode(blob).is_ok_and(|bytes| {
+                    bytes.len() <= MAX_DOWNLOAD_BYTES && sniff_image_format(&bytes).is_some()
+                }) {
+                    return true;
+                }
+            } else if let Some((uri, image)) = resource_uri(kind, res, mime) {
+                if control_path(uri, image) || submitted_uri(submitted_uris, uri) { continue; }
+                if let Some(path) = local_output_path(uri) {
+                    if server.transport == "stdio" && checked_paths.insert(path)
+                        && local_image_header_matches(server, path)
+                    {
+                        return true;
+                    }
+                } else if http_uri(uri) || uri.starts_with("data:image/") {
+                    return true;
+                }
             }
         } else if let ContentTextSlot::Json(val, false) = slot {
             if object_has_direct_output(val, submitted_ids, submitted_uris) {
@@ -4256,7 +4280,7 @@ where
                 // trailing thumbnail never skips an earlier full-res URL.
                 let dl_cap = 4usize.saturating_sub(existing_assets);
                 let mut dl_slots = Vec::new();
-                let mut dl_seen_urls = HashSet::new();
+                let mut dl_seen_urls = SeenUrls::new();
                 let mut dl_seen_ids = HashSet::new();
                 collect_ordered_slots_with_uris(&reply, None, &[], job_dir, server, &submitted_ids, submitted_uris, &known_local_paths,
                     &mut dl_seen_urls, &mut dl_seen_ids, false, output, &mut dl_slots, next_file_idx, dl_cap);
@@ -4268,9 +4292,9 @@ where
                 let mut preceding = 0usize;
                 for (slot_idx, slot) in dl_slots.into_iter().enumerate() {
                     if preceding >= dl_cap { break; }
-                    if let OrderedSlot::RemoteUrl(url) = slot {
+                    if let OrderedSlot::RemoteUrl { url, structured_primary } = slot {
                         if Instant::now() >= deadline { dl_timed_out = true; break; }
-                        if let Some(asset) = download_remote_slot(&url, job_dir, server, output, Some(deadline), next_file_idx) {
+                        if let Some(asset) = download_remote_slot(&url, structured_primary, job_dir, server, output, Some(deadline), next_file_idx) {
                             resolved[slot_idx] = Some(asset);
                         }
                         if Instant::now() >= deadline { dl_timed_out = true; break; }
@@ -4356,7 +4380,7 @@ where
             && job.ids.is_empty()
             && !job.pending_jobs.is_empty()
             && job.pending_jobs.iter().all(|(id, s)| id.is_none() && is_soft_submit_status(s))
-            && reply_has_direct_output(reply, blocks, &text_slots, &submitted_ids, &submitted_uris)
+            && reply_has_direct_output(reply, blocks, &text_slots, server, &submitted_ids, &submitted_uris)
         {
             job.pending_jobs.clear();
         }
@@ -4406,7 +4430,7 @@ where
         // Phase 1 (zero network, exact source order): walk reply/completed records
         // in true source order (interleaving JSON text blocks, native blocks, URLs,
         // and asset IDs) and materialize every instant local/inline PNG immediately.
-        let mut seen_urls = HashSet::new();
+        let mut seen_urls = SeenUrls::new();
         let mut seen_ids = HashSet::new();
         let expired = || limit.is_some_and(|end| Instant::now() >= end);
         let timeout = "MCP remote job timed out during image retrieval";
@@ -4432,10 +4456,10 @@ where
             for (slot_idx, slot) in slots.into_iter().enumerate() {
                 match slot {
                     OrderedSlot::Ready(_) => {}
-                    OrderedSlot::RemoteUrl(url) => {
+                    OrderedSlot::RemoteUrl { url, structured_primary } => {
                         if preceding < cap {
                             if expired() { timed_out = true; break; }
-                            if let Some(asset) = download_remote_slot(&url, job_dir, server, &mut output, limit, &mut next_file_idx) {
+                            if let Some(asset) = download_remote_slot(&url, structured_primary, job_dir, server, &mut output, limit, &mut next_file_idx) {
                                 resolved[slot_idx].push(asset);
                             }
                             if expired() { timed_out = true; break; }
@@ -5759,14 +5783,17 @@ fn extract_result_assets(
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
 ) {
-    extract_payload_assets(result, &[], job_dir, server, submitted_ids, &mut HashSet::new(), output, None);
+    extract_payload_assets(result, &[], job_dir, server, submitted_ids, &mut SeenUrls::new(), output, None);
 }
 
 enum OrderedSlot {
     Ready(Option<McpOutputAsset>),
-    RemoteUrl(String),
+    RemoteUrl { url: String, structured_primary: bool },
     AssetId(String),
 }
+
+// Remote identities point into the append-only slot list. Other URIs only need deduplication.
+type SeenUrls = HashMap<String, Option<usize>>;
 
 #[cfg(test)]
 fn extract_payload_assets(
@@ -5775,7 +5802,7 @@ fn extract_payload_assets(
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
 ) {
@@ -5792,8 +5819,8 @@ fn extract_payload_assets(
     let mut preceding = 0usize;
     for (idx, slot) in slots.into_iter().enumerate() {
         if preceding >= cap { break; }
-        if let OrderedSlot::RemoteUrl(url) = slot {
-            resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
+        if let OrderedSlot::RemoteUrl { url, structured_primary } = slot {
+            resolved[idx] = download_remote_slot(&url, structured_primary, job_dir, server, output, deadline, &mut next_idx);
         }
         if resolved[idx].is_some() { preceding += 1; }
     }
@@ -5815,7 +5842,7 @@ fn collect_ordered_slots(
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_ids: &HashSet<String>,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     output: &mut McpToolOutput,
@@ -5837,7 +5864,7 @@ fn collect_ordered_slots_with_uris(
     submitted_ids: &HashSet<String>,
     submitted_uris: &HashSet<String>,
     known_local_paths: &HashSet<String>,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     output: &mut McpToolOutput,
@@ -5885,7 +5912,7 @@ fn collect_ordered_slots_with_uris(
                         }
                     }
                 } else if let Some(uri) = item.get("url").or_else(|| item.get("uri")).and_then(Value::as_str) {
-                    collect_uri_slot(uri, true, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
+                    collect_uri_slot(uri, true, true, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                 }
             } else if matches!(kind, "resource" | "resource_link") {
                 let res = item.get("resource").unwrap_or(item);
@@ -5903,11 +5930,9 @@ fn collect_ordered_slots_with_uris(
                             }
                         }
                     }
-                } else if let Some(uri) = res.get("uri").or_else(|| res.get("url")).and_then(Value::as_str) {
-                    let image = mime.is_some_and(|mime| mime.starts_with("image/"));
-                    if (image || kind == "resource") && !action_path(uri) {
-                        collect_uri_slot(uri, image, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
-                    }
+                } else if let Some((uri, image)) = resource_uri(kind, res, mime) {
+                    let image_expected = image || uri.starts_with("data:image/");
+                    collect_uri_slot(uri, image_expected, image, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, &mut local_saved, local_cap);
                 }
             } else if kind == "text" {
                 match text_slot {
@@ -5939,7 +5964,7 @@ fn collect_ordered_slots_with_uris(
         let has_removal = secondary.iter().any(|(_, removal)| *removal);
         for (uri, removal) in secondary {
             if has_removal && !removal { continue; }
-            collect_uri_slot(&uri, true, false, job_dir, server, submitted_uris, seen_urls, output,
+            collect_uri_slot(&uri, true, false, false, job_dir, server, submitted_uris, seen_urls, output,
                 slots, next_file_idx, &mut local_saved, local_cap);
         }
     }
@@ -5951,7 +5976,7 @@ fn collect_json_slots(
     val: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     submitted_ids: &HashSet<String>,
@@ -5967,14 +5992,14 @@ fn collect_json_slots(
 
 enum JsonSlot<'a> {
     Secondary { uri: &'a str, removal: bool },
-    Uri(&'a str, bool, bool),
+    Uri { uri: &'a str, image: bool, allow_same: bool, structured_primary: bool },
     Base64(&'a str),
     AssetId(&'a str),
 }
 
 impl JsonSlot<'_> {
     fn is_output(&self) -> bool {
-        !matches!(self, Self::Uri(_, false, _))
+        !matches!(self, Self::Uri { image: false, .. })
     }
 
     fn is_primary(&self) -> bool {
@@ -6034,7 +6059,7 @@ fn visit_json_outputs(
                 let is_uri_like = candidate_uri(s, primary_image);
                 let effective_image = image_context || (!in_links && (is_direct_image_string(s) || (result_scope && selection.single)));
                 if emit_uri && ((effective_image && s.starts_with("data:image/")) || is_uri_like) {
-                    slots.push(JsonSlot::Uri(s, effective_image, allow_same_as_input));
+                    slots.push(JsonSlot::Uri { uri: s, image: effective_image, allow_same: allow_same_as_input, structured_primary: primary_image });
                 }
             }
             Value::Array(items) => {
@@ -6045,7 +6070,7 @@ fn visit_json_outputs(
                 // Decide freshness from admitted slots, including inline images and
                 // asset IDs. Only a lone in-place result may reuse the input URI.
                 if allow_same_as_input && !submitted_uris.is_empty() {
-                    let echo = |slot: &JsonSlot<'_>| matches!(slot, JsonSlot::Uri(uri, _, _) if submitted_uri(submitted_uris, uri));
+                    let echo = |slot: &JsonSlot<'_>| matches!(slot, JsonSlot::Uri { uri, .. } if submitted_uri(submitted_uris, uri));
                     if slots[start..].iter().any(|slot| !echo(slot) && slot.is_primary()) {
                         slots.extract_if(start.., |slot| echo(slot)).for_each(drop);
                     }
@@ -6226,7 +6251,7 @@ fn collect_json_slots_with_uris(
     val: &Value,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     submitted_ids: &HashSet<String>,
@@ -6244,12 +6269,12 @@ fn collect_json_slots_with_uris(
                 if let Some(deferred) = secondary.as_mut() {
                     deferred.push((uri.to_owned(), removal));
                 } else {
-                    collect_uri_slot(uri, true, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                    collect_uri_slot(uri, true, false, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
                 }
             }
-            JsonSlot::Uri(uri, is_image, allow_same) => {
-                if is_image {
-                    collect_uri_slot(uri, true, allow_same, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+            JsonSlot::Uri { uri, image, allow_same, structured_primary } => {
+                if image {
+                    collect_uri_slot(uri, true, structured_primary, allow_same, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
                 }
             }
             JsonSlot::Base64(b64) => {
@@ -6274,7 +6299,7 @@ fn extract_assets_from_text(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     submitted_ids: &HashSet<String>,
     output: &mut McpToolOutput,
     deadline: Option<Instant>,
@@ -6293,8 +6318,8 @@ fn extract_assets_from_text(
     let mut preceding = 0usize;
     for (idx, slot) in slots.into_iter().enumerate() {
         if preceding >= cap { break; }
-        if let OrderedSlot::RemoteUrl(url) = slot {
-            resolved[idx] = download_remote_slot(&url, job_dir, server, output, deadline, &mut next_idx);
+        if let OrderedSlot::RemoteUrl { url, structured_primary } = slot {
+            resolved[idx] = download_remote_slot(&url, structured_primary, job_dir, server, output, deadline, &mut next_idx);
         }
         if resolved[idx].is_some() { preceding += 1; }
     }
@@ -6313,7 +6338,7 @@ fn collect_text_slots(
     text: &str,
     job_dir: &Path,
     server: &McpServerConfig,
-    seen_urls: &mut HashSet<String>,
+    seen_urls: &mut SeenUrls,
     seen_ids: &mut HashSet<String>,
     include_ids: bool,
     submitted_ids: &HashSet<String>,
@@ -6368,7 +6393,7 @@ fn collect_text_slots(
                 let confirmed = !negated && matches!(verb, "edited" | "updated" | "modified" | "saved" | "overwrote")
                     && (suffix.starts_with("in place") || suffix.starts_with("in-place"));
                 if confirmed || !submitted_uris.contains(path) {
-                    collect_uri_slot(path, false, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+                    collect_uri_slot(path, false, false, true, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
                     break;
                 }
             }
@@ -6395,7 +6420,7 @@ fn collect_text_slots(
         }
         if remote || (server.transport == "stdio" && has_image_extension(tok)) {
             output.mentioned_image = true;
-            collect_uri_slot(tok, false, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
+            collect_uri_slot(tok, false, false, false, job_dir, server, submitted_uris, seen_urls, output, slots, next_file_idx, local_saved, local_cap);
         }
     }
 }
@@ -6486,11 +6511,15 @@ fn normalized_output_key(key: &str) -> String {
     key.to_ascii_lowercase().replace(['_', '-', ' ', '.'], "")
 }
 
-fn control_word(word: &str) -> bool {
+fn action_control_word(word: &str) -> bool {
     matches!(word, "cancel" | "delete" | "remove" | "abort" | "stop" | "revoke" | "retry"
         | "poll" | "status" | "stream" | "webhook" | "callback" | "share" | "report"
-        | "upgrade" | "next" | "prev" | "previous" | "self" | "edit" | "web" | "docs"
-        | "documentation" | "post" | "put" | "patch" | "logout" | "unsubscribe" | "subscribe")
+        | "upgrade" | "logout" | "unsubscribe" | "subscribe")
+}
+
+fn control_word(word: &str) -> bool {
+    action_control_word(word) || matches!(word, "next" | "prev" | "previous" | "self"
+        | "edit" | "web" | "docs" | "documentation" | "post" | "put" | "patch")
 }
 
 fn link_tokens(key: &str) -> Vec<String> {
@@ -6547,27 +6576,35 @@ fn action_key(key: &str, name: &str) -> bool {
         && tokens.iter().any(|t| control_word(t) || t == "get")
 }
 
-fn action_path(uri: &str) -> bool {
-    control_path(uri, false)
-}
-
-fn control_path(uri: &str, primary_image: bool) -> bool {
+fn control_path(uri: &str, structured_primary: bool) -> bool {
     http_uri(uri) && tauri::Url::parse(uri).is_ok_and(|url| {
         // Decode before splitting so escaped separators cannot hide a control segment.
         crate::percent_decode_path(url.path()).is_none_or(|path| {
             let path = path.to_ascii_lowercase();
-            if primary_image && path.rsplit_once('.').is_some_and(|(_, ext)|
-                matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif"))
-            {
-                return false;
+            let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty());
+            let Some(last) = segments.next_back() else { return false; };
+            if control_word(last) { return true; }
+            let ext = last.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if matches!(ext, "html" | "htm" | "xhtml" | "md" | "txt" | "pdf" | "json" | "xml" | "css" | "js") {
+                return true;
             }
-            path.split(['/', '\\']).any(control_word)
+            let supported_image_ext = matches!(ext, "png" | "jpg" | "jpeg" | "webp");
+            let image_ext = supported_image_ext || matches!(ext, "gif" | "bmp" | "tif" | "tiff" | "avif");
+            // Only structured primary URLs can use the broader set of image extensions.
+            match (structured_primary, image_ext) {
+                (true, true) => false,
+                (true, false) => segments.any(action_control_word),
+                (false, _) if supported_image_ext => segments.any(action_control_word),
+                (false, _) => segments.any(control_word),
+            }
         })
     })
 }
 
 // Normalize identity only. Dispatch the original URL, preserving signed bytes.
 fn download_identity(uri: &str) -> String {
+    #[cfg(test)]
+    tests::DOWNLOAD_IDENTITY_CALLS.set(tests::DOWNLOAD_IDENTITY_CALLS.get() + 1);
     if http_uri(uri) {
         if let Ok(mut url) = tauri::Url::parse(uri) {
             url.set_fragment(None);
@@ -6743,39 +6780,95 @@ fn collect_urls_from_json_ex(
 ) {
     visit_json_outputs(val, image_context.then_some(("image", val)), submitted_ids, submitted_uris,
         &mut |event| match event {
-            JsonSlot::Uri(uri, image, _) => visit(uri, image),
+            JsonSlot::Uri { uri, image, .. } => visit(uri, image),
             JsonSlot::Base64(data) | JsonSlot::Secondary { uri: data, .. } => visit(data, true),
             JsonSlot::AssetId(_) => {}
         });
+}
+
+fn local_output_path(uri: &str) -> Option<&str> {
+    uri.strip_prefix("file://").or_else(|| (uri.starts_with('/') || is_windows_drive_path(uri)).then_some(uri))
+}
+
+fn open_local_image(server: &McpServerConfig, path: &str) -> Option<(fs::File, u64)> {
+    // Remote servers must never be able to probe even the metadata of local files.
+    if server.transport != "stdio" { return None; }
+    #[cfg(test)]
+    tests::LOCAL_IMAGE_PROBES.set(tests::LOCAL_IMAGE_PROBES.get() + 1);
+    // Avoid opening special files such as FIFOs, then validate the actual handle.
+    if !fs::metadata(path).ok()?.is_file() { return None; }
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !(1..=MAX_DOWNLOAD_BYTES as u64).contains(&meta.len()) { return None; }
+    Some((file, meta.len()))
+}
+
+fn local_image_header_matches(server: &McpServerConfig, path: &str) -> bool {
+    let Some((mut file, len)) = open_local_image(server, path) else { return false; };
+    let mut header = [0; 12];
+    let n = header.len().min(len as usize);
+    file.read_exact(&mut header[..n]).is_ok() && sniff_image_format(&header[..n]).is_some()
+}
+
+fn read_local_image(server: &McpServerConfig, path: &str) -> Option<Vec<u8>> {
+    let (file, _) = open_local_image(server, path)?;
+    // Bound the read even if the file grows after the metadata check.
+    let mut bytes = Vec::new();
+    file.take((MAX_DOWNLOAD_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_DOWNLOAD_BYTES && sniff_image_format(&bytes).is_some()).then_some(bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_uri_slot(
     uri: &str,
     image_expected: bool,
+    structured_primary: bool,
     allow_same_as_input: bool,
     job_dir: &Path,
     server: &McpServerConfig,
     submitted_uris: &HashSet<String>,
-    seen: &mut HashSet<String>,
+    seen: &mut SeenUrls,
     output: &mut McpToolOutput,
     slots: &mut Vec<OrderedSlot>,
     next_file_idx: &mut usize,
     local_saved: &mut usize,
     local_cap: usize,
 ) {
-    // JSON and prose have already applied their key-specific directory
-    // policy. Always recheck terminal controls, including native image blocks.
-    if control_path(uri, image_expected) || (!allow_same_as_input && submitted_uri(submitted_uris, uri)) {
-        return;
-    }
+    // A generic URL can be an expected image without being a structured primary.
+    if control_path(uri, structured_primary) { return; }
     let is_http = http_uri(uri);
+    if !(is_http || (image_expected && uri.starts_with("data:image/"))
+        || (server.transport == "stdio" && local_output_path(uri).is_some())) { return; }
+    // Only input suppression trims whitespace. Share its normalization when the URI is unchanged.
+    let identity = if is_http && uri.trim().len() == uri.len() {
+        let identity = download_identity(uri);
+        if !allow_same_as_input && (submitted_uris.contains(uri) || submitted_uris.contains(&identity)) {
+            return;
+        }
+        identity
+    } else {
+        if !allow_same_as_input && submitted_uri(submitted_uris, uri) { return; }
+        download_identity(uri)
+    };
     // A URL previously seen in prose may be identified as an image later.
     if image_expected && is_http {
         output.image_expected = true;
     }
-    if !seen.insert(download_identity(uri)) {
-        return;
+    match seen.entry(identity) {
+        Entry::Occupied(entry) => {
+            // Keep the first URL and its position, but honor a later primary image's redirect policy.
+            if is_http && structured_primary {
+                if let Some(OrderedSlot::RemoteUrl { structured_primary, .. }) =
+                    entry.get().and_then(|idx| slots.get_mut(idx))
+                {
+                    *structured_primary = true;
+                }
+            }
+            return;
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(is_http.then_some(slots.len()));
+        }
     }
 
     if image_expected && uri.starts_with("data:image/") {
@@ -6789,23 +6882,9 @@ fn collect_uri_slot(
         return;
     }
 
-    let is_windows_drive_path = uri.len() >= 3
-        && uri.as_bytes()[0].is_ascii_alphabetic()
-        && uri.as_bytes()[1] == b':'
-        && matches!(uri.as_bytes()[2], b'\\' | b'/');
-
-    if let Some(local_path) = uri.strip_prefix("file://").or_else(|| {
-        if uri.starts_with('/') || is_windows_drive_path {
-            Some(uri)
-        } else {
-            None
-        }
-    }) {
-        // Security: remote HTTP MCP servers must NEVER be able to read arbitrary local image files!
-        if server.transport != "stdio" || *local_saved >= local_cap {
-            return;
-        }
-        if let Ok(bytes) = fs::read(local_path) {
+    if let Some(local_path) = local_output_path(uri) {
+        if *local_saved >= local_cap { return; }
+        if let Some(bytes) = read_local_image(server, local_path) {
             if let Some(asset) =
                 save_verified_image(&bytes, "", "Local file output", job_dir, *next_file_idx)
             {
@@ -6823,12 +6902,13 @@ fn collect_uri_slot(
         }
         let mut url = uri.to_owned();
         if let Some(end) = url.find(':') { url[..end].make_ascii_lowercase(); }
-        slots.push(OrderedSlot::RemoteUrl(url));
+        slots.push(OrderedSlot::RemoteUrl { url, structured_primary });
     }
 }
 
 fn download_remote_slot(
     uri: &str,
+    structured_primary: bool,
     job_dir: &Path,
     server: &McpServerConfig,
     output: &mut McpToolOutput,
@@ -6837,7 +6917,7 @@ fn download_remote_slot(
 ) -> Option<McpOutputAsset> {
     #[cfg(test)]
     { output.download_attempts += 1; }
-    let result = download_image_bytes(uri, server, deadline).and_then(|bytes| {
+    let result = download_image_bytes(uri, structured_primary, server, deadline).and_then(|bytes| {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err("MCP HTTP deadline expired".into());
         }
@@ -6879,30 +6959,41 @@ fn image_download_request(
     }
 }
 
-fn download_image_bytes(url: &str, server: &McpServerConfig, deadline: Option<Instant>) -> Result<Vec<u8>, String> {
+fn download_image_bytes(url: &str, structured_primary: bool, server: &McpServerConfig, deadline: Option<Instant>) -> Result<Vec<u8>, String> {
     let configured = Instant::now() + Duration::from_secs(server.timeout_seconds.clamp(5, 60));
     let deadline = deadline.map_or(configured, |limit| limit.min(configured));
     let (url, server) = (url.to_owned(), server.clone());
     #[cfg(test)]
-    let download_image_until = tests::NEXT_IMAGE_DOWNLOAD.take().unwrap_or(download_image_until);
+    let mock = tests::NEXT_IMAGE_DOWNLOAD.take();
     // Keep DNS and body reads off the polling thread. The watchdog only
     // returns bytes, so a late download cannot write into the job directory.
-    http_with_deadline(deadline, move || download_image_until(&url, &server, deadline)
-        .map_err(HttpExchangeError::Other)).map_err(HttpExchangeError::into_message)
+    http_with_deadline(deadline, move || {
+        #[cfg(test)]
+        if let Some(read) = mock { return read(&url, &server, deadline).map_err(HttpExchangeError::Other); }
+        download_image_until(&url, structured_primary, &server, deadline).map_err(HttpExchangeError::Other)
+    }).map_err(HttpExchangeError::into_message)
 }
 
-fn download_image_until(url: &str, server: &McpServerConfig, deadline: Instant) -> Result<Vec<u8>, String> {
+fn download_image_until(url: &str, structured_primary: bool, server: &McpServerConfig, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut chain = OutboundChain::image(url, server)?;
     let resp = loop {
         let remaining = remaining_http(deadline)?;
         let agent = chain.agent()?.timeout(remaining).timeout_connect(remaining)
             .timeout_read(remaining).build();
-        if control_path(chain.target.as_str(), chain.hops == 0) {
+        if control_path(chain.target.as_str(), structured_primary) {
             return Err("Refusing to download a control endpoint".into());
+        }
+        // A mocked redirect can supply a binary image for the validated next hop.
+        #[cfg(test)]
+        if let Some(read) = tests::NEXT_IMAGE_DOWNLOAD.take() {
+            return read(chain.target.as_str(), server, deadline);
         }
         let request = image_download_request(&agent, &chain, server);
         // Do not put signed URLs, query parameters or response bodies into job warnings.
-        let response = match request.call() {
+        let send = || request.call();
+        #[cfg(test)]
+        let send = || tests::NEXT_HTTP_HOP.take().map_or_else(send, |mock| Ok(mock()));
+        let response = match send() {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(e)) => return Err(format!("Network error ({:?})", e.kind())),
         };
@@ -7981,7 +8072,7 @@ for line in sys.stdin:
                 "url":format!("http://{}/mcp", mcp.local_addr().unwrap()),
                 "headers":{"Authorization":"Bearer secret","X-Token":"secret"}
             })).unwrap();
-            assert_eq!(download_image_bytes(&url, &server, None).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
+            assert_eq!(download_image_bytes(&url, true, &server, None).unwrap(), base64_decode(SAMPLE_PNG_B64).unwrap());
         }
         http.join().unwrap();
     }
@@ -8501,7 +8592,7 @@ for line in sys.stdin:
         let mut seen = HashSet::new();
         for value in job.completed_payloads {
             collect_asset_ids_from_json(value, &submitted, &mut found);
-            collect_json_slots(value, Path::new("."), &server, &mut HashSet::new(), &mut seen, true, &submitted,
+            collect_json_slots(value, Path::new("."), &server, &mut SeenUrls::new(), &mut seen, true, &submitted,
                 &mut McpToolOutput::default(), &mut slots, &mut 0, &mut 0, 8);
         }
         ids.splice(..0, ["asset_final_A".to_owned(), "asset_final_B".to_owned()]);
@@ -8619,7 +8710,7 @@ for line in sys.stdin:
             })).unwrap();
             let mut slots = Vec::new();
             collect_ordered_slots(&reply, &[], Path::new("."), &server, &HashSet::new(),
-                &mut HashSet::new(), &mut HashSet::new(), true, &mut McpToolOutput::default(),
+                &mut SeenUrls::new(), &mut HashSet::new(), true, &mut McpToolOutput::default(),
                 &mut slots, &mut 0, 8);
             assert!(slots.is_empty(), "{reply}");
             scope_poll_reply(&mut reply, "B");
@@ -9211,7 +9302,7 @@ for line in sys.stdin:
                 "id":"s","name":"Studio","url":"https://studio.example/mcp"
             })).unwrap();
             let val = json!({"asset_ids":["asset_00002","asset_00000","asset_00002","asset_00001"]});
-            let mut seen_urls = HashSet::new();
+            let mut seen_urls = SeenUrls::new();
             let mut seen_ids = HashSet::new();
             let mut out = McpToolOutput::default();
             let mut slots = Vec::new();
@@ -10877,6 +10968,8 @@ for line in sys.stdin:
     // verification, stdio exchanges and shared polling deadline still run.
     type ImageDownload = fn(&str, &McpServerConfig, Instant) -> Result<Vec<u8>, String>;
     thread_local! {
+        pub(super) static DOWNLOAD_IDENTITY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static LOCAL_IMAGE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static NEXT_HTTP_HOP: std::cell::Cell<Option<Box<dyn FnOnce() -> ureq::Response>>> = const { std::cell::Cell::new(None) };
         pub(super) static NEXT_IMAGE_DOWNLOAD: std::cell::Cell<Option<ImageDownload>> = const { std::cell::Cell::new(None) };
     }
@@ -11112,7 +11205,7 @@ for line in sys.stdin:
         let payload = json!({"id":"B","status":"completed","image_url":"https://example.invalid/out.png"});
         let mut output = McpToolOutput::default();
         extract_payload_assets(&Value::Null, &[payload], &std::env::temp_dir(), &server, &HashSet::new(),
-            &mut HashSet::new(), &mut output, Some(Instant::now()));
+            &mut SeenUrls::new(), &mut output, Some(Instant::now()));
         assert!(output.assets.is_empty());
         assert_eq!(output.download_attempts, 1);
         assert!(output.warnings[0].contains("deadline expired"));
@@ -11741,7 +11834,7 @@ for line in sys.stdin:
             (format!("Rendered image ({uri})"), 1),
         ] {
             let mut output = McpToolOutput::default();
-            extract_assets_from_text(&text, &dir, &server, &mut HashSet::new(), &HashSet::new(), &mut output, None);
+            extract_assets_from_text(&text, &dir, &server, &mut SeenUrls::new(), &HashSet::new(), &mut output, None);
             assert_eq!(output.assets.len(), expected, "{text}");
             assert!(output.warnings.is_empty());
             assert_eq!(output.download_attempts, 0);
@@ -12260,10 +12353,10 @@ for line in sys.stdin:
         for (value, paths) in round9_url_cases(origin) {
             let mut slots = Vec::new();
             collect_ordered_slots(&json!({"structuredContent":value}), &[], Path::new("."), &server,
-                &HashSet::new(), &mut HashSet::new(), &mut HashSet::new(), true,
+                &HashSet::new(), &mut SeenUrls::new(), &mut HashSet::new(), true,
                 &mut McpToolOutput::default(), &mut slots, &mut 0, 8);
             let selected: Vec<_> = slots.into_iter().map(|slot| match slot {
-                OrderedSlot::RemoteUrl(url) => url,
+                OrderedSlot::RemoteUrl { url, .. } => url,
                 _ => panic!("unexpected output for {value}"),
             }).collect();
             assert_eq!(selected, paths.iter().map(|p| format!("{origin}{p}")).collect::<Vec<_>>(), "{value}");
@@ -12358,10 +12451,10 @@ for line in sys.stdin:
         let mut submitted = HashSet::new();
         collect_submitted_uris(&json!(inputs), &mut submitted);
         collect_ordered_slots_with_uris(&reply, None, &[], Path::new("."), &server,
-            &HashSet::new(), &submitted, &HashSet::new(), &mut HashSet::new(), &mut HashSet::new(),
+            &HashSet::new(), &submitted, &HashSet::new(), &mut SeenUrls::new(), &mut HashSet::new(),
             true, &mut McpToolOutput::default(), &mut slots, &mut 0, 8);
         slots.into_iter().filter_map(|slot| match slot {
-            OrderedSlot::RemoteUrl(url) => Some(url),
+            OrderedSlot::RemoteUrl { url, .. } => Some(url),
             _ => None,
         }).collect()
     }
@@ -12403,9 +12496,165 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn ordinary_image_directories_do_not_hide_outputs_or_terminal_controls() {
+        let web = "https://cdn.example/web/out.png";
+        let edit = "https://cdn.example/edit/out.png";
+        let docs = "https://cdn.example/docs/out.png";
+        let file = "https://api.example/web/files/abc123";
+        let versioned = "https://api.example/v1/files/abc123";
+        let object = "https://cdn.example/o/web%2Fout.png";
+        for (reply, url) in [
+            (json!({"result":{"url":web}}), web), (json!({"output":edit}), edit),
+            (json!({"data":[{"url":docs}]}), docs), (json!({"image_url":file}), file),
+            (json!({"image_url":versioned}), versioned), (json!({"result":{"url":object}}), object),
+        ] {
+            assert_eq!(round10_selected_urls(reply, &[]), [url]);
+        }
+        for path in ["api/abort/1.png", "api/cancel/1.png", "jobs/42/cancel"] {
+            let prose = json!({"content":[{"type":"text","text":format!("https://cdn.example/{path}")}]});
+            assert!(round10_selected_urls(prose, &[]).is_empty());
+        }
+        for path in ["jobs/42/cancel", "jobs/42/docs/", "edit", "web"] {
+            assert!(round10_selected_urls(json!({"image_url":format!("https://cdn.example/{path}")}), &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn created_jobs_require_image_output_from_resources() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("created-resources"));
+        fs::create_dir_all(&dir).unwrap();
+        let run = |block: Value| round9_stdio(&dir, json!({}),
+            json!({"structuredContent":{"status":"created"},"content":[block]}));
+        let guide = "https://example.org/docs/guide";
+        NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| base64_decode(SAMPLE_PNG_B64)));
+        for block in [
+            json!({"type":"resource_link","name":"Guide","mimeType":"text/html","uri":guide}),
+            json!({"type":"resource","resource":{"uri":"resource://guide"}}),
+            json!({"type":"resource","resource":{"uri":"https://example.org/docs/guide","text":"Guide"}}),
+            json!({"type":"resource","resource":{"mimeType":"text/html","uri":guide}}),
+            json!({"type":"resource","resource":{"mimeType":"text/html","uri":"https://example.org/docs/guide.png","text":"Guide"}}),
+            json!({"type":"resource_link","mimeType":"text/html","url":"https://example.org/out.png"}),
+            json!({"type":"resource","resource":{"mimeType":"application/json","blob":"e30="}}),
+        ] {
+            assert!(round10_selected_urls(json!({"content":[block]}), &[]).is_empty());
+            let err = run(block).unwrap_err();
+            assert!(err.contains("pending without a job ID"), "{err}");
+        }
+        let link = json!({"type":"resource_link","name":"output","uri":"resource://output","blob":SAMPLE_PNG_B64});
+        assert_eq!(run(link).unwrap().assets.len(), 1);
+        let data = format!("data:image/png;base64,{SAMPLE_PNG_B64}");
+        for resource in [json!({"uri":data}), json!({"blob":SAMPLE_PNG_B64})] {
+            assert_eq!(run(json!({"type":"resource","resource":resource})).unwrap().assets.len(), 1);
+        }
+        assert!(NEXT_IMAGE_DOWNLOAD.take().is_some());
+        for block in [
+            json!({"type":"resource_link","mimeType":"image/png","uri":"https://example.org/files/42"}),
+            json!({"type":"resource","resource":{"uri":"https://cdn.example/files/42"}}),
+            json!({"type":"resource","resource":{"url":"https://example.org/out.png"}}),
+            json!({"type":"resource","resource":{"mimeType":"  ","uri":"https://example.org/docs/out.png"}}),
+        ] {
+            NEXT_IMAGE_DOWNLOAD.set(Some(|_, _, _| base64_decode(SAMPLE_PNG_B64)));
+            assert_eq!(run(block).unwrap().assets.len(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_output_probes_each_local_path_once_and_only_over_stdio() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("local-image-probe"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("render");
+        let file_uri = format!("file://{}", path.display());
+        let blocks: Vec<_> = (0..1024).map(|i| {
+            let uri = if i % 2 == 0 { &file_uri } else { path.to_str().unwrap() };
+            json!({"type":"resource","resource":{"uri":uri}})
+        }).collect();
+        let reply = json!({"content":blocks});
+        let blocks = reply["content"].as_array().unwrap();
+        let empty = HashSet::new();
+        let slots = parse_content_text_slots(blocks, &empty);
+        let probe = |transport: &str| {
+            let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":transport})).unwrap();
+            LOCAL_IMAGE_PROBES.set(0);
+            let found = reply_has_direct_output(&reply, blocks, &slots, &server, &empty, &empty);
+            (found, LOCAL_IMAGE_PROBES.get())
+        };
+
+        fs::write(&path, b"not an image").unwrap();
+        assert_eq!(probe("stdio"), (false, 1));
+        fs::write(&path, b"").unwrap();
+        assert_eq!(probe("stdio"), (false, 1));
+        fs::write(&path, b"RIFF....WEBP").unwrap();
+        assert_eq!(probe("stdio"), (true, 1));
+        fs::write(&path, base64_decode(SAMPLE_PNG_B64).unwrap()).unwrap();
+        assert_eq!(probe("http"), (false, 0));
+        assert_eq!(probe("stdio"), (true, 1));
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(MAX_DOWNLOAD_BYTES as u64).unwrap();
+        assert_eq!(probe("stdio"), (true, 1));
+        file.set_len(MAX_DOWNLOAD_BYTES as u64 + 1).unwrap();
+        assert_eq!(probe("stdio"), (false, 1));
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn created_jobs_accept_verified_local_resources_only_over_stdio() {
+        let dir = std::env::temp_dir().join(crate::unique_work_stem("created-local-resource"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("render");
+        let png = base64_decode(SAMPLE_PNG_B64).unwrap();
+        fs::write(&path, &png).unwrap();
+        let file_uri = format!("file://{}", path.display());
+        let http = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"http"})).unwrap();
+        let reply = |uri: &str| json!({"structuredContent":{"status":"created"},
+            "content":[{"type":"resource","resource":{"uri":uri}}]});
+        for uri in [&file_uri, path.to_str().unwrap()] {
+            let result = reply(uri);
+            let blocks = result["content"].as_array().unwrap();
+            assert!(!reply_has_direct_output(&result, blocks, &[ContentTextSlot::NotText],
+                &http, &HashSet::new(), &HashSet::new()));
+            let mut remote = McpToolOutput::default();
+            extract_result_assets(&result, &dir, &http, &HashSet::new(), &mut remote);
+            assert!(remote.assets.is_empty());
+            let out = round9_stdio(&dir, json!({}), result).unwrap();
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(fs::read(&out.assets[0].path).unwrap(), png);
+        }
+        let err = round9_stdio(&dir, json!({"input":file_uri}), reply(&file_uri)).unwrap_err();
+        assert!(err.contains("pending without a job ID"), "{err}");
+        fs::File::options().write(true).open(&path).unwrap().set_len(MAX_DOWNLOAD_BYTES as u64 + 1).unwrap();
+        let err = round9_stdio(&dir, json!({}), reply(&file_uri)).unwrap_err();
+        assert!(err.contains("pending without a job ID"), "{err}");
+        fs::write(&path, b"not an image").unwrap();
+        let err = round9_stdio(&dir, json!({}), reply(&file_uri)).unwrap_err();
+        assert!(err.contains("pending without a job ID"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn declared_image_resources_allow_action_directories() {
+        let uri = "https://cdn.example/share/out.png";
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"http"})).unwrap();
+        for block in [
+            json!({"type":"resource","resource":{"uri":uri,"mimeType":"image/png"}}),
+            json!({"type":"resource_link","uri":uri,"mimeType":"image/png"}),
+            json!({"type":"resource","resource":{"uri":uri,"mimeType":" Image/PNG "}}),
+            json!({"type":"resource_link","uri":uri,"mimeType":" IMAGE/png "}),
+        ] {
+            let reply = json!({"content":[block]});
+            assert!(reply_has_direct_output(&reply, reply["content"].as_array().unwrap(),
+                &[ContentTextSlot::NotText], &server, &HashSet::new(), &HashSet::new()));
+            assert_eq!(round10_selected_urls(reply, &[]), [uri]);
+        }
+        let plain = json!({"type":"resource","resource":{"uri":uri,"mimeType":"text/plain"}});
+        assert!(round10_selected_urls(json!({"content":[plain]}), &[]).is_empty());
+    }
+
+    #[test]
     fn image_filename_exemption_requires_a_structured_primary() {
         let main = "https://cdn.example/out.png";
-        for segment in ["cancel", "%63ancel", "delete", "abort", "remove", "stop", "retry", "unsubscribe", "revoke", "webhook",
+        for segment in ["cancel", "%63ancel", "delete", "abort", "remove", "stop", "retry", "unsubscribe", "subscribe", "revoke", "webhook",
             "callback", "report", "upgrade", "share", "status", "poll", "stream", "logout"] {
             let control = format!("https://cdn.example/api/{segment}/1.png");
             let prose = json!({"content":[{"type":"text","text":format!("{control} {main}")}]});
@@ -12527,6 +12776,55 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn round12_generic_documentation_urls_do_not_displace_removed_background() {
+        let cutout = "https://cdn.example/cutout.png";
+        for url in [
+            "https://example.org/docs/image-generation.html",
+            "https://example.org/docs/tutorial.gif",
+            "https://example.org/docs/guide",
+            "https://example.org/web/guide",
+        ] {
+            let reply = json!({"structuredContent": {"removed_background": cutout, "url": url}});
+            assert_eq!(round10_selected_urls(reply, &[]), [cutout], "{url}");
+        }
+    }
+
+    #[test]
+    fn round12_prose_documentation_links_do_not_displace_removed_background() {
+        let cutout = "https://cdn.example/cutout.png";
+        let select = |text: &str| round10_selected_urls(json!({
+            "structuredContent": {"removed_background": cutout},
+            "content": [{"type": "text", "text": text}]
+        }), &[]);
+        for text in [
+            "See https://example.org/docs/image-generation.html",
+            "See https://example.org/docs/image-generation",
+            "See https://example.org/%77eb%2Fimage-generation",
+            "See https://example.org/image-generation.HTML?name=out.png",
+        ] {
+            assert_eq!(select(text), [cutout], "{text}");
+        }
+        for url in ["https://cdn.example/images/42", "https://cdn.example/docs/out.png"] {
+            assert_eq!(select(&format!("See {url}")), [url]);
+        }
+    }
+
+    #[test]
+    fn round12_unsupported_resource_uri_does_not_displace_removed_background() {
+        let cutout = "https://cdn.example/cutout.png";
+        let reply = json!({
+            "structuredContent": {"removed_background": cutout},
+            "content": [{
+                "type": "resource_link",
+                "name": "Preview",
+                "mimeType": "IMAGE/PNG",
+                "uri": "resource://preview"
+            }]
+        });
+        assert_eq!(round10_selected_urls(reply, &[]), [cutout]);
+    }
+
+    #[test]
     fn round12_preview_does_not_displace_in_place_output() {
         let input = "https://cdn.example/input.png";
         let preview = "https://cdn.example/preview.png";
@@ -12542,15 +12840,17 @@ for line in sys.stdin:
     #[test]
     fn round12_control_segments_block_trailing_ids_but_allow_image_paths() {
         let main = "https://cdn.example/out.png";
+        assert!(round10_selected_urls(json!({"urls":["https://service.example/subscribe/abc123"]}), &[]).is_empty());
         for path in ["unsubscribe/abc123", "jobs/cancel/42", "delete/42", "jobs/42/%63ancel",
             "jobs/%63ancel%2F42", "revoke/42", "webhook/id", "callback/id", "report/id",
-            "upgrade/id", "share/id", "status/id", "poll/id", "stream/id", "logout/id"] {
+            "upgrade/id", "share/id", "status/id", "poll/id", "stream/id", "logout/id",
+            "v1.2/guide%2EHTML/"] {
             let url = format!("https://service.example/{path}?name=out.png");
             assert_eq!(round10_selected_urls(json!({"urls":[main,url]}), &[]), [main], "{path}");
         }
         for path in ["share/out.png", "cancel/result.png", "webhook/img.png", "files/abc123",
             "share/out.JPG", "cancel/out.jpeg", "webhook/out.webp", "delete/out.gif", "report/out.bmp",
-            "status/out.tif", "poll/out.tiff", "stream/out.avif"] {
+            "status/out.tif", "poll/out.tiff", "stream/out.avif", "v1.2/share/out%2EPNG/"] {
             let url = format!("https://cdn.example/{path}");
             assert_eq!(round10_selected_urls(json!({"urls":[url]}), &[]), [url]);
         }
@@ -12663,6 +12963,87 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn duplicate_primary_urls_upgrade_indexed_slots_without_renormalizing() {
+        const COUNT: usize = 10_000;
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"http"})).unwrap();
+        let submitted = HashSet::from(["https://cdn.example/input.png".to_owned()]);
+        let mut seen = SeenUrls::new();
+        let mut output = McpToolOutput::default();
+        let mut slots = vec![OrderedSlot::AssetId("asset_first".into())];
+        DOWNLOAD_IDENTITY_CALLS.set(0);
+        for primary in [false, true] {
+            for i in 0..COUNT {
+                let suffix = if primary { "#primary" } else { "?dl=1" };
+                let uri = format!("https://cdn.example/{i}.png{suffix}");
+                collect_uri_slot(&uri, true, primary, false, Path::new("."), &server, &submitted,
+                    &mut seen, &mut output, &mut slots, &mut 0, &mut 0, 8);
+            }
+        }
+        assert_eq!(DOWNLOAD_IDENTITY_CALLS.get(), 2 * COUNT);
+        assert_eq!(slots.len(), COUNT + 1);
+        for (i, slot) in slots[1..].iter().enumerate() {
+            let OrderedSlot::RemoteUrl { url, structured_primary } = slot else { panic!() };
+            assert_eq!(url, &format!("https://cdn.example/{i}.png?dl=1"));
+            assert!(*structured_primary);
+        }
+    }
+
+    #[test]
+    fn duplicate_image_resource_upgrades_generic_url_for_redirects() {
+        let uri = "https://cdn.example/web/out.png";
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","url":uri})).unwrap();
+        let reply = json!({
+            "structuredContent":{"url":uri,"removed_background":"https://cdn.example/cutout.png"},
+            "content":[{"type":"resource_link","mimeType":"image/png","uri":uri}]
+        });
+        let mut slots = Vec::new();
+        collect_ordered_slots(&reply, &[], Path::new("."), &server,
+            &HashSet::new(), &mut SeenUrls::new(), &mut HashSet::new(), true,
+            &mut McpToolOutput::default(), &mut slots, &mut 0, 8);
+        let [OrderedSlot::RemoteUrl { url, structured_primary }] = slots.as_slice() else {
+            panic!("expected a single remote image");
+        };
+        assert_eq!(url, uri);
+        assert!(*structured_primary);
+
+        NEXT_HTTP_HOP.set(Some(Box::new(|| {
+            NEXT_IMAGE_DOWNLOAD.set(Some(|target, _, _| {
+                assert_eq!(target, "https://cdn.example/web/files/abc123");
+                base64_decode(SAMPLE_PNG_B64)
+            }));
+            "HTTP/1.1 302 Found\r\nLocation: /web/files/abc123\r\n\r\n".parse().unwrap()
+        })));
+        let bytes = download_image_until(url, *structured_primary, &server, Instant::now() + Duration::from_secs(3)).unwrap();
+        assert_eq!(bytes, base64_decode(SAMPLE_PNG_B64).unwrap());
+    }
+
+    #[test]
+    fn image_redirects_keep_the_original_directory_policy() {
+        let endpoint = "https://api.example/files/out.png";
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","url":endpoint})).unwrap();
+        for (key, path, allowed) in [
+            ("image_url", "share/out.png", true), ("image_url", "status/out.png", true),
+            ("image_url", "web/assets/abc123", true), ("url", "web/assets/abc123", false),
+            ("url", "share/out.png", false), ("image_url", "jobs/42/cancel", false),
+            ("image_url", "jobs/42/%63ancel", false),
+        ] {
+            let mut slots = Vec::new();
+            collect_ordered_slots(&json!({(key):endpoint}), &[], Path::new("."), &server,
+                &HashSet::new(), &mut SeenUrls::new(), &mut HashSet::new(), true,
+                &mut McpToolOutput::default(), &mut slots, &mut 0, 8);
+            let OrderedSlot::RemoteUrl { url, structured_primary } = slots.pop().unwrap() else { panic!() };
+            NEXT_HTTP_HOP.set(Some(Box::new(move || {
+                NEXT_HTTP_HOP.set(Some(Box::new(|| "HTTP/1.1 200 OK\r\n\r\nimage".parse().unwrap())));
+                format!("HTTP/1.1 302 Found\r\nLocation: https://cdn.example/{path}\r\n\r\n").parse().unwrap()
+            })));
+            let result = download_image_until(&url, structured_primary, &server, Instant::now() + Duration::from_secs(3));
+            assert_eq!(NEXT_HTTP_HOP.take().is_none(), allowed, "{key} {path}");
+            if allowed { assert_eq!(result.unwrap(), b"image"); }
+            else { assert!(result.unwrap_err().contains("control endpoint")); }
+        }
+    }
+
+    #[test]
     fn round11_encoded_control_redirect_is_blocked_before_dispatch() {
         let endpoint = "http://127.0.0.1:11434/image";
         let mut chain = OutboundChain::new(endpoint, Some(endpoint)).unwrap();
@@ -12671,11 +13052,11 @@ for line in sys.stdin:
             let uri = chain.target.as_str();
             assert!(round10_selected_urls(json!({"image_url":uri}), &[]).is_empty());
             let server = serde_json::from_value(json!({"id":"s","name":"Studio","url":endpoint})).unwrap();
-            assert!(download_image_until(uri, &server, Instant::now() + Duration::from_secs(3))
+            assert!(download_image_until(uri, true, &server, Instant::now() + Duration::from_secs(3))
                 .unwrap_err().contains("control endpoint"));
         }
-        assert!(action_path("https://cdn.example/%zz/%63ancel"));
-        assert!(!action_path("https://cdn.example/photos/100%/image.png"));
+        assert!(control_path("https://cdn.example/%zz/%63ancel", false));
+        assert!(!control_path("https://cdn.example/photos/100%/image.png", false));
     }
 
     #[test]
@@ -12784,6 +13165,7 @@ for line in sys.stdin:
 
     #[test]
     fn round10_control_paths_excluded_before_admission() {
+        let server = serde_json::from_value(json!({"id":"s","name":"Studio","transport":"http"})).unwrap();
         let a = "https://studio.example/out.png";
         let b = "https://studio.example/files/abc123";
         let control = "https://studio.example/jobs/42/cancel";
@@ -12801,7 +13183,7 @@ for line in sys.stdin:
             let reply = json!({"content":[item]});
             let blocks = reply["content"].as_array().unwrap();
             let slots = parse_content_text_slots(blocks, &HashSet::new());
-            assert!(!reply_has_direct_output(&reply, blocks, &slots, &HashSet::new(), &HashSet::new()));
+            assert!(!reply_has_direct_output(&reply, blocks, &slots, &server, &HashSet::new(), &HashSet::new()));
             assert!(round10_selected_urls(reply, &[]).is_empty());
         }
     }
@@ -12907,7 +13289,7 @@ for line in sys.stdin:
         assert_eq!(fresh, 1);
         let value = json!({"results":[{"url":input},{"asset_id":"asset_original"},{"b64_json":""}]});
         visit_json_outputs(&value, None, &ids, &submitted, &mut |slot| {
-            assert!(matches!(slot, JsonSlot::Uri(u, true, true) if u == input));
+            assert!(matches!(slot, JsonSlot::Uri { uri, image: true, allow_same: true, .. } if uri == input));
         });
         assert_eq!(round10_selected_urls(json!({"results":[{"url":input}]}), &[input]), [input]);
     }
