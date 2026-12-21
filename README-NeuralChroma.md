@@ -1,4 +1,4 @@
-# NeuralChroma — The AI-Age Image Studio (v1.5.2)
+# NeuralChroma — The AI-Age Image Studio (v1.5.3)
 
 **NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
 

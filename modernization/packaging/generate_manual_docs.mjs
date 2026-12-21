@@ -48,7 +48,7 @@ fs.mkdirSync(WEBSITE_OUT_DIR, { recursive: true });
 // 1. Emit GitHub-native Markdown Manual (docs/manual/MANUAL.md)
 // ---------------------------------------------------------------------------
 const md = [];
-md.push("# NeuralChroma — The Complete Manual (v1.5.2)");
+md.push("# NeuralChroma — The Complete Manual (v1.5.3)");
 md.push("");
 md.push("**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
@@ -159,7 +159,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NeuralChroma Complete Manual — The AI-Age Image Studio v1.5.2</title>
+<title>NeuralChroma Complete Manual — The AI-Age Image Studio v1.5.3</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -363,7 +363,7 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>NeuralChroma Complete Manual</h1>
-    <small>v1.5.2 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>v1.5.3 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>

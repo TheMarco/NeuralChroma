@@ -116,7 +116,6 @@ import {
   SupportedFilterOp,
   TelemetryStats,
   UiDensity,
-  UpdateCheckResult,
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
@@ -273,6 +272,7 @@ import { PhotoMergeDialog } from "./components/PhotoMergeDialog";
 import { TetherStudioDialog } from "./components/TetherStudioDialog";
 import { CreativeFxPluginDialog } from "./components/CreativeFxPluginDialog";
 import { UpdateCheckDialog } from "./components/UpdateCheckDialog";
+import { useSoftwareUpdates } from "./useSoftwareUpdates";
 import { BugReportDialog } from "./components/BugReportDialog";
 import {
   BugReportCategory,
@@ -773,10 +773,6 @@ export const App: React.FC = () => {
   const [developStudioOpen, setDevelopStudioOpen] = useState(false);
   const [adobeAssetsOpen, setAdobeAssetsOpen] = useState(false);
   const [pendingXmpPreset, setPendingXmpPreset] = useState<ImportedXmpPreset | null>(null);
-  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
-  const [updateError, setUpdateError] = useState<string | null>(null);
   const [bugReportOpen, setBugReportOpen] = useState(false);
   const [bugReportSeed, setBugReportSeed] = useState<{
     category?: BugReportCategory;
@@ -809,19 +805,6 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const handleCheckForUpdates = useCallback(async (openDialog: boolean) => {
-    if (openDialog) setUpdateDialogOpen(true);
-    setUpdateChecking(true);
-    setUpdateError(null);
-    try {
-      const res = await checkForUpdates();
-      setUpdateResult(res);
-    } catch (err) {
-      if (openDialog) setUpdateError(String(err));
-    } finally {
-      setUpdateChecking(false);
-    }
-  }, []);
   const [channelsStudioOpen, setChannelsStudioOpen] = useState<false | "channels" | "blendif">(false);
   const [portraitRetouchOpen, setPortraitRetouchOpen] = useState(false);
   const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
@@ -877,6 +860,10 @@ export const App: React.FC = () => {
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
+  const {
+    updateDialogOpen, setUpdateDialogOpen, updateChecking, updateResult, updateError,
+    install: updateInstall, handleCheckForUpdates, cancelPending, installOnQuit,
+  } = useSoftwareUpdates(prefs, prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false, checkForUpdates);
   const activeLocale = useMemo(
     () => resolveLocale(prefs.locale ?? "system"),
     [prefs.locale]
@@ -3518,8 +3505,8 @@ export const App: React.FC = () => {
           recentFiles: loaded.recentFiles.filter((r) => !isInternalRecoveryPath(r.path)),
         })
       )
-      .catch(() => {})
-      .finally(() => setPrefsLoaded(true));
+      .then(() => setPrefsLoaded(true))
+      .catch(() => {});
     void listRecoverable()
       .then((entries) => setRecoverable(entries))
       .catch(() => {});
@@ -8736,16 +8723,17 @@ export const App: React.FC = () => {
     }
   }, [banner]);
 
-  // Silent non-blocking Check for Updates 3s after launch (only after prefs hydrate & when autoCheckUpdates !== false)
-  const autoUpdateCheckedRef = useRef(false);
+  // Wait for saved preferences and Safe Mode before making any background requests.
   useEffect(() => {
-    if (!prefsLoaded || prefs.autoCheckUpdates === false || autoUpdateCheckedRef.current) return;
-    autoUpdateCheckedRef.current = true;
-    const timer = window.setTimeout(() => {
-      void handleCheckForUpdates(false);
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [prefsLoaded, prefs.autoCheckUpdates, handleCheckForUpdates]);
+    if (!prefsLoaded || prefs.autoCheckUpdates === false || safeMode?.active !== false) return;
+    const check = () => void handleCheckForUpdates(false);
+    const timer = window.setTimeout(check, 3000);
+    const interval = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+    };
+  }, [prefsLoaded, prefs.autoCheckUpdates, prefs.autoInstallUpdates, safeMode?.active, handleCheckForUpdates]);
 
   // Hook Macro Skill Recorder directly into protocol docCommand pipeline
   useEffect(() => {
@@ -14221,7 +14209,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.5.2 · GPL-3.0-or-later)"
+                  title="About NeuralChroma — The AI-Age Image Studio (v1.5.3 · GPL-3.0-or-later)"
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -14241,10 +14229,12 @@ export const App: React.FC = () => {
                         marginRight: 4,
                         whiteSpace: "nowrap",
                       }}
-                      title={`NeuralChroma v${updateResult.latestVersion} is available — click to view release notes & download`}
+                      title={`View release notes and update status for NeuralChroma v${updateResult.latestVersion}`}
                       onClick={() => setUpdateDialogOpen(true)}
                     >
-                      ✦ Update v{updateResult.latestVersion}
+                      {updateInstall.phase === "ready" ? "Update on quit" :
+                        updateInstall.phase === "downloading" ? `Update ${updateInstall.percent}%` :
+                        updateInstall.phase === "failed" ? "Update failed" : `✦ Update v${updateResult.latestVersion}`}
                     </button>
                   )}
 
@@ -18384,7 +18374,7 @@ export const App: React.FC = () => {
         initialTitle={bugReportSeed.title}
         initialSummary={bugReportSeed.summary}
         diagnosticsContext={{
-          appVersion: "1.5.2",
+          appVersion: "1.5.3",
           osLabel: platformCaps?.os,
           archLabel: platformCaps?.arch,
           reducedGlass,
@@ -18402,14 +18392,24 @@ export const App: React.FC = () => {
         checking={updateChecking}
         result={updateResult}
         error={updateError}
+        install={updateInstall}
+        onInstall={installOnQuit}
+        autoInstallEnabled={prefs.autoInstallUpdates !== false}
+        skipped={prefs.skippedUpdateVersion === updateResult?.latestVersion}
         autoCheckEnabled={prefs.autoCheckUpdates !== false}
-        onToggleAutoCheck={(enabled) =>
-          updatePrefs((p) => ({ ...p, autoCheckUpdates: enabled }))
-        }
+        onToggleAutoCheck={(enabled) => {
+          if (!enabled) cancelPending();
+          updatePrefs((p) => ({ ...p, autoCheckUpdates: enabled }));
+        }}
+        onToggleAutoInstall={(enabled) => {
+          if (!enabled) cancelPending();
+          updatePrefs((p) => ({ ...p, autoInstallUpdates: enabled }));
+        }}
         onRecheck={() => void handleCheckForUpdates(true)}
-        onSkipVersion={(ver) =>
-          updatePrefs((p) => ({ ...p, skippedUpdateVersion: ver }))
-        }
+        onSkipVersion={(ver) => {
+          if (ver) cancelPending();
+          updatePrefs((p) => ({ ...p, skippedUpdateVersion: ver }));
+        }}
         onClose={() => setUpdateDialogOpen(false)}
       />
 

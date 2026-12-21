@@ -12,12 +12,18 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { UpdateCheckResult, openExternalUrl } from "../protocol";
+import type { InstallStatus } from "../useSoftwareUpdates";
 
 interface UpdateCheckDialogProps {
   open: boolean;
   checking: boolean;
   result: UpdateCheckResult | null;
   error: string | null;
+  install: InstallStatus;
+  onInstall: () => void;
+  autoInstallEnabled: boolean;
+  onToggleAutoInstall: (enabled: boolean) => void;
+  skipped: boolean;
   autoCheckEnabled: boolean;
   onToggleAutoCheck: (enabled: boolean) => void;
   onRecheck: () => void;
@@ -189,6 +195,11 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
   checking,
   result,
   error,
+  install,
+  onInstall,
+  autoInstallEnabled,
+  onToggleAutoInstall,
+  skipped,
   autoCheckEnabled,
   onToggleAutoCheck,
   onRecheck,
@@ -212,6 +223,8 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
 
   const isMac = result?.os === "macos" || navigator.platform.toLowerCase().includes("mac");
   const downloadLabel = formatDownloadCta(result, isMac);
+  const pending = install.phase === "downloading" || install.phase === "ready";
+  const canInstall = result?.updateAvailable && result.automaticAssetName && !skipped && !pending;
   const downloadTitle = result?.downloadAssetName
     ? `Download ${result.downloadAssetName}`
     : downloadLabel;
@@ -289,13 +302,39 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
                     Published {new Date(result.publishedAt).toLocaleDateString()} · GitHub Releases
                   </span>
                 )}
-                {result.downloadAssetName && (
-                  <span className="update-asset-chip" title={result.downloadAssetName}>
+                {(result.automaticAssetName || result.downloadAssetName) && (
+                  <span className="update-asset-chip" title={result.automaticAssetName || result.downloadAssetName || undefined}>
                     <Package size={12} aria-hidden="true" />
-                    <span>{result.downloadAssetName}</span>
+                    <span>{result.automaticAssetName || result.downloadAssetName}</span>
                   </span>
                 )}
               </div>
+            </div>
+
+            <div className="enhance-card update-install-status" role="status">
+              {skipped ? (
+                <span>You skipped this version.</span>
+              ) : install.phase === "downloading" ? (
+                <>
+                  <strong>{install.percent === 100 ? "Verifying the update…" : `Downloading update · ${install.percent}%`}</strong>
+                  <progress aria-label="Update download" value={install.percent} max={100} />
+                  <span>You can close this window and keep working.</span>
+                </>
+              ) : install.phase === "ready" ? (
+                <>
+                  <strong>Verified and ready to install</strong>
+                  <span>NeuralChroma will install this update when you quit. You’ll see the new version next time you open the app.</span>
+                </>
+              ) : install.phase === "failed" ? (
+                <>
+                  <strong>Update couldn’t be installed</strong>
+                  <span>{install.message}</span>
+                </>
+              ) : result.automaticAssetName ? (
+                <span>Download and verify this update now. It will install the next time you quit.</span>
+              ) : (
+                <span>Automatic installation is unavailable for this release or installation. Use your package manager or the download below.</span>
+              )}
             </div>
 
             {result.releaseNotes.trim() && (
@@ -310,7 +349,7 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
               </div>
             )}
 
-            {isMac && (
+            {isMac && !pending && (
               <div className="enhance-card update-brew-card">
                 <div className="update-brew-head">
                   <span className="update-brew-label">Or upgrade via Homebrew Cask:</span>
@@ -339,26 +378,35 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
             checked={autoCheckEnabled}
             onChange={(e) => onToggleAutoCheck(e.target.checked)}
           />
-          <span>Automatically check for NeuralChroma updates on launch</span>
+          <span>Automatically check for NeuralChroma updates on launch and every 6 hours</span>
+        </label>
+        <label className="update-auto-check">
+          <input
+            type="checkbox"
+            checked={autoCheckEnabled && autoInstallEnabled}
+            disabled={!autoCheckEnabled}
+            onChange={(e) => onToggleAutoInstall(e.target.checked)}
+          />
+          <span>Download signed updates in the background and install when I quit</span>
         </label>
       </div>
 
       <div className="dialog-footer update-dialog-footer">
         <div className="btn-group">
-          <button type="button" className="btn btn-secondary" disabled={checking} onClick={onRecheck}>
+          <button type="button" className="btn btn-secondary" disabled={checking || pending} onClick={onRecheck}>
             <ArrowsClockwise size={13} aria-hidden="true" />
             <span>Check Again</span>
           </button>
-          {result?.updateAvailable && (
+          {result?.updateAvailable && !checking && !error && (
             <button
               type="button"
               className="btn btn-ghost"
               onClick={() => {
-                onSkipVersion(result.latestVersion);
-                onClose();
+                onSkipVersion(skipped ? "" : result.latestVersion);
+                if (!skipped) onClose();
               }}
             >
-              Skip v{result.latestVersion}
+              {skipped ? "Undo Skip" : `Skip v${result.latestVersion}`}
             </button>
           )}
         </div>
@@ -374,16 +422,20 @@ export const UpdateCheckDialog: React.FC<UpdateCheckDialogProps> = ({
               <span>Release Page</span>
             </button>
           )}
-          {result?.updateAvailable ? (
+          {result?.updateAvailable && !pending && !checking && (
             <button
               type="button"
-              className="btn btn-primary"
+              className={canInstall ? "btn btn-secondary" : "btn btn-primary"}
               title={downloadTitle}
-              autoFocus
               onClick={() => launchUrl(result.downloadUrl)}
             >
               <DownloadSimple size={14} weight="bold" aria-hidden="true" />
               <span>{downloadLabel}</span>
+            </button>
+          )}
+          {canInstall && !checking && !error ? (
+            <button type="button" className="btn btn-primary" onClick={onInstall}>
+              {install.phase === "failed" ? "Retry Update" : "Install on Quit"}
             </button>
           ) : (
             <button type="button" className="btn btn-primary" autoFocus onClick={onClose}>

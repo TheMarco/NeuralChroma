@@ -1,4 +1,4 @@
-# NeuralChroma — The Complete Manual (v1.5.2)
+# NeuralChroma — The Complete Manual (v1.5.3)
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
@@ -49,7 +49,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (v1.5.2 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (v1.5.3 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -650,7 +650,7 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (v1.5.2 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (v1.5.3 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
@@ -667,7 +667,7 @@ Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Instal
 Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
 
 ![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub (v1.5.2) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+*Agent Hub (v1.5.3) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
 
 **Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
@@ -985,14 +985,18 @@ return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.
 
 NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.
 
-Built-In Automatic Update Checker & In-App Bug Reporter: NeuralChroma automatically performs a lightweight, zero-telemetry check against GitHub Releases shortly after startup (configurable in **NeuralChroma → Check for Updates…**, **Help → Check for Updates…**, **About NeuralChroma**, or `⌘K`). Whenever a newer version ships, a subtle `✦ Update vX.Y.Z` pill appears in the top bar with formatted release notes, a direct OS-matched installer download button, a copyable Homebrew upgrade command, and Skip Version controls. Hit a bug? Open **Help → Report a Bug…** (or click **Report…** on any error banner, Welcome Studio, Workspace popover, or About dialog) to launch the In-App Bug Report Composer with auto-sanitized OS/GPU/document/error diagnostics (redacting usernames and secrets) pre-filled into GitHub Issue Forms.
+NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. Checks send no telemetry. On Apple silicon Macs, Linux x86_64 AppImages and Windows x64 NSIS/MSI installations, the app downloads and verifies signed updates in the background. Keep working as usual. The update installs when you quit normally and takes effect on the next launch. Your operating system may ask for permission.
+
+Open **Help → Check for Updates…** to see progress and release notes, skip a version, or turn off automatic installation or checks. Skipping a version cancels its pending installation. You can also install a single update on quit or use the manual download. Linux `.deb` users should update through their package manager. macOS users can copy the Homebrew upgrade command.
+
+Hit a bug? Open **Help → Report a Bug…** (or click **Report…** on any error banner, Welcome Studio, Workspace popover, or About dialog) to launch the In-App Bug Report Composer with auto-sanitized OS/GPU/document/error diagnostics (redacting usernames and secrets) pre-filled into GitHub Issue Forms.
 
 macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`).
 
 **Trigger a Full Cross-Platform Release & Install via Homebrew Tap**
 ```bash
 # Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe
-git tag v1.5.2 && git push origin v1.5.2
+git tag v1.5.3 && git push origin v1.5.3
 
 # Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)
 brew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma
@@ -1137,7 +1141,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Canvas Source Binder (MCP)](#connecting-any-mcp-server)** — Send Full Canvas, Active Layer, Selection Crop, or Mask to any MCP tool
 - **[Capture Layered macOS Windows](#recipes-artboards-window-capture-and-ai-batch)** — Acorn-style desktop capture placing each window on its own layer
 - **[Channels Inspector (R/G/B/A & C/M/Y/K)](#cmyk-plates-and-tac-heatmap)** — Inspect and extract individual color and print separation plates
-- **[Check for Updates (Automatic GitHub Release Notifier)](#cross-platform-ci-and-homebrew)** — Zero-telemetry startup update check, top-bar badge, formatted release notes & OS-matched installer link
+- **[Check for Updates (Automatic Installation)](#cross-platform-ci-and-homebrew)** — Background downloads, installation on quit, Skip Version and manual updates
 - **[Chromatic Aberration FX](#pro-creative-fx-and-plugin-sandbox)** — Radial optical RGB channel lens fringing
 - **[Circle Emblem / Curved Path Text](#typography-and-text-warp)** — Bend typography along circular emblems, arcs, waves, and flags
 - **[Clarity & Atmospheric Dehaze](#develop-studio-panels)** — Edge-aware midtone punch and atmospheric haze removal

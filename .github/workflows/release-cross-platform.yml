@@ -24,6 +24,8 @@ jobs:
     if: ${{ !inputs.linux_only }}
     name: macOS (Apple Silicon .dmg + .tar.gz)
     runs-on: macos-15
+    outputs:
+      notarized: ${{ steps.apple.outputs.configured }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,9 +72,50 @@ jobs:
           (cd modernization/desktop/src-tauri && cargo test)
           meson test -C _build-ref --suite modernization --print-errorlogs
 
+      - name: Configure Apple signing and notarization for release builds
+        id: apple
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CERTIFICATE" ]]; then
+            echo "::warning::No Apple certificate. Replace the draft Mac artifacts with locally notarized and update-signed files before publishing."
+            exit 0
+          fi
+          : "${IDENTITY:?Missing APPLE_SIGNING_IDENTITY}" "${APPLE_ID:?Missing APPLE_ID}" "${APP_PASSWORD:?Missing Apple app password}"
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          unlock="$(openssl rand -hex 32)"
+          echo "::add-mask::$unlock"
+          security create-keychain -p "$unlock" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$unlock" "$keychain"
+          echo "$CERTIFICATE" | base64 -D > "$RUNNER_TEMP/release.p12"
+          security import "$RUNNER_TEMP/release.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$unlock" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          xcrun notarytool store-credentials neuralchroma-ci --apple-id "$APPLE_ID" --team-id 3ML6V62AF5 --password "$APP_PASSWORD" --keychain "$keychain"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
       - name: Package standalone signed NeuralChroma.app + drag-to-Applications .dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ steps.apple.outputs.configured == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_NOTARY_PROFILE: ${{ steps.apple.outputs.configured == 'true' && 'neuralchroma-ci' || '' }}
+          APPLE_NOTARY_KEYCHAIN: ${{ runner.temp }}/release.keychain-db
         run: |
           bash modernization/packaging/build_macos_release.sh _build-ref
+
+      - name: Remove temporary Apple signing material
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/release.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/release.keychain-db"
+          fi
+          rm -f "$RUNNER_TEMP/release.p12"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -294,10 +337,33 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           path: dist-all
           merge-multiple: true
+
+      - name: Sign final automatic update packages
+        env:
+          NEURALCHROMA_UPDATE_KEY: ${{ secrets.NEURALCHROMA_UPDATE_KEY }}
+          RELEASE_TAG: ${{ inputs.publish_tag != '' && inputs.publish_tag || github.ref_name }}
+          MAC_NOTARIZED: ${{ needs.build-macos.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NEURALCHROMA_UPDATE_KEY" ]]; then
+            echo "::warning::No update signing key. This draft supports manual downloads only."
+            exit 0
+          fi
+          packages=(dist-all/*.AppImage dist-all/*-setup.exe dist-all/*.msi)
+          if [[ "$MAC_NOTARIZED" == "true" ]]; then
+            packages+=(dist-all/*-macos-arm64.tar.gz)
+          fi
+          node modernization/packaging/sign_update.mjs "${packages[@]}"
 
       - name: Generate deduplicated SHA256SUMS.txt
         run: |
@@ -309,9 +375,9 @@ jobs:
           exts = {".dmg", ".gz", ".appimage", ".deb", ".exe", ".msi"}
           files = sorted(
               p for p in root.iterdir()
-              if p.is_file() and p.name not in {"SHA256SUMS.txt", "RELEASE_BOM.json"} and p.suffix.lower() in exts
+              if p.is_file() and (p.suffix.lower() in exts or p.name.endswith(".update.json"))
           )
-          assert len(files) >= 6, f"Expected all 6 platform release artifacts, found: {[p.name for p in files]}"
+          assert len([p for p in files if p.suffix.lower() in exts]) >= 6, f"Missing platform artifacts: {[p.name for p in files]}"
           lines = []
           for f in files:
               h = hashlib.sha256(f.read_bytes()).hexdigest()

@@ -11204,6 +11204,18 @@ html[data-reduced-glass="1"] .inline-ai-bar {
   user-select: all;
 }
 
+.update-install-status {
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.update-install-status progress {
+  width: 100%;
+  accent-color: #38bdf8;
+}
+
 .update-auto-check {
   display: inline-flex;
   align-items: center;

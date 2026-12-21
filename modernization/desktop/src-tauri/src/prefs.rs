@@ -78,6 +78,8 @@ pub struct WorkspacePrefs {
     pub auto_start_agent_mcp: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_install_updates: bool,
     #[serde(default)]
     pub show_layer_boundary: bool,
     #[serde(default)]
@@ -101,6 +103,7 @@ impl Default for WorkspacePrefs {
             auto_expand_layer: true,
             auto_start_agent_mcp: false,
             auto_check_updates: true,
+            auto_install_updates: true,
             show_layer_boundary: false,
             skipped_update_version: String::new(),
             inspector_width: 320,

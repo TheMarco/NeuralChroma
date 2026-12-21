@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export interface DirtyRect {
   x: number;
@@ -588,6 +588,7 @@ export interface WorkspacePrefs {
   autoExpandLayer?: boolean;
   autoStartAgentMcp?: boolean;
   autoCheckUpdates?: boolean;
+  autoInstallUpdates?: boolean;
   showLayerBoundary: boolean;
   skippedUpdateVersion?: string;
   inspectorWidth: number;
@@ -1630,6 +1631,8 @@ export interface UpdateCheckResult {
   releaseUrl: string;
   downloadUrl: string;
   downloadAssetName?: string | null;
+  automaticAssetName?: string | null;
+  previousInstallFailed: boolean;
   publishedAt?: string | null;
   releaseNotes: string;
   os: string;
@@ -1637,6 +1640,16 @@ export interface UpdateCheckResult {
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export function prepareUpdate(version: string, automatic: boolean, onProgress: (percent: number) => void) {
+  const progress = new Channel<number>();
+  progress.onmessage = onProgress;
+  return invoke<void>("prepare_update", { version, automatic, progress });
+}
+
+export function cancelUpdate() {
+  return invoke<void>("cancel_update");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

@@ -96,7 +96,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Full `.abr` v6+ Brushes (`8BIMsamp` + `8BIMdesc`)**, **`.grd` Gradients**, **`.pat` Seamless Patterns**, **`.asl` Layer Styles**, and **`.atn` Photoshop Actions → Macro Skills Compiler** (with step-by-step mapped/unsupported compatibility report).
 - **Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0 (`.ncplugin.json`)**:
   - 10 built-in optical, retro, 3D, and artistic effects plus modern zero-compile, CSP-safe plugins (no unsafe 1990s `.8bf` native DLLs): multi-parameter **Pixel Kernel** AST shaders (`slider`/`toggle`/`color`/`select` → `params.<id>`) and declarative **Action Pipeline** automation plugins with 3 starter templates and `.ncplugin.json` import/export.
-  - **Automated Cross-Platform CI Releases & Built-In Update Notifier**: macOS notarized `.dmg`, Linux `.AppImage`/`.deb`, Windows `.msi`/`.exe`, **Homebrew Tap & Cask** (`Casks/neuralchroma.rb`), and a zero-telemetry startup + manual **Check for Updates…** dialog with release notes and OS-matched direct download links.
+  - **Automatic updates** download and verify signed releases in the background on Apple silicon Macs, Linux x86_64 AppImage and Windows x64 NSIS/MSI installations. Quit normally and the next launch uses the new version. Manual downloads, Homebrew and Linux `.deb` packages remain available.
 - **Multi-Artboards & Layered Window Capture** (macOS ScreenCaptureKit on Apple Silicon; clean notice on other platforms).
 
 ---
@@ -154,9 +154,9 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.5.2-macos-arm64.dmg`, `NeuralChroma-1.5.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.5.3-macos-arm64.dmg`, `NeuralChroma-1.5.3-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
-> **Automatic Update Check Privacy Note:** On launch (3 seconds after startup), NeuralChroma performs a single read-only HTTPS request to GitHub Releases (`api.github.com/repos/TheMarco/NeuralChroma/releases/latest`) with zero telemetry or unique identifiers to check for newer versions. You can disable automatic checks anytime under **Help → Check for Updates…**.
+Under **Help → Check for Updates…**, you can turn off background installation, disable checks entirely or skip a release. By default NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. It sends no telemetry or unique identifiers. When a signed update is available, the app downloads the signature and package over HTTPS. Your OS may request permission. See [release signing and distribution](modernization/packaging/AUTOMATIC_UPDATES.md) for maintainer setup.
 
 ---
 

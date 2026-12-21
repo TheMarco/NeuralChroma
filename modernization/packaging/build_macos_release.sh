@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 NeuralChroma 1.5.2 release bundle
+# Packages a self-contained, verified macOS arm64 NeuralChroma 1.5.3 release bundle
 # (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
-VERSION="1.5.2"
+VERSION="1.5.3"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
@@ -343,6 +343,13 @@ SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 ENTITLEMENTS="${REPO_ROOT}/modernization/packaging/entitlements.plist"
 NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
 
+submit_for_notarization() {
+  if [[ -n "${APPLE_NOTARY_KEYCHAIN:-}" ]]; then
+    set -- "$@" --keychain "${APPLE_NOTARY_KEYCHAIN}"
+  fi
+  xcrun notarytool submit "$@" --keychain-profile "${NOTARY_PROFILE}" --wait
+}
+
 sign_macho() {
   local target="$1"
   if [[ "${SIGNING_IDENTITY}" == "-" ]]; then
@@ -388,7 +395,7 @@ if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
   NOTARY_ZIP="${BUILD_DIR}/release/${DIST_NAME}-notary.zip"
   rm -f "${NOTARY_ZIP}"
   ditto -c -k --keepParent "${APP_DIR}" "${NOTARY_ZIP}"
-  xcrun notarytool submit "${NOTARY_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  submit_for_notarization "${NOTARY_ZIP}"
   rm -f "${NOTARY_ZIP}"
   xcrun stapler staple "${APP_DIR}"
   xcrun stapler validate "${APP_DIR}"
@@ -396,7 +403,15 @@ if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
 fi
 
 TARBALL="${BUILD_DIR}/release/${DIST_NAME}.tar.gz"
+# A rebuild must never leave a previous archive's signature beside new bytes.
+rm -f "${TARBALL}.update.json"
 tar -C "${OUT_DIR}" -czf "${TARBALL}" NeuralChroma.app
+if [[ "${ARCH}" == arm64 && -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then
+  codesign --verify --deep --strict -R='anchor apple generic and identifier "org.neuralchroma.studio" and certificate leaf[subject.OU] = "3ML6V62AF5"' "${APP_DIR}"
+  if [[ -n "${NEURALCHROMA_UPDATE_KEY:-}" || -f "${HOME}/.config/neuralchroma/update-signing-key.pem" ]]; then
+    node "${REPO_ROOT}/modernization/packaging/sign_update.mjs" "${TARBALL}"
+  fi
+fi
 
 DMG_PATH="${BUILD_DIR}/release/${DIST_NAME}.dmg"
 DMG_STAGE="${BUILD_DIR}/release/dmg-stage-${DIST_NAME}"
@@ -411,7 +426,7 @@ if [[ "${SIGNING_IDENTITY}" != "-" ]]; then
   codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
   if [[ -n "${NOTARY_PROFILE}" ]]; then
     echo "==> Notarizing and stapling ${DMG_PATH}"
-    xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    submit_for_notarization "${DMG_PATH}"
     xcrun stapler staple "${DMG_PATH}"
     xcrun stapler validate "${DMG_PATH}"
   fi

@@ -15,6 +15,7 @@ mod prefs;
 mod recipes;
 mod recovery;
 mod svg_import;
+mod updates;
 mod worker;
 
 fn cli_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -373,6 +374,8 @@ pub(crate) struct UpdateCheckResult {
     pub release_url: String,
     pub download_url: String,
     pub download_asset_name: Option<String>,
+    pub automatic_asset_name: Option<String>,
+    pub previous_install_failed: bool,
     pub published_at: Option<String>,
     pub release_notes: String,
     pub os: String,
@@ -399,10 +402,13 @@ pub(crate) fn select_platform_download_asset(
     assets: &[Value],
     os: &str,
 ) -> Option<(String, String)> {
-    let patterns: &[&str] = match os {
-        "macos" => &[".dmg", "-macos-arm64.tar.gz"],
-        "linux" => &[".AppImage", ".deb"],
-        "windows" => &["-setup.exe", ".msi"],
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    let patterns: &[&str] = match (os, bundle_type()) {
+        ("macos", _) => &[".dmg", "-macos-arm64.tar.gz"],
+        ("linux", Some(BundleType::Deb)) => &[".deb", ".AppImage"],
+        ("linux", _) => &[".AppImage", ".deb"],
+        ("windows", Some(BundleType::Msi)) => &[".msi", "-setup.exe"],
+        ("windows", _) => &["-setup.exe", ".msi"],
         _ => &[".dmg", ".AppImage", ".exe"],
     };
     for suffix in patterns {
@@ -421,12 +427,13 @@ pub(crate) fn select_platform_download_asset(
 }
 
 #[tauri::command]
-async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let current = env!("CARGO_PKG_VERSION").to_string();
         let os = std::env::consts::OS.to_string();
         let url = "https://api.github.com/repos/TheMarco/NeuralChroma/releases/latest";
         let agent = ureq::AgentBuilder::new()
+            .https_only(true)
             .timeout_connect(std::time::Duration::from_secs(8))
             .timeout_read(std::time::Duration::from_secs(12))
             .build();
@@ -475,6 +482,8 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let automatic_asset_name = updates::offer(&app, tag, &assets);
+        let previous_install_failed = updates::previous_failure(&app, &latest);
         let (download_asset_name, download_url) =
             match select_platform_download_asset(&assets, &os) {
                 Some((name, dl)) => (Some(name), dl),
@@ -489,6 +498,8 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             release_url,
             download_url,
             download_asset_name,
+            automatic_asset_name,
+            previous_install_failed,
             published_at,
             release_notes,
             os,
@@ -7953,7 +7964,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.5.2",
+                "version": "1.5.3",
                 "skillCount": agent.list_skills().len()
             })
             .to_string(),
@@ -8069,7 +8080,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.5.2" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.5.3" },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -9564,7 +9575,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(&worker_session, document_id.as_deref().zip(incarnation));
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.5.2 (GNU GIMP 3.2.8 Engine)",
+        "generator": "NeuralChroma 1.5.3 (GNU GIMP 3.2.8 Engine)",
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {
@@ -10455,6 +10466,7 @@ pub fn run() {
                 }
             }
         })
+        .manage(updates::Updater::default())
         .manage(AppState {
             uncertain_docs,
             worker: Arc::new(Mutex::new(worker)),
@@ -10475,6 +10487,8 @@ pub fn run() {
             confirm_app_exit,
             settle_discarded_document,
             check_for_updates,
+            updates::prepare_update,
+            updates::cancel_update,
             get_safe_mode_status,
             mark_startup_healthy,
             reset_safe_mode,
@@ -10598,6 +10612,10 @@ pub fn run() {
         .expect("error while building NeuralChroma Tauri application");
 
     app.run(|app_handle, event| {
+        // ExitRequested may still be vetoed by the document guards below.
+        if let tauri::RunEvent::Exit = &event {
+            updates::install_on_exit(app_handle);
+        }
         if let tauri::RunEvent::ExitRequested { api, .. } = &event {
             // D1 fix: intercept Cmd+Q / app quit when dirty tabs exist!
             if let Some(state) = app_handle.try_state::<AppState>() {

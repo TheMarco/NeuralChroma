@@ -1402,20 +1402,24 @@ dependencies = [
 
 [[package]]
 name = "gimp-next-desktop"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "getrandom 0.2.17",
  "image",
  "keyring",
+ "libc",
  "quick-xml",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "ureq",
 ]
 
