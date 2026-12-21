@@ -14,6 +14,8 @@ export function latestDocument<T extends Identity>(snapshot: T, latest: Readonly
 
 export type CompactState = Pick<DocumentSnapshot, "session" | "document" | "incarnation" | "revision" |
   "dirty" | "path" | "name" | "width" | "height"> & {
+  imported?: boolean;
+  importedPath?: string;
   protectedOpen?: boolean;
   canDisplayFaithfully?: boolean;
   compatibilityIssueCount?: number;
@@ -57,7 +59,8 @@ export function mergeCompactState(base: DocumentSnapshot, state: CompactState, e
     ...base, compatibility: compactCompatibility(state, base.compatibility), exchangeSeq, dirty: state.dirty, revision: state.revision,
     width: state.width, height: state.height,
     path: savedPath || state.path || base.path, name: state.name || base.name,
-    imported: savedPath ? false : base.imported,
+    imported: savedPath ? false : state.imported ?? base.imported,
+    importedPath: savedPath ? "" : state.importedPath ?? base.importedPath,
     history: state.history ? { ...base.history, ...state.history,
       canUndo: state.history.undoDepth > 0, canRedo: state.history.redoDepth > 0 } : base.history,
   };

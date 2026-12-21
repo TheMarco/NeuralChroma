@@ -3,13 +3,20 @@
 
 #include <errno.h>
 #include <math.h>
+#include <setjmp.h>
+#include <stdio.h>
 #include <string.h>
 #include <cairo.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gexiv2/gexiv2.h>
+#include <glib/gstdio.h>
+#include <jpeglib.h>
+#include <tiffio.h>
 
 #include "gimp_next_session.h"
+#include "plug-ins/file-jpeg/jpeg-icc.h"
 #include <gegl-metadatahash.h>
+#include <gegl-plugin.h>
 
 #ifdef G_OS_UNIX
 #include <gio/gfiledescriptorbased.h>
@@ -30,6 +37,7 @@
 #include "core/gimpdynamics.h"
 #include "core/gimpimage.h"
 #include "core/gimpimage-color-profile.h"
+#include "core/gimpimage-colormap.h"
 #include "core/gimpimage-duplicate.h"
 #include "core/gimpimage-merge.h"
 #include "core/gimpimage-metadata.h"
@@ -43,6 +51,7 @@
 #include "core/gimplink.h"
 #include "core/gimplinklayer.h"
 #include "core/gimppaintinfo.h"
+#include "core/gimppalette.h"
 #include "core/gimpparamspecs.h"
 #include "core/gimppickable.h"
 #include "core/gimpprojectable.h"
@@ -162,6 +171,84 @@ register_raster_loader (Gimp *gimp)
   g_object_unref (procedure);
 }
 
+/* GEGL 0.4.72's noise-reduction updates its neighborhood in place. The
+ * result depends on where processing starts. Request complete blocks from
+ * the graph, then run the native filter on exactly the same blocks whether
+ * GEGL asks for one damaged tile, a preview, or the entire image. */
+#define DENOISE_BLOCK_SIZE 256
+
+static gboolean (* native_denoise) (GeglOperation *, GeglBuffer *, GeglBuffer *,
+                                    const GeglRectangle *, gint);
+
+static GeglRectangle
+denoise_region (GeglOperation       *operation,
+                const GeglRectangle *roi)
+{
+  const GeglRectangle *source = gegl_operation_source_get_bounding_box (operation, "input");
+  GeglRectangle        block = { 0, 0, DENOISE_BLOCK_SIZE, DENOISE_BLOCK_SIZE };
+  GeglRectangle        region;
+
+  gegl_rectangle_align (&region, roi, &block, GEGL_RECTANGLE_ALIGNMENT_SUPERSET);
+  if (source)
+    gegl_rectangle_intersect (&region, &region, source);
+  return region;
+}
+
+static gboolean
+denoise_blocks (GeglOperation       *operation,
+                GeglBuffer          *source,
+                GeglBuffer          *output,
+                const GeglRectangle *roi,
+                gint                 level)
+{
+  GeglRectangle block = { 0, 0, DENOISE_BLOCK_SIZE, DENOISE_BLOCK_SIZE };
+  GeglRectangle grid;
+
+  gegl_rectangle_align (&grid, roi, &block, GEGL_RECTANGLE_ALIGNMENT_SUPERSET);
+  for (block.y = grid.y; block.y < grid.y + grid.height; block.y += block.height)
+    for (block.x = grid.x; block.x < grid.x + grid.width; block.x += block.width)
+      {
+        GeglRectangle part;
+
+        if (gegl_rectangle_intersect (&part, roi, &block) &&
+            ! native_denoise (operation, source, output, &part, level))
+          return FALSE;
+      }
+  return TRUE;
+}
+
+static void
+configure_denoise (const gchar *name)
+{
+  g_autoptr (GeglNode) node = NULL;
+  GeglOperation       *operation;
+  GeglOperationClass  *klass;
+
+  if (! gegl_has_operation (name))
+    return;
+  node = gegl_node_new ();
+  gegl_node_set (node, "operation", name, NULL);
+  operation = gegl_node_get_gegl_operation (node);
+  if (! GEGL_IS_OPERATION_FILTER (operation))
+    return;
+
+  /* Configure only the two affected operation classes during startup,
+   * before any previews or XCF graphs are evaluated. */
+  klass = GEGL_OPERATION_GET_CLASS (operation);
+  klass->threaded = FALSE;
+  if (g_str_equal (name, "gegl:noise-reduction"))
+    {
+      GeglOperationFilterClass *filter = GEGL_OPERATION_FILTER_GET_CLASS (operation);
+
+      if (filter->process && filter->process != denoise_blocks)
+        {
+          native_denoise = filter->process;
+          klass->get_cached_region = denoise_region;
+          filter->process = denoise_blocks;
+        }
+    }
+}
+
 GimpNextSession *
 gimp_next_session_new (const gchar  *temp_gimpdir,
                        GError      **error)
@@ -192,7 +279,7 @@ gimp_next_session_new (const gchar  *temp_gimpdir,
 
   gimp_log_init ();
   g_object_set (gegl_config (), "use-opencl", FALSE,
-                "mipmap-rendering", TRUE,
+                "mipmap-rendering", FALSE,
                 "application-license", "GPL3", NULL);
   gegl_init (NULL, NULL);
 
@@ -210,6 +297,8 @@ gimp_next_session_new (const gchar  *temp_gimpdir,
   gimp_load_config (gimp, NULL, NULL);
   g_object_set (gimp->config, "use-opencl", FALSE, NULL);
   gimp_gegl_init (gimp);
+  configure_denoise ("gegl:noise-reduction");
+  configure_denoise ("gegl:median-blur");
   gimp_initialize (gimp, ignore_status);
   register_raster_loader (gimp);
   gimp_restore (gimp, ignore_status, &warning);
@@ -610,6 +699,102 @@ restore_missing_link (GimpImage   *image,
     }
 }
 
+/* XCF and native filter undo temporarily store masks in ordinary channels.
+ * In 8-bit non-linear images those channels are tagged Y' even though the
+ * stored bytes are already linear coverage. Relabel the shared buffer in
+ * place so attached applicators see the correct values too. */
+void
+gimp_next_restore_mask_coverage (GimpDrawable *mask)
+{
+  if (mask && gimp_drawable_get_format (mask) == babl_format ("Y' u8"))
+    gegl_buffer_set_format (gimp_drawable_get_buffer (mask), babl_format ("Y u8"));
+}
+
+static void
+restore_xcf_mask_coverage (GimpImage *image)
+{
+  GList *layers = gimp_image_get_layer_list (image);
+
+  gimp_next_restore_mask_coverage (GIMP_DRAWABLE (gimp_image_get_mask (image)));
+  for (GList *it = layers; it; it = it->next)
+    {
+      GimpContainer *filters = gimp_drawable_get_filters (it->data);
+
+      for (gint i = 0; i < gimp_container_get_n_children (filters); i++)
+        {
+          GimpObject *item = gimp_container_get_child_by_index (filters, i);
+
+          if (GIMP_IS_DRAWABLE_FILTER (item))
+            {
+              GimpDrawableFilterMask *mask = gimp_drawable_filter_get_mask (GIMP_DRAWABLE_FILTER (item));
+
+              gimp_next_restore_mask_coverage (GIMP_DRAWABLE (mask));
+            }
+        }
+    }
+  g_list_free (layers);
+}
+
+/* XCF loads its palette before the profile parasite. Bind its original
+ * RGB bytes to the final working space, keeping all pixel indices intact.
+ * This is also needed when a profile assignment is replayed. */
+void
+gimp_next_restore_colormap (GimpImage    *image,
+                            const guchar *colors,
+                            gint          count)
+{
+  GList *layers;
+
+  if (! colors || ! count || gimp_image_get_base_type (image) != GIMP_INDEXED)
+    return;
+  gimp_image_colormap_update_formats (image);
+  _gimp_image_set_colormap (image, colors, count, FALSE);
+  layers = gimp_image_get_layer_list (image);
+  for (GList *it = layers; it; it = it->next)
+    if (! gimp_viewable_get_children (it->data))
+      gimp_layer_fix_format_space (it->data, TRUE, FALSE);
+  g_list_free (layers);
+}
+
+/* GIMP 3.2.8's loader replaces each proofing parasite as it applies
+ * its value, then tries to remove the original. Defer valid settings
+ * until loading has finished so they also survive the next save. */
+static void
+load_xcf_color_setting (GimpImage   *image,
+                        const gchar *name,
+                        gpointer     data)
+{
+  const GimpParasite *parasite;
+  const guchar       *value;
+  guint32             size;
+  gboolean            intent = g_str_equal (name, "image-simulation-intent");
+
+  /* If the profile precedes the palette, avoid rounding through the
+   * default sRGB restriction as the loader appends each entry. */
+  if (g_str_equal (name, GIMP_ICC_PROFILE_PARASITE_NAME) &&
+      gimp_image_get_base_type (image) == GIMP_INDEXED)
+    {
+      GimpPalette *palette = gimp_image_get_colormap_palette (image);
+
+      if (palette && ! gimp_palette_get_n_colors (palette))
+        gimp_palette_restrict_format (palette, gimp_image_get_format (
+          image, GIMP_RGB, gimp_image_get_precision (image), FALSE,
+          gimp_image_get_layer_space (image)), FALSE);
+      return;
+    }
+  if (! intent && ! g_str_equal (name, "image-simulation-bpc"))
+    return;
+  parasite = gimp_image_parasite_find (image, name);
+  if (! parasite)
+    return;
+  value = gimp_parasite_get_data (parasite, &size);
+  if (! value || size != 1 || (intent && *value > GIMP_COLOR_RENDERING_INTENT_ABSOLUTE_COLORIMETRIC))
+    return;
+  g_object_set_data (G_OBJECT (image), intent ? "nc-xcf-intent" : "nc-xcf-bpc",
+                     GINT_TO_POINTER (*value + 1));
+  gimp_image_parasite_detach (image, name, FALSE);
+}
+
 GimpImage *
 gimp_next_open_xcf (GimpNextSession  *session,
                     const gchar      *path,
@@ -624,6 +809,7 @@ gimp_next_open_xcf (GimpNextSession  *session,
   g_autoptr (GArray)       missing = NULL;
   g_autoptr (GInputStream) stream = NULL;
   GimpImage               *image;
+  GQuark                   proof_handler;
 
   if (! proc)
     return NULL;
@@ -635,6 +821,8 @@ gimp_next_open_xcf (GimpNextSession  *session,
       missing = g_array_new (FALSE, FALSE, sizeof (MissingLink));
       stream = missing_link_stream (map, parent, missing);
     }
+  proof_handler = gimp_container_add_handler (gimp->images, "parasite-attached",
+                                              G_CALLBACK (load_xcf_color_setting), NULL);
   if (stream)
     /* The header scan probes each asset with a shared error location.
      * A directory has no loader, so allow that lookup to fail without
@@ -645,7 +833,29 @@ gimp_next_open_xcf (GimpNextSession  *session,
     image = file_open_image (gimp, gimp_get_user_context (gimp), NULL, file,
                              0, 0, FALSE, FALSE, proc, GIMP_RUN_NONINTERACTIVE,
                              NULL, &status, NULL, error);
+  gimp_container_remove_handler (gimp->images, proof_handler);
 
+  if (image)
+    {
+      gint intent = GPOINTER_TO_INT (g_object_steal_data (G_OBJECT (image), "nc-xcf-intent"));
+      gint bpc = GPOINTER_TO_INT (g_object_steal_data (G_OBJECT (image), "nc-xcf-bpc"));
+
+      if (intent)
+        gimp_image_set_simulation_intent (image, intent - 1);
+      if (bpc)
+        gimp_image_set_simulation_bpc (image, bpc > 1);
+    }
+
+  if (image && gimp_image_get_precision (image) == GIMP_PRECISION_U8_NON_LINEAR)
+    restore_xcf_mask_coverage (image);
+  if (image && gimp_image_get_base_type (image) == GIMP_INDEXED &&
+      gimp_image_get_color_profile (image))
+    {
+      gint               count = 0;
+      g_autofree guchar *colors = _gimp_image_get_colormap (image, &count);
+
+      gimp_next_restore_colormap (image, colors, count);
+    }
   if (image && missing)
     {
       GList *layers = gimp_image_get_layer_list (image);
@@ -731,13 +941,44 @@ static guint8 * extract_raster_icc (const guchar *data,
                                     gboolean     *has_icc,
                                     gsize        *out_len);
 
+/* Metadata writers can put the TIFF directory before the pixels. It can
+ * be fully readable after a short write, even when a strip ends past EOF.
+ * Verify only the staged output. No pixel decode is needed. */
+static gboolean
+complete_tiff_pixels (GFile               *file,
+                      gsize                size,
+                      const GeglRectangle *expected)
+{
+  TIFF     *tif = TIFFOpen (g_file_peek_path (file), "r");
+  gboolean  tiled;
+  gboolean  valid;
+  uint32_t  width, height, count;
+  uint64_t *offsets, *lengths;
+
+  if (! tif)
+    return FALSE;
+  tiled = TIFFIsTiled (tif);
+  count = tiled ? TIFFNumberOfTiles (tif) : TIFFNumberOfStrips (tif);
+  valid = count > 0 &&
+          TIFFGetField (tif, TIFFTAG_IMAGEWIDTH, &width) &&
+          TIFFGetField (tif, TIFFTAG_IMAGELENGTH, &height) &&
+          width == (uint32_t) expected->width && height == (uint32_t) expected->height &&
+          TIFFGetField (tif, tiled ? TIFFTAG_TILEOFFSETS : TIFFTAG_STRIPOFFSETS, &offsets) &&
+          TIFFGetField (tif, tiled ? TIFFTAG_TILEBYTECOUNTS : TIFFTAG_STRIPBYTECOUNTS, &lengths);
+  for (uint32_t i = 0; valid && i < count; i++)
+    valid = offsets[i] >= 8 && offsets[i] < size &&
+            lengths[i] > 0 && lengths[i] <= size - offsets[i];
+  TIFFClose (tif);
+  return valid;
+}
+
 /* GEGL file operations don't return an I/O status. Reject obvious bad inputs
  * before invoking a decoder, and never publish incomplete encoder output.
  */
 static gboolean
 check_raster (GFile               *file,
               const gchar         *format,
-              const GeglRectangle *png_size,
+              const GeglRectangle *expected_size,
               goffset             *bytes,
               gboolean            *has_icc,
               guint8             **out_icc,
@@ -758,8 +999,8 @@ check_raster (GFile               *file,
   if (g_str_equal (format, "png"))
     valid = size >= 45 && ! memcmp (data, "\211PNG\r\n\032\n\0\0\0\015IHDR", 16) &&
             ! memcmp (data + size - 12, "\0\0\0\0IEND\256B\140\202", 12) &&
-            (! png_size || (read_be32 (data + 16) == (guint32) png_size->width &&
-                            read_be32 (data + 20) == (guint32) png_size->height));
+            (! expected_size || (read_be32 (data + 16) == (guint32) expected_size->width &&
+                                 read_be32 (data + 20) == (guint32) expected_size->height));
   else if (g_str_equal (format, "tiff"))
     {
       /* A short write may leave the magic intact but truncate the IFD. */
@@ -796,7 +1037,22 @@ check_raster (GFile               *file,
   else if (g_str_equal (format, "jpeg"))
     valid = jpeg_has_eoi (data, size, has_icc);
   else if (g_str_equal (format, "hdr"))
-    valid = size >= 16 && (! memcmp (data, "#?RADIANCE", 10) || ! memcmp (data, "#?RGBE", 6));
+    {
+      valid = size >= 16 && (! memcmp (data, "#?RADIANCE", 10) || ! memcmp (data, "#?RGBE", 6));
+      if (valid && expected_size)
+        {
+          /* A short write can leave a perfectly valid header. Only enforce
+           * the flat layout on our own staged output. Imported Radiance
+           * images may use RLE or another scanline orientation. */
+          gchar   resolution[64];
+          gint    len = g_snprintf (resolution, sizeof resolution, "\n\n-Y %d +X %d\n",
+                                    expected_size->height, expected_size->width);
+          guint64 payload = (guint64) expected_size->width * expected_size->height * 4;
+
+          valid = size >= payload + len &&
+                  ! memcmp (data + (size - payload - len), resolution, len);
+        }
+    }
   else
     {
       guint32 length;
@@ -806,6 +1062,8 @@ check_raster (GFile               *file,
       valid = size >= 20 && ! memcmp (data, "RIFF", 4) && ! memcmp (data + 8, "WEBPVP8", 7) &&
               GUINT32_FROM_LE (length) == size - 8;
     }
+  if (valid && expected_size && g_str_equal (format, "tiff"))
+    valid = complete_tiff_pixels (file, size, expected_size);
   if (! valid)
     {
       g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
@@ -1091,6 +1349,7 @@ inject_webp_icc (GFile         *stage,
   g_autoptr (GByteArray) out = NULL;
   gsize         pos = 12;
   gboolean      has_vp8x = FALSE;
+  gboolean      has_image = FALSE;
   gboolean      has_alpha = FALSE;
   guchar        vp8x_payload[10] = { 0 };
   guint32       riff_size;
@@ -1117,6 +1376,9 @@ inject_webp_icc (GFile         *stage,
       csz = GUINT32_FROM_LE (csz);
       if (csz > size - pos - 8)
         break;
+      if ((memcmp (raw + pos, "VP8 ", 4) == 0 && csz >= 10) ||
+          (memcmp (raw + pos, "VP8L", 4) == 0 && csz >= 5))
+        has_image = TRUE;
       if (memcmp (raw + pos, "VP8X", 4) == 0 && csz >= 10)
         {
           has_vp8x = TRUE;
@@ -1136,6 +1398,17 @@ inject_webp_icc (GFile         *stage,
       if (padded > size - pos - 8)
         break;
       pos += 8 + padded;
+    }
+
+  /* Never rebuild a truncated RIFF using just the completed chunks.
+   * That would give an ICC-only file a seemingly correct length. */
+  memcpy (&riff_size, raw + 4, 4);
+  if (! has_image || pos != size || GUINT32_FROM_LE (riff_size) != size - 8)
+    {
+      g_free (raw);
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                           "Invalid or incomplete WebP image data");
+      return FALSE;
     }
 
   if (! has_vp8x)
@@ -1323,6 +1596,104 @@ import_embedded_profile (GimpNextSession *session,
                                     error ? error->message : ""));
 }
 
+/* GEGL interprets any scanline starting with red=green=2 as an RLE
+ * marker, including valid blue pixels. In flat RGBE, a normalized pixel
+ * with that prefix always has the high bit of blue set. Decode ordinary
+ * flat scanlines directly and leave compressed/other layouts to GEGL. */
+static gboolean
+read_flat_rgbe (GFile       *file,
+                GeglBuffer **buffer,
+                GError     **error)
+{
+  g_autoptr (GMappedFile) map = g_mapped_file_new (g_file_peek_path (file), FALSE, error);
+  const gchar            *header, *size_line, *end;
+  const guint8           *data;
+  gsize                   size, available;
+  g_autofree gchar       *line = NULL;
+  g_autofree gfloat      *row = NULL;
+  gdouble                 gain[3] = { 1.0, 1.0, 1.0 };
+  guint                   width, height;
+  gchar                   extra;
+
+  if (! map)
+    return FALSE;
+  header = g_mapped_file_get_contents (map);
+  size = g_mapped_file_get_length (map);
+  size_line = g_strstr_len (header, MIN (size, 65536), "\n\n-Y ");
+  if (! size_line || ! g_strstr_len (header, size_line - header, "FORMAT=32-bit_rle_rgbe"))
+    return TRUE;
+  size_line += 2;
+  end = memchr (size_line, '\n', MIN (header + size - size_line, 64));
+  if (! end)
+    return TRUE;
+  line = g_strndup (size_line, end - size_line);
+  if (sscanf (line, "-Y %5u +X %5u%c", &height, &width, &extra) != 2 ||
+      ! width || ! height || width > 32768 || height > 32768)
+    return TRUE;
+
+  data = (const guint8 *) (end + 1);
+  available = size - (end + 1 - header);
+  if (available >= 4 && data[0] == 2 && data[1] == 2 && !(data[2] & 0x80))
+    return TRUE;
+  if (available != (guint64) width * height * 4)
+    {
+      /* Old-style RLE uses a 1,1,1 repeat marker. */
+      for (gsize i = 0; i + 4 <= available; i += 4)
+        if (data[i] == 1 && data[i + 1] == 1 && data[i + 2] == 1)
+          return TRUE;
+      if (available > (guint64) width * height * 4)
+        return TRUE;
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                           "Incomplete Radiance pixel data");
+      return FALSE;
+    }
+
+  /* Match the decoder's cumulative exposure and per-channel correction. */
+  for (const gchar *p = header; p < size_line; )
+    {
+      const gchar *next = memchr (p, '\n', size_line - p);
+
+      if (! next)
+        break;
+      if (g_str_has_prefix (p, "EXPOSURE=") || g_str_has_prefix (p, "COLORCORR="))
+        {
+          gboolean exposure = *p == 'E';
+          gchar   *value = g_strndup (p, next - p);
+          gchar   *number = strchr (value, '=') + 1;
+
+          for (gint c = 0; c < 3; c++)
+            {
+              gchar   *rest;
+              gdouble  multiplier = g_ascii_strtod (number, &rest);
+
+              if (rest == number || ! isfinite (multiplier))
+                break;
+              gain[c] *= multiplier;
+              if (! exposure)
+                number = rest;
+            }
+          g_free (value);
+        }
+      p = next + 1;
+    }
+
+  *buffer = gegl_buffer_new (GEGL_RECTANGLE (0, 0, width, height), babl_format ("RGBA float"));
+  row = g_new (gfloat, width * 4);
+  for (guint y = 0; y < height; y++)
+    {
+      for (guint x = 0; x < width; x++, data += 4)
+        {
+          gfloat factor = data[3] ? ldexpf (1.0f, data[3] - 136) : 0.0f;
+
+          for (gint c = 0; c < 3; c++)
+            row[4 * x + c] = data[c] * factor * gain[c];
+          row[4 * x + 3] = 1.0f;
+        }
+      gegl_buffer_set (*buffer, GEGL_RECTANGLE (0, y, width, 1), 0, NULL, row, GEGL_AUTO_ROWSTRIDE);
+    }
+  return TRUE;
+}
+
 GimpImage *
 gimp_next_import_image (GimpNextSession  *session,
                         const gchar      *path,
@@ -1365,7 +1736,10 @@ gimp_next_import_image (GimpNextSession  *session,
   if (! check_raster (file, format, NULL, NULL, &has_icc, &raw_icc, &raw_icc_len, error))
     return NULL;
 
-  buffer = decode_raster (file, op, NULL, gegl_meta, error);
+  if (g_str_equal (format, "hdr") && ! read_flat_rgbe (file, &buffer, error))
+    return NULL;
+  if (! buffer)
+    buffer = decode_raster (file, op, NULL, gegl_meta, error);
   if (! buffer)
     return NULL;
   bounds = *gegl_buffer_get_extent (buffer);
@@ -1471,7 +1845,7 @@ gimp_next_import_image (GimpNextSession  *session,
     }
 
   /* Auto-rotate sideways phone photos & TIFFs carrying EXIF Orientation 2..8,
-   * preserve EXIF/XMP metadata, and restore source DPI (EXIF/XMP -> GEGL pHYs/JFIF/TIFF).
+   * preserve EXIF/XMP metadata, and restore source DPI (EXIF -> JFIF -> GEGL).
    */
   {
     GimpMetadata *metadata = gimp_metadata_load_from_file (file, NULL);
@@ -1509,6 +1883,12 @@ gimp_next_import_image (GimpNextSession  *session,
         g_object_unref (metadata);
       }
 
+    /* The GEGL metadata store can report a default of 300 dpi when the
+     * JPEG loader has not supplied resolution. Prefer an explicit JFIF
+     * density, including dots per centimetre, after checking EXIF. */
+    if (! got_res && g_str_equal (format, "jpeg"))
+      got_res = extract_jfif_dpi (path, &xres, &yres);
+
     if (! got_res)
       {
         GeglResolutionUnit g_unit = GEGL_RESOLUTION_UNIT_NONE;
@@ -1532,9 +1912,6 @@ gimp_next_import_image (GimpNextSession  *session,
           }
       }
 
-    if (! got_res && g_str_equal (format, "jpeg"))
-      got_res = extract_jfif_dpi (path, &xres, &yres);
-
     if (got_res && swapped_axes)
       {
         gdouble tmp = xres;
@@ -1551,10 +1928,94 @@ gimp_next_import_image (GimpNextSession  *session,
   return image;
 }
 
+static gchar *
+destination_key (GFile *file)
+{
+  g_autofree gchar *folded = g_utf8_casefold (g_file_peek_path (file), -1);
+
+  return g_utf8_normalize (folded, -1, G_NORMALIZE_DEFAULT);
+}
+
+/* A project can be moved while its tab still owns the old save path.
+ * Match the same normalized basename and parent identity as a recipe,
+ * even when there is no file left at the destination to stat.
+ */
+static gboolean
+same_missing_destination (GFile *file,
+                          GFile *source)
+{
+  g_autofree gchar     *key = destination_key (file);
+  g_autofree gchar     *other = destination_key (source);
+  g_autoptr (GFile)     parent = NULL;
+  g_autoptr (GFile)     source_parent = NULL;
+  g_autoptr (GFileInfo) info = NULL;
+  g_autoptr (GFileInfo) original = NULL;
+  const gchar          *id;
+
+  if (g_str_equal (key, other))
+    return TRUE;
+  if (g_strcmp0 (strrchr (key, G_DIR_SEPARATOR), strrchr (other, G_DIR_SEPARATOR)))
+    return FALSE;
+  parent = g_file_get_parent (file);
+  source_parent = g_file_get_parent (source);
+  if (! parent || ! source_parent)
+    return FALSE;
+  info = g_file_query_info (parent, G_FILE_ATTRIBUTE_ID_FILE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+  original = g_file_query_info (source_parent, G_FILE_ATTRIBUTE_ID_FILE, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+  id = info ? g_file_info_get_attribute_string (info, G_FILE_ATTRIBUTE_ID_FILE) : NULL;
+  return id && original &&
+         g_strcmp0 (id, g_file_info_get_attribute_string (original, G_FILE_ATTRIBUTE_ID_FILE)) == 0;
+}
+
+static gboolean
+check_open_destination (Gimp       *gimp,
+                        GimpImage  *owner,
+                        GFile      *file,
+                        GFileInfo  *info,
+                        GError    **error)
+{
+  const gchar *dest_id = info ? g_file_info_get_attribute_string (info, G_FILE_ATTRIBUTE_ID_FILE) : NULL;
+
+  for (GList *iter = gimp_get_image_iter (gimp); iter; iter = iter->next)
+    {
+      GimpImage *other = iter->data;
+      GFile     *source;
+
+      if (other == owner)
+        continue;
+      source = gimp_image_get_file (other);
+      if (! source)
+        source = gimp_image_get_imported_file (other);
+      if (! source)
+        continue;
+
+      /* A path may still belong to an open tab after an external deletion.
+       * For existing targets, also detect hard links and filesystem aliases. */
+      if (! g_file_equal (file, source) &&
+          (info || ! same_missing_destination (file, source)))
+        {
+          g_autoptr (GFileInfo) original = NULL;
+
+          if (! dest_id)
+            continue;
+          original = g_file_query_info (source, G_FILE_ATTRIBUTE_ID_FILE,
+                                        G_FILE_QUERY_INFO_NONE, NULL, NULL);
+          if (! original || g_strcmp0 (dest_id, g_file_info_get_attribute_string (original, G_FILE_ATTRIBUTE_ID_FILE)))
+            continue;
+        }
+      g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
+                           "This file is open in another document. Choose a different destination.");
+      return FALSE;
+    }
+  return TRUE;
+}
+
 static gboolean
 check_copy_path (GFile      *file,
                  GFileType   type,
                  GFile      *source,
+                 Gimp       *gimp,
+                 GimpImage  *owner,
                  GError    **error)
 {
   g_autoptr (GFileInfo) info = NULL;
@@ -1572,7 +2033,15 @@ check_copy_path (GFile      *file,
   if (! info)
     {
       if (target && g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
-        return TRUE;
+        {
+          if (source && same_missing_destination (file, source))
+            {
+              g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_SOURCE,
+                                   "Choose a different destination from the source file");
+              return FALSE;
+            }
+          return ! gimp || check_open_destination (gimp, owner, file, NULL, error);
+        }
       g_propagate_error (error, g_steal_pointer (&local_error));
       return FALSE;
     }
@@ -1600,6 +2069,8 @@ check_copy_path (GFile      *file,
           return FALSE;
         }
     }
+  if (gimp && ! check_open_destination (gimp, owner, file, info, error))
+    return FALSE;
   if (g_file_info_get_file_type (info) != type ||
       ! g_file_info_get_attribute_boolean (info, G_FILE_ATTRIBUTE_ACCESS_CAN_WRITE) ||
       (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_UNIX_MODE) &&
@@ -1613,10 +2084,84 @@ check_copy_path (GFile      *file,
   return TRUE;
 }
 
+/* Stock GIMP 3.2.8 interprets palette bytes in the space active when
+ * PROP_COLORMAP is read. Its writer emits that property first and the
+ * ICC profile later. Move just the palette in our staged output, after
+ * the image parasites. The property list length and every layer, channel
+ * and tile offset stay unchanged. Never rewrite the user's original. */
+static gboolean
+order_indexed_profile (GFile         *stage,
+                       XcfInfo       *info,
+                       GError       **error)
+{
+  g_autoptr (GFileInputStream) reader = NULL;
+  GInputStream *input;
+  goffset       start = info->file_version >= 4 ? 30 : 26;
+  guchar        palette[12 + GIMP_IMAGE_COLORMAP_SIZE];
+  guchar        block[65536];
+  guint32       length;
+  gsize         n;
+
+  if (! g_output_stream_flush (info->output, NULL, error))
+    return FALSE;
+  reader = g_file_read (stage, NULL, error);
+  if (! reader)
+    return FALSE;
+  input = G_INPUT_STREAM (reader);
+  if (! g_seekable_seek (G_SEEKABLE (reader), start, G_SEEK_SET, NULL, error) ||
+      ! g_input_stream_read_all (input, palette, 8, &n, NULL, error))
+    return FALSE;
+  if (n != 8 || read_be32 (palette) != PROP_COLORMAP)
+    goto invalid;
+  length = read_be32 (palette + 4);
+  if (length < 4 || length > sizeof (palette) - 8)
+    goto invalid;
+  if (! g_input_stream_read_all (input, palette + 8, length, &n, NULL, error) ||
+      ! g_seekable_seek (info->seekable, start, G_SEEK_SET, NULL, error))
+    return FALSE;
+  if (n != length)
+    goto invalid;
+
+  for (;;)
+    {
+      guint32 type;
+      guint32 remaining;
+
+      if (! g_input_stream_read_all (input, block, 8, &n, NULL, error))
+        return FALSE;
+      if (n != 8 || (type = read_be32 (block)) == PROP_END)
+        goto invalid;
+      remaining = read_be32 (block + 4);
+      if (! g_output_stream_write_all (info->output, block, 8, NULL, NULL, error))
+        return FALSE;
+      while (remaining)
+        {
+          gsize count = MIN (remaining, sizeof (block));
+
+          if (! g_input_stream_read_all (input, block, count, &n, NULL, error))
+            return FALSE;
+          if (n != count)
+            goto invalid;
+          if (! g_output_stream_write_all (info->output, block, count, NULL, NULL, error))
+            return FALSE;
+          remaining -= count;
+        }
+      if (type == PROP_PARASITES)
+        break;
+    }
+  return g_output_stream_write_all (info->output, palette, length + 8, NULL, NULL, error);
+
+invalid:
+  g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                       "Could not save indexed palette with its working profile");
+  return FALSE;
+}
+
 static gboolean
 write_xcf_copy (Gimp          *gimp,
                 GimpImage     *image,
                 GFile         *file,
+                GFile         *stage,
                 GOutputStream *output,
                 GError       **error)
 {
@@ -1635,7 +2180,11 @@ write_xcf_copy (Gimp          *gimp,
   info.file_version     = gimp_image_get_xcf_version (image, compress, NULL, NULL, NULL);
   info.bytes_per_offset = info.file_version >= 11 ? 8 : 4;
 
-  return xcf_save_image (&info, image, error);
+  if (! xcf_save_image (&info, image, error))
+    return FALSE;
+  if (gimp_image_get_base_type (image) == GIMP_INDEXED && gimp_image_get_color_profile (image))
+    return order_indexed_profile (stage, &info, error);
+  return TRUE;
 }
 
 static gboolean
@@ -1687,8 +2236,8 @@ check_destination (GimpImage  *image,
                            "Choose a different destination from the source file");
       return FALSE;
     }
-  if (! check_copy_path (parent, G_FILE_TYPE_DIRECTORY, NULL, error) ||
-      ! check_copy_path (file, G_FILE_TYPE_REGULAR, source, error))
+  if (! check_copy_path (parent, G_FILE_TYPE_DIRECTORY, NULL, NULL, NULL, error) ||
+      ! check_copy_path (file, G_FILE_TYPE_REGULAR, source, image->gimp, image, error))
     return FALSE;
 
   return TRUE;
@@ -1708,11 +2257,36 @@ has_xcf_extension (const gchar *path)
   return g_str_has_suffix (lower, ".xcf");
 }
 
+/* Raw PSD and studio transfers use tightly packed, row-major samples.
+ * Bound scratch memory even when exporting a full-resolution float layer. */
+static gboolean
+write_raw_pixels (GeglBuffer     *buffer,
+                  const Babl     *format,
+                  GOutputStream  *output,
+                  GError        **error)
+{
+  const GeglRectangle *extent = gegl_buffer_get_extent (buffer);
+  gsize                stride = (gsize) extent->width * babl_format_get_bytes_per_pixel (format);
+  gint                 rows = MIN ((gsize) extent->height, MAX (1, (1024 * 1024) / stride));
+  g_autofree guchar   *pixels = g_malloc_n (rows, stride);
+
+  for (gint y = 0; y < extent->height; y += rows)
+    {
+      GeglRectangle rect = { extent->x, extent->y + y, extent->width, MIN (rows, extent->height - y) };
+
+      gegl_buffer_get (buffer, &rect, 1.0, format, pixels, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      if (! g_output_stream_write_all (output, pixels, stride * rect.height, NULL, NULL, error))
+        return FALSE;
+    }
+  return TRUE;
+}
+
 static gboolean
 write_atomic_ex (GimpImage       *image,
                  const gchar     *dest_path,
                  GimpNextOutput  *options,
                  GeglBuffer      *render,
+                 const Babl      *raw_format,
                  gboolean         replace_project,
                  gboolean         allow_overwrite_imported,
                  GError         **error)
@@ -1730,7 +2304,7 @@ write_atomic_ex (GimpImage       *image,
 
   if (! check_destination (image, file, parent, replace_project, allow_overwrite_imported, error))
     return FALSE;
-  if (! options && ! has_xcf_extension (dest_path))
+  if (! options && ! raw_format && ! has_xcf_extension (dest_path))
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
                            "Project save destination must use the .xcf extension");
@@ -1764,8 +2338,10 @@ write_atomic_ex (GimpImage       *image,
     }
   else
     {
-      success = write_xcf_copy (image->gimp, image, file, output, error) &&
-                sync_output (output, error);
+      success = raw_format ? write_raw_pixels (render, raw_format, output, error) :
+                             write_xcf_copy (image->gimp, image, file, stage, output, error);
+      if (success)
+        success = sync_output (output, error);
       if (! g_output_stream_close (output, NULL, success ? error : NULL))
         success = FALSE;
     }
@@ -1789,7 +2365,7 @@ write_atomic (GimpImage       *image,
               gboolean         replace_project,
               GError         **error)
 {
-  return write_atomic_ex (image, dest_path, options, render, replace_project, FALSE, error);
+  return write_atomic_ex (image, dest_path, options, render, NULL, replace_project, FALSE, error);
 }
 
 gboolean
@@ -1837,7 +2413,7 @@ gimp_next_export_image_ex (GimpImage    *image,
                              gimp_image_get_width (image), gimp_image_get_height (image), 0,
                              include_metadata };
 
-  if (! write_atomic_ex (image, dest_path, &options, NULL, FALSE, allow_overwrite_source, error))
+  if (! write_atomic_ex (image, dest_path, &options, NULL, NULL, FALSE, allow_overwrite_source, error))
     return FALSE;
   if (bytes)
     *bytes = options.bytes;
@@ -2231,6 +2807,9 @@ paint_end (GimpNextPaint *tx,
       gboolean empty = core->x1 == core->x2 || core->y1 == core->y2;
 
       gimp_paint_core_cancel (core, tx->drawables);
+      /* In 3.2.8 only finish() releases start's selection buffer
+       * reference. Canceled strokes never take that path. */
+      g_clear_object (&core->mask_buffer);
       /* 3.2.8 returns before balancing start's freeze on empty strokes.
        * Never thaw someone else's freeze after a normal cancellation.
        */
@@ -2388,6 +2967,15 @@ filter_preview_begin (GimpNextSession     *session,
       return NULL;
     }
 
+  if (! GIMP_IS_LAYER_MASK (drawable))
+    {
+      /* Keep the input coordinates stable when commit freezes the
+       * selection as a mask. Only the output is masked. Denoise needs
+       * its full neighborhood even at the selection boundary. */
+      gimp_drawable_filter_set_region (filter, GIMP_FILTER_REGION_DRAWABLE);
+      if (g_str_equal (op_name, "gegl:noise-reduction"))
+        gimp_drawable_filter_set_clip (filter, FALSE);
+    }
   gimp_drawable_filter_apply (filter, NULL);
   gimp_image_flush (image);
   return filter;
@@ -2556,6 +3144,7 @@ typedef struct
   GimpColorProfile         *sim_profile;
   GimpColorRenderingIntent  sim_intent;
   gboolean                  sim_bpc;
+  const Babl               *src_format;
   const Babl               *dst_format;
   GimpColorTransform       *transform;
 } GimpNextDisplayColor;
@@ -2569,6 +3158,22 @@ display_color_free (gpointer data)
   g_clear_object (&dc->sim_profile);
   g_clear_object (&dc->transform);
   g_free (dc);
+}
+
+/* ICC input channels must match the profile. In particular LCMS rejects
+ * an RGBA transform for a grayscale image even if R, G and B are equal. */
+static const Babl *
+color_input_format (GimpImage *image)
+{
+  if (gimp_image_get_base_type (image) == GIMP_GRAY)
+    {
+      GimpColorProfile *profile = gimp_image_get_color_profile (image);
+
+      if (! profile)
+        profile = gimp_image_get_builtin_color_profile (image);
+      return babl_format (gimp_color_profile_is_linear (profile) ? "YA float" : "Y'A float");
+    }
+  return babl_format ("R'G'B'A float");
 }
 
 static GimpColorTransform *
@@ -2598,6 +3203,7 @@ get_display_srgb_transform (GimpImage   *image,
       cached->sim_profile == sim &&
       cached->sim_intent == sim_intent &&
       cached->sim_bpc == sim_bpc &&
+      cached->src_format == src_format &&
       cached->dst_format == dst_format)
     return cached->transform;
 
@@ -2634,6 +3240,7 @@ get_display_srgb_transform (GimpImage   *image,
   cached->sim_profile = sim ? g_object_ref (sim) : NULL;
   cached->sim_intent = sim_intent;
   cached->sim_bpc = sim_bpc;
+  cached->src_format = src_format;
   cached->dst_format = dst_format;
   cached->transform = transform;
   g_object_set_data_full (G_OBJECT (image), cache_key, cached, display_color_free);
@@ -2681,7 +3288,10 @@ export_projection (GimpImage           *image,
   GeglRectangle       src, dest;
   const gchar        *base_fmt = bit_depth == 32 ? "RGBA float" :
                                  bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8";
-  GimpColorProfile   *profile = preserve_profile ? gimp_image_get_color_profile (image) : NULL;
+  /* The encoders produce RGB. Convert gray to sRGB instead of attaching
+   * a one-channel profile to a three-channel file. */
+  GimpColorProfile   *profile = preserve_profile && gimp_image_get_base_type (image) != GIMP_GRAY
+                              ? gimp_image_get_color_profile (image) : NULL;
   const Babl         *space = profile
                                 ? gimp_color_profile_get_space (profile,
                                                                 GIMP_COLOR_RENDERING_INTENT_RELATIVE_COLORIMETRIC,
@@ -2690,7 +3300,7 @@ export_projection (GimpImage           *image,
   const Babl         *format = space ? babl_format_with_space (base_fmt, space)
                                      : babl_format (base_fmt);
   GimpColorTransform *transform = (bit_depth == 32 || space != NULL) ? NULL :
-                                  get_display_srgb_transform (image, babl_format ("R'G'B'A float"),
+                                  get_display_srgb_transform (image, color_input_format (image),
                                                               format, FALSE);
   GeglBuffer         *pixels;
   GeglBuffer         *source;
@@ -2779,6 +3389,8 @@ gimp_next_sample_color (GimpImage *image,
                         gfloat     srgb[4])
 {
   const Babl         *format = babl_format ("R'G'B'A float");
+  const Babl         *input = gimp_image_get_color_profile (image) ? color_input_format (image) : format;
+  const gint          channels = babl_format_get_n_components (input);
   GimpColorTransform *transform;
   GList              *shown = NULL;
   GeglBuffer         *source;
@@ -2786,7 +3398,7 @@ gimp_next_sample_color (GimpImage *image,
   gint                size = 2 * radius + 1;
   gdouble             sum[4] = { 0 };
   gfloat              pixels[2 * GIMP_NEXT_MAX_SAMPLE_RADIUS + 1]
-                            [2 * GIMP_NEXT_MAX_SAMPLE_RADIUS + 1][4];
+                            [(2 * GIMP_NEXT_MAX_SAMPLE_RADIUS + 1) * 4];
   gint                i, j, k;
 
   g_return_if_fail (radius >= 0 && radius <= GIMP_NEXT_MAX_SAMPLE_RADIUS);
@@ -2825,49 +3437,178 @@ gimp_next_sample_color (GimpImage *image,
    * convert to sRGB on read. Bypass GEGL's stale single-pixel fast path.
    */
   gegl_buffer_get (source, GEGL_RECTANGLE (rect.x, rect.y, MAX (rect.width, 2), rect.height),
-                   1.0, babl_format_with_space ("R'G'B'A float", gegl_buffer_get_format (source)),
+                   1.0, babl_format_with_space (babl_format_get_encoding (input), gegl_buffer_get_format (source)),
                    pixels, sizeof (pixels[0]), GEGL_ABYSS_NONE);
   restore_inspected_masks (shown);
   for (i = 0; i < rect.height; i++)
     for (j = 0; j < rect.width; j++)
-      for (k = 0; k < 4; k++)
-        sum[k] += pixels[i][j][k];
-  for (k = 0; k < 4; k++)
+      for (k = 0; k < channels; k++)
+        sum[k] += pixels[i][j * channels + k];
+  for (k = 0; k < channels; k++)
     document[k] = sum[k] / (rect.width * rect.height);
 
-  transform = get_display_srgb_transform (image, format, format, FALSE);
+  transform = get_display_srgb_transform (image, input, format, FALSE);
   if (transform)
-    gimp_color_transform_process_pixels (transform, format, document, format, srgb, 1);
-  else
+    gimp_color_transform_process_pixels (transform, input, document, format, srgb, 1);
+  if (channels == 2)
+    {
+      document[3] = document[1];
+      document[1] = document[2] = document[0];
+    }
+  if (! transform)
     memcpy (srgb, document, 4 * sizeof (gfloat));
 }
 
-static void
-apply_jpeg_matte (GeglBuffer  *pixels,
-                  const gchar *hex)
+/* The GEGL JPEG sink can terminate the entire worker on a write failure.
+ * Use libjpeg's recoverable error path and GIMP's existing ICC writer.
+ * Keep mutable encoder state off the stack across longjmp(). */
+typedef struct
 {
-  GeglColor          *color = gegl_color_new (hex);
-  const Babl         *format = babl_format_with_space ("R'G'B'A u8",
-                                                       gegl_buffer_get_format (pixels));
-  GeglBufferIterator *iter;
-  guchar              matte[4];
+  struct jpeg_error_mgr       errors;
+  struct jpeg_compress_struct encoder;
+  jmp_buf                     jump;
+  gchar                       message[JMSG_LENGTH_MAX];
+} JpegWriter;
 
+static void
+jpeg_write_failed (j_common_ptr info)
+{
+  JpegWriter *writer = (JpegWriter *) info->err;
+
+  info->err->format_message (info, writer->message);
+  longjmp (writer->jump, 1);
+}
+
+static gboolean
+write_jpeg (GFile          *stage,
+            GeglBuffer     *pixels,
+            GimpNextOutput *options,
+            gdouble         res_x,
+            gdouble         res_y,
+            GError        **error)
+{
+  g_autofree JpegWriter *writer = g_new0 (JpegWriter, 1);
+  j_compress_ptr         enc = &writer->encoder;
+  const GeglRectangle   *extent = gegl_buffer_get_extent (pixels);
+  const Babl            *format = babl_format_with_space ("R'G'B'A u8", gegl_buffer_get_format (pixels));
+  g_autofree guchar     *row = g_malloc_n (extent->width, 4);
+  GeglColor             *color;
+  guchar                 matte[4];
+  gint                   icc_len = 0;
+  const gchar           *icc = babl_space_get_icc (babl_format_get_space (format), &icc_len);
+  FILE                  *file = g_fopen (g_file_peek_path (stage), "wb");
+
+  if (! file)
+    {
+      g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (errno),
+                   "Cannot open JPEG output: %s", g_strerror (errno));
+      return FALSE;
+    }
+  color = gegl_color_new (options->matte_hex);
   gegl_color_get_pixel (color, format, matte);
   g_object_unref (color);
-  iter = gegl_buffer_iterator_new (pixels, NULL, 0, format, GEGL_ACCESS_READWRITE,
-                                   GEGL_ABYSS_NONE, 1);
-  while (gegl_buffer_iterator_next (iter))
+  enc->err = jpeg_std_error (&writer->errors);
+  writer->errors.error_exit = jpeg_write_failed;
+  if (setjmp (writer->jump))
     {
-      guchar *p = iter->items[0].data;
-      gint    i, c;
-
-      for (i = 0; i < iter->length; i++, p += 4)
-        {
-          for (c = 0; c < 3; c++)
-            p[c] = (p[c] * p[3] + matte[c] * (255 - p[3]) + 127) / 255;
-          p[3] = 255;
-        }
+      jpeg_destroy_compress (enc);
+      fclose (file);
+      g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                   "Cannot write JPEG: %s", writer->message);
+      return FALSE;
     }
+
+  jpeg_create_compress (enc);
+  jpeg_stdio_dest (enc, file);
+  enc->image_width = extent->width;
+  enc->image_height = extent->height;
+  enc->input_components = 3;
+  enc->in_color_space = JCS_RGB;
+  jpeg_set_defaults (enc);
+  jpeg_set_quality (enc, options->quality, TRUE);
+  enc->density_unit = 1;
+  enc->X_density = CLAMP (round (res_x), 1, 65535);
+  enc->Y_density = CLAMP (round (res_y), 1, 65535);
+  enc->comp_info[0].h_samp_factor = enc->comp_info[0].v_samp_factor = 1;
+  jpeg_simple_progression (enc);
+  jpeg_start_compress (enc, TRUE);
+  if (icc && icc_len > 0)
+    jpeg_icc_write_profile (enc, (const guchar *) icc, icc_len);
+
+  /* Matte and pack in one scanline, without modifying the shared render. */
+  while (enc->next_scanline < enc->image_height)
+    {
+      GeglRectangle rect = { extent->x, extent->y + (gint) enc->next_scanline, extent->width, 1 };
+
+      gegl_buffer_get (pixels, &rect, 1.0, format, row, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      for (gint x = 0; x < extent->width; x++)
+        for (gint c = 0; c < 3; c++)
+          {
+            gint a = row[4 * x + 3];
+
+            row[3 * x + c] = (row[4 * x + c] * a + matte[c] * (255 - a) + 127) / 255;
+          }
+      jpeg_write_scanlines (enc, &row, 1);
+    }
+  jpeg_finish_compress (enc);
+  jpeg_destroy_compress (enc);
+  if (fclose (file) != 0)
+    {
+      g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (errno),
+                   "Cannot close JPEG output: %s", g_strerror (errno));
+      return FALSE;
+    }
+  return TRUE;
+}
+
+/* Flat RGBE is a standard Radiance layout. Use checked writes since the
+ * GEGL sink warns on valid 2,2,B,E samples and ignores short writes. */
+static gboolean
+write_rgbe (GFile       *stage,
+            GeglBuffer  *pixels,
+            GError     **error)
+{
+  const GeglRectangle *extent = gegl_buffer_get_extent (pixels);
+  g_autoptr (GFileOutputStream) file = g_file_replace (stage, NULL, FALSE, G_FILE_CREATE_NONE, NULL, error);
+  g_autofree gfloat *row = g_new (gfloat, extent->width * 3);
+  g_autofree guint8 *encoded = g_malloc_n (extent->width, 4);
+  GOutputStream     *output;
+
+  if (! file)
+    return FALSE;
+  output = G_OUTPUT_STREAM (file);
+  if (! g_output_stream_printf (output, NULL, NULL, error,
+                                "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y %d +X %d\n",
+                                extent->height, extent->width))
+    return FALSE;
+  for (gint y = 0; y < extent->height; y++)
+    {
+      GeglRectangle rect = { extent->x, extent->y + y, extent->width, 1 };
+
+      gegl_buffer_get (pixels, &rect, 1.0, babl_format ("RGB float"), row,
+                       GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      for (gint x = 0; x < extent->width; x++)
+        {
+          const gfloat *rgb = row + 3 * x;
+          guint8       *out = encoded + 4 * x;
+          gfloat        peak = fmaxf (rgb[0], fmaxf (rgb[1], rgb[2]));
+          gint          exponent;
+
+          if (! isfinite (peak) || peak < 1e-32f)
+            {
+              memset (out, 0, 4);
+              continue;
+            }
+          frexpf (peak, &exponent);
+          exponent = MIN (127, exponent);
+          for (gint c = 0; c < 3; c++)
+            out[c] = MIN (255.0f, ldexpf (fmaxf (rgb[c], 0.0f), 8 - exponent));
+          out[3] = exponent + 128;
+        }
+      if (! g_output_stream_write_all (output, encoded, (gsize) extent->width * 4, NULL, NULL, error))
+        return FALSE;
+    }
+  return g_output_stream_close (output, NULL, error);
 }
 
 static const gchar *
@@ -2877,8 +3618,8 @@ encoder (GimpNextOutput *output,
   gboolean     jpeg = g_str_equal (output->format, "jpeg");
   gboolean     webp = g_str_equal (output->format, "webp");
   gboolean     hdr = g_str_equal (output->format, "hdr");
-  const gchar *op = jpeg ? "gegl:jpg-save" : webp ? "gegl:webp-save" :
-                    hdr ? "gegl:rgbe-save" :
+  const gchar *op = jpeg ? "libjpeg" : webp ? "gegl:webp-save" :
+                    hdr ? "rgbe" :
                     g_str_equal (output->format, "tiff") ? "gegl:tiff-save" : "gegl:png-save";
   gint         limit = webp ? 16383 : jpeg ? 65500 : GIMP_MAX_IMAGE_SIZE;
 
@@ -2888,7 +3629,7 @@ encoder (GimpNextOutput *output,
                    "Image too large for %s", output->format);
       return NULL;
     }
-  if (! gegl_has_operation (op))
+  if (! jpeg && ! hdr && ! gegl_has_operation (op))
     {
       g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED, "Missing encoder: %s", op);
       return NULL;
@@ -2921,40 +3662,62 @@ write_raster_copy (GimpImage       *image,
   pixels = render ? g_object_ref (render) :
            export_projection (image, hdr ? 32 : options->bit_depth, NULL, ! hdr);
   if (jpeg)
-    apply_jpeg_matte (pixels, options->matte_hex);
-  source = gegl_node_new_child (graph, "operation", "gegl:buffer-source", "buffer", pixels, NULL);
-  sink = gegl_node_new_child (graph, "operation", op, "path", g_file_peek_path (stage), NULL);
-  if (png || tiff || jpeg)
     {
-      gboolean has_meta = gegl_operation_find_property (op, "metadata") != NULL;
-      g_autoptr (GeglMetadataStore) metadata = has_meta ? gegl_metadata_hash_new () : NULL;
+      if (! write_jpeg (stage, pixels, options, res_x, res_y, error))
+        return FALSE;
+    }
+  else if (hdr)
+    {
+      if (! write_rgbe (stage, pixels, error))
+        return FALSE;
+    }
+  else
+    {
+      const Babl *original = gegl_buffer_get_format (pixels);
 
-      if (metadata)
+      /* The WebP sink requests sRGB, which otherwise converts our already
+       * profile-encoded bytes a second time before we add the ICCP chunk.
+       * Present the staged RGBA8 samples unchanged to the sink. */
+      if (webp && ! gegl_buffer_set_format (pixels, babl_format ("R'G'B'A u8")))
         {
-          if (tiff || jpeg)
-            gegl_metadata_set_resolution (GEGL_METADATA (metadata), GEGL_RESOLUTION_UNIT_DPI, res_x, res_y);
-          else
-            gegl_metadata_set_resolution (GEGL_METADATA (metadata), GEGL_RESOLUTION_UNIT_DPM,
-                                          round (res_x / 0.0254), round (res_y / 0.0254));
+          g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
+                               "Expected 8-bit RGBA for WebP");
+          return FALSE;
         }
-      if (tiff)
-        gegl_node_set (sink, "fp", options->bit_depth == 32 ? 1 : 0,
-                       "bitdepth", options->bit_depth, NULL);
-      else if (png)
-        gegl_node_set (sink, "compression", 6,
-                       "bitdepth", options->bit_depth, NULL);
+      source = gegl_node_new_child (graph, "operation", "gegl:buffer-source", "buffer", pixels, NULL);
+      sink = gegl_node_new_child (graph, "operation", op, "path", g_file_peek_path (stage), NULL);
+      if (png || tiff)
+        {
+          gboolean has_meta = gegl_operation_find_property (op, "metadata") != NULL;
+          g_autoptr (GeglMetadataStore) metadata = has_meta ? gegl_metadata_hash_new () : NULL;
+
+          if (metadata)
+            {
+              if (tiff)
+                gegl_metadata_set_resolution (GEGL_METADATA (metadata), GEGL_RESOLUTION_UNIT_DPI, res_x, res_y);
+              else
+                gegl_metadata_set_resolution (GEGL_METADATA (metadata), GEGL_RESOLUTION_UNIT_DPM,
+                                              round (res_x / 0.0254), round (res_y / 0.0254));
+            }
+          if (tiff)
+            gegl_node_set (sink, "fp", options->bit_depth == 32 ? 1 : 0,
+                           "bitdepth", options->bit_depth, NULL);
+          else
+            gegl_node_set (sink, "compression", 6,
+                           "bitdepth", options->bit_depth, NULL);
+          if (metadata)
+            gegl_node_set (sink, "metadata", metadata, NULL);
+        }
       else
         gegl_node_set (sink, "quality", options->quality, NULL);
-      if (metadata)
-        gegl_node_set (sink, "metadata", metadata, NULL);
+      gegl_node_link (source, sink);
+      gegl_node_process (sink);
+      if (webp)
+        gegl_buffer_set_format (pixels, original);
     }
-  else if (! hdr)
-    gegl_node_set (sink, "quality", options->quality, NULL);
-  gegl_node_link (source, sink);
-  gegl_node_process (sink);
 
-  /* WebP encoder does not embed ICC profiles; inject the ICCP chunk cleanly. */
-  if (webp && options->include_metadata)
+  /* Color interpretation is independent of the EXIF/XMP/IPTC preference. */
+  if (webp && gimp_image_get_base_type (image) != GIMP_GRAY)
     {
       GimpColorProfile *profile = gimp_image_get_color_profile (image);
 
@@ -2999,7 +3762,8 @@ write_raster_copy (GimpImage       *image,
         }
     }
 
-  if (! check_raster (stage, options->format, NULL, &options->bytes, NULL, NULL, NULL, error))
+  if (! check_raster (stage, options->format, gegl_buffer_get_extent (pixels),
+                      &options->bytes, NULL, NULL, NULL, error))
     return FALSE;
   stream = g_file_open_readwrite (stage, NULL, error);
   return stream && sync_output (g_io_stream_get_output_stream (G_IO_STREAM (stream)), error) &&
@@ -3048,29 +3812,44 @@ trim_pixels (GeglBuffer *source)
   gint                top = gegl_buffer_get_height (source);
   gint                right = -1, bottom = -1;
 
-  iter = gegl_buffer_iterator_new (source, NULL, 0, babl_format ("A float"),
+  /* render_region produces zero-origin RGBA float here. Inspect the
+   * native tiles directly, without converting every pixel to A float.
+   */
+  iter = gegl_buffer_iterator_new (source, NULL, 0, gegl_buffer_get_format (source),
                                    GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
   while (gegl_buffer_iterator_next (iter))
     {
-      const gfloat  *alpha = iter->items[0].data;
+      const gfloat  *row = iter->items[0].data;
       GeglRectangle  roi = iter->items[0].roi;
-      gint           i;
+      gint           y;
 
-      for (i = 0; i < iter->length; i++)
-        if (alpha[i] > 0)
-          {
-            gint x = roi.x + i % roi.width;
-            gint y = roi.y + i / roi.width;
+      if (roi.x >= left && roi.y >= top &&
+          roi.x + roi.width <= right + 1 && roi.y + roi.height <= bottom + 1)
+        continue;
 
-            left = MIN (left, x);
-            right = MAX (right, x);
-            top = MIN (top, y);
-            bottom = MAX (bottom, y);
-          }
+      for (y = roi.y; y < roi.y + roi.height; y++, row += 4 * roi.width)
+        {
+          gint first, last;
+
+          for (first = 0; first < roi.width; first++)
+            if (row[4 * first + 3] > 0)
+              break;
+          if (first == roi.width)
+            continue;
+          for (last = roi.width - 1; last > first; last--)
+            if (row[4 * last + 3] > 0)
+              break;
+          left = MIN (left, roi.x + first);
+          right = MAX (right, roi.x + last);
+          top = MIN (top, y);
+          bottom = MAX (bottom, y);
+        }
     }
   if (right < 0)
     return gegl_buffer_new (GEGL_RECTANGLE (0, 0, 1, 1), gegl_buffer_get_format (source));
   bounds = *GEGL_RECTANGLE (left, top, right - left + 1, bottom - top + 1);
+  if (gegl_rectangle_equal (&bounds, gegl_buffer_get_extent (source)))
+    return g_object_ref (source);
   result = gegl_buffer_new (GEGL_RECTANGLE (0, 0, bounds.width, bounds.height),
                             gegl_buffer_get_format (source));
   gegl_buffer_copy (source, &bounds, GEGL_ABYSS_NONE, result, gegl_buffer_get_extent (result));
@@ -3086,7 +3865,9 @@ scale_pixels (GeglBuffer      *source,
   GeglRectangle        rect = { 0, 0, output->width, output->height };
   const gchar         *base_fmt = output->bit_depth == 32 ? "RGBA float" :
                                   output->bit_depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8";
-  const Babl          *format = babl_format_with_space (base_fmt, gegl_buffer_get_format (source));
+  const Babl          *format = g_str_equal (output->format, "hdr")
+                                  ? babl_format ("RGBA float")
+                                  : babl_format_with_space (base_fmt, gegl_buffer_get_format (source));
   GeglBuffer          *result = gegl_buffer_new (&rect, format);
   GeglNode            *input, *scale;
 
@@ -3178,14 +3959,6 @@ gimp_next_estimate_export_size (GimpImage    *image,
   return TRUE;
 }
 
-static gchar *
-destination_key (GFile *file)
-{
-  g_autofree gchar *folded = g_utf8_casefold (g_file_peek_path (file), -1);
-
-  return g_utf8_normalize (folded, -1, G_NORMALIZE_DEFAULT);
-}
-
 /* GEGL can raise a fatal warning for a corrupt IDAT stream even when
  * IHDR and IEND look valid. Probe with a tiny output before decoding
  * the original samples at native precision.
@@ -3203,9 +3976,10 @@ valid_png (GFile               *file,
 }
 
 gboolean
-gimp_next_check_batch_dest (const gchar  *input_path,
-                            const gchar  *dest_path,
-                            GError      **error)
+gimp_next_check_batch_dest (GimpNextSession  *session,
+                            const gchar      *input_path,
+                            const gchar      *dest_path,
+                            GError          **error)
 {
   g_autoptr (GFile) source = g_file_new_for_path (input_path);
   g_autoptr (GFile) dest = g_file_new_for_path (dest_path);
@@ -3221,7 +3995,7 @@ gimp_next_check_batch_dest (const gchar  *input_path,
                            "Choose a different destination from the source file");
       return FALSE;
     }
-  return check_copy_path (dest, G_FILE_TYPE_REGULAR, source, error);
+  return check_copy_path (dest, G_FILE_TYPE_REGULAR, source, session->gimp, NULL, error);
 }
 
 GimpImage *
@@ -3277,7 +4051,6 @@ gimp_next_resize_export (GimpImage       *image,
   /* Without resizing the writer renders the projection directly at the
    * requested depth. Otherwise keep float precision until resampling.
    */
-  output->include_metadata = TRUE;
   if (output->scale < 1.0)
     {
       g_autoptr (GeglBuffer) source = export_projection (image, 32, NULL, ! g_str_equal (output->format, "hdr"));
@@ -3354,7 +4127,7 @@ gimp_next_capture_patch (GimpImage           *image,
     g_hash_table_add (seen, destination_key (source));
   if (! recipe_destination (image, crop_path, seen, error) ||
       ! recipe_destination (image, mask_path, seen, error) ||
-      ! check_copy_path (mask_file, G_FILE_TYPE_REGULAR, crop_file, error))
+      ! check_copy_path (mask_file, G_FILE_TYPE_REGULAR, crop_file, image->gimp, image, error))
     return NULL;
 
   crop = render_region (image, layer, *bounds, 8);
@@ -3393,22 +4166,21 @@ gimp_next_capture_patch (GimpImage           *image,
   return g_steal_pointer (&digest);
 }
 
-/* Internal worker entry point for uncomposited 16-bit layer exports. */
-gboolean gimp_next_save_buffer_png (GimpImage   *image,
-                                    GeglBuffer  *buffer,
-                                    const gchar *path,
-                                    GError     **error);
-
 gboolean
-gimp_next_save_buffer_png (GimpImage   *image,
-                           GeglBuffer  *buffer,
-                           const gchar *path,
-                           GError     **error)
+gimp_next_save_layer_pixels (GimpImage    *image,
+                             GeglBuffer   *buffer,
+                             const gchar  *path,
+                             gint          bit_depth,
+                             const Babl   *raw_format,
+                             GError      **error)
 {
   GimpNextOutput png = { 0 };
 
+  if (raw_format)
+    return write_atomic_ex (image, path, NULL, buffer, raw_format, FALSE, FALSE, error);
+
   png.format = "png";
-  png.bit_depth = 16;
+  png.bit_depth = bit_depth;
   png.width = gegl_buffer_get_width (buffer);
   png.height = gegl_buffer_get_height (buffer);
   return write_atomic (image, path, &png, buffer, FALSE, error);
@@ -3539,23 +4311,70 @@ gimp_next_export_recipe (GimpImage           *image,
   return TRUE;
 }
 
-static void
-read_projection_pixels (GimpImage           *image,
-                        GimpPickable        *projection,
-                        const GeglRectangle *rect,
-                        gdouble              scale,
-                        const Babl          *format,
-                        guchar              *out_buf,
-                        gint                 out_stride)
+void
+gimp_next_projection_read_pixels (GimpImage           *image,
+                                  const GeglRectangle *rect,
+                                  gdouble              scale,
+                                  const Babl          *format,
+                                  guchar              *out_buf,
+                                  gint                 out_stride)
 {
-  if (scale < 0.9999)
+  GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
+
+  /* Render at full precision before downsampling. Evaluating operations at
+   * mip levels can reuse partially invalidated tiles after zooms or edits.
+   * Use the same output grid for a whole viewport and a sub-rectangle:
+   * GEGL's rounding depends on the requested region. Smaller blocks at
+   * very low zoom also bound the size of intermediate native buffers.
+   */
+  if (scale < 1.0)
     {
       GimpProjectable *projectable = GIMP_PROJECTABLE (image);
       GeglNode        *graph = gimp_projectable_get_graph (projectable);
+      gint             bpp = babl_format_get_bytes_per_pixel (format);
+      gint             tile = scale < 0.125 ? 128 : 256;
+      /* A fractional resampling footprint can cross into the next block.
+       * Give GEGL a trailing margin so the first read of an invalidated
+       * filter has the same edge pixels as a warm read. Even at half
+       * scale an odd-sized image ends in a fractional output pixel. */
+      gdouble          scaled_w = gimp_image_get_width (image) * scale;
+      gdouble          scaled_h = gimp_image_get_height (image) * scale;
+      gint             width = ceil (scaled_w);
+      gint             height = ceil (scaled_h);
+      gboolean         aligned = (scale == 0.5 || scale == 0.25 ||
+                                  scale == 0.125 || scale == 0.0625) &&
+                                 scaled_w == width && scaled_h == height;
+      gint             pitch = tile + (aligned ? 0 : 8);
+      g_autofree guchar *scratch = NULL;
+      gint             x, y;
 
       gimp_projectable_begin_render (projectable);
-      gegl_node_blit (graph, scale, rect, format, out_buf, out_stride,
-                      GEGL_BLIT_DEFAULT);
+      for (y = (rect->y / tile) * tile; y < rect->y + rect->height; y += tile)
+        for (x = (rect->x / tile) * tile; x < rect->x + rect->width; x += tile)
+          {
+            GeglRectangle block = { x, y, MIN (width - x, tile), MIN (height - y, tile) };
+            GeglRectangle part;
+            guchar       *dest;
+
+            if (! gegl_rectangle_intersect (&part, &block, rect))
+              continue;
+            block.width = MIN (width - x, pitch);
+            block.height = MIN (height - y, pitch);
+            dest = out_buf + (gsize) (part.y - rect->y) * out_stride + (part.x - rect->x) * bpp;
+            if (gegl_rectangle_equal (&part, &block))
+              gegl_node_blit (graph, scale, &block, format, dest, out_stride, GEGL_BLIT_DEFAULT);
+            else
+              {
+                gint row;
+
+                if (! scratch)
+                  scratch = g_malloc (pitch * pitch * bpp);
+                gegl_node_blit (graph, scale, &block, format, scratch, pitch * bpp, GEGL_BLIT_DEFAULT);
+                for (row = 0; row < part.height; row++)
+                  memcpy (dest + (gsize) row * out_stride,
+                          scratch + ((part.y - y + row) * pitch + part.x - x) * bpp, part.width * bpp);
+              }
+          }
       gimp_projectable_end_render (projectable);
       return;
     }
@@ -3589,24 +4408,22 @@ gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
                                         guchar              *out_buf,
                                         gint                 out_stride)
 {
-  GimpPickable       *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
   const Babl         *dst_format = babl_format ("R'G'B'A u8");
-  const Babl         *work_format = babl_format ("R'G'B'A float");
+  const Babl         *work_format = color_input_format (image);
   GimpColorTransform *transform = get_display_srgb_transform (image, work_format, dst_format, TRUE);
 
   if (transform && rect && rect->width > 0 && rect->height > 0)
     {
-      gint               work_stride = rect->width * 4 * (gint) sizeof (gfloat);
+      gint               work_stride = rect->width * babl_format_get_bytes_per_pixel (work_format);
       g_autofree guchar *work_buf = g_malloc ((gsize) work_stride * rect->height);
       gint               y;
 
       /* Keep the working space intact until the explicit ICC transform,
        * just as in the full-precision sampler.
        */
-      read_projection_pixels (image, projection, rect, scale,
-                              babl_format_with_space ("R'G'B'A float",
-                                                      gimp_image_get_layer_format (image, TRUE)),
-                              work_buf, work_stride);
+      const Babl *format = babl_format_with_space (babl_format_get_encoding (work_format),
+                                                   gimp_image_get_layer_format (image, TRUE));
+      gimp_next_projection_read_pixels (image, rect, scale, format, work_buf, work_stride);
       for (y = 0; y < rect->height; y++)
         gimp_color_transform_process_pixels (transform,
                                              work_format,
@@ -3616,7 +4433,7 @@ gimp_next_projection_read_rgba8_scaled (GimpImage           *image,
                                              (gsize) rect->width);
     }
   else
-    read_projection_pixels (image, projection, rect, scale, dst_format, out_buf, out_stride);
+    gimp_next_projection_read_pixels (image, rect, scale, dst_format, out_buf, out_stride);
 }
 
 gboolean

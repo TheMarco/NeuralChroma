@@ -11,7 +11,6 @@ Covers:
   - F12: mask.fromPng writes linear Y u8 values (50% gray == 128, not gamma-crushed ~55)
 """
 
-import json
 import os
 from pathlib import Path
 import struct
@@ -20,8 +19,7 @@ import sys
 import tempfile
 import zlib
 
-from test_m4_acceptance import Client
-from test_worker_protocol import HEADER, read_exact
+from test_m4_acceptance import Client, deep_png
 
 
 def make_float32_rgb_tiff(path: Path, width: int, height: int, rgb: tuple[float, float, float]) -> None:
@@ -79,26 +77,633 @@ def make_solid_png(path: Path, width: int, height: int, rgba: tuple[int, int, in
     path.write_bytes(png)
 
 
-def send_raw(client: Client, command: str, arguments: dict) -> dict:
-    client.sequence += 1
-    req = dict(
-        protocol=1,
-        session="v121",
-        requestId=str(client.sequence),
-        document=client.state.get("document"),
-        incarnation=client.state.get("incarnation", 0),
-        baseRevision=client.state.get("revision", -1),
-        command=command,
-        arguments=arguments,
-    )
-    msg = json.dumps(req).encode()
-    client.process.stdin.write(HEADER.pack(len(msg), 0) + msg)
-    client.process.stdin.flush()
-    size, length = HEADER.unpack(read_exact(client.process.stdout, HEADER.size))
-    resp = json.loads(read_exact(client.process.stdout, size))
-    if length:
-        read_exact(client.process.stdout, length)
-    return resp
+def check_batch_metadata(client: Client, jpeg: Path) -> None:
+    # A single EXIF Artist tag, carried through a real decode and resize.
+    artist = b"NeuralChroma test photographer"
+    exif = (b"Exif\0\0II*\0\x08\0\0\0"
+            + struct.pack("<HHHIII", 1, 315, 2, len(artist) + 1, 26, 0) + artist + b"\0")
+    data = jpeg.read_bytes()
+    source = jpeg.with_name("tagged.jpg")
+    source.write_bytes(data[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + data[2:])
+    for strip in (False, True):
+        dest = jpeg.with_name(f"export-{strip}.jpg")
+        client.call("batch.resizeExport", inputPath=str(source), destPath=str(dest),
+                    format="jpeg", maxLongEdge=20, stripMetadata=strip)
+        assert (artist in dest.read_bytes()) == (not strip)
+
+
+def check_jfif_resolution(client: Client, directory: Path) -> None:
+    """Retain physical print size even without an EXIF resolution tag."""
+    original = client.state
+    path = directory / "density.jpg"
+    client.call("document.create", width=32, height=20, resolutionX=243, resolutionY=137)
+    client.call("document.exportImage", destPath=str(path), format="jpeg", stripMetadata=True)
+    client.call("document.close")
+    raw = path.read_bytes()
+    assert raw[6:11] == b"JFIF\0" and struct.unpack(">BHH", raw[13:18]) == (1, 243, 137)
+    for data, expected in (
+        (raw, (243, 137)),
+        (raw[:13] + struct.pack(">BHH", 2, 95, 100) + raw[18:], (241.3, 254)),
+        (inject_exif_orientation_jpeg(raw, 6), (137, 243)),
+    ):
+        path.write_bytes(data)
+        snap = client.call("document.importImage", path=str(path))["snapshot"]
+        got = (snap["resolutionX"], snap["resolutionY"])
+        assert all(abs(a - b) < 0.01 for a, b in zip(got, expected)), (got, expected)
+        client.call("document.close")
+    client.state = original
+
+
+def check_hdr_exports(client: Client, source: Path) -> None:
+    """Omitting bitDepth must not clip float highlights during resampling."""
+    direct, recipe, batch = [source.with_name(name + ".hdr") for name in ("direct", "recipe", "batch")]
+    result = client.call("document.exportImage", destPath=str(direct), format="hdr")
+    assert not result["hasAlpha"]
+    client.call("export.recipeRun", source={"kind": "document"},
+                outputs=[{"destPath": str(recipe), "format": "hdr", "scale": 0.5}])
+    client.call("batch.resizeExport", inputPath=str(source), destPath=str(batch),
+                format="hdr", maxLongEdge=16)
+    original = client.state
+    for path, size in [(direct, 32), (recipe, 16), (batch, 16)]:
+        client.call("document.importImage", path=str(path))
+        assert (client.state["width"], client.state["height"]) == (size, size)
+        assert client.sample(size // 2, size // 2)["documentRgba"][0] > 2.0, path
+        client.call("document.close")
+        client.state = original
+
+
+def check_rgbe_scanlines(client: Client, directory: Path) -> None:
+    """Plain RGBE blue can start with 2, 2 just like a compressed scanline."""
+    call = client.call
+    target = directory / "blue.hdr"
+    for width in (3, 16):
+        layer = call("document.create", width=width, height=2)["snapshot"]["layers"][0]["id"]
+        call("layer.fill", layerId=layer, colorHex="#2222ff")
+        call("document.exportImage", destPath=str(target), format="hdr")
+        call("document.close")
+        call("document.importImage", path=str(target))
+        assert client.pixel(0, 0) == client.pixel(width - 1, 1) == bytes((34, 34, 255, 255))
+        call("document.close")
+
+    # The same swatch encoded as modern per-channel RLE.
+    header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 16\n"
+    row = bytes((2, 2, 0, 16, 144, 2, 144, 2, 144, 128, 144, 129))
+    target.write_bytes(header + row * 2)
+    call("document.importImage", path=str(target))
+    assert client.pixel(15, 1) == bytes((34, 34, 255, 255))
+    call("document.close")
+    corrected = header.replace(b"FORMAT=", b"EXPOSURE=0.5\nCOLORCORR=1 0.8 0.6\nFORMAT=")
+    target.write_bytes(corrected + bytes((128, 128, 128, 129)) * 32)
+    call("document.importImage", path=str(target))
+    assert client.pixel(0, 0) == bytes((188, 170, 149, 255))
+    call("document.close")
+    target.write_bytes(header + bytes((128, 0, 0, 129)) * 31)
+    call("document.importImage", path=str(target), error="FAILED")
+
+
+def check_layer_export_destinations(client: Client, directory: Path) -> None:
+    call = client.call
+    width, height = 513, 515  # Cross a raw transfer strip with a partial final row block.
+    layer = call("document.create", width=width, height=height)["snapshot"]["layers"][0]["id"]
+    call("layer.fill", layerId=layer, colorHex="#0080ff")
+    call("mask.add", layerId=layer, init="white")
+    project = directory / "source.xcf"
+    saved = call("document.save", destPath=str(project))["snapshot"]
+    original = project.read_bytes()
+    targets = [project]
+    if os.name == "posix":
+        alias = directory / "alias.png"
+        os.link(project, alias)
+        targets.append(alias)
+    for target in targets:
+        for options in ({}, {"mask": True}, {"raw": True}, {"bitDepth": 16}, {"mask": True, "raw": True}):
+            call("layer.exportPng", layerId=layer, path=str(target), error="INVALID_ARGUMENT", **options)
+        call("edit.copyToPng", layerId=layer, path=str(target), cut=True, error="INVALID_ARGUMENT")
+        assert target.read_bytes() == original
+    raw = directory / "layer.rgba"
+    call("layer.exportPng", layerId=layer, path=str(raw), raw=True)
+    assert raw.read_bytes() == bytes((0, 128, 255, 255)) * (width * height)
+    assert call("document.snapshot")["snapshot"] == saved
+    assert not list(directory.glob(".gimp-next-*.tmp"))
+    call("document.close")
+
+
+def check_other_open_files(client: Client, directory: Path) -> None:
+    call = client.call
+    project = directory / "first.xcf"
+    alias = directory / "alias-to-first.xcf"
+    raster = directory / "source.png"
+    unused = directory / "recipe-first.png"
+    call("document.create", width=31, height=19, background="white")
+    first = call("document.save", destPath=str(project))["snapshot"]
+    call("document.exportImage", destPath=str(raster), format="png")
+    os.link(project, alias)
+    second = call("document.importImage", path=str(raster))["snapshot"]
+    third = call("document.create", width=12, height=12)["snapshot"]
+    layer = third["layers"][0]["id"]
+    call("layer.fill", layerId=layer, colorHex="#774422")
+    edited = client.state
+    originals = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (project, alias, raster)}
+    for command, args in [
+        ("document.save", dict(destPath=str(project))),
+        ("document.saveCopy", dict(destPath=str(alias))),
+        ("layer.exportPng", dict(path=str(project), layerId=layer, raw=True)),
+        ("edit.copyToPng", dict(path=str(raster), layerId=layer, cut=True)),
+        ("edit.copyToPng", dict(path=str(alias), merged=True)),
+        ("document.exportImage", dict(destPath=str(raster), format="png")),
+        ("export.recipeRun", dict(source={"kind": "document"}, outputs=[
+            dict(destPath=str(unused), format="png"), dict(destPath=str(raster), format="png")])),
+        ("batch.resizeExport", dict(inputPath=str(project), destPath=str(raster), format="png", dryRun=True)),
+        ("batch.resizeExport", dict(inputPath=str(project), destPath=str(raster), format="png")),
+    ]:
+        call(command, **args, error="INVALID_ARGUMENT")
+        assert not unused.exists(), "recipe wrote the first output before validating all destinations"
+        assert call("document.snapshot")["snapshot"] == edited
+        for path, expected in originals.items():
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == expected, (command, path)
+    # An external move leaves the open project owning its original location,
+    # even though there is no longer an inode to compare against.
+    folder_link = directory / "linked"
+    folder_link.symlink_to(directory, target_is_directory=True)
+    moved = project.rename(directory / "moved.xcf")
+    for target in (folder_link / project.name, directory / "FIRST.XCF"):
+        call("document.saveCopy", destPath=str(target), error="INVALID_ARGUMENT")
+        assert not target.exists()
+    sibling = directory / "elsewhere"
+    sibling.mkdir()
+    call("document.saveCopy", destPath=str(sibling / project.name))
+    assert (sibling / project.name).exists()
+    moved.rename(project)
+    call("document.close")
+    client.state = second
+    call("document.exportImage", destPath=str(raster), format="png", allowOverwriteSource=True)
+    call("document.close")
+    client.state = first
+    call("document.save")
+    call("document.close")
+
+
+def check_color_modes(client: Client, directory: Path) -> None:
+    call = client.call
+    call("document.create", width=96, height=90, background="white")
+    layer = client.state["layers"][0]["id"]
+    call("layer.fill", layerId=layer, colorHex="#805a3c")
+
+    def reject(command, **args):
+        state = client.state
+        pixels = client.projection()
+        call(command, error="INVALID_ARGUMENT", **args)
+        assert call("document.snapshot")["snapshot"] == state and client.projection() == pixels
+
+    call("image.convertPrecision", precision="u16")
+    reject("image.convertMode", mode="indexed")
+    call("history.undo")
+    call("layer.create", kind="group", name="Folder")
+    reject("image.convertMode", mode="indexed")
+    call("history.undo")
+    call("image.convertMode", mode="grayscale")
+    gray = client.state
+    before = client.projection()
+    call("image.convertMode", mode="indexed")
+    indexed = client.state
+    assert indexed["colorProfile"]["baseType"] == "indexed"
+    assert indexed["history"]["undoDepth"] == gray["history"]["undoDepth"] + 1
+    reject("image.convertPrecision", precision="u16")
+    call("image.convertMode", mode="indexed")
+    assert client.state == indexed
+    call("history.undo")
+    assert client.state["colorProfile"] == gray["colorProfile"] and client.projection() == before
+    call("history.undo")
+    call("text.create", content="RGB", fontSize=18, x=20, y=20, colorHex="#00ff00")
+    call("image.convertMode", mode="indexed", maxColors=16)
+    assert client.state["layers"][0]["kind"] == "text"
+    rendered = client.projection()
+    call("history.undo")
+    call("history.redo")
+    assert client.projection() == rendered
+    call("document.close")
+
+    # Warm the indexed-to-float conversion on a masked layer, then
+    # replace the palette. Every index must use the current table.
+    layer = call("document.create", width=256, height=256)["snapshot"]["layers"][0]["id"]
+    call("paint.gradient", layerId=layer, startX=0, startY=0, endX=255, endY=0,
+         fgHex="#000000", bgHex="#ffffff")
+    call("mask.add", layerId=layer, init="white")
+    call("image.convertMode", mode="indexed")
+    original = client.projection()
+    assert len(set(original[::4])) > 32
+    call("image.convertMode", mode="indexed", maxColors=8)
+    reduced = client.projection()
+    assert len(set(reduced[::4])) <= 8
+    call("history.undo")
+    assert client.projection() == original
+    call("history.redo")
+    assert client.projection() == reduced
+    path = directory / "reduced.xcf"
+    call("document.saveCopy", destPath=str(path))
+    call("document.close")
+    call("document.open", path=str(path))
+    assert client.projection() == reduced
+    call("document.close")
+
+
+def check_webp_profile(client: Client, directory: Path) -> None:
+    """Samples and the WebP ICC tag must describe the same color space."""
+    call = client.call
+    for profile in ("adobe-rgb", "linear-srgb"):
+        layer = call("document.create", width=64, height=32)["snapshot"]["layers"][0]["id"]
+        call("layer.fill", layerId=layer, colorHex="#d14030")
+        call("image.colorProfile", action="assign", preset=profile)
+        expected = client.sample(16, 16)["srgb8"]
+        original = client.state
+        for strip in (False, True):
+            path = directory / f"{profile}-{strip}.webp"
+            call("document.exportImage", destPath=str(path), format="webp", quality=100,
+                 stripMetadata=strip)
+            assert b"ICCP" in path.read_bytes()
+            call("document.importImage", path=str(path))
+            actual = client.sample(16, 16)["srgb8"]
+            assert max(abs(x - y) for x, y in zip(actual, expected)) <= 5, (profile, actual, expected)
+            call("document.close")
+            client.state = original
+            assert client.sample(16, 16)["srgb8"] == expected
+        call("document.close")
+
+
+def check_indexed_profiles(client: Client, directory: Path) -> None:
+    call = client.call
+    for action in ("assign", "convert"):
+        layer = call("document.create", width=80, height=64)["snapshot"]["layers"][0]["id"]
+        call("layer.fill", layerId=layer, colorHex="#b17022")
+        call("image.convertMode", mode="indexed")
+        original = client.projection()
+        call("image.colorProfile", action=action, preset="adobe-rgb")
+        tagged = client.projection()
+        if action == "assign":
+            assert tagged != original
+            assert [round(v * 255) for v in client.sample(1, 1)["documentRgba"]] == [177, 112, 34, 255]
+        else:
+            assert max(abs(a - b) for a, b in zip(original, tagged)) <= 2
+        call("history.undo")
+        assert client.projection() == original
+        call("history.redo")
+        assert client.projection() == tagged
+        for mode in ("indexed", "rgb"):
+            if mode == "rgb":
+                call("image.convertMode", mode=mode)
+                assert client.projection() == tagged
+            path = directory / f"profile-{action}-{mode}.xcf"
+            call("document.saveCopy", destPath=str(path))
+            if mode == "indexed":
+                # Stock GIMP interprets colors in the working space in
+                # effect when it reads PROP_COLORMAP. The ICC parasite
+                # therefore has to precede the palette on disk.
+                raw = path.read_bytes()
+                pos = 30 if raw[9:10] == b"v" and int(raw[10:13]) >= 4 else 26
+                properties = []
+                while True:
+                    kind, size = struct.unpack_from(">II", raw, pos)
+                    if kind == 0:
+                        break
+                    properties.append(kind)
+                    pos += 8 + size
+                assert properties.index(21) < properties.index(1)
+            call("document.close")
+            call("document.open", path=str(path))
+            assert client.projection() == tagged, (mode, action)
+        call("document.close")
+
+
+def check_soft_proof(client: Client, directory: Path) -> None:
+    call = client.call
+    layer = call("document.create", width=96, height=72)["snapshot"]["layers"][0]["id"]
+    call("paint.gradient", layerId=layer, startX=0, startY=0, endX=95, endY=0,
+         fgHex="#10208c", bgHex="#e58055")
+    call("image.colorProfile", action="assign", preset="adobe-rgb")
+    working = client.state["colorProfile"]
+    original = client.projection()
+    call("image.colorProfile", action="softProof", preset="srgb", intent="absolute", bpc=True)
+    proofed = client.state["colorProfile"]
+    assert proofed["simulationName"] and proofed["name"] == working["name"]
+    preview = client.projection()
+    call("history.undo")
+    assert client.state["colorProfile"] == working and client.projection() == original
+    call("history.redo")
+    assert client.state["colorProfile"] == proofed and client.projection() == preview
+
+    def reopen_twice(name, profile, pixels):
+        for index in range(2):
+            path = directory / f"{name}-{index}.xcf"
+            call("document.saveCopy", destPath=str(path))
+            call("document.close")
+            call("document.open", path=str(path))
+            assert client.state["colorProfile"] == profile
+            assert client.projection() == pixels and not client.state["dirty"]
+
+    reopen_twice("web-proof", proofed, preview)
+    call("image.colorProfile", action="softProof", preset="none")
+    assert client.projection() == original
+    call("image.convertMode", mode="grayscale")
+    if Path("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc").is_file():
+        gray = client.projection()
+        sample = client.sample(35, 10)["srgb8"]
+        call("image.colorProfile", action="softProof", preset="cmyk", intent="absolute", bpc=False)
+        press = client.projection()
+        assert press != gray and client.sample(35, 10)["srgb8"] == sample
+        call("image.colorProfile", action="softProof", preset="cmyk", intent="relative", bpc=True)
+        relative = client.projection()
+        call("history.undo")
+        assert client.projection() == press
+        call("history.redo")
+        assert client.projection() == relative
+        reopen_twice("gray-proof", client.state["colorProfile"], relative)
+        path = directory / "gray.png"
+        call("document.exportImage", format="png", destPath=str(path))
+        call("document.close")
+        call("document.importImage", path=str(path))
+        assert client.projection() == gray
+    call("document.close")
+
+
+def check_rotated_text(client: Client, directory: Path) -> None:
+    call = client.call
+    call("document.create", width=320, height=320, background="transparent")
+    empty = client.projection()
+    layer = call("text.create", content="Studio 42", fontSize=32, colorHex="#942420",
+                 rotation=90, anchorX="center", anchorY="middle", x=160, y=160)["layerId"]
+    title = client.state["layers"][0]
+    assert title["kind"] == "text" and title["height"] > title["width"]
+    original = client.projection()
+    assert sum(bool(a) for a in original[3::4]) > 100
+    call("history.undo")
+    assert client.projection() == empty
+    call("history.redo")
+    assert client.projection() == original
+    call("mask.add", layerId=layer, init="white")
+    for command, args in [("image.convertPrecision", dict(precision="u16")),
+                          ("image.convertMode", dict(mode="grayscale")),
+                          ("layer.rasterize", dict(layerId=layer))]:
+        call(command, **args)
+        converted = client.projection()
+        assert converted[3::4] == original[3::4], command
+        call("history.undo")
+        assert client.projection() == original
+        restored = client.state["layers"][0]
+        assert restored["kind"] == "text" and restored["hasMask"]
+    project = str(directory / "title.xcf")
+    call("document.saveCopy", destPath=project)
+    call("document.close")
+    loaded = call("document.open", path=project)["snapshot"]
+    assert not loaded["warnings"] and client.projection() == original
+    assert abs(loaded["layers"][0]["text"]["rotation"] - 90) < 1e-6
+    layer = loaded["layers"][0]["id"]
+    call("text.update", layerId=layer, content="Studio 24")
+    changed = client.projection()
+    assert changed != original and changed != empty
+    assert client.state["layers"][0]["height"] > client.state["layers"][0]["width"]
+    call("history.undo")
+    assert client.projection() == original
+    call("history.redo")
+    assert client.projection() == changed
+    call("document.close")
+
+
+def check_masked_text(client: Client, directory: Path) -> None:
+    call = client.call
+    call("document.create", width=300, height=220, background="white")
+    layer = call("text.create", content="Studio 42", x=30, y=55, fontSize=30,
+                 colorHex="#086956")["layerId"]
+    call("mask.add", layerId=layer, init="alpha")
+    raw = directory / "text-mask.raw"
+
+    def capture():
+        call("layer.exportPng", layerId=layer, mask=True, raw=True, path=str(raw))
+        return raw.read_bytes(), client.projection()
+
+    previous = capture()
+    changes = [dict(colorHex="#3fe493"), dict(fontSize=17), dict(content="ÆStudio 42"),
+               dict(letterSpacing=4, justify="right")]
+    for edit in changes:
+        before = capture()
+        call("text.update", layerId=layer, **edit)
+        after = capture()
+        call("history.undo")
+        assert capture() == before
+        call("history.redo")
+        assert capture() == after
+    call("history.jump", direction="undo", steps=len(changes))
+    assert capture() == previous
+    call("history.jump", direction="redo", steps=len(changes))
+    assert capture() == after
+    call("document.close")
+
+
+def check_shape_edits(client: Client, directory: Path) -> None:
+    call = client.call
+    call("document.create", width=320, height=270, background="white")
+    layer = call("shape.create", kind="rect", x=103, y=82, width=80, height=60)["layerId"]
+    call("mask.add", layerId=layer, init="white")
+    before = client.projection()
+    call("shape.update", layerId=layer, x=210)
+    assert client.pixel(240, 100) == before[4 * (100 * 320 + 133):4 * (100 * 320 + 134)]
+    call("history.undo")
+    assert client.projection() == before
+    history = client.state["history"]["undoDepth"]
+    call("shape.update", layerId=layer, width=132, height=112, strokeEnabled=True)
+    after = client.projection()
+    updated = client.state["layers"][0]
+    assert client.state["history"]["undoDepth"] == history + 1
+    raw = directory / "mask.raw"
+    call("layer.exportPng", layerId=layer, path=str(raw), mask=True, raw=True)
+    assert raw.stat().st_size == updated["width"] * updated["height"]
+    assert client.pixel(181, 140) == before[4 * (140 * 320 + 181):4 * (140 * 320 + 182)]
+    call("history.undo")
+    assert client.projection() == before
+    call("history.redo")
+    assert client.projection() == after
+    project = str(directory / "shapes.xcf")
+    call("document.saveCopy", destPath=project)
+    call("document.close")
+    reopened = call("document.open", path=project)["snapshot"]
+    assert reopened["layers"][0]["hasMask"] and not reopened["warnings"]
+    assert client.projection() == after
+
+    path = call("shape.create", kind="path", svgPath="M120 80 h60 v50 h-60 Z")["layerId"]
+    call("layer.translate", layerId=path, dx=15, dy=14)
+    for color in ("#ac2111", "#eecc00"):
+        call("shape.update", layerId=path, fillHex=color)
+        assert client.pixel(193, 140) == bytes.fromhex(color[1:] + "ff")
+    previous = client.state
+    for patch in (dict(kind="invalid"), dict(fillOpacity=2), dict(strokeEnabled="true"),
+                  dict(rotation=4500), dict(lineJoin="invalid"), dict(fillGradient=False),
+                  dict(dashArray=[0, 0])):
+        call("shape.update", layerId=path, error="INVALID_ARGUMENT", **patch)
+        assert call("document.snapshot")["snapshot"] == previous
+
+    # A quarter-turn followed by translation must not drift by a pixel
+    # when the shape is rendered again with the same style.
+    box = call("shape.create", kind="rounded-rect", x=81, y=24, width=83, height=99,
+               rotation=90, fillHex="#90e178")["layerId"]
+    call("mask.add", layerId=box, init="alpha")
+    call("layer.translate", layerId=box, dx=5, dy=11)
+    before = client.projection()
+    previous = client.state["layers"][0]
+    call("shape.update", layerId=box, fillHex="#90e178")
+    assert client.state["layers"][0] == previous
+    assert client.projection() == before
+    call("document.close")
+
+
+def check_nested_selection(client: Client) -> None:
+    call = client.call
+    call("document.create", width=32, height=16, background="white")
+    group = call("layer.create", kind="group", name="Masked", position=0)["layerId"]
+    child = call("layer.create", kind="layer", name="Red", parentId=group, position=0)["layerId"]
+    call("layer.fill", layerId=child, colorHex="#ff0000")
+    call("mask.add", layerId=group, init="black")
+    background = client.state["layers"][-1]["id"]
+    assert call("layer.pickAt", x=8, y=4)["layerId"] == background
+    call("mask.setDisabled", layerId=group, disabled=True)
+    assert call("layer.pickAt", x=8, y=4)["layerId"] == child
+    call("history.undo")
+    assert call("layer.pickAt", x=8, y=4)["layerId"] == background
+    original = client.state
+    pixels = client.projection()
+    for cmd in ["layer.groupSelected", "layer.mergeSelected"]:
+        call(cmd, layerIds=[child, group, child])
+        assert client.projection() == pixels, f"{cmd} removed the child from its masked group"
+        assert len(client.state["layers"]) == 2
+        assert client.state["history"]["undoDepth"] == original["history"]["undoDepth"] + 1
+        call("history.undo")
+        assert client.state["layers"] == original["layers"]
+    call("document.close")
+
+
+def check_clipboard_precision(client: Client, directory: Path) -> None:
+    call = client.call
+    src, clip, raw = (directory / p for p in ("deep-copy.png", "clip.png", "pasted.raw"))
+    src.write_bytes(deep_png())
+    layer = call("document.importImage", path=str(src))["snapshot"]["layers"][0]["id"]
+    call("select.rect", x=1, y=2, width=16, height=8)
+    call("edit.copyToPng", path=str(clip), layerId=layer)
+    assert clip.read_bytes()[24] == 8
+    original = client.projection()
+    rect = call("edit.copyToPng", path=str(clip), layerId=layer, cut=True, preserveDepth=True)
+    assert clip.read_bytes()[24] == 16
+    pasted = call("layer.pastePng", path=str(clip), x=rect["x"], y=rect["y"])["layerId"]
+    call("layer.exportPng", path=str(raw), layerId=pasted, raw=True, bitDepth=16)
+    assert raw.read_bytes() == struct.pack("=4H", 12345, 34567, 56789, 65535) * (16 * 8)
+    assert client.projection() == original
+    call("history.undo")
+    call("history.undo")
+    assert client.projection() == original
+    call("document.close")
+
+
+def check_mask_png_coverage(client: Client, directory: Path) -> None:
+    """PNG samples represent mask coverage directly, even at 16 bits."""
+    call = client.call
+    source = directory / "gradient.png"
+    source.write_bytes(deep_png())
+    layer = call("document.importImage", path=str(source))["snapshot"]["layers"][0]["id"]
+    call("mask.fromPng", layerId=layer, path=str(source))
+    mask = directory / "exported-mask.png"
+    raw = directory / "mask.u16"
+
+    def coverage():
+        call("layer.exportPng", layerId=layer, mask=True, path=str(raw), raw=True, bitDepth=16)
+        return struct.unpack("=512H", raw.read_bytes())
+
+    before = coverage()
+    assert any(v % 257 for v in before), "fixture must exercise the low bits"
+    call("layer.exportPng", layerId=layer, mask=True, path=str(mask), preserveDepth=True)
+    assert mask.read_bytes()[24] == 16
+    call("mask.fromPng", layerId=layer, path=str(mask))
+    assert max(abs(a - b) for a, b in zip(before, coverage())) <= 1
+    call("document.close")
+
+
+def check_cancel_selected_paint(client: Client) -> None:
+    """An aborted stroke must release its selection buffer before GEGL exits."""
+    call = client.call
+    layer = call("document.create", width=127, height=129, background="white")["snapshot"]["layers"][0]
+    call("select.ellipse", x=3, y=5, width=106, height=89, feather=2)
+    before, pixels = client.state, client.projection()
+    for x in (45, 124):  # Inside and outside the selection.
+        stroke = call("paint.begin", layerId=layer["id"], component="layer", tool="brush",
+                      brushSize=5, hardness=1, colorHex="#ff0000", pressureToOpacity=False,
+                      coords=dict(x=x, y=49, pressure=1))["strokeId"]
+        assert call("paint.cancel", strokeId=stroke)["snapshot"] == before
+        assert client.projection() == pixels
+    call("document.close")
+
+
+def check_offset_transforms(client: Client) -> None:
+    """A transformed layer must vacate its old pixels, including partial edge tiles."""
+    call = client.call
+    for command, direction, w, h in [("image.flip", "vertical", 129, 257),
+                                      ("image.rotate90", "cw", 129, 129)]:
+        layer = call("document.create", width=w, height=h, background="white")["snapshot"]["layers"][0]
+        call("layer.translate", layerId=layer["id"], dx=-5, dy=5)
+        before = client.projection()
+        assert before[-4*w:-4*w+4] == b"\xff" * 4
+        for op, args in [(command, {"direction": direction}), ("history.undo", {}),
+                         ("history.redo", {}), ("history.jump", {"direction": "undo", "steps": 1})]:
+            changed = call(op, **args)
+            assert any(r["x"] == 0 and r["y"] + r["height"] == h for r in changed["dirtyRegions"])
+            if op in ("history.undo", "history.jump"):
+                assert client.projection() == before
+            else:
+                assert client.projection() == before[5*w*4:] + bytes(5*w*4)
+        call("document.close")
+
+
+def check_clip_geometry(client: Client, directory: Path) -> None:
+    """The internal clip filter must follow size changes and their undo entries."""
+    call = client.call
+    base = call("document.create", width=64, height=255)["snapshot"]["layers"][0]["id"]
+    call("layer.fill", layerId=base, colorHex="#0000ff")
+    overlay = call("layer.create", kind="layer", name="Overlay", position=0)["layerId"]
+    call("layer.fill", layerId=overlay, colorHex="#ff0000")
+    call("layer.setClipping", layerId=overlay, clipped=True)
+    for command, args, width, height in [
+        ("image.rotate90", {"direction": "cw"}, 255, 64),
+        ("history.undo", {}, 64, 255),
+        ("history.redo", {}, 255, 64),
+        ("image.scale", {"width": 290, "height": 110, "interpolation": "none"}, 290, 110),
+        ("history.undo", {}, 255, 64),
+        ("history.redo", {}, 290, 110),
+    ]:
+        call(command, **args)
+        assert (client.state["width"], client.state["height"]) == (width, height)
+        assert client.projection() == bytes((255, 0, 0, 255)) * (width * height), command
+    call("document.close")
+
+    # Clipping an opaque RGB layer adds alpha. Undo must restore the
+    # original layer format along with the composite mode in one step.
+    source = directory / "opaque.png"
+    source.write_bytes(deep_png())
+    base = call("document.importImage", path=str(source))["snapshot"]["layers"][0]["id"]
+    for command, args in [("layer.rotate90", dict(direction="cw")),
+                          ("paint.gradient", dict(startX=0, startY=8, endX=32, endY=8))]:
+        before = client.state
+        pixels = client.projection()
+        call(command, layerId=base, **args)
+        assert client.state["history"]["undoDepth"] == before["history"]["undoDepth"] + 1, command
+        call("history.undo")
+        assert client.state["layers"] == before["layers"] and client.projection() == pixels, command
+    overlay = call("layer.duplicate", layerId=base)["layerId"]
+    call("layer.fill", layerId=overlay, colorHex="#ff0000")
+    original = client.state["layers"]
+    assert not original[0]["hasAlpha"]
+    call("layer.setLockContent", layerId=overlay, component="layer", locked=True)
+    call("layer.setClipping", layerId=overlay, clipped=True, error="TARGET_LOCKED")
+    call("layer.setLockContent", layerId=overlay, component="layer", locked=False)
+    call("layer.setClipping", layerId=overlay, clipped=True)
+    assert client.pixel(8, 8) == bytes((255, 0, 0, 255))
+    call("history.undo")
+    assert client.state["layers"] == original
+    call("document.close")
 
 
 def main() -> None:
@@ -116,19 +721,35 @@ def main() -> None:
         ) as proc:
             try:
                 client = Client(proc)
+                check_cancel_selected_paint(client)
+                check_offset_transforms(client)
+                check_clip_geometry(client, tmp_dir)
+                check_shape_edits(client, tmp_dir)
+                check_masked_text(client, tmp_dir)
+                check_rotated_text(client, tmp_dir)
+                check_color_modes(client, tmp_dir)
+                check_indexed_profiles(client, tmp_dir)
+                check_webp_profile(client, tmp_dir)
+                check_soft_proof(client, tmp_dir)
+                check_nested_selection(client)
+                check_rgbe_scanlines(client, tmp_dir)
+                check_mask_png_coverage(client, tmp_dir)
+                check_clipboard_precision(client, tmp_dir)
+                check_layer_export_destinations(client, tmp_dir)
+                check_other_open_files(client, tmp_dir)
 
                 created = client.call(
                     "document.create",
                     name="V121Reg",
                     width=64,
                     height=64,
-                    fill="white",
+                    background="white",
                 )
                 base_layer = created["snapshot"]["layers"][0]["id"]
 
                 # D8: Wrong JSON types for string fields must return structured errors and NOT SIGSEGV
                 bad_calls = [
-                    ("document.create", {"name": "Bad", "width": 32, "height": 32, "fill": 123}),
+                    ("document.create", {"name": "Bad", "width": 32, "height": 32, "background": 123}),
                     ("layer.create", {"kind": None, "name": "BadKind"}),
                     ("layer.setMode", {"layerId": base_layer, "mode": 42}),
                     ("image.convertMode", {"mode": None}),
@@ -136,8 +757,7 @@ def main() -> None:
                     ("layer.addAdjustment", {"kind": None}),
                 ]
                 for cmd, args in bad_calls:
-                    env = send_raw(client, cmd, args)
-                    assert env.get("ok") is False, f"D8 expected error for {cmd}({args}), got {env}"
+                    client.call(cmd, error="INVALID_ARGUMENT", **args)
                     assert proc.poll() is None, f"D8 worker crashed on {cmd}({args})!"
 
                 # Verify worker still alive & responsive after malformed calls
@@ -201,11 +821,10 @@ def main() -> None:
                 n_layers_before = len(cb["snapshot"]["layers"])
                 for cmd, args in [
                     ("layer.addAdjustment", {"kind": "exposure", "afterLayerId": "nonexistent-layer"}),
-                    ("layer.frequencySeparation", {"layerId": "nonexistent-layer", "radius": 3.0}),
+                    ("image.frequencySeparation", {"layerId": "nonexistent-layer", "radius": 3.0}),
                     ("select.byRange", {"layerId": "nonexistent-layer", "range": "highlights"}),
                 ]:
-                    env = send_raw(client, cmd, args)
-                    assert env.get("ok") is False, f"F10 expected failure for {cmd}, got {env}"
+                    client.call(cmd, error="INVALID_TARGET", **args)
                 snap_after = client.call("document.snapshot")["snapshot"]
                 assert snap_after["revision"] == rev_before, "F10 failed command mutated revision"
                 assert len(snap_after["layers"]) == n_layers_before, "F10 failed command mutated layer list"
@@ -303,14 +922,28 @@ def main() -> None:
 
                 inside = client.call("color.sample", x=32, y=32)["srgb8"]
                 outside = client.call("color.sample", x=5, y=5)["srgb8"]
+                assert client.call("layer.pickAt", x=32.5, y=32.5)["layerId"] == ov_id
+                assert client.call("layer.pickAt", x=5.5, y=5.5)["layerId"] == clip_bg
                 assert inside[0] > 230 and inside[1] < 25 and inside[2] < 25, (
                     f"Clipped overlay inside base square should be RED, got {inside}"
                 )
                 assert outside[0] > 240 and outside[1] > 240 and outside[2] > 240, (
                     f"Clipped overlay outside base square over opaque white bg MUST be WHITE (not leaked red!), got {outside}"
                 )
+                # Batch opens XCF without registering an editor tab. Compare all pixels.
+                clip_xcf = tmp_dir / "clipped.xcf"
+                clip_png = tmp_dir / "clipped.png"
+                client.call("document.saveCopy", destPath=str(clip_xcf))
+                before_batch = client.state
+                expected_pixels = client.projection()
+                client.call("batch.resizeExport", inputPath=str(clip_xcf), destPath=str(clip_png), format="png")
+                client.call("document.importImage", path=str(clip_png))
+                assert client.projection() == expected_pixels
+                client.call("document.close")
+                client.state = before_batch
                 # Unclipping must non-destructively restore full red overlay outside the square
                 client.call("layer.setClipping", layerId=ov_id, clipped=False)
+                assert client.call("layer.pickAt", x=5.5, y=5.5)["layerId"] == ov_id
                 outside_unclipped = client.call("color.sample", x=5, y=5)["srgb8"]
                 assert outside_unclipped[0] > 230 and outside_unclipped[1] < 25, (
                     f"Unclipped overlay should restore full red, got {outside_unclipped}"
@@ -325,6 +958,8 @@ def main() -> None:
                 client.call("select.clear")
                 raw_jpg = tmp_dir / "raw_40x20.jpg"
                 client.call("document.exportImage", destPath=str(raw_jpg), format="jpeg", quality=98)
+                check_batch_metadata(client, raw_jpg)
+                check_jfif_resolution(client, tmp_dir)
                 exif_jpg = tmp_dir / "sideways_exif6.jpg"
                 exif_jpg.write_bytes(inject_exif_orientation_jpeg(raw_jpg.read_bytes(), 6))
 
@@ -340,7 +975,7 @@ def main() -> None:
 
                 # v1.2.2-C: 32-bit float TIFF must import at 32-bit float precision (NOT 8-bit!) preserving HDR > 1.0
                 hdr_tif = tmp_dir / "hdr_float32.tif"
-                make_float32_rgb_tiff(hdr_tif, 16, 16, (2.5, 0.5, 0.25))
+                make_float32_rgb_tiff(hdr_tif, 32, 32, (2.5, 0.5, 0.25))
                 imp_tif = client.call("document.importImage", path=str(hdr_tif))
                 tif_snap = imp_tif["snapshot"]
                 assert tif_snap["precision"] in ("float-linear", "float-non-linear"), (
@@ -350,6 +985,7 @@ def main() -> None:
                 assert hdr_px[0] > 2.0 and abs(hdr_px[1] - 0.5) < 0.05, (
                     f"32-bit float TIFF must preserve HDR values > 1.0, got {hdr_px}"
                 )
+                check_hdr_exports(client, hdr_tif)
 
                 # v1.4.2-A: Non-undoable blend mode hover preview + baselineMode commit (preserves Redo & Undo!)
                 ux_doc = client.call(

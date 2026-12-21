@@ -380,6 +380,7 @@ export interface LayerTextInfo {
   content: string;
   font: string;
   fontSize: number;
+  rotation?: number;
   colorHex: string;
   lineSpacing?: number;
   letterSpacing?: number;
@@ -1676,8 +1677,12 @@ export async function clipboardWritePng(path: string): Promise<boolean> {
   return invoke<boolean>("clipboard_write_png", { path });
 }
 
-export async function clipboardReadPng(): Promise<string | null> {
-  return invoke<string | null>("clipboard_read_png");
+export async function clipboardReadPng(previousPath?: string): Promise<string | null> {
+  return invoke<string | null>("clipboard_read_png", { previousPath });
+}
+
+export async function clipboardReleasePng(path: string): Promise<void> {
+  await invoke<void>("clipboard_release_png", { path }).catch(() => {});
 }
 
 export interface ImportedPsdLayer {

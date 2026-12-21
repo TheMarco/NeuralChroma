@@ -23,7 +23,6 @@ interface ColorProfileDialogProps {
   open: boolean;
   doc: DocumentSnapshot | null;
   busy: boolean;
-  simulationLabel: string;
   onClose: () => void;
   onConvertMode: (mode: ColorModeOption) => Promise<void>;
   onConvertPrecision: (precision: PrecisionOption) => Promise<void>;
@@ -40,7 +39,6 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
   open,
   doc,
   busy,
-  simulationLabel,
   onClose,
   onConvertMode,
   onConvertPrecision,
@@ -64,10 +62,18 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
   if (!open || !doc) return null;
 
   const baseType = doc.colorProfile?.baseType ?? (doc.colorProfile?.isRgb === false ? "grayscale" : "rgb");
-  const isCmykProof = Boolean(doc.colorProfile?.isCmykProof || simulationLabel.toLowerCase().includes("cmyk"));
-  const activeSimLabel = simulationLabel || doc.colorProfile?.simulationName || "";
+  const activeSimLabel = doc.colorProfile?.simulationName ?? "";
+  const isCmykProof = doc.colorProfile?.isCmykProof ?? activeSimLabel.toLowerCase().includes("cmyk");
   const prec = doc.precision || "u8-non-linear";
-  const currentPrec: PrecisionOption =
+  const indexed = baseType === "indexed";
+  const colorHint = indexed
+    ? "Convert to RGB or grayscale before increasing bit depth."
+    : prec !== "u8-non-linear"
+    ? "Choose 8-bit non-linear precision before converting to indexed color."
+    : doc.layers.some((layer) => layer.kind === "group")
+    ? "Ungroup layers before converting to indexed color."
+    : "";
+  const currentPrec: PrecisionOption | undefined =
     prec === "u16-linear"
       ? "u16-linear"
       : prec.startsWith("u16")
@@ -78,12 +84,12 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
       ? "f32-non-linear"
       : prec.startsWith("float")
       ? "f32"
-      : "u8";
+      : prec === "u8-non-linear" ? "u8" : undefined;
 
-  const modeLabel = isCmykProof
+  const modeLabel = isCmykProof && baseType === "rgb"
     ? "CMYK Print (Live ICC Proof)"
     : baseType === "indexed"
-    ? "Indexed Color (256-Color)"
+    ? "Indexed Color"
     : baseType === "grayscale"
     ? "Grayscale"
     : "RGB Color";
@@ -196,12 +202,12 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             </button>
             <button
               type="button"
-              className={baseType === "indexed" ? "is-active" : ""}
-              disabled={busy}
+              className={indexed ? "is-active" : ""}
+              disabled={busy || Boolean(colorHint)}
               onClick={() => void onConvertMode("indexed")}
               title="Convert to adaptive 256-color Indexed palette with Floyd-Steinberg dithering"
             >
-              Indexed (256)
+              Indexed
             </button>
           </div>
         </div>
@@ -221,7 +227,7 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             <button
               type="button"
               className={currentPrec === "u16" ? "is-active" : ""}
-              disabled={busy}
+              disabled={busy || indexed}
               onClick={() => void onConvertPrecision("u16")}
             >
               16-bit
@@ -229,7 +235,7 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             <button
               type="button"
               className={currentPrec === "u16-linear" ? "is-active" : ""}
-              disabled={busy}
+              disabled={busy || indexed}
               onClick={() => void onConvertPrecision("u16-linear")}
             >
               16-bit Linear
@@ -237,7 +243,7 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             <button
               type="button"
               className={currentPrec === "f16" ? "is-active" : ""}
-              disabled={busy}
+              disabled={busy || indexed}
               onClick={() => void onConvertPrecision("f16")}
               title="16-bit Half-Float Linear (HDR / OpenEXR workflow)"
             >
@@ -246,13 +252,14 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             <button
               type="button"
               className={currentPrec === "f32" || currentPrec === "f32-non-linear" ? "is-active" : ""}
-              disabled={busy}
+              disabled={busy || indexed}
               onClick={() => void onConvertPrecision("f32")}
               title="32-bit Floating-Point Linear (Full Scene-Referred HDR / ACEScg VFX)"
             >
               32-bit Float HDR
             </button>
           </div>
+          {colorHint && <small style={{ color: "var(--ink-secondary)" }}>{colorHint}</small>}
         </div>
 
         {/* Convert or Assign Working ICC Profile */}

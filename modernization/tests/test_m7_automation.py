@@ -18,7 +18,7 @@ CATEGORIES = {"document", "session", "image", "layer", "mask", "text",
               "select", "paint", "opacity", "filter", "path", "history",
               "export", "assist", "batch", "color", "projection", "shape", "edit"}
 CODECS = {"xcf": "gimp:xcf", "png": "gegl:png", "jpeg": "gegl:jpg",
-          "webp": "gegl:webp", "tiff": "gegl:tiff"}
+          "webp": "gegl:webp", "tiff": "gegl:tiff", "hdr": "gegl:rgbe"}
 GRANTS = {"read:file", "write:destination", "edit:document", "read:document", "read:selection"}
 FILTERS = ("gegl:gaussian-blur", "gegl:exposure", "gegl:levels",
            "gegl:unsharp-mask", "gegl:dropshadow", "gegl:hue-chroma",
@@ -35,11 +35,12 @@ def check_inventory(client):
     assert inv["gtkLinked"] is False
     assert inv["totalGeglOperations"] > 50
     codecs = {entry["format"]: entry for entry in inv["codecs"]}
-    assert len(inv["codecs"]) == len(codecs) == 5
+    assert len(inv["codecs"]) == len(codecs) == len(CODECS)
     for cid, prefix in CODECS.items():
         entry = codecs[cid]
         assert entry["canImport"] is True and entry["canExport"] is True, (cid, entry)
-        assert entry["loaderOp"] == prefix + "-load" and entry["saverOp"] == prefix + "-save"
+        assert entry["loaderOp"] == prefix + "-load"
+        assert entry["saverOp"] == {"jpeg": "libjpeg", "hdr": "rgbe"}.get(cid, prefix + "-save")
         assert entry["required"] is (cid in ("xcf", "png", "jpeg"))
     filters = {entry["operation"]: entry for entry in inv["liveFilters"]}
     assert len(inv["liveFilters"]) == len(filters) >= 10
@@ -202,7 +203,7 @@ def check_options(client, directory):
                     dict(maxLongEdge=15), dict(maxLongEdge=16385), dict(maxLongEdge=16.5),
                     dict(format="gif"), dict(format=None), dict(quality=0), dict(quality=101),
                     dict(matteHex="#abcd"), dict(bitDepth=12), dict(bitDepth=16),
-                    dict(format="webp", bitDepth=16), dict(dryRun=1)):
+                    dict(format="webp", bitDepth=16), dict(dryRun=1), dict(stripMetadata=1)):
         client.call("batch.resizeExport", **dict(args, **invalid), error="INVALID_ARGUMENT")
     assert not dest.exists()
 

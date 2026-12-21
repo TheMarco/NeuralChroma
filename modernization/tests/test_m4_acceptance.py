@@ -50,7 +50,11 @@ class Client:
                 assert state["revision"] == data["savedRevision"] == self.state["revision"]
             elif not command.startswith("document."):
                 unchanged = command in ("opacity.cancel", "paint.cancel", "filter.previewAbort",
-                                        "mask.setShow")
+                                        "mask.setShow") or (
+                    command == "edit.copyToPng" and not args.get("cut")
+                ) or (
+                    command in ("image.convertMode", "image.convertPrecision") and state == self.state
+                )
                 assert state["revision"] == self.state["revision"] + int(not unchanged), command
                 assert isinstance(data["dirtyRegions"], list)
             self.state = state

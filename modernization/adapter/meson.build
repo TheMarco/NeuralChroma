@@ -1,5 +1,10 @@
-m1_harness_exe = executable('gimp-next-m1-harness',
+adapter_sources = files(
   'gimp_next_session.c',
+  '../../plug-ins/file-jpeg/jpeg-icc.c',
+)
+
+m1_harness_exe = executable('gimp-next-m1-harness',
+  adapter_sources,
   'm1_harness.c',
   include_directories: [ rootInclude, rootAppInclude ],
   c_args: [
@@ -7,7 +12,7 @@ m1_harness_exe = executable('gimp-next-m1-harness',
     '-DGIMP_CONSOLE_COMPILATION',
     '-DM1_SOURCE_ROOT="@0@"'.format(meson.project_source_root()),
   ],
-  dependencies: gimpconsole_deps,
+  dependencies: [ gimpconsole_deps, libjpeg, libtiff ],
   link_with: [ libapp_console, console_libapps, app_libgimps ],
   link_args: link_args,
   win_subsystem: 'console',
@@ -15,7 +20,7 @@ m1_harness_exe = executable('gimp-next-m1-harness',
 )
 
 m1_worker_exe = executable('gimp-next-worker',
-  'gimp_next_session.c',
+  adapter_sources,
   'gimp_next_worker.c',
   include_directories: [ rootInclude, rootAppInclude ],
   c_args: [
@@ -23,7 +28,7 @@ m1_worker_exe = executable('gimp-next-worker',
     '-DGIMP_CONSOLE_COMPILATION',
     '-DM1_SOURCE_ROOT="@0@"'.format(meson.project_source_root()),
   ],
-  dependencies: [ gimpconsole_deps, json_glib ],
+  dependencies: [ gimpconsole_deps, json_glib, libjpeg, libtiff ],
   link_with: [ libapp_console, console_libapps, app_libgimps ],
   link_args: link_args,
   win_subsystem: 'console',

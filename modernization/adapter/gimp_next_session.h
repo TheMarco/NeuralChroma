@@ -66,6 +66,10 @@ GimpImage * gimp_next_create_image       (GimpNextSession  *session,
 GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
+void        gimp_next_restore_mask_coverage (GimpDrawable   *mask);
+void        gimp_next_restore_colormap     (GimpImage      *image,
+                                            const guchar   *colors,
+                                            gint            count);
 const gchar * gimp_next_raster_format    (const gchar       *path);
 GimpImage * gimp_next_import_image       (GimpNextSession  *session,
                                           const gchar      *path,
@@ -86,7 +90,8 @@ typedef struct
 } GimpNextOutput;
 
 /* Check for aliases before opening the input, including for a dry run. */
-gboolean    gimp_next_check_batch_dest   (const gchar      *input_path,
+gboolean    gimp_next_check_batch_dest   (GimpNextSession  *session,
+                                          const gchar      *input_path,
                                           const gchar      *dest_path,
                                           GError          **error);
 GimpImage * gimp_next_open_batch_input   (GimpNextSession  *session,
@@ -130,6 +135,12 @@ gboolean    gimp_next_estimate_export_size (GimpImage      *image,
                                             gint            bit_depth,
                                             goffset        *bytes,
                                             GError        **error);
+gboolean    gimp_next_save_layer_pixels  (GimpImage        *image,
+                                          GeglBuffer       *buffer,
+                                          const gchar      *path,
+                                          gint              bit_depth,
+                                          const Babl       *raw_format,
+                                          GError          **error);
 gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GimpImage        *image,
                                           const gchar      *dest_path,
@@ -303,8 +314,15 @@ void     gimp_next_projection_read_rgba8 (GimpImage           *image,
                                           guchar              *out_buf,
                                           gint                 out_stride);
 /* rect is in scaled output pixels, as in gegl_buffer_get(). The caller
- * clips to ceil(image size * scale) and provides at least 4 bytes/pixel.
+ * clips to ceil(image size * scale) and supplies a stride for the format.
  */
+void     gimp_next_projection_read_pixels
+                                         (GimpImage           *image,
+                                          const GeglRectangle *rect,
+                                          gdouble              scale,
+                                          const Babl          *format,
+                                          guchar              *out_buf,
+                                          gint                 out_stride);
 void     gimp_next_projection_read_rgba8_scaled
                                          (GimpImage           *image,
                                           const GeglRectangle *rect,

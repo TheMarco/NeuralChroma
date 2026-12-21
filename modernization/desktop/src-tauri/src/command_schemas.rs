@@ -174,6 +174,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "inputPath": "string (absolute path)",
                 "destPath": "string (absolute path)",
                 "maxLongEdge": "int? (16..16384, default 1600)",
+                "stripMetadata": "bool? (omit source EXIF, XMP and IPTC)",
                 "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'jpeg')",
                 "quality": "int? (1..100)",
                 "matteHex": "'#rrggbb'?",
@@ -212,7 +213,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "edit.copyToPng", "edit", true, true, false,
             "Copy or cut selection/layer to a PNG file on disk (interactive desktop only).",
-            json!({ "path": "string (absolute path)", "layerId": "string?", "merged": "bool?", "cut": "bool? (requires an unlocked raster layer and merged=false)" }),
+            json!({ "path": "string (absolute path)", "layerId": "string?", "merged": "bool?", "cut": "bool? (requires an unlocked raster layer and merged=false)", "preserveDepth": "bool? (use 16-bit PNG for higher precision images, default false)" }),
             "{ x, y, width, height, path, dirtyRegions, snapshot }",
             json!({ "path": "/tmp/clipboard.png", "merged": true }),
         ),
@@ -284,14 +285,14 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "image.convertMode", "image", true, true, true,
-            "Convert to RGB, grayscale or indexed mode, or enable CMYK soft proofing.",
+            "Convert to RGB, grayscale or indexed mode, or enable CMYK soft proofing. Indexed color requires 8-bit non-linear precision and no layer groups.",
             json!({ "mode": "'rgb'|'grayscale'|'indexed'|'cmyk-proof' (required)", "maxColors": "int? (2..256 for indexed)" }),
             "{ dirtyRegions, snapshot }",
             json!({ "mode": "rgb" }),
         ),
         cmd_entry(
             "image.convertPrecision", "image", true, true, true,
-            "Convert document channel precision / bit depth (8-bit, 16-bit, 16f HDR, 32f linear).",
+            "Convert document channel precision. Convert indexed color to RGB or grayscale before increasing bit depth.",
             json!({ "precision": "'u8'|'u16'|'u16-linear'|'f16'|'u32'|'f32'|'f32-non-linear' (required)" }),
             "{ dirtyRegions, snapshot }",
             json!({ "precision": "u16-linear" }),

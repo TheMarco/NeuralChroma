@@ -1,4 +1,5 @@
 import { requireWorkerSession } from "../utils/documentEdits";
+import { symmetryTransforms } from "./strokeReplicas";
 import {
   DirtyRect,
   DocumentSnapshot,
@@ -351,6 +352,7 @@ const TILE_FRAG = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
+uniform vec2 u_texScale;
 uniform int u_clipping;
 uniform float u_exposureEv;
 uniform int u_gamutWarn;
@@ -378,7 +380,7 @@ bool isOutOfCmykGamut(vec3 rgb) {
 }
 
 void main() {
-  vec4 c = texture(u_tex, v_uv);
+  vec4 c = texture(u_tex, v_uv * u_texScale);
   if (abs(u_exposureEv) > 0.001 && c.a > 0.001) {
     vec3 lin = srgbToLinear(c.rgb) * exp2(u_exposureEv);
     c.rgb = linearToSrgb(lin);
@@ -801,6 +803,7 @@ export class TileCanvasController {
     // black when the compositor repaints without a fresh WebGL draw call.
     const gl = glCanvas.getContext("webgl2", {
       alpha: false,
+      depth: true,
       antialias: false,
       desynchronized: false,
       premultipliedAlpha: false,
@@ -1325,7 +1328,10 @@ export class TileCanvasController {
     if (opts.stabilizer !== undefined) this.stabilizer = Math.max(0, Math.min(0.92, opts.stabilizer));
     if (opts.pressureCurve !== undefined) this.pressureCurve = opts.pressureCurve;
     if (opts.symmetryMode !== undefined) this.symmetryMode = opts.symmetryMode;
-    if (opts.wrapAroundMode !== undefined) this.wrapAroundMode = opts.wrapAroundMode;
+    if (opts.wrapAroundMode !== undefined && this.wrapAroundMode !== opts.wrapAroundMode) {
+      this.wrapAroundMode = opts.wrapAroundMode;
+      this.requestVisibleTiles();
+    }
     this.scheduleDraw();
   }
 
@@ -2081,25 +2087,28 @@ export class TileCanvasController {
     if (!this.doc) return;
     const { left, right, top, bottom } = this.viewportInsets;
     const pad = 20;
-    const availW = Math.max(120, this.cssWidth - left - right - pad * 2);
-    const availH = Math.max(120, this.cssHeight - top - bottom - pad * 2);
-    const scale = Math.min(availW / this.doc.width, availH / this.doc.height, 1.0);
-    this.zoom = Math.max(0.05, Math.min(scale, 8.0));
-    this.panX = left + pad + (availW - this.doc.width * this.zoom) * 0.5;
-    this.panY = top + pad + (availH - this.doc.height * this.zoom) * 0.5;
-    this.emitViewport();
-    this.requestVisibleTiles();
-    this.scheduleDraw();
+    const availW = this.cssWidth - left - right - pad * 2;
+    const availH = this.cssHeight - top - bottom - pad * 2;
+    const radians = (this.viewRotationDeg * Math.PI) / 180;
+    const c = Math.abs(Math.cos(radians));
+    const s = Math.abs(Math.sin(radians));
+    const rotatedW = this.doc.width * c + this.doc.height * s;
+    const rotatedH = this.doc.width * s + this.doc.height * c;
+    this.centerDocument(clampZoom(Math.min(availW / rotatedW, availH / rotatedH, 1)));
   }
 
   public setActualPixels(): void {
+    this.centerDocument(1);
+  }
+
+  private centerDocument(zoom: number): void {
     if (!this.doc) return;
     const { left, right, top, bottom } = this.viewportInsets;
-    const availW = Math.max(120, this.cssWidth - left - right);
-    const availH = Math.max(120, this.cssHeight - top - bottom);
-    this.zoom = 1.0;
-    this.panX = left + (availW - this.doc.width) * 0.5;
-    this.panY = top + (availH - this.doc.height) * 0.5;
+    // Panels occupy screen space, while pan is applied before rotation and mirroring.
+    const offset = this.screenDeltaToViewDelta((left - right) / 2, (top - bottom) / 2);
+    this.zoom = zoom;
+    this.panX = (this.cssWidth - this.doc.width * zoom) / 2 + offset.dx;
+    this.panY = (this.cssHeight - this.doc.height * zoom) / 2 + offset.dy;
     this.emitViewport();
     this.requestVisibleTiles();
     this.scheduleDraw();
@@ -4999,71 +5008,65 @@ export class TileCanvasController {
     return formatTileKey(incarnation, scale, tx, ty);
   }
 
-  private requestVisibleTiles(): void {
-    if (!this.doc || this.destroyed) return;
-    const doc = this.doc;
-    const scale = chooseScaleTier(this.zoom);
-    const scaledW = Math.max(1, Math.ceil(doc.width * scale));
-    const scaledH = Math.max(1, Math.ceil(doc.height * scale));
-
-    // Unproject all 4 viewport corners so rotated / mirrored canvases never cull visible tiles!
+  // Unproject all four corners. In wrap mode the viewport can intersect a
+  // repeated copy without intersecting the central document at all.
+  private visibleDocumentCopies(doc: DocumentSnapshot) {
     const c0 = this.cssToDoc(0, 0);
     const c1 = this.cssToDoc(this.cssWidth, 0);
     const c2 = this.cssToDoc(0, this.cssHeight);
     const c3 = this.cssToDoc(this.cssWidth, this.cssHeight);
-    const visDocX0 = Math.max(0, Math.floor(Math.min(c0.x, c1.x, c2.x, c3.x)));
-    const visDocY0 = Math.max(0, Math.floor(Math.min(c0.y, c1.y, c2.y, c3.y)));
-    const visDocX1 = Math.min(
-      doc.width,
-      Math.ceil(Math.max(c0.x, c1.x, c2.x, c3.x))
-    );
-    const visDocY1 = Math.min(
-      doc.height,
-      Math.ceil(Math.max(c0.y, c1.y, c2.y, c3.y))
-    );
+    const left = Math.min(c0.x, c1.x, c2.x, c3.x);
+    const top = Math.min(c0.y, c1.y, c2.y, c3.y);
+    const right = Math.max(c0.x, c1.x, c2.x, c3.x);
+    const bottom = Math.max(c0.y, c1.y, c2.y, c3.y);
+    const radius = this.wrapAroundMode ? 1 : 0;
+    const copies = [];
+    for (let row = -radius; row <= radius; row++) {
+      for (let col = -radius; col <= radius; col++) {
+        const dx = col * doc.width;
+        const dy = row * doc.height;
+        const x0 = Math.max(0, left - dx);
+        const y0 = Math.max(0, top - dy);
+        const x1 = Math.min(doc.width, right - dx);
+        const y1 = Math.min(doc.height, bottom - dy);
+        if (x1 > x0 && y1 > y0) copies.push({ dx, dy, x0, y0, x1, y1 });
+      }
+    }
+    return copies;
+  }
 
-    if (visDocX1 <= visDocX0 || visDocY1 <= visDocY0) return;
-
-    const minTx = Math.max(0, Math.floor((visDocX0 * scale) / TILE_SIZE));
-    const minTy = Math.max(0, Math.floor((visDocY0 * scale) / TILE_SIZE));
-    const maxTx = Math.min(
-      Math.floor((scaledW - 1) / TILE_SIZE),
-      Math.floor((visDocX1 * scale) / TILE_SIZE)
-    );
-    const maxTy = Math.min(
-      Math.floor((scaledH - 1) / TILE_SIZE),
-      Math.floor((visDocY1 * scale) / TILE_SIZE)
-    );
-
-    const centerTx = ((visDocX0 + visDocX1) * 0.5 * scale) / TILE_SIZE;
-    const centerTy = ((visDocY0 + visDocY1) * 0.5 * scale) / TILE_SIZE;
-
-    const needed: typeof this.pendingQueue = [];
-    for (let ty = minTy; ty <= maxTy; ty++) {
-      for (let tx = minTx; tx <= maxTx; tx++) {
-        const key = this.tileKey(doc.incarnation, scale, tx, ty);
-        const cached = this.tiles.get(key);
-        if (cached && !cached.dirty) {
-          cached.lastUsed = ++this.lruTick;
-          continue;
+  private requestVisibleTiles(): void {
+    if (!this.doc || this.destroyed) return;
+    const doc = this.doc;
+    const scale = chooseScaleTier(this.zoom);
+    const span = TILE_SIZE / scale;
+    const needed = new Map<string, (typeof this.pendingQueue)[number]>();
+    for (const { x0, y0, x1, y1 } of this.visibleDocumentCopies(doc)) {
+      const centerTx = (x0 + x1) / (2 * span);
+      const centerTy = (y0 + y1) / (2 * span);
+      // The right and bottom endpoints are exclusive.
+      for (let ty = Math.floor(y0 / span); ty * span < y1; ty++) {
+        for (let tx = Math.floor(x0 / span); tx * span < x1; tx++) {
+          const key = this.tileKey(doc.incarnation, scale, tx, ty);
+          const cached = this.tiles.get(key);
+          if (cached && !cached.dirty) {
+            cached.lastUsed = ++this.lruTick;
+            continue;
+          }
+          if (this.inFlightJobs.has(key)) continue;
+          const dx = tx + 0.5 - centerTx;
+          const dy = ty + 0.5 - centerTy;
+          const distSq = dx * dx + dy * dy;
+          if ((needed.get(key)?.distSq ?? Infinity) <= distSq) continue;
+          needed.set(key, {
+            key, incarnation: doc.incarnation, scale, tx, ty,
+            generation: this.docGeneration, distSq,
+          });
         }
-        if (this.inFlightJobs.has(key)) continue;
-        const dx = tx + 0.5 - centerTx;
-        const dy = ty + 0.5 - centerTy;
-        needed.push({
-          key,
-          incarnation: doc.incarnation,
-          scale,
-          tx,
-          ty,
-          generation: this.docGeneration,
-          distSq: dx * dx + dy * dy,
-        });
       }
     }
 
-    needed.sort((a, b) => a.distSq - b.distSq);
-    this.pendingQueue = needed;
+    this.pendingQueue = [...needed.values()].sort((a, b) => a.distSq - b.distSq);
     this.pumpTileQueue();
   }
 
@@ -5312,7 +5315,7 @@ export class TileCanvasController {
     } else {
       gl.clearColor(0.078, 0.082, 0.09, 1.0);
     }
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     if (!this.doc) return;
 
@@ -5372,28 +5375,18 @@ export class TileCanvasController {
       } else if (this.backdrop === "black") {
         gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), 0, 0, 0);
       } else {
-        const hex = this.garmentHex.replace(/^#/, "");
-        const r = parseInt(hex.slice(0, 2), 16) / 255 || 0.18;
-        const g = parseInt(hex.slice(2, 4), 16) / 255 || 0.29;
-        const b = parseInt(hex.slice(4, 6), 16) / 255 || 0.24;
+        const value = this.garmentHex.replace(/^#/, "");
+        const hex = /^[0-9a-f]{6}$/i.test(value) ? value : "2d4a3e";
+        const r = parseInt(hex.slice(0, 2), 16) / 255;
+        const g = parseInt(hex.slice(2, 4), 16) / 255;
+        const b = parseInt(hex.slice(4, 6), 16) / 255;
         gl.uniform3f(gl.getUniformLocation(this.checkerProg, "u_backdropColor"), r, g, b);
       }
     }
-    if (this.wrapAroundMode) {
-      for (let oy = -1; oy <= 1; oy++) {
-        for (let ox = -1; ox <= 1; ox++) {
-          gl.uniform4f(
-            uCheckerRect,
-            docRectX + ox * docRectW,
-            docRectY + oy * docRectH,
-            docRectW,
-            docRectH
-          );
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
-        }
-      }
-    } else {
-      gl.uniform4f(uCheckerRect, docRectX, docRectY, docRectW, docRectH);
+    const copies = this.visibleDocumentCopies(doc);
+    const pixelScale = this.zoom * this.dpr;
+    for (const { dx, dy } of copies) {
+      gl.uniform4f(uCheckerRect, docRectX + dx * pixelScale, docRectY + dy * pixelScale, docRectW, docRectH);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
@@ -5410,6 +5403,7 @@ export class TileCanvasController {
     const uRect = gl.getUniformLocation(this.tileProg, "u_rect");
     const uViewport = gl.getUniformLocation(this.tileProg, "u_viewport");
     const uTex = gl.getUniformLocation(this.tileProg, "u_tex");
+    const uTexScale = gl.getUniformLocation(this.tileProg, "u_texScale");
     const uClipping = gl.getUniformLocation(this.tileProg, "u_clipping");
     const uExposureEv = gl.getUniformLocation(this.tileProg, "u_exposureEv");
     const uGamutWarn = gl.getUniformLocation(this.tileProg, "u_gamutWarn");
@@ -5426,42 +5420,47 @@ export class TileCanvasController {
     const activeScale = chooseScaleTier(this.zoom);
     const filter = this.zoom >= 2.0 ? gl.NEAREST : gl.LINEAR;
 
-    // Draw fallback scales first, then active scale on top
-    const drawScalePass = (source: Map<string, CachedTile>, matchActive: boolean) => {
+    // Each tile is already a composite. All quads share one depth, so the
+    // first fragment (even a transparent one) blocks older zoom levels from
+    // blending a second time. The backdrop was drawn with depth testing off.
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    const drawScalePass = (source: Map<string, CachedTile>, matchActive: boolean, dirty: boolean) => {
       for (const tile of source.values()) {
-        if (tile.incarnation !== doc.incarnation) continue;
+        if (tile.incarnation !== doc.incarnation || tile.dirty !== dirty) continue;
         const isActiveTier = Math.abs(tile.scale - activeScale) < 0.001;
         if (isActiveTier !== matchActive) continue;
 
         const docX = (tile.tx * TILE_SIZE) / tile.scale;
         const docY = (tile.ty * TILE_SIZE) / tile.scale;
-        const docW = tile.width / tile.scale;
-        const docH = tile.height / tile.scale;
-
-        const sx = (this.panX + docX * this.zoom) * this.dpr;
-        const sy = (this.panY + docY * this.zoom) * this.dpr;
-        const sw = docW * this.zoom * this.dpr;
-        const sh = docH * this.zoom * this.dpr;
-
-        gl.bindTexture(gl.TEXTURE_2D, tile.texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-        if (this.wrapAroundMode) {
-          const stepX = doc.width * this.zoom * this.dpr;
-          const stepY = doc.height * this.zoom * this.dpr;
-          for (let oy = -1; oy <= 1; oy++) {
-            for (let ox = -1; ox <= 1; ox++) {
-              gl.uniform4f(uRect, sx + ox * stepX, sy + oy * stepY, sw, sh);
-              gl.drawArrays(gl.TRIANGLES, 0, 6);
-            }
+        // A partial edge tile is rounded up to a whole texel. Clip its
+        // geometry and UVs so it cannot spill onto the next wrapped copy.
+        const docW = Math.min(tile.width / tile.scale, doc.width - docX);
+        const docH = Math.min(tile.height / tile.scale, doc.height - docY);
+        let bound = false;
+        for (const { dx, dy, x0, y0, x1, y1 } of copies) {
+          if (docX >= x1 || docY >= y1 || docX + docW <= x0 || docY + docH <= y0) continue;
+          if (!bound) {
+            gl.bindTexture(gl.TEXTURE_2D, tile.texture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+            gl.uniform2f(uTexScale, docW * tile.scale / tile.width, docH * tile.scale / tile.height);
+            bound = true;
           }
-        } else {
-          gl.uniform4f(uRect, sx, sy, sw, sh);
+          gl.uniform4f(uRect, docRectX + (docX + dx) * pixelScale, docRectY + (docY + dy) * pixelScale,
+                       docW * pixelScale, docH * pixelScale);
           gl.drawArrays(gl.TRIANGLES, 0, 6);
         }
       }
     };
 
+    const drawTiles = (source: Map<string, CachedTile>) => {
+      drawScalePass(source, true, false);
+      drawScalePass(source, false, false);
+      // Keep the previous frame only where no current tile is available yet.
+      drawScalePass(source, true, true);
+      drawScalePass(source, false, true);
+    };
     if (this.splitCompareActive && this.beforeTiles.size > 0) {
       const splitPhysX = Math.max(
         0,
@@ -5469,16 +5468,14 @@ export class TileCanvasController {
       );
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(0, 0, splitPhysX, physH);
-      drawScalePass(this.beforeTiles, false);
-      drawScalePass(this.beforeTiles, true);
+      drawTiles(this.beforeTiles);
       gl.scissor(splitPhysX, 0, Math.max(0, physW - splitPhysX), physH);
-      drawScalePass(this.tiles, false);
-      drawScalePass(this.tiles, true);
+      drawTiles(this.tiles);
       gl.disable(gl.SCISSOR_TEST);
     } else {
-      drawScalePass(this.tiles, false);
-      drawScalePass(this.tiles, true);
+      drawTiles(this.tiles);
     }
+    gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(null);
   }
 
@@ -5893,67 +5890,33 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Ephemeral in-flight stroke centerline guide (+ live Symmetry & Wrap-Around preview!)
+    // Reuse a single path for the original, symmetry axes and wrapped views.
     if (this.provisionalStroke.length > 1) {
+      const path = new Path2D();
+      path.moveTo(this.provisionalStroke[0].x, this.provisionalStroke[0].y);
+      for (let i = 1; i < this.provisionalStroke.length; i++) {
+        path.lineTo(this.provisionalStroke[i].x, this.provisionalStroke[i].y);
+      }
       ctx.save();
+      ctx.translate(this.panX, this.panY);
+      ctx.scale(this.zoom, this.zoom);
+      ctx.lineWidth = 1.5 / this.zoom;
       ctx.strokeStyle = "rgba(145, 191, 255, 0.65)";
-      ctx.lineWidth = 1.5;
-      const drawStrokePath = (pts: Array<{ x: number; y: number }>) => {
-        ctx.beginPath();
-        ctx.moveTo(this.panX + pts[0].x * this.zoom, this.panY + pts[0].y * this.zoom);
-        for (let i = 1; i < pts.length; i++) {
-          ctx.lineTo(this.panX + pts[i].x * this.zoom, this.panY + pts[i].y * this.zoom);
-        }
-        ctx.stroke();
-      };
-      drawStrokePath(this.provisionalStroke);
+      ctx.stroke(path);
       if (this.symmetryMode !== "off" || this.wrapAroundMode) {
         ctx.strokeStyle = "rgba(192, 132, 252, 0.55)";
-        const w = this.doc.width;
-        const h = this.doc.height;
-        const cxDoc = w * 0.5;
-        const cyDoc = h * 0.5;
-        const symFns: Array<(p: { x: number; y: number }) => { x: number; y: number }> = [
-          (p) => p,
-        ];
-        if (this.symmetryMode === "vertical") {
-          symFns.push((p) => ({ x: w - p.x, y: p.y }));
-        } else if (this.symmetryMode === "horizontal") {
-          symFns.push((p) => ({ x: p.x, y: h - p.y }));
-        } else if (this.symmetryMode === "quad") {
-          symFns.push(
-            (p) => ({ x: w - p.x, y: p.y }),
-            (p) => ({ x: p.x, y: h - p.y }),
-            (p) => ({ x: w - p.x, y: h - p.y })
-          );
-        } else if (this.symmetryMode.startsWith("radial-")) {
-          const spokes = Number(this.symmetryMode.split("-")[1]) || 6;
-          for (let k = 1; k < spokes; k++) {
-            const ang = (k / spokes) * Math.PI * 2;
-            const ca = Math.cos(ang);
-            const sa = Math.sin(ang);
-            symFns.push((p) => {
-              const rx = p.x - cxDoc;
-              const ry = p.y - cyDoc;
-              return { x: cxDoc + rx * ca - ry * sa, y: cyDoc + rx * sa + ry * ca };
-            });
-          }
-        }
-        for (let fi = 0; fi < symFns.length; fi++) {
-          const basePts = fi === 0 ? this.provisionalStroke : this.provisionalStroke.map(symFns[fi]);
-          if (fi > 0) drawStrokePath(basePts);
-          if (this.wrapAroundMode) {
-            for (const [ox, oy] of [
-              [-w, -h],
-              [-w, 0],
-              [-w, h],
-              [0, -h],
-              [0, h],
-              [w, -h],
-              [w, 0],
-              [w, h],
-            ] as const) {
-              drawStrokePath(basePts.map((p) => ({ x: p.x + ox, y: p.y + oy })));
+        const axes = symmetryTransforms(this.doc, this.symmetryMode);
+        // A stroke can cross an edge even if the adjacent copy isn't visible.
+        const radius = this.wrapAroundMode ? 1 : 0;
+        for (const axis of axes) {
+          for (let col = -radius; col <= radius; col++) {
+            for (let row = -radius; row <= radius; row++) {
+              if (axis === axes[0] && !col && !row) continue;
+              ctx.save();
+              ctx.translate(col * this.doc.width, row * this.doc.height);
+              ctx.transform(...axis);
+              ctx.stroke(path);
+              ctx.restore();
             }
           }
         }

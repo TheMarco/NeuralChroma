@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { placementAttributes } from "../utils/documentEdits";
 import { matchLetterShortcut } from "../canvas/shortcuts";
+import { buildStrokeReplicas } from "../canvas/strokeReplicas";
 import protocolSrc from "../protocol.ts?raw";
 import depthStudioSrc from "../components/DepthStudioDialog.tsx?raw";
 import updateDialogSrc from "../components/UpdateCheckDialog.tsx?raw";
@@ -82,6 +83,35 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     expect(automationSrc).toContain('busyMode === "run"');
   });
 
+  it("only wraps strokes near an edge and keeps paths continuous across corners", () => {
+    const doc = { width: 1024, height: 768 };
+    const settings = { symmetryMode: "off" as const, wrapAroundMode: true, brushSize: 8 };
+    const p = { x: 512, y: 300, pressure: 0.5 };
+    expect(buildStrokeReplicas([p], doc, settings)).toEqual([]);
+    expect(buildStrokeReplicas([p], doc, { ...settings, symmetryMode: "quad" })).toHaveLength(3);
+    const edge = [{ ...p, x: 1020, y: 5 }, { ...p, x: 1028, y: -3 }];
+    expect(buildStrokeReplicas(edge, doc, settings)).toEqual([
+      [{ ...p, x: -4, y: 5 }, { ...p, x: 4, y: -3 }],
+      [{ ...p, x: -4, y: 773 }, { ...p, x: 4, y: 765 }],
+      [{ ...p, x: 1020, y: 773 }, { ...p, x: 1028, y: 765 }],
+    ]);
+  });
+
+  it("keeps all radial copies within the worker frame budget and preserves the same samples", () => {
+    const points = Array.from({ length: 4800 }, (_, i) => ({
+      x: 512 + Math.sin(i * 0.06) * 530, y: 384 + Math.cos(i * 0.04) * 400,
+      pressure: i === 310 ? 1 : 0.5, timeMs: i * 8, xtilt: 0.75, ytilt: -0.25,
+    }));
+    const replicas = buildStrokeReplicas(points, { width: 1024, height: 768 },
+      { symmetryMode: "radial-12", wrapAroundMode: true, brushSize: 20 });
+    expect(replicas.length).toBeGreaterThan(11);
+    expect(replicas.flat().length).toBeLessThanOrEqual(36000);
+    expect(JSON.stringify({ replicas }).length).toBeLessThan(4 * 1024 * 1024);
+    const times = replicas[0].map((p) => p.timeMs);
+    expect(times).toContain(310 * 8);
+    for (const replica of replicas) expect(replica.map((p) => p.timeMs)).toEqual(times);
+  });
+
   it("preserves pixel mask bounds and crops deferred masks to the completed group", async () => {
     const masks: Record<string, unknown>[] = [];
     const attributes = placementAttributes(async (command, args) => {
@@ -124,8 +154,7 @@ describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
     // H14 multi-layer drag includes explicitLayerId when it is part of selectedIds
     expect(appSrc).toContain("st.selectedIds.length > 1 && (!explicitLayerId || st.selectedIds.includes(explicitLayerId))");
 
-    // H15 wrap+symmetry replica budget caps total points under 4 MiB frame limit & cancels on commit failure
-    expect(appSrc).toContain("MAX_TOTAL_REPLICA_POINTS = 36000");
+    expect(appSrc).toContain("buildStrokeReplicas(recordedPoints, originDoc, st)");
 
     // H1 close checks active tab AFTER await; raster external warnings surfaced
     expect(appSrc).toContain("const closingActiveNow = activeDocIdRef.current === targetDocId;");

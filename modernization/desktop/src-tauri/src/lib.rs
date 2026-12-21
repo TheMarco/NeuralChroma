@@ -3124,10 +3124,10 @@ fn automation_cancel_batch(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-async fn recovery_list(app: AppHandle) -> Vec<RecoveryEntry> {
-    tauri::async_runtime::spawn_blocking(move || list_recoverable(&resolve_config_dir(&app)))
+async fn recovery_list(app: AppHandle) -> Result<Vec<RecoveryEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || recovery::try_list_recoverable(&resolve_config_dir(&app)))
         .await
-        .unwrap_or_default()
+        .map_err(|e| format!("Recovery discovery failed: {e}"))?
 }
 
 #[tauri::command]
@@ -5955,12 +5955,66 @@ async fn export_artboards_batch(
     .map_err(|e| format!("Export artboards task failed: {e}"))?
 }
 
+// Own only clipboard files allocated by this process. Release one-shot
+// reads after use, and the last local copy on replacement or shutdown.
+#[derive(Default)]
+struct ClipboardFiles(Mutex<TempFileGuard>);
+
+impl ClipboardFiles {
+    fn track(&self, path: &Path) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0.push(path.to_owned());
+    }
+
+    fn release(&self, path: &Path) {
+        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if files.0.iter().any(|p| p == path) {
+            match std::fs::remove_file(path) {
+                Ok(()) => files.keep(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => files.keep(path),
+                Err(_) => {} // The guard will retry on shutdown.
+            }
+        }
+    }
+
+    fn matches_copy(&self, previous: &Path, png: &Path) -> bool {
+        if !self.0.lock().unwrap_or_else(|e| e.into_inner()).0.iter().any(|p| p == previous) {
+            return false;
+        }
+        same_png_bytes(previous, png).unwrap_or(false)
+    }
+}
+
+fn same_png_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = ([0u8; 16384], [0u8; 16384]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(b.read(&mut y)? == 0);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+#[tauri::command]
+fn clipboard_release_png(files: State<'_, ClipboardFiles>, path: String) {
+    files.release(Path::new(&path));
+}
+
 #[tauri::command]
 fn clipboard_temp_png_path(app: AppHandle) -> Result<String, String> {
     let dir = resolve_config_dir(&app).join("clipboard");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
     let stem = unique_work_stem("work");
     let path = dir.join(format!("clip-{stem}.png"));
+    app.state::<ClipboardFiles>().track(&path);
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -5990,7 +6044,7 @@ fn clipboard_write_png_sync(op: &worker::Operation, app: AppHandle, path: String
 }
 
 #[tauri::command]
-async fn clipboard_read_png(state: State<'_, AppState>, app: AppHandle) -> Result<Option<String>, String> {
+async fn clipboard_read_png(state: State<'_, AppState>, app: AppHandle, previous_path: Option<String>) -> Result<Option<String>, String> {
     let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let op = worker::Operation::begin(&docs, "clipboard_read_png").map_err(host_error)?;
@@ -6002,7 +6056,15 @@ async fn clipboard_read_png(state: State<'_, AppState>, app: AppHandle) -> Resul
             return Ok(None);
         }
         image::image_dimensions(&png).map_err(|e| format!("Invalid clipboard PNG: {e}"))?;
+        let files = app.state::<ClipboardFiles>();
+        if let Some(previous) = previous_path {
+            if files.matches_copy(Path::new(&previous), &png) {
+                op.check_active()?;
+                return Ok(Some(previous));
+            }
+        }
         op.check_active()?;
+        files.track(&png);
         temps.keep(&png);
         Ok(Some(png.to_string_lossy().into_owned()))
     }).await.map_err(|e| format!("Clipboard read task failed: {e}"))?
@@ -10467,6 +10529,7 @@ pub fn run() {
             }
         })
         .manage(updates::Updater::default())
+        .manage(ClipboardFiles::default())
         .manage(AppState {
             uncertain_docs,
             worker: Arc::new(Mutex::new(worker)),
@@ -10569,6 +10632,7 @@ pub fn run() {
             capture_macos_layered_windows,
             export_artboards_batch,
             clipboard_temp_png_path,
+            clipboard_release_png,
             clipboard_write_png,
             clipboard_read_png,
             automation_plan_batch,
@@ -14979,6 +15043,10 @@ mod real_worker_tests {
             assert_eq!(compact["data"]["compact"], true, "{}", compact["error"]);
             assert!(compact.to_string().len() < 4096);
             let id = &compact["data"]["state"];
+            if cmd == "document.importImage" {
+                assert_eq!(id["imported"], true);
+                assert_eq!(id["importedPath"], json!(source));
+            }
             assert_eq!(host.request_bound("document.close", id["session"].as_str(),
                 id["document"].as_str(), id["incarnation"].as_u64(), None, json!({})).unwrap().0["ok"], true);
         }
@@ -16014,6 +16082,33 @@ mod real_worker_tests {
         }
         assert!(validate_external_destination(Path::new("project.psb"), "psd").is_err());
         assert!(validate_external_destination(Path::new("project.xcf"), "xcf").is_err());
+    }
+
+    #[test]
+    fn clipboard_files_match_content_and_release_only_owned_paths() {
+        let root = std::env::temp_dir().join(unique_work_stem("clipboard-files"));
+        std::fs::create_dir_all(&root).unwrap();
+        let copy = root.join("clip.png");
+        let read = root.join("paste.png");
+        let outside = root.join("unrelated.png");
+        let mut data = vec![17u8; 65537];
+        for p in [&copy, &read, &outside] {
+            std::fs::write(p, &data).unwrap();
+        }
+        let files = ClipboardFiles::default();
+        files.track(&copy);
+        files.track(&read);
+        assert!(files.matches_copy(&copy, &read));
+        assert!(!files.matches_copy(&outside, &read));
+        data[65536] = 18;
+        std::fs::write(&read, data).unwrap();
+        assert!(!files.matches_copy(&copy, &read));
+        files.release(&outside);
+        files.release(&read);
+        assert!(outside.exists() && copy.exists() && !read.exists());
+        drop(files);
+        assert!(outside.exists() && !copy.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

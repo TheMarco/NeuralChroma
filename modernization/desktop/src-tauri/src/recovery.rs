@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -226,6 +227,12 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+impl RecoveryManifest {
+    fn references_checkpoint(&self, path: &Path) -> bool {
+        self.entries.iter().any(|e| same_file_path(Path::new(&e.checkpoint_path), path))
+    }
+}
+
 impl RecoveryEntry {
     fn same_checkpoint(&self, other: &Self) -> bool {
         self.doc_key == other.doc_key && self.generation == other.generation
@@ -272,7 +279,7 @@ pub fn begin_checkpoint_write(
     let root = recovery_root(config_dir);
     fs::create_dir_all(&root).map_err(|e| format!("Cannot create recovery dir: {e}"))?;
     let _lock = ManifestLock::acquire(&root)?;
-    let manifest = load_manifest_raw(&root);
+    let manifest = load_manifest_raw(&root)?;
     let prev_gen = check_previous(&manifest, doc_key, expected_previous)?;
     let safe = sanitize_key(doc_key);
     let mut in_flight = in_flight_checkpoints()
@@ -346,18 +353,22 @@ pub fn next_checkpoint_path_avoiding(
     Ok(root.join(format!("{safe}-gen{}.xcf", generation + max_slots + 1)))
 }
 
-fn load_manifest_raw(root: &Path) -> RecoveryManifest {
-    let path = manifest_path(root);
-    let Ok(bytes) = fs::read(&path) else {
-        return RecoveryManifest {
-            schema: 1,
-            entries: Vec::new(),
-        };
+fn load_manifest_raw(root: &Path) -> Result<RecoveryManifest, String> {
+    // Only a missing index means first use. Never publish an empty replacement
+    // after a read failure, a truncated write, or a downgrade from a newer app.
+    let bytes = match fs::read(manifest_path(root)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(RecoveryManifest { schema: 1, entries: Vec::new() });
+        }
+        Err(e) => return Err(format!("Cannot read recovery manifest: {e}")),
     };
-    serde_json::from_slice::<RecoveryManifest>(&bytes).unwrap_or(RecoveryManifest {
-        schema: 1,
-        entries: Vec::new(),
-    })
+    let manifest: RecoveryManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid recovery manifest: {e}"))?;
+    if manifest.schema != 1 {
+        return Err(format!("Unsupported recovery manifest version {}", manifest.schema));
+    }
+    Ok(manifest)
 }
 
 fn save_manifest_atomic(root: &Path, manifest: &RecoveryManifest) -> Result<(), String> {
@@ -367,23 +378,38 @@ fn save_manifest_atomic(root: &Path, manifest: &RecoveryManifest) -> Result<(), 
     let dst = manifest_path(root);
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("Cannot serialize recovery manifest: {e}"))?;
-    let result = fs::write(&tmp, bytes)
+    // Flush the replacement before it can supersede the only index. This
+    // also surfaces delayed write failures before we retire any checkpoints.
+    let mut file = fs::File::create_new(&tmp)
+        .map_err(|e| format!("Cannot create recovery manifest: {e}"))?;
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all())
         .map_err(|e| format!("Cannot write recovery manifest: {e}"))
-        .and_then(|_| fs::rename(&tmp, &dst).map_err(|e| format!("Cannot commit recovery manifest: {e}")));
+        .and_then(|_| {
+            drop(file);
+            fs::rename(&tmp, &dst).map_err(|e| format!("Cannot commit recovery manifest: {e}"))
+        });
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
 }
 
-fn verify_xcf_checksum(path: &Path, expected_sha256: &str) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    if !bytes.starts_with(b"gimp xcf") {
-        return false;
+// XCF projects can be several gigabytes. Hash directly from the open file,
+// distinguishing bad content from a temporary failure to read good content.
+fn file_digest(path: &Path, require_xcf: bool) -> io::Result<Option<String>> {
+    let mut input = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    if require_xcf {
+        let mut magic = [0; 8];
+        match input.read_exact(&mut magic) {
+            Ok(()) if &magic == b"gimp xcf" => hasher.update(magic),
+            Ok(()) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
     }
-    sha256_hex(&bytes) == expected_sha256
+    io::copy(&mut input, &mut hasher)?;
+    Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
 fn quarantine_file(root: &Path, file_path: &Path) {
@@ -412,7 +438,7 @@ fn file_fingerprint(path: &Path) -> (Option<u64>, Option<String>) {
         return (None, None);
     }
     let mtime = file_mtime_ms(path);
-    let sha = fs::read(path).ok().map(|b| sha256_hex(&b));
+    let sha = file_digest(path, false).ok().flatten();
     (mtime, sha)
 }
 
@@ -442,12 +468,20 @@ fn refresh_source_status(entry: &mut RecoveryEntry) {
     };
 }
 
-/// Validates stored checkpoints, quarantines incomplete/corrupted files, inspects W5 source status, and returns valid entries newest-first.
+/// Diagnostics can still run when recovery storage is unavailable.
 pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
+    try_list_recoverable(config_dir).unwrap_or_else(|e| {
+        eprintln!("Could not read recovery data: {e}");
+        Vec::new()
+    })
+}
+
+/// Verify checkpoints and inspect the source files before offering to reopen them.
+pub fn try_list_recoverable(config_dir: &Path) -> Result<Vec<RecoveryEntry>, String> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = recovery_root(config_dir);
-    if !root.exists() {
-        return Vec::new();
+    if !root.try_exists().map_err(|e| format!("Cannot inspect recovery directory: {e}"))? {
+        return Ok(Vec::new());
     }
     let lock = match ManifestLock::acquire(&root) {
         Ok(lock) => Some(lock),
@@ -456,10 +490,10 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
             None
         }
     };
-    let mut manifest = load_manifest_raw(&root);
+    let mut manifest = load_manifest_raw(&root)?;
     let mut valid = Vec::new();
     let mut protected = Vec::new();
-    let mut changed = false;
+    let mut invalid = Vec::new();
 
     let in_flight_snapshot: HashSet<PathBuf> = in_flight_checkpoints()
         .lock()
@@ -478,24 +512,37 @@ pub fn list_recoverable(config_dir: &Path) -> Vec<RecoveryEntry> {
             valid.push(entry);
             continue;
         }
-        if verify_xcf_checksum(&cp, &entry.sha256) {
-            refresh_source_status(&mut entry);
-            valid.push(entry);
-        } else if lock.is_some() && !is_secondary_instance() {
-            quarantine_file(&root, &cp);
-            changed = true;
+        match file_digest(&cp, true) {
+            Ok(Some(digest)) if digest == entry.sha256 => {
+                refresh_source_status(&mut entry);
+                valid.push(entry);
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => protected.push(entry),
+            _ if lock.is_some() && !is_secondary_instance() => invalid.push(cp),
+            _ => protected.push(entry),
         }
     }
 
     valid.sort_by(|a, b| b.saved_at_ms.cmp(&a.saved_at_ms));
-    if changed {
+    if !invalid.is_empty() {
         let updated = RecoveryManifest {
             schema: 1,
             entries: valid.iter().cloned().chain(protected).collect(),
         };
-        let _ = save_manifest_atomic(&root, &updated);
+        // Older recovery entries can share a path. Verify all entries
+        // and commit the surviving references before moving any files.
+        match save_manifest_atomic(&root, &updated) {
+            Ok(()) => {
+                for cp in invalid {
+                    if !updated.references_checkpoint(&cp) {
+                        quarantine_file(&root, &cp);
+                    }
+                }
+            }
+            Err(e) => eprintln!("Skipping recovery cleanup: {e}"),
+        }
     }
-    valid
+    Ok(valid)
 }
 
 pub fn record_checkpoint(
@@ -513,25 +560,21 @@ pub fn record_checkpoint(
     let root = recovery_root(config_dir);
     // Recheck under the cross-process manifest lock after the worker write.
     let _lock = ManifestLock::acquire(&root)?;
-    let mut manifest = load_manifest_raw(&root);
+    let mut manifest = load_manifest_raw(&root)?;
     let prev_gen = check_previous(&manifest, &doc_key, expected_previous)?;
     if manifest.entries.iter().any(|e| same_file_path(Path::new(&e.checkpoint_path), checkpoint_path) && e.owned_elsewhere()) {
         return Err("Another running instance owns this checkpoint file".into());
     }
-    let bytes = fs::read(checkpoint_path)
-        .map_err(|e| format!("Cannot read checkpoint file for verification: {e}"))?;
-    if !bytes.starts_with(b"gimp xcf") {
+    let Some(digest) = file_digest(checkpoint_path, true)
+        .map_err(|e| format!("Cannot read checkpoint file for verification: {e}"))? else {
         let _ = fs::remove_file(checkpoint_path);
         return Err("Checkpoint file is not a valid XCF archive".to_string());
-    }
-    let digest = sha256_hex(&bytes);
-
-    let (source_saved_at_ms, source_sha256) = if source_path.is_empty() {
-        (None, None)
-    } else {
-        file_fingerprint(Path::new(&source_path))
     };
 
+    // Each save starts a new key. Keep the original fingerprint across the
+    // intervening autosaves, even if the source is temporarily unavailable.
+    let previous = manifest.entries.iter()
+        .find(|e| e.doc_key == doc_key && e.source_path == source_path);
     let mut entry = RecoveryEntry {
         owner_pid: Some(std::process::id()),
         doc_key: doc_key.clone(),
@@ -544,13 +587,20 @@ pub fn record_checkpoint(
         generation: prev_gen + 1,
         checkpoint_path: checkpoint_path.display().to_string(),
         sha256: digest,
-        source_saved_at_ms,
-        source_sha256,
+        source_saved_at_ms: previous.and_then(|e| e.source_saved_at_ms),
+        source_sha256: previous.and_then(|e| e.source_sha256.clone()),
         source_exists: false,
         source_current_mtime_ms: None,
         source_changed_externally: false,
     };
-    refresh_source_status(&mut entry);
+    if previous.is_some() {
+        refresh_source_status(&mut entry);
+    } else if !entry.source_path.is_empty() {
+        let source = Path::new(&entry.source_path);
+        entry.source_exists = source.is_file();
+        (entry.source_saved_at_ms, entry.source_sha256) = file_fingerprint(source);
+        entry.source_current_mtime_ms = entry.source_saved_at_ms;
+    }
 
     manifest.entries.retain(|e| e.doc_key != doc_key);
     manifest.entries.insert(0, entry.clone());
@@ -581,12 +631,7 @@ pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&Re
         return Ok(DiscardStatus::Absent);
     }
     let _lock = ManifestLock::acquire(&root)?;
-    // An unreadable or malformed manifest cannot confirm retirement.
-    let mut manifest: RecoveryManifest = match fs::read(manifest_path(&root)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Invalid recovery manifest: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiscardStatus::Absent),
-        Err(e) => return Err(format!("Cannot read recovery manifest: {e}")),
-    };
+    let mut manifest = load_manifest_raw(&root)?;
     if !manifest.entries.iter().any(|e| e.doc_key == doc_key) {
         return Ok(DiscardStatus::Absent);
     }
@@ -603,16 +648,10 @@ pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&Re
         .map(|e| e.checkpoint_path.clone())
         .collect();
     manifest.entries.retain(|e| e.doc_key != doc_key);
-    // D3 fix: NEVER delete a checkpoint file still referenced by any other manifest entry!
-    let still_referenced: std::collections::HashSet<&str> = manifest
-        .entries
-        .iter()
-        .map(|e| e.checkpoint_path.as_str())
-        .collect();
     // Publish the new manifest before removing any files it used to reference.
     save_manifest_atomic(&root, &manifest)?;
     for cp in &to_remove {
-        if !still_referenced.contains(cp.as_str()) {
+        if !manifest.references_checkpoint(Path::new(cp)) {
             let _ = fs::remove_file(cp);
         }
     }
@@ -628,11 +667,8 @@ pub fn discard_if_current(config_dir: &Path, doc_key: &str, expected: Option<&Re
                 };
                 // Other instances may still be writing a new unregistered generation.
                 let ours = slot.split('-').nth(1).is_none_or(|pid| pid.parse() == Ok(std::process::id()));
-                if ours && !in_flight.contains(&p) {
-                    let cand_s = p.display().to_string();
-                    if !still_referenced.contains(cand_s.as_str()) {
-                        let _ = fs::remove_file(&p);
-                    }
+                if ours && !in_flight.contains(&p) && !manifest.references_checkpoint(&p) {
+                    let _ = fs::remove_file(&p);
                 }
             }
         }
@@ -650,18 +686,98 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256_bytes(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("{:x}", Sha256::digest(data))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autosave_preserves_an_unreadable_or_newer_manifest() {
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let root = recovery_root(&dir);
+        let cp = next_checkpoint_path(&dir, "new", 0).unwrap();
+        fs::write(&cp, b"gimp xcf new work").unwrap();
+        for contents in [r#"{"schema":1,"entries":["#, r#"{"schema":2,"entries":[]}"#] {
+            fs::write(manifest_path(&root), contents).unwrap();
+            assert!(begin_checkpoint_write(&dir, "new", &[], None).is_err());
+            assert!(record_checkpoint(&dir, "new".into(), "New".into(), String::new(),
+                                      1, 2, 2, &cp, None).is_err());
+            assert!(discard_doc(&dir, "new").is_err());
+            assert!(try_list_recoverable(&dir).is_err());
+            assert_eq!(fs::read_to_string(manifest_path(&root)).unwrap(), contents);
+            assert!(cp.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_is_not_proof_of_a_corrupt_checkpoint() {
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let path = next_checkpoint_path(&dir, "doc", 0).unwrap();
+        fs::write(&path, b"gimp xcf valid").unwrap();
+        let rec = record_checkpoint(&dir, "doc".into(), "Project".into(), String::new(),
+                                    1, 2, 2, &path, None).unwrap();
+        // A directory gives a deterministic read error even when running as root.
+        let backup = path.with_extension("saved");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(list_recoverable(&dir).is_empty());
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        assert!(list_recoverable(&dir)[0].same_checkpoint(&rec));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_recovery_entry_cannot_quarantine_a_valid_shared_file() {
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let root = recovery_root(&dir);
+        let cp = next_checkpoint_path(&dir, "project", 0).unwrap();
+        fs::write(&cp, b"gimp xcf current").unwrap();
+        let current = record_checkpoint(&dir, "project".into(), "Project".into(), String::new(),
+                                        1, 2, 2, &cp, None).unwrap();
+        let mut stale = current.clone();
+        stale.doc_key = "legacy".into();
+        stale.sha256 = sha256_hex(b"gimp xcf previous");
+        for entries in [vec![stale.clone(), current.clone()], vec![current.clone(), stale]] {
+            save_manifest_atomic(&root, &RecoveryManifest { schema: 1, entries }).unwrap();
+            let found = try_list_recoverable(&dir).unwrap();
+            assert_eq!(found.len(), 1);
+            assert!(found[0].same_checkpoint(&current));
+            assert_eq!(fs::read(&cp).unwrap(), b"gimp xcf current");
+            assert_eq!(load_manifest_raw(&root).unwrap().entries.len(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn later_autosaves_keep_the_original_comparison_point() {
+        let dir = std::env::temp_dir().join(generate_recovery_uuid());
+        let cp = next_checkpoint_path(&dir, "project", 0).unwrap();
+        let source = dir.join("project.xcf");
+        fs::write(&source, b"gimp xcf original").unwrap();
+        let publish = |rev, previous| {
+            let dest = next_checkpoint_path(&dir, "project", rev).unwrap();
+            fs::write(&dest, b"gimp xcf edits").unwrap();
+            record_checkpoint(&dir, "project".into(), "Project".into(),
+                              source.display().to_string(), rev, 2, 2, &dest, previous).unwrap()
+        };
+        let first = publish(0, None);
+        assert_eq!(Path::new(&first.checkpoint_path), cp);
+        fs::write(&source, b"gimp xcf external changes").unwrap();
+        let second = publish(1, Some(&first));
+        assert!(second.source_changed_externally);
+        assert_eq!(second.source_sha256, first.source_sha256);
+        assert!(list_recoverable(&dir)[0].source_changed_externally);
+        fs::write(&source, b"gimp xcf original").unwrap();
+        assert!(!list_recoverable(&dir)[0].source_changed_externally);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[cfg(unix)]
@@ -685,7 +801,7 @@ mod tests {
         assert!(record(&other).is_err());
         assert!(discard_doc(&dir, "project").is_err());
         assert!(list_recoverable(&dir).is_empty());
-        assert_eq!(load_manifest_raw(&root).entries[0].owner_pid, Some(owner.id()));
+        assert_eq!(load_manifest_raw(&root).unwrap().entries[0].owner_pid, Some(owner.id()));
         assert_eq!(fs::read(&cp).unwrap(), b"gimp xcf v014 original");
         owner.kill().unwrap();
         owner.wait().unwrap();

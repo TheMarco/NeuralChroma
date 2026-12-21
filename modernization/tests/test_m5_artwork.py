@@ -519,6 +519,81 @@ def check_paths(client, directory):
     call("document.close")
 
 
+def check_effect_coverage(client, directory):
+    """Preview, history and XCF must use the same selection coverage and filter inputs."""
+    call = client.call
+    source = directory / "edges.png"
+    project = directory / "effects.xcf"
+    crop, mask = directory / "fx-crop.png", directory / "fx-selection.png"
+    write_rgba_png(source, 129, 129, lambda x, y: (
+        (x * 53 + y * 17) % 256, (x * 11 + y * 29) % 256, (x * 5 + y * 7) % 256, 255))
+
+    def coverage():
+        call("assist.capturePatch", cropPath=str(crop), maskPath=str(mask), padding=0)
+        return decode_png(mask)
+
+    for op, initial, revised in [
+        ("gegl:vignette", dict(radius=1, softness=0.5), dict(radius=0.75)),
+        ("gegl:exposure", dict(exposure=0.5), dict(exposure=1)),
+        ("gegl:noise-reduction", dict(iterations=1), dict(iterations=3)),
+        ("gegl:median-blur", dict(radius=2), dict(radius=3, percentile=80)),
+    ]:
+        layer = call("document.importImage", path=str(source))["snapshot"]["layers"][0]
+        call("select.ellipse", x=19, y=24, width=84, height=69, feather=1.5)
+        original = coverage()
+        preview = call("filter.previewBegin", layerId=layer["id"], operation=op,
+                       properties=initial)["previewId"]
+        shown = client.projection()
+        effect = call("filter.commitLive", previewId=preview)["filterId"]
+        assert client.projection() == shown, (op, "commit")
+        call("filter.revise", layerId=layer["id"], filterId=effect, properties=revised)
+        edited = client.projection()
+        assert edited != shown
+        call("history.undo")
+        assert client.projection() == shown, (op, "undo")
+        assert coverage() == original, (op, "selection after undo")
+        call("history.redo")
+        assert client.projection() == edited, (op, "redo")
+        call("document.saveCopy", destPath=str(project))
+        call("document.close")
+        call("document.open", path=str(project))
+        assert coverage() == original, (op, "selection after reopen")
+        assert client.projection() == edited, (op, "reopen")
+        call("document.close")
+
+    # Full-image and partial re-renders start at different boundaries when a
+    # layer extends off canvas. In-place denoising must give the same result.
+    write_rgba_png(source, 515, 256, lambda x, y: (
+        (x * 13 + y * 77) % 256, (x * 33 + y * 53) % 256, (x * 73 + y * 11) % 256, 255))
+    layer = call("document.importImage", path=str(source))["snapshot"]["layers"][0]
+    call("layer.translate", layerId=layer["id"], dx=-7, dy=8)
+    preview = call("filter.previewBegin", layerId=layer["id"], operation="gegl:noise-reduction",
+                   properties={"iterations": 1})["previewId"]
+    shown = client.projection()
+    call("filter.commitLive", previewId=preview)
+    assert client.projection() == shown, "denoise changed at tile edges"
+    call("document.close")
+
+    # At fractional zoom, a filter preview on an offset layer used to
+    # change the last column of one tile on the second identical request.
+    write_rgba_png(source, 1025, 1025, lambda x, y: (
+        (x * 13 + y * 77) % 256, (x * 33 + y * 53) % 256,
+        (x * 73 + y * 11) % 256, 64 + (x + y * 17) % 192))
+    layer = call("document.importImage", path=str(source))["snapshot"]["layers"][0]
+    call("layer.translate", layerId=layer["id"], dx=2, dy=-13)
+    call("select.ellipse", x=128, y=128, width=768, height=768, feather=1.5)
+    frame = dict(x=0, y=0, width=339, height=339, scale=0.33)
+    original = call("projection.readRect", **frame)
+    client.projection()
+    preview = call("filter.previewBegin", layerId=layer["id"], operation="gegl:exposure",
+                   properties={"exposure": 0.5})["previewId"]
+    shown = call("projection.readRect", **frame)
+    assert shown == call("projection.readRect", **frame), "preview edge changed on repeated read"
+    call("filter.previewAbort", previewId=preview)
+    assert original == call("projection.readRect", **frame)
+    call("document.close")
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
         [sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -527,6 +602,7 @@ def main():
         try:
             client, path = Client(process), Path(directory)
             check_photo(client, path)
+            check_effect_coverage(client, path)
             check_recipe(client, path)
             check_linked(client, path)
             check_clone_heal(client, path)

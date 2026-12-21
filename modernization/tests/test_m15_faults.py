@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,11 +21,11 @@ BRUSH = dict(component="layer", brushSize=32, hardness=1, pressureToOpacity=Fals
              colorHex="#00ff00", coords=dict(x=80, y=80, pressure=1))
 
 
-def spawn(worker, profile, *, preexec_fn=None):
+def spawn(worker, profile, *, preexec_fn=None, debug="fatal-warnings"):
     # A killed worker cannot clean up its own temporary profile.
     return subprocess.Popen(
         [worker, "--gimpdir", str(profile)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        env=dict(os.environ, G_DEBUG="fatal-warnings"), preexec_fn=preexec_fn,
+        env=dict(os.environ, G_DEBUG=debug), preexec_fn=preexec_fn,
     )
 
 
@@ -157,7 +158,7 @@ def exercise_sigkill(worker, profile, directory):
         # Fail partway through the XCF write with EFBIG, without killing
         # the child or changing the test runner's limits.
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024, 128 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024, 16 * 1024))
 
     with spawn(worker, profile, preexec_fn=limit_writes) as proc:
         try:
@@ -170,6 +171,25 @@ def exercise_sigkill(worker, profile, directory):
             client.call("document.saveCopy", destPath=str(dest), error="FAILED")
             assert dest.read_bytes() == b"previous copy" and set(directory.iterdir()) == contents
             assert client.snapshot() == first and pixels(client) == original
+
+            # This fixture exceeds the write limit as RGBE, full-quality JPEG,
+            # raw layer pixels and a clipboard PNG. A failed encoder must leave the worker
+            # usable, the old destination intact, and no partial files behind.
+            for fmt in ("hdr", "jpeg", "raw", "png"):
+                target = directory / f"previous.{fmt}"
+                target.write_bytes(b"original export")
+                contents = set(directory.iterdir())
+                if fmt == "raw":
+                    client.call("layer.exportPng", layerId=layer(first, "Background")["id"],
+                                raw=True, path=str(target), error="FAILED")
+                elif fmt == "png":
+                    client.call("edit.copyToPng", layerId=layer(first, "Background")["id"],
+                                cut=True, path=str(target), error="FAILED")
+                else:
+                    client.call("document.exportImage", destPath=str(target), format=fmt,
+                                quality=100, stripMetadata=True, error="FAILED")
+                assert target.read_bytes() == b"original export" and set(directory.iterdir()) == contents
+                assert client.snapshot() == first and pixels(client) == original
 
             client.call("paint.begin", layerId=layer(first, "Background")["id"], **BRUSH)
             assert pixels(client) != original
@@ -184,6 +204,55 @@ def exercise_sigkill(worker, profile, directory):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def exercise_late_export_failure(worker, directory):
+    # Save an ICC-tagged photo with a real EXIF Artist. A TIFF writer
+    # can leave a valid directory pointing to an incomplete final strip.
+    photo = directory / "tagged.jpg"
+    target = directory / "late.tiff"
+    with spawn(worker, directory / "normal-profile") as proc:
+        client = Client(proc)
+        open_f0(client)
+        client.call("image.colorProfile", action="assign", preset="adobe-rgb")
+        client.call("document.exportImage", format="jpeg", destPath=str(photo))
+        client.call("document.close")
+        artist = b"NeuralChroma test photo"
+        tag = (b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<HHHIII", 1, 315, 2, len(artist) + 1, 26, 0)
+               + artist + b"\0")
+        source = photo.read_bytes()
+        photo.write_bytes(source[:2] + b"\xff\xe1" + struct.pack(">H", len(tag) + 2) + tag + source[2:])
+        state = client.call("document.importImage", path=str(photo))["snapshot"]
+        client.document, client.incarnation = state["document"], state["incarnation"]
+        client.call("document.exportImage", format="tiff", destPath=str(target), stripMetadata=True)
+        bare = target.stat().st_size
+        client.call("document.exportImage", format="tiff", destPath=str(target))
+        limit = target.stat().st_size - 1
+        assert limit > bare and artist in target.read_bytes()
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0
+
+    for fmt, cap in (("webp", 16384), ("tiff", limit)):
+        def limit_writes():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+
+        # GEGL's WebP sink reports the intentional short write as a
+        # warning. Let the adapter inspect the file and reject it.
+        debug = "fatal-criticals" if fmt == "webp" else "fatal-warnings"
+        with spawn(worker, directory / f"{fmt}-profile", preexec_fn=limit_writes, debug=debug) as proc:
+            client = Client(proc)
+            state = client.call("document.importImage", path=str(photo))["snapshot"]
+            client.document, client.incarnation = state["document"], state["incarnation"]
+            assert not state["colorProfile"]["isBuiltin"]
+            dest = directory / f"late.{fmt}"
+            dest.write_bytes(b"previous export")
+            contents = set(directory.iterdir())
+            client.call("document.exportImage", format=fmt, quality=100, destPath=str(dest), error="FAILED")
+            assert dest.read_bytes() == b"previous export" and set(directory.iterdir()) == contents
+            assert client.snapshot() == state
+            proc.stdin.close()
+            assert proc.wait(timeout=15) == 0
 
 
 def exercise_restart(client, directory, original):
@@ -264,6 +333,21 @@ def exercise_malformed(client):
     client.call("document.close")
 
 
+def exercise_long_preview(client):
+    # Every projection flush queues a weak reference until the GLib main
+    # context runs. The old pipe loop exhausted the limit at 32,765 updates.
+    snap = client.call("document.create", width=12, height=13, background="white")["snapshot"]
+    rect = dict(x=0, y=0, width=12, height=13)
+    before = client.call("projection.readRect", **rect)[1]
+    gesture = client.call("opacity.begin", layerId=snap["layers"][0]["id"])["gestureId"]
+    for i in range(33000):
+        client.call("opacity.update", gestureId=gesture, opacity=(1 + i % 98) / 100)
+    canceled = client.call("opacity.cancel", gestureId=gesture)
+    assert canceled["snapshot"] == snap
+    assert client.call("projection.readRect", **rect)[1] == before
+    client.call("document.close")
+
+
 def exercise_cycles(client):
     samples = []
     for cycle in range(10):
@@ -287,6 +371,7 @@ def main():
         path = Path(directory)
         profile = path / "profile"
         original = exercise_sigkill(worker, profile, path)
+        exercise_late_export_failure(worker, path)
         assert file_sig(F0) == sig
         with spawn(worker, profile) as proc:
             try:
@@ -297,6 +382,7 @@ def main():
                 exercise_savecopy(client, path, sig)
                 exercise_malformed(client)
                 exercise_cycles(client)
+                exercise_long_preview(client)
                 proc.stdin.close()
                 assert proc.wait(timeout=15) == 0, proc.returncode
                 assert proc.stdout.read() == b"", "unexpected bytes after last response"

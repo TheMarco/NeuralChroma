@@ -67,7 +67,8 @@ class Client:
 
         data = response["data"]
         if command in ("projection.readRect", "layer.thumbnail"):
-            assert data["format"] == "RGBA8" and data["stride"] == 4 * data["width"]
+            depth = args.get("bitDepth", 8) if command == "projection.readRect" else 8
+            assert data["format"] == f"RGBA{depth}" and data["stride"] == (depth // 2) * data["width"]
             assert len(payload) == data["stride"] * data["height"]
             if command == "layer.thumbnail":
                 assert payload and "dirtyRegions" not in data
@@ -116,6 +117,12 @@ def edit(client, command, **args):
 def check_projection(client):
     read = "projection.readRect"
     rect = dict(x=0, y=0, width=256, height=256)
+    # Zooming in and back out must not change a settled composite. Rendering
+    # the graph directly at reduced resolution made this depend on cache state.
+    fit = dict(x=0, y=0, width=256, height=192, scale=0.25)
+    before = client.call(read, **fit)[1]
+    client.call(read, x=0, y=0, width=1024, height=768)
+    assert client.call(read, **fit)[1] == before
     meta, full = client.call(read, **rect)
     assert meta["scale"] == 1 and len(full) == 256 * 256 * 4 and any(full)
     meta, half = client.call(read, **rect, scale=0.5)
@@ -124,6 +131,25 @@ def check_projection(client):
     meta, tile = client.call(read, x=32, y=64, width=16, height=1, scale=0.5)
     start = 4 * (64 * 256 + 32)
     assert tile == half[start:start + 16 * 4]
+    # Straddle both boundaries of an internal render block. A cropped
+    # subregion must agree with the full render, including its row stride.
+    combined = client.call(read, x=0, y=0, width=512, height=384, scale=0.5)[1]
+    crossing = client.call(read, x=247, y=253, width=23, height=19, scale=0.5)[1]
+    assert crossing == b"".join(combined[4 * (y * 512 + 247):4 * (y * 512 + 270)]
+                                for y in range(253, 272))
+    # Deep, PSD and near-100% reads must also sample on the same grid.
+    for depth, psd, scale, x, y, w, h in (
+        (16, False, 0.33, 290, 98, 43, 82),
+        (16, True, 0.08, 10, 56, 64, 5),
+        (8, True, 0.72, 333, 75, 262, 331),
+        (8, False, 0.99995, 611, 103, 162, 529),
+    ):
+        options = dict(scale=scale, bitDepth=depth, psd=psd)
+        info, whole = client.call(read, x=0, y=0, width=1024, height=768, **options)
+        crop = client.call(read, x=x, y=y, width=w, height=h, **options)[1]
+        bpp = depth // 2
+        assert crop == b"".join(whole[i * info["stride"] + x * bpp:i * info["stride"] + (x + w) * bpp]
+                                for i in range(y, y + h)), options
     meta, tile = client.call(read, x=500, y=375, width=100, height=100, scale=0.5)
     assert (meta["width"], meta["height"], len(tile)) == (12, 9, 12 * 9 * 4)
     client.call(read, **rect, scale=0.05, error="INVALID_ARGUMENT")
@@ -132,6 +158,11 @@ def check_projection(client):
 def check_opacity(client, subject):
     call = client.call
     start = client.snapshot()
+    def fit():
+        return tuple(call("projection.readRect", x=0, y=0, width=256, height=192, scale=scale)[1]
+                     for scale in (0.25, 0.5))
+    original = fit()
+    assert fit() == original
     begin = call("opacity.begin", layerId=subject)
     gesture = begin["gestureId"]
     assert begin["baseline"] == layer(start, "Subject")["opacity"]
@@ -140,8 +171,13 @@ def check_opacity(client, subject):
     for tick in range(10):
         update = call("opacity.update", gestureId=gesture, opacity=0.1 + tick * 0.05)
         assert update["dirtyRegions"]
+        if tick == 0:
+            first = fit()
+            assert all(a != b for a, b in zip(first, original)) and fit() == first
+    assert all(a != b for a, b in zip(fit(), first))
     canceled = call("opacity.cancel", gestureId=gesture)
     assert canceled["canceled"] and canceled["snapshot"] == start
+    assert fit() == original
 
     gesture = call("opacity.begin", layerId=subject)["gestureId"]
     call("opacity.update", gestureId=gesture, opacity=0.4)

@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { computeDirtyInvalidationPlan, shouldAcceptSnapshot } from "../utils/snapshotOrdering";
 import { ExportDialog } from "../components/ExportDialog";
+import { ColorProfileDialog } from "../components/ColorProfileDialog";
 import { ColorWheelsAndPresetsDialog } from "../components/ColorWheelsAndPresetsDialog";
 import { DevelopStudioDialog } from "../components/DevelopStudioDialog";
 import { ChannelsStudioDialog } from "../components/ChannelsStudioDialog";
@@ -34,6 +35,25 @@ const snapshot = {
   path: "/work/project.xcf", name: "Project", width: 64, height: 32,
   dirty: false, precision: "u8-non-linear",
 } as DocumentSnapshot;
+
+it("shows proofing and available color conversions for the active document", () => {
+  const render = (changes: Partial<DocumentSnapshot>) => renderToStaticMarkup(
+    <ColorProfileDialog open busy={false} doc={{ ...snapshot, layers: [], ...changes }} onClose={vi.fn()}
+      onConvertMode={vi.fn()} onConvertPrecision={vi.fn()} onColorProfileAction={vi.fn()} />
+  );
+  const profile = { name: "sRGB", isRgb: true, isLinear: false, isBuiltin: true };
+  expect(render({ colorProfile: { ...profile, simulationName: "Proof CMYK" } })).toContain("Proof CMYK");
+  expect(render({})).toMatch(/<button[^>]*>(Indexed)<\/button>/);
+  const deep = render({ precision: "u32-linear" });
+  expect(deep).not.toContain("Proof CMYK");
+  expect(deep).toMatch(/<button[^>]*disabled[^>]*>Indexed<\/button>/);
+  expect(deep).not.toMatch(/<button[^>]*is-active[^>]*>8-bit<\/button>/);
+  const grouped = render({ layers: [{ kind: "group" } as DocumentSnapshot["layers"][number]] });
+  expect(grouped).toContain("Ungroup layers");
+  const indexed = render({ colorProfile: { ...profile, baseType: "indexed", isRgb: false } });
+  expect(indexed).toMatch(/<button[^>]*disabled[^>]*>16-bit<\/button>/);
+  expect(indexed).toMatch(/<button[^>]*disabled[^>]*>32-bit Float HDR<\/button>/);
+});
 
 function entry(docKey: string): RecoveryEntry {
   return {

@@ -70,7 +70,9 @@ vi.mock("react", async (load) => {
     },
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
-      for (const name of ["layer.applyLut", "filter.setVisible", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
+      if (source.includes("edit.copyToPng")) harness.handlers.set("copyPixels", callback);
+      if (source.includes("layer.pastePng") && source.includes("Pasted Layer")) harness.handlers.set("pastePixels", callback);
+      for (const name of ["layer.applyLut", "filter.setVisible", "shape.update", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
       }
       if (source.includes("document.exportImage") && source.includes("defaultPath")) harness.handlers.set("export", callback);
@@ -699,8 +701,7 @@ it("resynchronizes a stale uncertain checkpoint without discarding layers or unc
     width: 99, height: 88, name: "Subject", path: "/projects/a.xcf" };
   harness.invoke.mockRejectedValueOnce("STALE_REVISION: changed")
     .mockResolvedValueOnce({ ok: true, session: "W1", exchangeSeq: 13, data: state })
-    .mockResolvedValueOnce({ docKey: "A", revision: 12 })
-    .mockResolvedValueOnce([]);
+    .mockResolvedValueOnce({ docKey: "A", revision: 12 });
   harness.checkpoint!(tab);
   await checkpoints.pending.get(key);
   expect(harness.invoke.mock.calls[1][1]).toMatchObject({ command: "document.state", expectedSession: "W1" });
@@ -708,8 +709,101 @@ it("resynchronizes a stale uncertain checkpoint without discarding layers or unc
     docKey: "A", expectedSession: "W1", revision: 12, width: 99, height: 88,
   });
   expect(checkpoints.written.get(key)?.revision).toBe(12);
+  expect(harness.invoke.mock.calls.some(([cmd]) => cmd === "recovery_list")).toBe(false);
   expect(tabs.current[0].snapshot.layers).toEqual(a.layers);
   expect(tabs.current[0].uncertainDirty).toBe(true);
+});
+
+function clipboardApp(write: boolean, read: string | null) {
+  harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
+    layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 320, height: 270, name: "A" } as unknown as DocumentSnapshot;
+  liveApp().select(harness.seed);
+  const pastes: Record<string, unknown>[] = [];
+  harness.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "clipboard_temp_png_path") return "/clip.png";
+    if (cmd === "clipboard_write_png") {
+      if (!write) throw new Error("Unavailable");
+      return true;
+    }
+    if (cmd === "clipboard_read_png") return read;
+    if (cmd === "clipboard_release_png") return;
+    if (args.command === "edit.copyToPng") {
+      return { ok: true, data: { path: "/clip.png", x: 240, y: 120, width: 32, height: 27 } };
+    }
+    if (args.command === "layer.pastePng") pastes.push(args.arguments);
+    return { ok: true, data: { snapshot: harness.seed } };
+  });
+  return { copy: harness.handlers.get("copyPixels")!, paste: harness.handlers.get("pastePixels")!, pastes };
+}
+
+it("centers unrelated clipboard pixels even immediately after a copy and releases the read file", async () => {
+  const { copy, paste, pastes } = clipboardApp(true, "/outside.png");
+  await copy(false, false);
+  await paste();
+  expect(harness.invoke).toHaveBeenCalledWith("doc_command", expect.objectContaining({
+    command: "edit.copyToPng", arguments: expect.objectContaining({ preserveDepth: true }),
+  }));
+  expect(pastes).toEqual([{ path: "/outside.png", name: "Pasted Image" }]);
+  expect(harness.invoke).toHaveBeenCalledWith("clipboard_release_png", { path: "/outside.png" });
+});
+
+it("restores matching clipboard pixels at the original position without a time limit", async () => {
+  const { copy, paste, pastes } = clipboardApp(true, "/clip.png");
+  await copy(false, false);
+  await paste();
+  expect(harness.invoke).toHaveBeenCalledWith("clipboard_read_png", { previousPath: "/clip.png" });
+  expect(pastes).toEqual([{ path: "/clip.png", name: "Pasted Layer", x: 240, y: 120 }]);
+  expect(harness.invoke).not.toHaveBeenCalledWith("clipboard_release_png", { path: "/clip.png" });
+});
+
+it("warns on failed writes and makes cut clipboard pixels available before an older OS image", async () => {
+  const { copy, paste, pastes } = clipboardApp(false, "/old.png");
+  await copy(false, true);
+  expect(harness.banner).toHaveBeenCalledWith(expect.objectContaining({ severity: "warning" }));
+  await paste();
+  await paste();
+  expect(pastes.map((p) => p.path)).toEqual(["/clip.png", "/old.png"]);
+  expect(harness.invoke).toHaveBeenCalledWith("clipboard_release_png", { path: "/clip.png" });
+});
+
+it("does not revive old clipboard pixels when the system clipboard contains text", async () => {
+  const { copy, paste, pastes } = clipboardApp(true, null);
+  await copy(false, false);
+  await paste();
+  expect(pastes).toEqual([]);
+});
+
+it("queues a quick paste of clipboard pixels until the cut and its system write have finished", async () => {
+  const { copy, paste } = clipboardApp(true, "/clip.png");
+  let finish!: (ok: boolean) => void;
+  const written = new Promise<boolean>((resolve) => { finish = resolve; });
+  const cutSnapshot = { ...harness.seed, revision: 11, exchangeSeq: 11, dirty: true };
+  harness.invoke.mockResolvedValueOnce("/clip.png")
+    .mockResolvedValueOnce({ ok: true, data: { snapshot: cutSnapshot, path: "/clip.png",
+      x: 4, y: 5, width: 6, height: 7 } })
+    .mockReturnValueOnce(written);
+  const cutting = copy(false, true);
+  const pasting = paste();
+  await vi.waitFor(() => expect(harness.invoke).toHaveBeenCalledTimes(3));
+  expect(harness.invoke.mock.calls[2][0]).toBe("clipboard_write_png");
+  finish(true);
+  await Promise.all([cutting, pasting]);
+  expect(harness.invoke).toHaveBeenCalledWith("doc_command", expect.objectContaining({
+    command: "layer.pastePng", baseRevision: 11,
+    arguments: expect.objectContaining({ x: 4, y: 5 }),
+  }));
+});
+
+it("changing a shape color leaves its local geometry out of the document-space patch", async () => {
+  harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
+    layers: [{ id: "rect", name: "Box", kind: "layer", children: [], offsetX: 100, offsetY: 79,
+      shape: { kind: "rect", x: 3, y: 3, width: 80, height: 60, fillHex: "#ffff00" } }],
+    history: {}, precision: "u8-non-linear", warnings: [], width: 320, height: 270, name: "A" } as unknown as DocumentSnapshot;
+  liveApp().select(harness.seed);
+  harness.invoke.mockResolvedValue({ ok: true, data: {} });
+  await harness.handlers.get("shape.update")!("rect", { fillHex: "#ea0000" });
+  expect(harness.invoke.mock.calls[0][1].arguments).toEqual({ layerId: "rect", fillHex: "#ea0000" });
 });
 
 it("forwards the original worker on preset LUT, filter visibility and image export", async () => {
@@ -917,6 +1011,19 @@ it("invalidates all tiles on a compact uncertain refresh with no restoration met
   harness.events.get("agent-doc-uncertain")!({ payload });
   await vi.waitFor(() => expect(tabs.current[0].snapshot.revision).toBe(11));
   expect(invalidateAll).toHaveBeenCalledWith(payload);
+});
+
+it.each(["art.png", "layers.psd", "portrait.heic"])("reopening %s focuses the edited import", async (name) => {
+  const { tabs, b } = liveApp();
+  const path = "/work/" + name;
+  const edited = { ...b, name, path: "", imported: true, importedPath: path, dirty: true };
+  tabs.current[1].snapshot = edited;
+  harness.invoke.mockResolvedValue({});
+  expect(await harness.handlers.get("document.importImage")!(path)).toBe(true);
+  expect(harness.refs[1].current).toBe(b.document);
+  expect(tabs.current).toHaveLength(2);
+  expect(tabs.current[1].snapshot).toBe(edited);
+  expect(harness.invoke.mock.calls.map(([name]) => name)).toEqual(["agent_set_active_doc"]);
 });
 
 it("opens a compact recovery document with an empty layer tree and working history", async () => {

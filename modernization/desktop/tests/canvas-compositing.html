@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- With npm run dev, open /tests/canvas-compositing.html in a WebGL2 browser.
+     This exercises the actual shaders and framebuffer without a desktop worker. -->
+<meta charset="utf-8">
+<title>Canvas compositing regression</title>
+<div id="viewport" style="width:64px;height:48px"><canvas></canvas></div>
+<pre id="result">Running</pre>
+<script type="module">
+  import { TileCanvasController } from "../src/canvas/TileCanvasController.ts";
+
+  const result = document.querySelector("#result");
+  const viewport = document.querySelector("#viewport");
+  const canvas = viewport.querySelector("canvas");
+  let ctrl;
+  try {
+    ctrl = new TileCanvasController(viewport, canvas, document.createElement("canvas"), {});
+    // Supply synthetic tiles directly so no IPC or local files are involved.
+    ctrl.doc = { width: 64, height: 48, incarnation: 1 };
+    Object.assign(ctrl, { zoom: 1, panX: 0, panY: 0 });
+    const gl = canvas.getContext("webgl2");
+    function upload(scale, alpha) {
+      const width = 64 * scale;
+      const height = 48 * scale;
+      const data = new Uint8Array(width * height * 4);
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = 255;
+        data[i + 3] = alpha;
+      }
+      ctrl.uploadTile({ key: String(scale), incarnation: 1, scale, tx: 0, ty: 0, generation: 1 },
+                      width, height, data);
+    }
+    function check(label, x, expected) {
+      ctrl.drawWebGL();
+      const pixel = new Uint8Array(4);
+      gl.readPixels(Math.floor(canvas.width * x), Math.floor(canvas.height / 2),
+                    1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      if (gl.getError() !== gl.NO_ERROR || expected.some((v, i) => Math.abs(pixel[i] - v) > 1)) {
+        throw new Error(label + " expected " + expected + ", got " + pixel);
+      }
+    }
+    const pink = [255, 127, 127, 255];
+    const white = [255, 255, 255, 255];
+    ctrl.setBackdrop("white");
+    for (const scale of [0.5, 0.25, 1]) {
+      upload(scale, 128);
+      check("After caching scale " + scale, 0.25, pink);
+    }
+    ctrl.captureBeforeSnapshot();
+    upload(1, 0);
+    check("Erased", 0.25, white);
+    ctrl.setSplitCompare(true);
+    check("Before", 0.25, pink);
+    check("After", 0.75, white);
+    ctrl.setSplitCompare(false);
+    ctrl.setBackdrop("garment", "#00ff00");
+    check("Garment backdrop", 0.25, [0, 255, 0, 255]);
+    // Compare real overlay pixels to the same canvas without the stroke.
+    function checkGuides(points, positions) {
+      const read = () => {
+        ctrl.drawOverlay();
+        return positions.map(([x, y]) => ctrl.overlayCtx.getImageData(
+          Math.floor(x * ctrl.dpr), Math.floor(y * ctrl.dpr), 1, 1
+        ).data[3]);
+      };
+      ctrl.provisionalStroke = [];
+      const base = read();
+      ctrl.provisionalStroke = points;
+      const painted = read();
+      if (painted.some((alpha, i) => alpha <= base[i])) {
+        throw new Error("Missing stroke guide at " + JSON.stringify(positions) + " " + base + " -> " + painted);
+      }
+    }
+    ctrl.symmetryMode = "quad";
+    checkGuides([{ x: 9, y: 13 }, { x: 17, y: 13 }], [[12, 13], [52, 13], [12, 35], [52, 35]]);
+    ctrl.symmetryMode = "off";
+    ctrl.wrapAroundMode = true;
+    checkGuides([{ x: 58, y: 19 }, { x: 73, y: 19 }], [[60, 19], [5, 19]]);
+    result.textContent = "PASS";
+  } catch (error) {
+    result.textContent = "FAIL " + error;
+    throw error;
+  } finally {
+    ctrl?.destroy();
+  }
+</script>

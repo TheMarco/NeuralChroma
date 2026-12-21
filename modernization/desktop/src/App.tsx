@@ -126,6 +126,7 @@ import {
   captureMacosLayeredWindows,
   checkForUpdates,
   clipboardReadPng,
+  clipboardReleasePng,
   clipboardTempPngPath,
   clipboardWritePng,
   deleteExportRecipe,
@@ -193,12 +194,8 @@ import {
   isEditableField,
   isRangeInput,
 } from "./canvas/keyboardGuards";
-import {
-  CompactWirePaintPoint,
-  compactPaintPoint,
-  computeUnmaskedPlacement,
-  simplifyStrokeDouglasPeucker,
-} from "./utils/aiPlacement";
+import { computeUnmaskedPlacement } from "./utils/aiPlacement";
+import { buildStrokeReplicas } from "./canvas/strokeReplicas";
 import {
   ActiveTool,
   ArtboardFrame,
@@ -731,7 +728,6 @@ export const App: React.FC = () => {
   const [inlineAiProgress, setInlineAiProgress] = useState<InlineAiLiveProgress | null>(null);
   const [imageSizeOpen, setImageSizeOpen] = useState(false);
   const [colorProfileOpen, setColorProfileOpen] = useState(false);
-  const [simulationLabel, setSimulationLabel] = useState("");
   const printRequestRef = useRef(0);
   const [printBlobUrl, setPrintBlobUrl] = useState<string | null>(null);
   const [layerContextMenu, setLayerContextMenu] = useState<LayerContextMenuState | null>(null);
@@ -853,7 +849,16 @@ export const App: React.FC = () => {
   } | null>(null);
   liveSketchRef.current = liveSketch;
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
-  const lastClipboardRef = useRef<{ path: string; x: number; y: number; ts: number } | null>(null);
+  const lastClipboardRef = useRef<{
+    path: string; x: number; y: number; source: string; localOnly: boolean;
+  } | null>(null);
+  // A quick Paste after Cut must wait for the write and the cut snapshot.
+  const clipboardQueue = useRef(Promise.resolve());
+  const runClipboardTask = useCallback((task: () => Promise<void>) => {
+    const result = clipboardQueue.current.then(task);
+    clipboardQueue.current = result.catch(() => {});
+    return result;
+  }, []);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -1151,7 +1156,6 @@ export const App: React.FC = () => {
           if (entry && typeof entry.revision === "number") {
             setLastCheckpointNote(`Recovery checkpoint rev ${entry.revision}`);
           }
-          void listRecoverable().then(setRecoverable).catch(() => {});
           return entry;
         })
         .catch((err) => {
@@ -1930,10 +1934,10 @@ export const App: React.FC = () => {
       if (!st.doc) return;
       const layer = findLayerById(st.doc.layers, layerId);
       if (!layer?.shape) return;
-      const merged: LayerShapeInfo = { ...layer.shape, ...patch };
       const isTauri =
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
       if (!isTauri) {
+        const merged: LayerShapeInfo = { ...layer.shape, ...patch };
         setTabs((prev) =>
           prev.map((tab) => {
             if (tab.snapshot.document !== st.doc!.document) return tab;
@@ -1961,24 +1965,9 @@ export const App: React.FC = () => {
       }>("shape.update", {
         ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
-        arguments: {
-          layerId,
-          kind: merged.kind,
-          x: merged.x,
-          y: merged.y,
-          width: merged.width,
-          height: merged.height,
-          x1: merged.x1,
-          y1: merged.y1,
-          x2: merged.x2,
-          y2: merged.y2,
-          cornerRadius: merged.cornerRadius,
-          fillEnabled: merged.fillEnabled,
-          fillHex: merged.fillHex,
-          strokeEnabled: merged.strokeEnabled,
-          strokeHex: merged.strokeHex,
-          strokeWidth: merged.strokeWidth,
-        },
+        // Snapshot geometry is layer-relative. Only explicit geometry edits
+        // are in the document coordinates expected by the worker.
+        arguments: { layerId, ...patch },
       });
       recordCommandTiming("shape.update", env);
       if (env.ok && env.data?.snapshot) {
@@ -3091,90 +3080,9 @@ export const App: React.FC = () => {
           tabsRef.current.find((t) => t.snapshot.document === origin.document)?.snapshot ??
           st.doc;
 
-        // Build composed Symmetry × Wrap-Around replicas to commit in ONE single atomic undo step!
-        const sym = st.symmetryMode;
-        const wrap = st.wrapAroundMode;
-        const replicas: CompactWirePaintPoint[][] = [];
-        if (originDoc && recordedPoints && recordedPoints.length > 0 && (sym !== "off" || wrap)) {
-          const w = originDoc.width;
-          const h = originDoc.height;
-          const cx = w * 0.5;
-          const cy = h * 0.5;
-          const symFns: Array<(p: PaintCoord) => PaintCoord> = [(p) => p];
-          if (sym === "vertical") {
-            symFns.push((p) => ({ ...p, x: w - p.x }));
-          } else if (sym === "horizontal") {
-            symFns.push((p) => ({ ...p, y: h - p.y }));
-          } else if (sym === "quad") {
-            symFns.push(
-              (p) => ({ ...p, x: w - p.x }),
-              (p) => ({ ...p, y: h - p.y }),
-              (p) => ({ ...p, x: w - p.x, y: h - p.y })
-            );
-          } else if (sym.startsWith("radial-")) {
-            const n = Number(sym.split("-")[1]) || 6;
-            for (let k = 1; k < n; k++) {
-              const ang = (k / n) * Math.PI * 2;
-              const ca = Math.cos(ang);
-              const sa = Math.sin(ang);
-              symFns.push((p) => {
-                const dx = p.x - cx;
-                const dy = p.y - cy;
-                return { ...p, x: cx + dx * ca - dy * sa, y: cy + dx * sa + dy * ca };
-              });
-            }
-          }
-
-          const toWire = (pts: PaintCoord[]) => pts.map(compactPaintPoint);
-
-          const pad = Math.max(40, st.brushSize * 1.5);
-          const rawReplicas: PaintCoord[][] = [];
-          for (let fi = 0; fi < symFns.length; fi++) {
-            const basePts = fi === 0 ? recordedPoints : recordedPoints.map(symFns[fi]);
-            if (fi > 0) {
-              rawReplicas.push(basePts);
-            }
-            if (wrap) {
-              let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-              for (const p of basePts) {
-                if (p.x < minX) minX = p.x;
-                if (p.x > maxX) maxX = p.x;
-                if (p.y < minY) minY = p.y;
-                if (p.y > maxY) maxY = p.y;
-              }
-              // H15: Compute every tile shift (kx*w, ky*h) that overlaps [0,w]x[0,h]
-              // so continuous strokes dragged seamlessly across any edge/corner replicate
-              // cleanly in ONE atomic undo step with zero cross-canvas slash lines.
-              const minKx = Math.max(-2, Math.floor((-(maxX + pad)) / w));
-              const maxKx = Math.min(2, Math.floor((w - (minX - pad)) / w));
-              const minKy = Math.max(-2, Math.floor((-(maxY + pad)) / h));
-              const maxKy = Math.min(2, Math.floor((h - (minY - pad)) / h));
-              for (let kx = minKx; kx <= maxKx; kx++) {
-                for (let ky = minKy; ky <= maxKy; ky++) {
-                  if (kx === 0 && ky === 0) continue;
-                  const ox = kx * w;
-                  const oy = ky * h;
-                  rawReplicas.push(basePts.map((p) => ({ ...p, x: p.x + ox, y: p.y + oy })));
-                }
-              }
-            }
-          }
-          // Compact wire points allow 36,000+ points cleanly below the 4 MiB worker frame limit,
-          // and curvature-preserving Douglas-Peucker keeps sharp corners & curves smooth if ever capped.
-          const MAX_TOTAL_REPLICA_POINTS = 36000;
-          const totalRawPoints = rawReplicas.reduce((sum, r) => sum + r.length, 0);
-          if (totalRawPoints <= MAX_TOTAL_REPLICA_POINTS || rawReplicas.length === 0) {
-            for (const r of rawReplicas) replicas.push(toWire(r));
-          } else {
-            const maxPerReplica = Math.max(
-              2,
-              Math.floor(MAX_TOTAL_REPLICA_POINTS / rawReplicas.length)
-            );
-            for (const r of rawReplicas) {
-              replicas.push(toWire(simplifyStrokeDouglasPeucker(r, maxPerReplica)));
-            }
-          }
-        }
+        const replicas = originDoc && recordedPoints
+          ? buildStrokeReplicas(recordedPoints, originDoc, st)
+          : [];
 
         const commitArgs: Record<string, unknown> = { strokeId };
         if (replicas.length > 0) {
@@ -3479,7 +3387,21 @@ export const App: React.FC = () => {
     activeLayer?.height,
   ]);
 
-  // Initial host + workspace prefs + Safe Mode + crash recovery discovery
+  // Recovery discovery verifies every checkpoint and its source on disk.
+  // Only the welcome screen needs this list. Never rescan it per autosave.
+  const showingWelcome = !doc;
+  useEffect(() => {
+    if (!showingWelcome || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let cancelled = false;
+    void listRecoverable()
+      .then((entries) => { if (!cancelled) setRecoverable(entries); })
+      .catch((err) => {
+        if (!cancelled) setBanner({ severity: "warning", message: `Could not check for unsaved projects. ${err}` });
+      });
+    return () => { cancelled = true; };
+  }, [showingWelcome]);
+
+  // Initial host + workspace prefs + Safe Mode
   useEffect(() => {
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -3506,9 +3428,6 @@ export const App: React.FC = () => {
         })
       )
       .then(() => setPrefsLoaded(true))
-      .catch(() => {});
-    void listRecoverable()
-      .then((entries) => setRecoverable(entries))
       .catch(() => {});
     void listExportRecipes()
       .then((list) => setRecipes(list))
@@ -3931,13 +3850,14 @@ export const App: React.FC = () => {
       recovery?: { entry: RecoveryEntry; suggestedSavePath?: string; displayName?: string };
     }): Promise<boolean> => {
       if (!opts?.onImportWarning) setBanner((current) => nextBannerOnTabSwitch(current, null));
-      // Deduplicate: if this exact file is already open in a tab, focus it instead of creating a duplicate!
-      const existingTab = tabsRef.current.find(
-        (t) =>
-          t.snapshot.path &&
-          t.snapshot.path === path &&
-          !isInternalRecoveryPath(t.snapshot.path)
-      );
+      // A raster or layered import has no project path until its first Save As.
+      const existingTab = path && !opts?.fromClipboard && !opts?.recovery && !isInternalRecoveryPath(path)
+        ? tabsRef.current.find(({ snapshot }) => {
+            const current = latestDocument(snapshot, latestSnapshotByDocRef.current);
+            return current.path ? current.path === path
+              : current.imported && current.importedPath === path && !isInternalStagingPath(path);
+          })
+        : undefined;
       if (existingTab) {
         switchActiveTab(existingTab.snapshot.document);
         if (existingTab.importWarning) {
@@ -4397,27 +4317,21 @@ export const App: React.FC = () => {
           },
         }));
         let snap = env.data.snapshot;
+        let colorWarning: string | undefined;
         // Apply requested color space / CMYK proof / grayscale immediately on creation
         if (req.colorSpace && req.colorSpace !== "srgb") {
-          if (req.colorSpace === "cmyk-proof" || req.colorSpace === "grayscale") {
-            const mEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.convertMode", {
+          const isMode = req.colorSpace === "cmyk-proof" || req.colorSpace === "grayscale";
+          const color = await docCommand<{ snapshot?: DocumentSnapshot }>(
+            isMode ? "image.convertMode" : "image.colorProfile",
+            {
               ...boundDocument(snap),
-              arguments: { mode: req.colorSpace },
-            });
-            if (mEnv.ok && mEnv.data?.snapshot) {
-              snap = mEnv.data.snapshot;
-              if (req.colorSpace === "cmyk-proof") {
-                setSimulationLabel(snap.colorProfile?.simulationName || "Generic CMYK Profile");
-              }
+              arguments: isMode ? { mode: req.colorSpace } : { action: "assign", preset: req.colorSpace },
             }
+          );
+          if (color.ok && color.data?.snapshot) {
+            snap = color.data.snapshot;
           } else {
-            const pEnv = await docCommand<{ snapshot?: DocumentSnapshot }>("image.colorProfile", {
-              ...boundDocument(snap),
-              arguments: { action: "assign", preset: req.colorSpace },
-            });
-            if (pEnv.ok && pEnv.data?.snapshot) {
-              snap = pEnv.data.snapshot;
-            }
+            colorWarning = color.error?.message || `Could not apply ${req.colorSpace}.`;
           }
         }
         const def = pickDefaultLayer(snap.layers);
@@ -4433,7 +4347,13 @@ export const App: React.FC = () => {
           },
         ]);
         switchActiveTab(snap.document);
-        announce(`Created ${snap.name} (${snap.width} by ${snap.height})`);
+        if (colorWarning) {
+          const message = `Created ${snap.name} with ${snap.colorProfile?.name || "the default color profile"}. ${colorWarning}`;
+          setBanner({ severity: "warning", message });
+          announce(message);
+        } else {
+          announce(`Created ${snap.name} (${snap.width} by ${snap.height})`);
+        }
       } finally {
         setBusyCmd(false);
       }
@@ -7276,14 +7196,11 @@ export const App: React.FC = () => {
           applySnapshot(env.data.snapshot, [
             { x: 0, y: 0, width: env.data.snapshot.width, height: env.data.snapshot.height },
           ]);
-          if (mode === "cmyk-proof") {
-            setSimulationLabel(env.data.snapshot.colorProfile?.simulationName || "Generic CMYK Profile");
-          }
           const modeName =
             mode === "cmyk-proof"
               ? "CMYK Print (Live ICC Proof)"
               : mode === "indexed"
-              ? "Indexed Color (256-Color)"
+              ? "Indexed Color"
               : mode === "grayscale"
               ? "Grayscale"
               : "RGB Color";
@@ -7362,7 +7279,6 @@ export const App: React.FC = () => {
               { x: 0, y: 0, width: env.data.snapshot.width, height: env.data.snapshot.height },
             ]);
           }
-          setSimulationLabel(env.data.simulationLabel ?? "");
           announce(
             params.action === "softProof"
               ? env.data.simulationLabel
@@ -7964,10 +7880,11 @@ export const App: React.FC = () => {
     }
   }, [activeLayer, announce, applySnapshot, cropRect, doc]);
 
-  const handleNewFromClipboard = useCallback(async () => {
+  const handleNewFromClipboard = useCallback(() => runClipboardTask(async () => {
     setBusyCmd(true);
+    let clipPath: string | null = null;
     try {
-      const clipPath = await clipboardReadPng();
+      clipPath = await clipboardReadPng();
       if (!clipPath) {
         setBanner({
           severity: "info",
@@ -7981,9 +7898,10 @@ export const App: React.FC = () => {
     } catch (err) {
       setBanner({ severity: "error", message: String(err) });
     } finally {
+      if (clipPath) void clipboardReleasePng(clipPath);
       setBusyCmd(false);
     }
-  }, [announce, openAnyPath]);
+  }), [announce, openAnyPath, runClipboardTask]);
 
   const handlePlacePathAsLayer = useCallback(
     async (filePath: string) => {
@@ -9442,7 +9360,7 @@ export const App: React.FC = () => {
   );
 
   const handleCopyPixels = useCallback(
-    async (merged: boolean, cut: boolean) => {
+    (merged: boolean, cut: boolean) => runClipboardTask(async () => {
       if (!doc) return;
       const isTauri =
         typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -9450,9 +9368,10 @@ export const App: React.FC = () => {
         announce(merged ? "Copy Merged (preview mode)" : cut ? "Cut (preview mode)" : "Copied (preview mode)");
         return;
       }
+      let tmpPath: string | undefined;
       try {
-        const tmpPath = await clipboardTempPngPath();
-        const args: Record<string, unknown> = { path: tmpPath, merged, cut };
+        tmpPath = await clipboardTempPngPath();
+        const args: Record<string, unknown> = { path: tmpPath, merged, cut, preserveDepth: true };
         if (!merged && activeLayer) args.layerId = activeLayer.id;
         const env = await docCommand<{
           x: number;
@@ -9468,16 +9387,26 @@ export const App: React.FC = () => {
         });
         recordCommandTiming("edit.copyToPng", env);
         if (env.ok && env.data) {
+          const previous = lastClipboardRef.current;
           lastClipboardRef.current = {
             path: env.data.path,
             x: env.data.x,
             y: env.data.y,
-            ts: Date.now(),
+            source: checkpointKey(doc),
+            localOnly: true,
           };
-          await clipboardWritePng(env.data.path).catch(() => {});
+          if (previous && previous.path !== env.data.path) void clipboardReleasePng(previous.path);
           if (cut && env.data.snapshot) {
             applySnapshot(env.data.snapshot, env.data.dirtyRegions);
           }
+          if (!await clipboardWritePng(env.data.path).catch(() => false)) {
+            setBanner({
+              severity: "warning",
+              message: "Couldn’t update the system clipboard. Your next Paste in NeuralChroma will use the saved pixels.",
+            });
+            return;
+          }
+          lastClipboardRef.current.localOnly = false;
           announce(
             cut
               ? `Cut ${env.data.width}×${env.data.height} px to clipboard`
@@ -9490,12 +9419,14 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
+      } finally {
+        if (tmpPath && tmpPath !== lastClipboardRef.current?.path) void clipboardReleasePng(tmpPath);
       }
-    },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    }),
+    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, runClipboardTask]
   );
 
-  const handlePastePixels = useCallback(async () => {
+  const handlePastePixels = useCallback(() => runClipboardTask(async () => {
     if (!doc) return;
     const isTauri =
       typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -9503,20 +9434,21 @@ export const App: React.FC = () => {
       announce("Paste (preview mode)");
       return;
     }
+    let pastePath: string | null = null;
     try {
-      const osPng = await clipboardReadPng().catch(() => null);
       const internal = lastClipboardRef.current;
-      const pastePath = osPng ?? internal?.path;
+      pastePath = internal?.localOnly ? internal.path : await clipboardReadPng(internal?.path);
       if (!pastePath) {
         announce("Clipboard does not contain an image");
         return;
       }
       const args: Record<string, unknown> = {
         path: pastePath,
-        name: osPng && !internal ? "Pasted Image" : "Pasted Layer",
+        name: internal?.path === pastePath ? "Pasted Layer" : "Pasted Image",
       };
-      // Preserve Photoshop Paste-in-Place coordinates when pasting an internal copy
-      if (internal && (!osPng || internal.path === pastePath || Date.now() - internal.ts < 300000)) {
+      // The host reuses the path only for an exact match. Center unrelated
+      // images and copies from other canvases, regardless of elapsed time.
+      if (internal?.path === pastePath && internal.source === checkpointKey(doc)) {
         args.x = internal.x;
         args.y = internal.y;
       }
@@ -9526,7 +9458,7 @@ export const App: React.FC = () => {
         dirtyRegions?: DirtyRect[];
       }>("layer.pastePng", {
         ...boundDocument(doc),
-        baseRevision: doc.revision,
+        baseRevision: latestDocument(doc, latestSnapshotByDocRef.current).revision,
         arguments: args,
       });
       recordCommandTiming("layer.pastePng", env);
@@ -9537,13 +9469,16 @@ export const App: React.FC = () => {
           env.data.layerId ? { layerId: env.data.layerId, component: "layer" } : undefined
         );
         announce("Pasted clipboard image as new layer");
+        if (internal?.localOnly) lastClipboardRef.current = null;
       } else {
         handleProtocolFailure("layer.pastePng", env);
       }
     } catch (err) {
       setBanner({ severity: "error", message: String(err) });
+    } finally {
+      if (pastePath && pastePath !== lastClipboardRef.current?.path) void clipboardReleasePng(pastePath);
     }
-  }, [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+  }), [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, runClipboardTask]);
 
   const handleSetBlendMode = useCallback(
     async (mode: string) => {
@@ -18312,7 +18247,6 @@ export const App: React.FC = () => {
           open={colorProfileOpen}
           doc={doc}
           busy={busyCmd}
-          simulationLabel={simulationLabel}
           onClose={() => setColorProfileOpen(false)}
           onConvertMode={handleConvertMode}
           onConvertPrecision={handleConvertPrecision}
