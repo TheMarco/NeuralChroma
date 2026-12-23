@@ -125,6 +125,7 @@ import {
   agentSetActiveDoc,
   captureMacosLayeredWindows,
   checkForUpdates,
+  clipboardImageSize,
   clipboardReadPng,
   clipboardReleasePng,
   clipboardTempPngPath,
@@ -850,7 +851,7 @@ export const App: React.FC = () => {
   liveSketchRef.current = liveSketch;
   const soloRestoreRef = useRef<{ layerId: string; prevVis: Record<string, boolean> } | null>(null);
   const lastClipboardRef = useRef<{
-    path: string; x: number; y: number; source: string; localOnly: boolean;
+    path: string; x: number; y: number; width: number; height: number; source: string; localOnly: boolean;
   } | null>(null);
   // A quick Paste after Cut must wait for the write and the cut snapshot.
   const clipboardQueue = useRef(Promise.resolve());
@@ -858,6 +859,13 @@ export const App: React.FC = () => {
     const result = clipboardQueue.current.then(task);
     clipboardQueue.current = result.catch(() => {});
     return result;
+  }, []);
+  const readClipboardSize = useCallback(async () => {
+    // Match the next Paste, including a cut whose system clipboard write failed.
+    await clipboardQueue.current;
+    const saved = lastClipboardRef.current;
+    if (saved?.localOnly) return { width: saved.width, height: saved.height };
+    return clipboardImageSize();
   }, []);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -9392,6 +9400,8 @@ export const App: React.FC = () => {
             path: env.data.path,
             x: env.data.x,
             y: env.data.y,
+            width: env.data.width,
+            height: env.data.height,
             source: checkpointKey(doc),
             localOnly: true,
           };
@@ -10630,7 +10640,7 @@ export const App: React.FC = () => {
         id: "file.new",
         label: "New Document…",
         category: "File",
-        synonyms: ["create", "blank", "canvas", "preset"],
+        synonyms: ["create", "blank", "canvas", "preset", "clipboard size"],
         shortcut: "⌘N",
         enabled: true,
         run: () => setNewDocOpen(true),
@@ -17268,6 +17278,7 @@ export const App: React.FC = () => {
       <NewDocumentDialog
         open={newDocOpen}
         defaults={prefs.lastNewDoc}
+        readClipboardSize={readClipboardSize}
         onClose={() => setNewDocOpen(false)}
         onCreate={(req) => void handleCreateDocument(req)}
       />

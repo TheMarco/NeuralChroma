@@ -1323,16 +1323,22 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* New Document Dialog */
-.new-doc-body {
+.dialog-body.new-doc-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  max-height: min(560px, calc(100vh - 148px));
 }
 
 .preset-row {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.new-doc-body .preset-row .btn[aria-pressed="true"] {
+  background: var(--surface-selected);
+  border-color: var(--accent-focus);
 }
 
 .form-grid {

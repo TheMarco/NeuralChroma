@@ -6043,19 +6043,52 @@ fn clipboard_write_png_sync(op: &worker::Operation, app: AppHandle, path: String
     transfer_clipboard_png(op, &canon_path, true)
 }
 
+#[derive(serde::Serialize)]
+struct ClipboardImageSize {
+    width: u32,
+    height: u32,
+}
+
+// Probe the same representation Paste uses. Only Paste can retain the staged file.
+fn stage_clipboard_image(
+    dir: &Path,
+    temps: &mut TempFileGuard,
+    read: impl FnOnce(&Path) -> Result<bool, String>,
+) -> Result<Option<(PathBuf, ClipboardImageSize)>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
+    let png = temps.path(dir, "paste", "png");
+    if !read(&png)? {
+        return Ok(None);
+    }
+    let (width, height) = image::image_dimensions(&png).map_err(|e| format!("Invalid clipboard PNG: {e}"))?;
+    Ok(Some((png, ClipboardImageSize { width, height })))
+}
+
+#[tauri::command]
+async fn clipboard_image_size(state: State<'_, AppState>, app: AppHandle) -> Result<Option<ClipboardImageSize>, String> {
+    let docs = state.uncertain_docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op = worker::Operation::begin(&docs, "clipboard_image_size").map_err(host_error)?;
+        let dir = resolve_config_dir(&app).join("clipboard");
+        let image = stage_clipboard_image(&dir, &mut TempFileGuard::default(), |png| {
+            transfer_clipboard_png(&op, png, false)
+        })?;
+        op.finish(image.map(|(_, size)| size))
+    }).await.map_err(|e| format!("Clipboard size task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn clipboard_read_png(state: State<'_, AppState>, app: AppHandle, previous_path: Option<String>) -> Result<Option<String>, String> {
     let docs = state.uncertain_docs.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let op = worker::Operation::begin(&docs, "clipboard_read_png").map_err(host_error)?;
         let dir = resolve_config_dir(&app).join("clipboard");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create clipboard dir: {e}"))?;
         let mut temps = TempFileGuard::default();
-        let png = temps.path(&dir, "paste", "png");
-        if !transfer_clipboard_png(&op, &png, false)? {
+        let Some((png, _)) = stage_clipboard_image(&dir, &mut temps, |png| {
+            transfer_clipboard_png(&op, png, false)
+        })? else {
             return Ok(None);
-        }
-        image::image_dimensions(&png).map_err(|e| format!("Invalid clipboard PNG: {e}"))?;
+        };
         let files = app.state::<ClipboardFiles>();
         if let Some(previous) = previous_path {
             if files.matches_copy(Path::new(&previous), &png) {
@@ -10635,6 +10668,7 @@ pub fn run() {
             clipboard_release_png,
             clipboard_write_png,
             clipboard_read_png,
+            clipboard_image_size,
             automation_plan_batch,
             automation_run_batch,
             automation_cancel_batch,
@@ -16082,6 +16116,24 @@ mod real_worker_tests {
         }
         assert!(validate_external_destination(Path::new("project.psb"), "psd").is_err());
         assert!(validate_external_destination(Path::new("project.xcf"), "xcf").is_err());
+    }
+
+    #[test]
+    fn clipboard_size_probe_reports_pixels_and_discards_staged_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("clipboard");
+        let (path, size) = stage_clipboard_image(&dir, &mut TempFileGuard::default(), |path| {
+            image::RgbaImage::new(317, 29).save(path).unwrap();
+            Ok(true)
+        }).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(size).unwrap(), json!({"width":317, "height":29}));
+        assert!(!path.exists());
+        assert!(stage_clipboard_image(&dir, &mut TempFileGuard::default(), |_| Ok(false)).unwrap().is_none());
+        assert!(stage_clipboard_image(&dir, &mut TempFileGuard::default(), |path| {
+            std::fs::write(path, b"truncated").unwrap();
+            Ok(true)
+        }).is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     }
 
     #[test]

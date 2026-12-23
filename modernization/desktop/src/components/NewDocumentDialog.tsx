@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
-import { NewDocumentDefaults } from "../protocol";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Clipboard } from "@phosphor-icons/react";
+import type { ClipboardImageSize, NewDocumentDefaults } from "../protocol";
 
 export type NewDocColorSpace =
   | "srgb"
@@ -25,6 +26,7 @@ export interface CreateDocumentRequest {
 interface NewDocumentDialogProps {
   open: boolean;
   defaults: NewDocumentDefaults;
+  readClipboardSize: () => Promise<ClipboardImageSize | null>;
   onClose: () => void;
   onCreate: (req: CreateDocumentRequest) => void;
 }
@@ -94,10 +96,15 @@ function unitToPx(val: number, unit: "px" | "in" | "mm" | "cm", ppi: number): nu
 export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   open,
   defaults,
+  readClipboardSize,
   onClose,
   onCreate,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const nameRef = useRef<HTMLInputElement | null>(null);
+  const [clipboardSize, setClipboardSize] = useState<ClipboardImageSize | null>(null);
+  const [checkingSize, setCheckingSize] = useState(false);
+  const sizeEdited = useRef(false);
   const lockedAspectRef = useRef<number>(defaults.width / Math.max(1, defaults.height));
   const [name, setName] = useState("Untitled.xcf");
   const [unit, setUnit] = useState<"px" | "in" | "mm" | "cm">(defaults.unit);
@@ -132,10 +139,50 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
       setColorSpace("srgb");
       setBackground(defaults.background);
       dialog.showModal();
+      nameRef.current?.focus();
+      nameRef.current?.select();
     } else if (!open && dialog.open) {
       dialog.close();
     }
   }, [defaults, open]);
+
+  const applyPixelSize = useCallback(({ width, height }: ClipboardImageSize) => {
+    // Physical units can round by a pixel or more at print resolutions.
+    setUnit("px");
+    setWidthDraft(String(width));
+    setHeightDraft(String(height));
+    lockedAspectRef.current = width / height;
+  }, []);
+
+  const editSize = () => {
+    sizeEdited.current = true;
+    setCheckingSize(false);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    sizeEdited.current = false;
+    setClipboardSize(null);
+    setCheckingSize(true);
+    // A slow clipboard provider must never hold up manual document creation.
+    const timer = window.setTimeout(() => setCheckingSize(false), 1000);
+    void readClipboardSize().then((size) => {
+      if (!active || !size || !Number.isInteger(size.width) || !Number.isInteger(size.height)
+          || size.width < 1 || size.height < 1) return;
+      setClipboardSize(size);
+      if (!sizeEdited.current) applyPixelSize(size);
+    }).catch(() => {
+      // Clipboard access is optional. Keep the user's last document settings.
+    }).finally(() => {
+      window.clearTimeout(timer);
+      if (active) setCheckingSize(false);
+    });
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, readClipboardSize, applyPixelSize]);
 
   const widthVal = parseFloat(widthDraft);
   const heightVal = parseFloat(heightDraft);
@@ -166,6 +213,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   const estMb = estLayerBytes / (1024 * 1024);
 
   const handleUnitChange = (nextUnit: "px" | "in" | "mm" | "cm") => {
+    editSize();
     const safeRes = validRes ? resolution : 300;
     const curW = Number.isFinite(resolvedPxW) && resolvedPxW > 0 ? resolvedPxW : defaults.width;
     const curH = Number.isFinite(resolvedPxH) && resolvedPxH > 0 ? resolvedPxH : defaults.height;
@@ -175,6 +223,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   };
 
   const handleWidthInput = (rawText: string) => {
+    editSize();
     setWidthDraft(rawText);
     const raw = parseFloat(rawText);
     if (linkAspect && Number.isFinite(raw) && raw > 0 && lockedAspectRef.current > 0) {
@@ -187,6 +236,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   };
 
   const handleHeightInput = (rawText: string) => {
+    editSize();
     setHeightDraft(rawText);
     const raw = parseFloat(rawText);
     if (linkAspect && Number.isFinite(raw) && raw > 0 && lockedAspectRef.current > 0) {
@@ -199,6 +249,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   };
 
   const applyPreset = (p: (typeof PRESETS)[number]) => {
+    editSize();
     const w = pxToUnit(p.width, unit, p.resolution);
     const h = pxToUnit(p.height, unit, p.resolution);
     setResDraft(String(p.resolution));
@@ -210,9 +261,10 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
     setBackground(p.background);
   };
 
+  const canCreate = !checkingSize && validDims && validRes && withinMemoryBudget;
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validDims || !validRes || !withinMemoryBudget) return;
+    if (!canCreate) return;
     onCreate({
       name: name.trim() || "Untitled.xcf",
       width: resolvedPxW,
@@ -246,6 +298,25 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
 
         <div className="dialog-body new-doc-body">
           <div className="preset-row" role="group" aria-label="Document presets">
+            {clipboardSize && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  aria-pressed={resolvedPxW === clipboardSize.width && resolvedPxH === clipboardSize.height}
+                  title="Use the clipboard image dimensions for a blank document"
+                  onClick={() => applyPixelSize(clipboardSize)}
+                >
+                  <Clipboard size={14} aria-hidden="true" />
+                  Clipboard ({clipboardSize.width} × {clipboardSize.height} px)
+                </button>
+                {(defaults.width !== clipboardSize.width || defaults.height !== clipboardSize.height) && (
+                  <button type="button" className="btn btn-secondary" onClick={() => applyPixelSize(defaults)}>
+                    Last size ({defaults.width} × {defaults.height} px)
+                  </button>
+                )}
+              </>
+            )}
             {PRESETS.map((p) => (
               <button
                 key={p.label}
@@ -264,6 +335,7 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
             </label>
             <input
               id="nd-name"
+              ref={nameRef}
               type="text"
               className="text-input"
               value={name}
@@ -414,9 +486,9 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={!validDims || !validRes || !withinMemoryBudget}
+            disabled={!canCreate}
           >
-            Create Document
+            {checkingSize ? "Checking clipboard…" : "Create Document"}
           </button>
         </div>
       </form>

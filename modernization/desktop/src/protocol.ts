@@ -1681,6 +1681,16 @@ export async function clipboardReadPng(previousPath?: string): Promise<string | 
   return invoke<string | null>("clipboard_read_png", { previousPath });
 }
 
+export interface ClipboardImageSize {
+  width: number;
+  height: number;
+}
+
+export async function clipboardImageSize(): Promise<ClipboardImageSize | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ClipboardImageSize | null>("clipboard_image_size");
+}
+
 export async function clipboardReleasePng(path: string): Promise<void> {
   await invoke<void>("clipboard_release_png", { path }).catch(() => {});
 }

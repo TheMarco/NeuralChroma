@@ -71,6 +71,7 @@ vi.mock("react", async (load) => {
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
       if (source.includes("edit.copyToPng")) harness.handlers.set("copyPixels", callback);
+      if (source.includes("clipboardImageSize")) harness.handlers.set("clipboardSize", callback);
       if (source.includes("layer.pastePng") && source.includes("Pasted Layer")) harness.handlers.set("pastePixels", callback);
       for (const name of ["layer.applyLut", "filter.setVisible", "shape.update", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
@@ -734,8 +735,27 @@ function clipboardApp(write: boolean, read: string | null) {
     if (args.command === "layer.pastePng") pastes.push(args.arguments);
     return { ok: true, data: { snapshot: harness.seed } };
   });
-  return { copy: harness.handlers.get("copyPixels")!, paste: harness.handlers.get("pastePixels")!, pastes };
+  return { copy: harness.handlers.get("copyPixels")!, paste: harness.handlers.get("pastePixels")!,
+    readSize: harness.handlers.get("clipboardSize")!, pastes };
 }
+
+it("checks the current system clipboard size after a successful copy", async () => {
+  const { copy, readSize } = clipboardApp(true, null);
+  await copy(false, false);
+  harness.invoke.mockResolvedValueOnce({ width: 901, height: 503 });
+  expect(await readSize()).toEqual({ width: 901, height: 503 });
+  expect(harness.invoke).toHaveBeenLastCalledWith("clipboard_image_size");
+});
+
+it("sizes a new document from a pending cut when the clipboard write fails, without consuming it", async () => {
+  const { copy, paste, readSize, pastes } = clipboardApp(false, "/old.png");
+  const cut = copy(false, true);
+  expect(await readSize()).toEqual({ width: 32, height: 27 });
+  await cut;
+  expect(harness.invoke).not.toHaveBeenCalledWith("clipboard_image_size");
+  await paste();
+  expect(pastes[0].path).toBe("/clip.png");
+});
 
 it("centers unrelated clipboard pixels even immediately after a copy and releases the read file", async () => {
   const { copy, paste, pastes } = clipboardApp(true, "/outside.png");
