@@ -1,31 +1,60 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "config.h"
 #include <string.h>
+#include <math.h>
 #include "gimp_next_slices.h"
 
 #include "gimp_next_json.h"
 
-/* Stored rectangles may predate a resize. Intersect with the canvas
- * using subtraction to avoid overflow. New edits and exports stay strict. */
-gboolean
-nc_web_rect (gint width, gint height, JsonObject *o, GeglRectangle *bounds, gboolean clip)
+/* Persistent geometry is signed. Only the visible intersection is exposed
+ * to the dialog, and submitted coordinates must be completely in bounds. */
+typedef enum { STORED, VISIBLE, SUBMITTED } SliceMode;
+
+static gboolean
+read_rect (gint width, gint height, JsonObject *o, GeglRectangle *bounds, SliceMode mode)
 {
   gint64 x, y, w, h, q;
   const gchar *fmt = get_string (o,"format");
   if ((g_strcmp0 (fmt, "png") && g_strcmp0 (fmt, "jpeg") && g_strcmp0 (fmt, "webp")) ||
       ! get_int (o,"quality",&q) || q < 1 || q > 100 ||
-      ! get_int (o,"x",&x) || x < 0 || x >= width ||
-      ! get_int (o,"y",&y) || y < 0 || y >= height ||
-      ! get_int (o,"width",&w) || w < 1 || (!clip && w > width - x) ||
-      ! get_int (o,"height",&h) || h < 1 || (!clip && h > height - y))
+      ! get_int (o,"x",&x) || x < G_MININT || x > G_MAXINT ||
+      ! get_int (o,"y",&y) || y < G_MININT || y > G_MAXINT ||
+      ! get_int (o,"width",&w) || w < 1 || w > G_MAXINT ||
+      ! get_int (o,"height",&h) || h < 1 || h > G_MAXINT)
     return FALSE;
-  *bounds = (GeglRectangle) { x, y, MIN (w, width - x), MIN (h, height - y) };
+  if (mode == SUBMITTED && (x < 0 || y < 0 || x + w > width || y + h > height))
+    return FALSE;
+  if (mode == VISIBLE)
+    {
+      w = MIN (x + w, width) - MAX (x, 0);
+      h = MIN (y + h, height) - MAX (y, 0);
+      if (w <= 0 || h <= 0) return FALSE;
+      x = MAX (x, 0);
+      y = MAX (y, 0);
+    }
+  *bounds = (GeglRectangle) { x, y, w, h };
   return TRUE;
 }
 
-JsonArray *
-nc_web_slices (gint width, gint height, JsonArray *list, gboolean clip)
+gboolean
+nc_web_rect (gint width, gint height, JsonObject *o, GeglRectangle *bounds, gboolean clip)
 {
+  return read_rect (width, height, o, bounds, clip ? VISIBLE : SUBMITTED);
+}
+
+static void
+set_rect (JsonObject *o, GeglRectangle b)
+{
+  json_object_set_int_member (o, "x", b.x);
+  json_object_set_int_member (o, "y", b.y);
+  json_object_set_int_member (o, "width", b.width);
+  json_object_set_int_member (o, "height", b.height);
+}
+
+static JsonArray *
+read_slices (gint width, gint height, JsonArray *list, SliceMode mode)
+{
+  gboolean clip = mode != SUBMITTED;
   g_autoptr (JsonArray) clean = json_array_new ();
   if (!clip && json_array_get_length (list) > 64) return NULL;
   for (guint i = 0; i < MIN (64u, json_array_get_length (list)); i++)
@@ -39,7 +68,7 @@ nc_web_slices (gint width, gint height, JsonArray *list, gboolean clip)
       const gchar *name = o ? get_string (o,"name") : NULL;
       const gchar *id = o ? get_string (o,"id") : NULL;
       if (! name || ! *name || strlen (name) > 512 || ! id || ! *id ||
-          strlen (id) > 128 || ! nc_web_rect (width, height, o, &b, clip))
+          strlen (id) > 128 || ! read_rect (width, height, o, &b, mode))
         {
           if (clip) continue;
           return NULL;
@@ -55,9 +84,79 @@ nc_web_slices (gint width, gint height, JsonArray *list, gboolean clip)
       item = json_object_new ();
       for (guint k = 0; k < G_N_ELEMENTS (keys); k++)
         json_object_set_member (item,keys[k],json_node_copy (json_object_get_member (o,keys[k])));
-      json_object_set_int_member (item, "width", b.width);
-      json_object_set_int_member (item, "height", b.height);
+      set_rect (item, b);
       json_array_add_object_element (clean,item);
     }
   return g_steal_pointer (&clean);
+}
+
+JsonArray *
+nc_web_slices (gint width, gint height, JsonArray *list, gboolean clip)
+{
+  return read_slices (width, height, list, clip ? VISIBLE : SUBMITTED);
+}
+
+JsonArray *
+nc_web_merge (gint width, gint height, JsonArray *stored, JsonArray *submitted)
+{
+  g_autoptr (JsonArray) old = read_slices (width, height, stored, STORED);
+  g_autoptr (JsonArray) edits = read_slices (width, height, submitted, SUBMITTED);
+  g_autoptr (JsonArray) result = json_array_new ();
+  if (! edits) return NULL;
+
+  for (guint i = 0; i < json_array_get_length (old); i++)
+    {
+      JsonObject *src = json_array_get_object_element (old, i);
+      GeglRectangle visible, raw, next;
+      gboolean shown = read_rect (width, height, src, &visible, VISIBLE);
+      if (! shown)
+        json_array_add_object_element (result, json_object_ref (src));
+
+      for (guint j = 0; j < json_array_get_length (edits); j++)
+        {
+          JsonObject *edit = json_array_get_object_element (edits, j);
+          if (! g_str_equal (get_string (src, "id"), get_string (edit, "id"))) continue;
+          if (! shown) return NULL; /* ID reserved by an off-canvas slice */
+          read_rect (width, height, edit, &next, SUBMITTED);
+          if (gegl_rectangle_equal (&next, &visible))
+            {
+              read_rect (width, height, src, &raw, STORED);
+              set_rect (edit, raw);
+            }
+          json_array_add_object_element (result, json_object_ref (edit));
+          json_array_remove_element (edits, j);
+          break;
+        }
+      /* A missing visible ID was deleted. Hidden IDs were never editable. */
+    }
+  if (json_array_get_length (result) + json_array_get_length (edits) > 64) return NULL;
+  for (guint i = 0; i < json_array_get_length (edits); i++)
+    json_array_add_object_element (result, json_object_ref (json_array_get_object_element (edits, i)));
+  return g_steal_pointer (&result);
+}
+
+/* Axis-aligned transforms, including quarter turns. Round edges together
+ * so touching slices stay contiguous after non-integral scaling. */
+JsonArray *
+nc_web_transform (JsonArray *stored, double xx, double xy, double yx, double yy,
+                  double tx, double ty)
+{
+  JsonArray *result = read_slices (0, 0, stored, STORED);
+  for (guint i = 0; i < json_array_get_length (result); i++)
+    {
+      JsonObject *item = json_array_get_object_element (result, i);
+      GeglRectangle b;
+      double x0, y0, x1, y1;
+      read_rect (0, 0, item, &b, STORED);
+      x0 = xx * b.x + xy * b.y + tx;
+      y0 = yx * b.x + yy * b.y + ty;
+      x1 = x0 + xx * b.width + xy * b.height;
+      y1 = y0 + yx * b.width + yy * b.height;
+      b.x = CLAMP (round (MIN (x0, x1)), G_MININT, G_MAXINT);
+      b.y = CLAMP (round (MIN (y0, y1)), G_MININT, G_MAXINT);
+      b.width = CLAMP (fabs (round (x1) - round (x0)), 1, G_MAXINT);
+      b.height = CLAMP (fabs (round (y1) - round (y0)), 1, G_MAXINT);
+      set_rect (item, b);
+    }
+  return result;
 }

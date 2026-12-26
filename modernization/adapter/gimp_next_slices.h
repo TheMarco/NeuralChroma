@@ -5,3 +5,8 @@
 
 gboolean   nc_web_rect   (gint width, gint height, JsonObject *o, GeglRectangle *bounds, gboolean clip);
 JsonArray *nc_web_slices (gint width, gint height, JsonArray *list, gboolean clip);
+
+#define NC_SLICES "nc-web-slices-v1"
+JsonArray *nc_web_merge (gint width, gint height, JsonArray *stored, JsonArray *submitted);
+JsonArray *nc_web_transform (JsonArray *stored, double xx, double xy, double yx, double yy,
+                             double tx, double ty);

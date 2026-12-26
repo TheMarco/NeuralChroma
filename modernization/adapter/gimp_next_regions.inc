@@ -1,7 +1,4 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-#define NC_SLICES "nc-web-slices-v1"
-
-#include "gimp_next_slices.h"
 
 static JsonArray *
 snapshot_slices (GimpImage *image)
@@ -14,11 +11,13 @@ static gboolean
 save_slices (Request *r)
 {
   JsonNode *node = json_object_get_member (r->args,"slices");
+  g_autoptr (JsonArray) old = document_list (r->doc->image, NC_SLICES);
   g_autoptr (JsonArray) clean = NULL;
   if (! node || ! JSON_NODE_HOLDS_ARRAY (node)) return invalid (r,"slices");
-  clean = nc_web_slices (gimp_image_get_width (r->doc->image), gimp_image_get_height (r->doc->image),
-                         json_node_get_array (node), FALSE);
+  clean = nc_web_merge (gimp_image_get_width (r->doc->image), gimp_image_get_height (r->doc->image),
+                         old, json_node_get_array (node));
   if (! clean) return invalid (r,"slices");
+  if (json_array_equal (old, clean)) return TRUE;
   document_store (r->doc->image,NC_SLICES,clean,TRUE);
   r->doc->revision++;
   return TRUE;

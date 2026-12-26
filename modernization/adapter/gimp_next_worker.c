@@ -1515,6 +1515,23 @@ static void read_display_rect (Request *r, const GeglRectangle *rect, gdouble sc
 
 static gboolean snapshot (Request *r);
 #include "gimp_next_layer_comps.inc"
+#include "gimp_next_slices.h"
+
+static gboolean
+begin_slice_edit (GimpImage *image, GimpUndoType group, double xx, double xy,
+                  double yx, double yy, double tx, double ty)
+{
+  g_autoptr (JsonArray) old = document_list (image, NC_SLICES);
+  g_autoptr (JsonArray) next = NULL;
+  gboolean started;
+  if (! json_array_get_length (old)) return FALSE;
+  next = nc_web_transform (old, xx, xy, yx, yy, tx, ty);
+  if (json_array_equal (old, next)) return FALSE;
+  started = gimp_image_undo_group_start (image, group, NULL);
+  document_store (image, NC_SLICES, next, TRUE);
+  return started;
+}
+
 static JsonArray *snapshot_slices (GimpImage *image);
 #include "gimp_next_history_sources.inc"
 
@@ -8184,8 +8201,12 @@ crop_image (Request *r)
   if (json_object_has_member (args, "deletePixels") && ! get_bool (args, "deletePixels", &trim))
     return invalid (r, "deletePixels");
 
-  gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
-                   x, y, w, h, trim);
+  {
+    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_CROP, 1, 0, 0, 1, -x, -y);
+    gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
+                     x, y, w, h, trim);
+    if (grouped) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }
@@ -8208,7 +8229,11 @@ resize_canvas (Request *r)
     return invalid (r, "offsetX");
   if (! optional_offset (args, "offsetY", &y))
     return invalid (r, "offsetY");
-  gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, x, y, NULL);
+  {
+    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_RESIZE, 1, 0, 0, 1, x, y);
+    gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, x, y, NULL);
+    if (grouped) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }
@@ -11246,7 +11271,13 @@ scale_image (Request *r)
   else
     return invalid (r, "interpolation");
 
-  gimp_image_scale (image, (gint) w, (gint) h, interp, NULL);
+  {
+    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_SCALE,
+                                         (double) w / gimp_image_get_width (image), 0,
+                                         0, (double) h / gimp_image_get_height (image), 0, 0);
+    gimp_image_scale (image, (gint) w, (gint) h, interp, NULL);
+    if (grouped) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }
@@ -11264,7 +11295,16 @@ flip_image (Request *r)
   else
     return invalid (r, "direction");
 
-  gimp_image_flip (r->doc->image, gimp_get_user_context (r->doc->image->gimp), orient, NULL);
+  {
+    GimpImage *image = r->doc->image;
+    gboolean horizontal = orient == GIMP_ORIENTATION_HORIZONTAL;
+    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_FLIP,
+                                         horizontal ? -1 : 1, 0, 0, horizontal ? 1 : -1,
+                                         horizontal ? gimp_image_get_width (image) : 0,
+                                         horizontal ? 0 : gimp_image_get_height (image));
+    gimp_image_flip (r->doc->image, gimp_get_user_context (r->doc->image->gimp), orient, NULL);
+    if (grouped) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }
@@ -11284,7 +11324,18 @@ rotate90_image (Request *r)
   else
     return invalid (r, "direction");
 
-  gimp_image_rotate (r->doc->image, gimp_get_user_context (r->doc->image->gimp), rot, NULL);
+  {
+    GimpImage *image = r->doc->image;
+    gboolean cw = rot == GIMP_ROTATE_DEGREES90, half = rot == GIMP_ROTATE_DEGREES180;
+    gint width = gimp_image_get_width (image), height = gimp_image_get_height (image);
+    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_ROTATE,
+                                         half ? -1 : 0, half ? 0 : cw ? -1 : 1,
+                                         half ? 0 : cw ? 1 : -1, half ? -1 : 0,
+                                         half ? width : cw ? height : 0,
+                                         half ? height : cw ? 0 : width);
+    gimp_image_rotate (r->doc->image, gimp_get_user_context (r->doc->image->gimp), rot, NULL);
+    if (grouped) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }

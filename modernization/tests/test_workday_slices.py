@@ -34,6 +34,38 @@ def check_workday_slices(client: Client, td: Path) -> None:
     call("document.exportRegion", destPath=str(td / "bad.png"),
          **dict(bounds, width=51), error="INVALID_ARGUMENT")
     assert client.state["webSlices"] == slices
+    # Translate both axes. Hero clips at top and left, edge is fully hidden.
+    call("image.crop", x=10, y=8, width=28, height=24)
+    partial = dict(hero, x=0, y=0, width=16, height=15)
+    assert client.state["webSlices"] == [partial]
+    call("document.slices", slices=[partial])  # no spurious undo step
+    call("history.undo")
+    assert client.state["webSlices"] == slices
+    call("history.redo")
+    renamed = dict(partial, name="Banner", quality=80)
+    call("document.slices", slices=[renamed])
+    call("document.slices", slices=[renamed, dict(partial, id="edge")], error="INVALID_ARGUMENT")
+    call("document.save", destPath=str(td / "partial.xcf"))
+    call("image.resizeCanvas", width=50, height=42, offsetX=10, offsetY=8)
+    restored = [dict(hero, name="Banner", quality=80), edge]
+    assert client.state["webSlices"] == restored
+    for expected in [[renamed], [partial], slices]:
+        call("history.undo")
+        assert client.state["webSlices"] == expected
+    call("image.scale", width=100, height=126)
+    assert client.state["webSlices"] == [
+        dict(s, x=s["x"]*2, y=s["y"]*3, width=s["width"]*2, height=s["height"]*3) for s in slices
+    ]
+    call("history.undo")
+    call("image.flip", direction="horizontal")
+    assert client.state["webSlices"] == [dict(hero, x=24), dict(edge, x=0)]
+    call("history.undo")
+    call("image.rotate90", direction="cw")
+    assert client.state["webSlices"] == [
+        dict(hero, x=19, y=4, width=20, height=22), dict(edge, x=0, y=40)
+    ]
+    call("history.undo")
+    assert client.state["webSlices"] == slices
     # Shrink so edge falls fully off-canvas: hero survives, edge is omitted.
     cropped = call("image.crop", x=0, y=0, width=30, height=42)["snapshot"]
     assert (cropped["width"], cropped["height"]) == (30, 42)
@@ -58,4 +90,9 @@ def check_workday_slices(client: Client, td: Path) -> None:
     call("document.slices", slices=[dict(hero, width=51)], error="INVALID_ARGUMENT")
     call("document.slices", slices=[hero, dict(edge, id="hero")], error="INVALID_ARGUMENT")
     assert client.state["webSlices"] == clipped
+    call("document.close")
+    call("document.open", path=str(td / "partial.xcf"))
+    assert client.state["webSlices"] == [renamed]
+    call("image.resizeCanvas", width=50, height=42, offsetX=10, offsetY=8)
+    assert client.state["webSlices"] == restored
     call("document.close")
