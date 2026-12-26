@@ -68,7 +68,7 @@ def tour(app, revision):
         "identifier": config["identifier"],
         "minimumMacOS": info["LSMinimumSystemVersion"],
         "runtimeArchiveSHA256": RUNTIME,
-        "tools": {tool: subprocess.check_output([tool, "--version"], text=True).strip()
+        "tools": {tool: subprocess.check_output([tool, "--version"], text=True, cwd=ROOT / "desktop").strip()
                   for tool in ("rustc", "node", "pnpm", "meson")},
         "sdk": subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip(),
         "files": {str(p.relative_to(directory)): hashlib.sha256(p.read_bytes()).hexdigest()

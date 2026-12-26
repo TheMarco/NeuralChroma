@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone larger-file regression for the native Smart Object cache."""
+import os
+import subprocess
+import sys
+import tempfile
 import random
 import struct
 import zlib
@@ -20,7 +24,7 @@ def check_large_link(client, td):
         f.write(chunk(b"IDAT",z.flush()))
         f.write(chunk(b"IEND",b""))
     base=call("document.create",width=96,height=80,background="white")["snapshot"]["layers"][0]["id"]
-    layer=call("smart.convert",layerIds=[base])["layerId"]
+    call("smart.convert",layerIds=[base])["layerId"]
     obj=client.state["layers"][0]["smartObject"]
     call("smart.link",objectId=obj["id"],version=obj["version"],path=str(p))
     xcf=Path(td)/"linked.xcf"
@@ -36,3 +40,23 @@ def check_large_link(client, td):
     call("document.openSmart",layerId=client.state["layers"][0]["id"])
     assert client.state["width"]==size
     print("linked cache reopened offline")
+
+if __name__ == "__main__":
+    from test_m4_acceptance import Client
+    from test_workday_patch import check_workday_patch
+    from test_workday_slices import check_workday_slices
+
+    with tempfile.TemporaryDirectory() as td, subprocess.Popen(
+        [sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env=dict(os.environ, G_DEBUG="fatal-warnings"),
+    ) as worker:
+        client = Client(worker)
+        try:
+            check_workday_slices(client, Path(td))
+            check_workday_patch(client, Path(td))
+            check_large_link(client, td)
+        finally:
+            worker.stdin.close()
+            worker.wait(timeout=15)
+        assert worker.returncode == 0
+    print("Workday native regression checks passed")
