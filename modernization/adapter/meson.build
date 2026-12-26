@@ -25,6 +25,7 @@ m1_worker_exe = executable('gimp-next-worker',
   'gimp_next_png8.c',
   'gimp_next_slices.c',
   'gimp_next_json.c',
+  'gimp_next_cache.c',
   override_options: get_option('modernization-sanitize-worker') ? ['b_sanitize=address,undefined', 'b_lundef=false'] : [],
   include_directories: [ rootInclude, rootAppInclude ],
   c_args: [

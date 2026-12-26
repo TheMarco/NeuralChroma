@@ -1380,6 +1380,21 @@ def check_smart_objects(client: Client, td: Path) -> None:
     parent = client.state
     meta = next(i["smartObject"] for i in parent["layers"] if i["id"] == layer)
     assert sum(i.get("smartObject", {}).get("id") == meta["id"] for i in parent["layers"]) == 2
+    # Copy into a different image and nest it. Both documents must own
+    # the source data, independently of the original document's lifetime.
+    call("document.create", width=128, height=100, background="white")
+    copied = call("layer.copyFromDocument", sourceDocument=parent["document"],
+                  sourceIncarnation=parent["incarnation"], sourceRevision=parent["revision"],
+                  layerIds=[layer])["layerId"]
+    nested = call("smart.convert", layerIds=[copied])["layerId"]
+    destination = client.state
+    nested_doc = call("document.openSmart", layerId=nested)["snapshot"]
+    child = call("document.openSmart", layerId=nested_doc["layers"][0]["id"])["snapshot"]
+    assert child["layers"][0]["text"]["content"] == "Live"
+    for state in [child, nested_doc, destination]:
+        client.state = state
+        call("document.close")
+    client.state = parent
     before = client.projection()
     child = call("document.openSmart", layerId=layer)["snapshot"]
     assert child["layers"][0]["text"]["content"] == "Live"

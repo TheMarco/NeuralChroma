@@ -31,12 +31,27 @@ def check_large_link(client, td):
     call("document.save",destPath=str(xcf))
     print("XCF bytes", xcf.stat().st_size)
     assert xcf.stat().st_size>32*1024**2
+    original = client.state["layers"][0]["id"]
+    copies = [call("layer.duplicate", layerId=original)["layerId"] for _ in range(3)]
+    shared = Path(td) / "shared.xcf"
+    call("document.save", destPath=str(shared))
+    print("XCF bytes with four instances", shared.stat().st_size)
+    assert shared.stat().st_size < xcf.stat().st_size + 1024**2
+    call("layer.delete", layerId=original)
+    for layer in copies:
+        call("smart.rasterize", layerId=layer)
+    released = Path(td) / "released.xcf"
+    call("document.save", destPath=str(released))
+    assert released.stat().st_size < 1024**2
+    call("history.undo")
+    call("document.openSmart", layerId=copies[-1])
+    assert client.state["width"] == size
     call("document.close")
     p.rename(p.with_suffix(".offline"))
-    call("document.open",path=str(xcf))
+    call("document.open",path=str(shared))
     obj=client.state["layers"][0]["smartObject"]
     assert obj["linkedFile"]==str(p)
-    call("smart.link",objectId=obj["id"],version=obj["version"],embed=True)
+    assert call("smart.link",objectId=obj["id"],version=obj["version"],embed=True)["instances"] == 4
     call("document.openSmart",layerId=client.state["layers"][0]["id"])
     assert client.state["width"]==size
     print("linked cache reopened offline")

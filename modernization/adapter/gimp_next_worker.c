@@ -930,8 +930,7 @@ static gboolean path_in_use (GimpImage *image, GimpItem *path);
 #define NC_FILTER_MASK "nc-filter-mask-v1"
 #define NC_FILTER_MASK_VERSION "nc-filter-mask-version"
 static const gchar *parasite_string (GimpItem *item, const gchar *name);
-#define SMART_META "nc-embedded-meta-v1"
-#define SMART_DATA "nc-embedded-source-v1"
+#include "gimp_next_cache.h"
 #define SHAPE_PARASITE_NAME "gimp-next-shape-v1"
 #define ADJUSTMENT_PARASITE_NAME "aimp-adjustment-v1"
 #define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
@@ -939,56 +938,6 @@ static const gchar *parasite_string (GimpItem *item, const gchar *name);
 #define FX_OWNER_PARASITE_NAME "nc-fx-owner-uid"
 #define FX_HOST_PARASITE_NAME "aimp-fx-host-id"
 #define AI_RECIPE_PARASITE_NAME "neuralchroma-ai-recipe-v1"
-
-static JsonObject *
-snapshot_parasite_json (GimpItem    *item,
-                        const gchar *name)
-{
-  const GimpParasite *parasite = gimp_item_parasite_find (item, name);
-  guint32             size = 0;
-  const gchar        *data;
-  g_autoptr (JsonParser) parser = NULL;
-  JsonNode           *root;
-
-  if (! parasite)
-    return NULL;
-  data = gimp_parasite_get_data (parasite, &size);
-  if (! data || size == 0)
-    return NULL;
-  while (size > 0 && data[size - 1] == '\0')
-    size--;
-  if (size == 0)
-    return NULL;
-  parser = json_parser_new ();
-  if (! json_parser_load_from_data (parser, data, (gssize) size, NULL))
-    return NULL;
-  root = json_parser_get_root (parser);
-  if (! root || ! JSON_NODE_HOLDS_OBJECT (root))
-    return NULL;
-  return json_object_ref (json_node_get_object (root));
-}
-
-static void
-attach_parasite_json (GimpItem    *item,
-                      const gchar *name,
-                      JsonObject  *obj,
-                      gboolean     push_undo)
-{
-  g_autoptr (JsonGenerator) gen = json_generator_new ();
-  JsonNode                 *root = json_node_new (JSON_NODE_OBJECT);
-  g_autofree gchar         *json = NULL;
-  GimpParasite             *parasite;
-
-  json_node_set_object (root, obj);
-  json_generator_set_root (gen, root);
-  json = json_generator_to_data (gen, NULL);
-  json_node_free (root);
-  parasite = gimp_parasite_new (name,
-                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
-                                (guint32) strlen (json) + 1, json);
-  gimp_item_parasite_attach (item, parasite, push_undo);
-  gimp_parasite_free (parasite);
-}
 
 static JsonObject *
 snapshot_shape (GimpItem *item)
@@ -2218,6 +2167,7 @@ register_document (Request     *r,
   Document        *doc;
   guint            i;
 
+  nc_cache_import_legacy (image);
   doc = g_new0 (Document, 1);
   doc->image = image;
   doc->metadata_dirty = str_eq (r->command, "document.duplicate") ||
@@ -12827,7 +12777,22 @@ run_with_damage (Request           *r,
       clear_mode_preview_baselines (r->doc, TRUE);
       flush_projection (r->doc->image);
     }
-  ok = spec->run (r);
+  if ((str_eq (r->command, "layer.delete") || str_eq (r->command, "layer.mergeDown") ||
+       spec->run == merge_visible_cmd || spec->run == merge_selected_cmd ||
+       spec->run == flatten_image_cmd || spec->run == crop_image) &&
+      nc_has_cache (r->doc->image))
+    {
+      GimpImage *image = r->doc->image;
+      GimpUndoType group = spec->run == crop_image ? GIMP_UNDO_GROUP_IMAGE_CROP :
+                           str_eq (r->command, "layer.delete") ? GIMP_UNDO_GROUP_IMAGE_ITEM_REMOVE :
+                           GIMP_UNDO_GROUP_IMAGE_LAYERS_MERGE;
+      gboolean started = gimp_image_undo_group_start (image, group, NULL);
+      ok = spec->run (r);
+      if (ok) nc_cache_prune (image);
+      if (started) gimp_image_undo_group_end (image);
+    }
+  else
+    ok = spec->run (r);
   /* A failed history jump can still have moved through part of the stack. */
   if (spec->mode != RUN_IDLE && spec->run != close_document && r->doc && r->doc->image &&
       (ok || r->doc->revision != before_revision))

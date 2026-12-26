@@ -76,6 +76,7 @@ copy_layers_between_documents (Request *r)
       gimp_drawable_enable_resize_undo (GIMP_DRAWABLE (copy));
       gimp_next_push_duplicated_filters (image, copy);
     }
+  nc_cache_copy_referenced (source->image, image, TRUE);
   for (guint pass = 0; pass < 2; pass++)
     for (guint i = 0; i < copies->len; i++)
       remap_item_uids (g_ptr_array_index (copies, i), uids, pass != 0);

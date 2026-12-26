@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Embedded contents live on the layer, so XCF, cross-document copies and
- * undo own their bytes. Only the lightweight identity is in the snapshot. */
+/* Layers reference one immutable document resource per source payload. */
 #include "xcf/xcf.h"
 #include "gegl/gimp-gegl-apply-operation.h"
 
 /* Native XCF never crosses the 32 MiB IPC frame. Keep this below the
  * 256 MiB per-parasite limit in app/xcf/xcf-load.c, including on reload. */
-#define SMART_XCF_LIMIT (128u * 1024 * 1024)
 
 static gpointer
 smart_resize_cache (gpointer data, gsize size)
@@ -40,7 +38,7 @@ smart_encode (Request   *r,
 static GimpImage *
 smart_decode (Request *r, GimpItem *item)
 {
-  const GimpParasite *p = gimp_item_parasite_find (item, SMART_DATA);
+  const GimpParasite *p = nc_cache_find (item);
   guint32 size = 0;
   const gchar *bytes = p ? gimp_parasite_get_data (p, &size) : NULL;
   g_autoptr (GInputStream) in = NULL;
@@ -68,15 +66,12 @@ smart_decode (Request *r, GimpItem *item)
 #include "gimp_next_placement.inc"
 
 static void
-smart_store (GimpItem *item, GBytes *bytes, const gchar *id, const gchar *version,
+smart_store (GimpItem *item, const gchar *hash, const gchar *id, const gchar *version,
              const gchar *format, gint width, gint height)
 {
   gboolean undo = gimp_item_is_attached (item);
   g_autoptr (JsonObject) previous=snapshot_parasite_json (item,SMART_META);
   g_autoptr (JsonObject) meta = json_object_new ();
-  GimpParasite *p = gimp_parasite_new (SMART_DATA,
-                                        GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
-                                        g_bytes_get_size (bytes), g_bytes_get_data (bytes, NULL));
   if (previous && json_object_has_member (previous,"quad"))
     json_object_set_member (meta,"quad",json_node_copy (json_object_get_member (previous,"quad")));
   json_object_set_string_member (meta, "id", id);
@@ -84,8 +79,7 @@ smart_store (GimpItem *item, GBytes *bytes, const gchar *id, const gchar *versio
   json_object_set_string_member (meta, "format", format);
   json_object_set_int_member (meta, "sourceWidth", width);
   json_object_set_int_member (meta, "sourceHeight", height);
-  gimp_item_parasite_attach (item, p, undo);
-  gimp_parasite_free (p);
+  json_object_set_string_member (meta, "sourceHash", hash);
   attach_parasite_json (item, SMART_META, meta, undo);
   gimp_item_set_lock_content (item, TRUE, undo);
 }
@@ -114,6 +108,7 @@ smart_convert (Request *r)
   g_autoptr (GPtrArray) targets = resolve_target_layers (r, NULL, TRUE);
   g_autoptr (GimpImage) source = NULL;
   g_autoptr (GBytes) bytes = NULL;
+  g_autofree gchar *hash = NULL;
   g_autofree gchar *id = g_uuid_string_random ();
   g_autofree gchar *version = g_uuid_string_random ();
   GimpLayer *first, *parent, *layer;
@@ -179,6 +174,7 @@ smart_convert (Request *r)
         return fail (r, "FAILED", "Could not build the embedded document", "layerIds");
       if (x || y) gimp_item_translate (copy, -x, -y, FALSE);
     }
+  nc_cache_copy_referenced (image, source, FALSE);
   gimp_image_undo_enable (source);
   sync_clipping_masks (source);
   bytes = smart_encode (r, source);
@@ -194,7 +190,6 @@ smart_convert (Request *r)
       gimp_layer_set_mode (layer, mode == GIMP_LAYER_MODE_PASS_THROUGH ? GIMP_LAYER_MODE_NORMAL : mode, FALSE);
       gimp_layer_set_composite_mode (layer, gimp_layer_get_composite_mode (first), FALSE);
     }
-  smart_store (GIMP_ITEM (layer), bytes, id, version, "xcf", x2 - x, y2 - y);
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Convert to Smart Object");
   if (! gimp_image_add_layer (image, layer, parent, index, TRUE))
     {
@@ -202,9 +197,12 @@ smart_convert (Request *r)
       g_object_unref (layer);
       return fail (r, "FAILED", "Could not insert Smart Object", "layerIds");
     }
+  hash = nc_cache_store (image, bytes, TRUE);
+  smart_store (GIMP_ITEM (layer), hash, id, version, "xcf", x2 - x, y2 - y);
   for (guint i = 0; i < targets->len; i++)
     gimp_image_remove_layer (image, g_ptr_array_index (targets, i), TRUE, NULL);
   gimp_item_rename (GIMP_ITEM (layer), name, NULL);
+  nc_cache_prune (image);
   gimp_image_undo_group_end (image);
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
   r->doc->revision++;
@@ -251,6 +249,7 @@ smart_apply (Request *r)
   g_autoptr (GList) layers = gimp_image_get_layer_list (image);
   g_autoptr (GPtrArray) targets = g_ptr_array_new ();
   g_autoptr (GBytes) bytes = NULL;
+  g_autofree gchar *hash = NULL;
   g_autofree gchar *next = g_uuid_string_random ();
   GimpLayer *render;
   gint64 inc, rev;
@@ -288,7 +287,7 @@ smart_apply (Request *r)
       if (! meta || ! str_eq (id, get_string (meta, "id"))) continue;
       if (! str_eq (version, get_string (meta, "version")))
         return fail (r, "STALE_REVISION", "Smart Object source has changed. Reopen its contents.", "version");
-      if (embed && (! get_string (meta,"linkedFile") || ! gimp_item_parasite_find (l->data,SMART_DATA)))
+      if (embed && (! get_string (meta,"linkedFile") || ! nc_cache_find (l->data)))
         return fail (r,"INVALID_TARGET","No cached link to embed","objectId");
       g_ptr_array_add (targets, l->data);
     }
@@ -325,11 +324,12 @@ smart_apply (Request *r)
   render = smart_render (source->image, image, "Embedded contents");
   if (! render) return fail (r, "FAILED", "Could not render embedded contents", "sourceDocument");
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update Smart Object instances");
+  hash = nc_cache_store (image, bytes, TRUE);
   for (guint i = 0; i < targets->len; i++)
     {
       GimpLayer *layer = g_ptr_array_index (targets, i);
       smart_refresh (layer, render);
-      smart_store (GIMP_ITEM (layer), bytes, id, next, "xcf",
+      smart_store (GIMP_ITEM (layer), hash, id, next, "xcf",
                    gimp_image_get_width (source->image), gimp_image_get_height (source->image));
       if (linking)
         {
@@ -338,6 +338,7 @@ smart_apply (Request *r)
           attach_parasite_json (GIMP_ITEM (layer),SMART_META,meta,TRUE);
         }
     }
+  nc_cache_prune (image);
   gimp_image_undo_group_end (image);
   g_object_unref (render);
   r->doc->revision++;
@@ -364,6 +365,7 @@ smart_attach (Request *r, GimpLayer *layer)
   const gchar *format = get_string (r->args, "format");
   g_autoptr (GMappedFile) map = NULL;
   g_autoptr (GBytes) bytes = NULL;
+  g_autofree gchar *hash = NULL;
   gint64 w, h;
   if (! path || ! id || ! version || ! g_uuid_string_is_valid (id) || ! g_uuid_string_is_valid (version) ||
       ! get_int (r->args, "sourceWidth", &w) || w < 1 || w > GIMP_MAX_IMAGE_SIZE ||
@@ -380,7 +382,9 @@ smart_attach (Request *r, GimpLayer *layer)
     return invalid (r, "format");
   bytes = g_mapped_file_get_bytes (map);
   gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_LAYER_ADD, "Embed placed file");
-  smart_store (GIMP_ITEM (layer), bytes, id, version, format, w, h);
+  hash = nc_cache_store (r->doc->image, bytes, TRUE);
+  smart_store (GIMP_ITEM (layer), hash, id, version, format, w, h);
+  nc_cache_prune (r->doc->image);
   if (smart_quad (r->args,(gdouble[8]){0})) smart_set_quad (GIMP_ITEM (layer),r->args);
   gimp_image_undo_group_end (r->doc->image);
   r->doc->revision++;
@@ -407,7 +411,7 @@ smart_command (Request *r)
     }
   if (str_eq (r->command, "smart.bytes"))
     {
-      const GimpParasite *p = gimp_item_parasite_find (item, SMART_DATA);
+      const GimpParasite *p = nc_cache_find (item);
       guint32 size = 0;
       gconstpointer data = p ? gimp_parasite_get_data (p, &size) : NULL;
       if (! data || ! size || size > MAX_BINARY || str_eq (get_string (meta, "format"), "xcf"))
@@ -434,7 +438,7 @@ smart_command (Request *r)
     {
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Rasterize Smart Object");
       gimp_item_parasite_detach (item, SMART_META, TRUE);
-      gimp_item_parasite_detach (item, SMART_DATA, TRUE);
+      nc_cache_prune (image);
       gimp_item_set_lock_content (item, FALSE, TRUE);
       gimp_image_undo_group_end (image);
     }
