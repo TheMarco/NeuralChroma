@@ -6,6 +6,7 @@
 #include "gimp_next_json.h"
 #include "core/gimpimage.h"
 #include "core/gimpitem.h"
+#include "core/gimpparasitelist.h"
 
 JsonObject *
 snapshot_parasite_json (GimpItem    *item,
@@ -53,7 +54,13 @@ attach_parasite_json (GimpItem    *item,
   parasite = gimp_parasite_new (name,
                                 GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
                                 (guint32) strlen (json) + 1, json);
-  gimp_item_parasite_attach (item, parasite, push_undo);
+  /* GIMP 3.2.8 ends an undo group on attached items with undoable
+   * metadata even when push_undo is false. Load-time normalization must
+   * replace the local value without touching the document history. */
+  if (! push_undo && gimp_item_is_attached (item))
+    gimp_parasite_list_add (gimp_item_get_parasites (item), parasite);
+  else
+    gimp_item_parasite_attach (item, parasite, push_undo);
   gimp_parasite_free (parasite);
 }
 

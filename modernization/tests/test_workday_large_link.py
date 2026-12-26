@@ -9,6 +9,31 @@ import struct
 import zlib
 from pathlib import Path
 
+
+def check_legacy_cache(client, td):
+    # Created with the 182fff2 worker using smart.convert on a text layer
+    # followed by layer.duplicate. Each layer originally held its own XCF.
+    source = Path(__file__).resolve().parents[1] / "fixtures/legacy-smart-instances.xcf"
+    converted = Path(td) / "migrated.xcf"
+    call = client.call
+    root = call("document.open", path=str(source))["snapshot"]
+    assert not root["dirty"]
+    refs = [l["smartObject"]["sourceHash"] for l in root["layers"] if "smartObject" in l]
+    assert len(refs) == 2 and len(set(refs)) == 1
+    call("document.save", destPath=str(converted))
+    call("document.close")
+    root = call("document.open", path=str(converted))["snapshot"]
+    instances = [layer for layer in root["layers"] if "smartObject" in layer]
+    assert len(instances) == 2
+    for layer in instances:
+        client.state = root
+        child = call("document.openSmart", layerId=layer["id"])["snapshot"]
+        assert child["layers"][0]["text"]["content"] == "Legacy"
+        call("document.close")
+    client.state = root
+    call("document.close")
+
+
 def check_large_link(client, td):
     call = client.call
     p=Path(td)/"source.png"
@@ -74,6 +99,7 @@ if __name__ == "__main__":
         try:
             check_workday_slices(client, Path(td))
             check_workday_patch(client, Path(td))
+            check_legacy_cache(client, td)
             check_large_link(client, td)
         finally:
             worker.stdin.close()

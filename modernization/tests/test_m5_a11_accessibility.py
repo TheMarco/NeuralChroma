@@ -21,12 +21,13 @@ import sys
 def check_a11(desktop_dir: Path) -> None:
     src = desktop_dir / "src"
     app_tsx = (src / "App.tsx").read_text(encoding="utf-8")
+    shortcuts = (src / "useStudioShortcuts.ts").read_text(encoding="utf-8")
     tree_tsx = (src / "components" / "LayerTree.tsx").read_text(encoding="utf-8")
     css = (src / "styles.css").read_text(encoding="utf-8")
 
     # 1. ARIA live region & F6 region cycling
     assert 'aria-live="polite"' in app_tsx, "Missing polite live region for announcements"
-    assert 'e.key === "F6"' in app_tsx, "Missing F6 / Shift+F6 region focus cycling"
+    assert 'e.key === "F6"' in shortcuts, "Missing F6 / Shift+F6 region focus cycling"
     assert 'role="tablist"' in app_tsx and 'role="tab"' in app_tsx, "Missing tablist semantics"
 
     # 2. Accessible dock splitters with keyboard resize
