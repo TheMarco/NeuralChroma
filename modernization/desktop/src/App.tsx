@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { closedDialogs, updateDialogs } from "./studioDialogs";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -763,7 +764,17 @@ export const App: React.FC = () => {
   const [inlineTextEditId, setInlineTextEditId] = useState<string | null>(null);
   const [histogram, setHistogram] = useState<HistogramResult | null>(null);
   const [recipes, setRecipes] = useState<ExportRecipe[]>([]);
-  const [recipesOpen, setRecipesOpen] = useState(false);
+  const [{
+    recipesOpen, assistOpen, mcpOpen, imageSizeOpen,
+    colorProfileOpen, selectMaskOpen, liquifyOpen, meshWarpOpen,
+    brushLibraryOpen, artboardsOpen, depthStudioOpen, developStudioOpen,
+    adobeAssetsOpen, portraitRetouchOpen, textWarpOpen, aiBatchOpen,
+    relightOpen, autoPolishOpen, nodeGraphOpen, vectorPathfinderOpen,
+    smartMockupOpen, brandKitOpen, animationOpen, photoMergeOpen,
+    tetherOpen, creativeFxOpen, copilotOpen, agentHubOpen,
+    variantSheetOpen, automationOpen, diagnosticsOpen, aboutOpen,
+    newDocOpen, exportOpen, canvasSizeOpen, compatOpen,
+  }, setDialogs] = useReducer(updateDialogs, closedDialogs);
   const [assistConfig, setAssistConfig] = useState<AssistConfig>({
     enabled: false,
     endpointUrl: "http://127.0.0.1:8188",
@@ -773,9 +784,7 @@ export const App: React.FC = () => {
     maxBytes: 16 * 1024 * 1024,
   });
   const [assistJobs, setAssistJobs] = useState<AssistJob[]>([]);
-  const [assistOpen, setAssistOpen] = useState(false);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
-  const [mcpOpen, setMcpOpen] = useState(false);
   const [mcpInitialTarget, setMcpInitialTarget] = useState<{
     serverId: string;
     toolName?: string;
@@ -783,8 +792,6 @@ export const App: React.FC = () => {
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
   const [inlineAiScope, setInlineAiScope] = useState<InlineAiScope | null>(null);
   const [inlineAiProgress, setInlineAiProgress] = useState<InlineAiLiveProgress | null>(null);
-  const [imageSizeOpen, setImageSizeOpen] = useState(false);
-  const [colorProfileOpen, setColorProfileOpen] = useState(false);
   const [studioTool,setStudioTool] = useState("");
   const closeStudio = () => setStudioTool("");
   const [fillDialog, setFillDialog] = useState<{key: string; layerId?: string; initial: FillConfig; revision: number} | null>(null);
@@ -813,10 +820,7 @@ export const App: React.FC = () => {
   const [layerStylesTargetId, setLayerStylesTargetId] = useState<string | null>(null);
   const [lutRangeOpen, setLutRangeOpen] = useState<false | "lut" | "range">(false);
   const [adjMenuOpen, setAdjMenuOpen] = useState(false);
-  const [selectMaskOpen, setSelectMaskOpen] = useState(false);
   const [colorStudioOpen, setColorStudioOpen] = useState<false | "presets" | "wheels" | "enhance">(false);
-  const [liquifyOpen, setLiquifyOpen] = useState(false);
-  const [meshWarpOpen, setMeshWarpOpen] = useState(false);
   const [viewRotationDeg, setViewRotationDeg] = useState(0);
   const [viewMirroredX, setViewMirroredX] = useState(false);
   const [brushOpacity, setBrushOpacity] = useState(1.0);
@@ -827,16 +831,11 @@ export const App: React.FC = () => {
   const [radialPalettePos, setRadialPalettePos] = useState<{ x: number; y: number } | null>(null);
   const [activeBrushPresetId, setActiveBrushPresetId] = useState("soft-round");
   const [abrTips, setAbrTips] = useState<LibraryBrush[]>([]);
-  const [brushLibraryOpen, setBrushLibraryOpen] = useState(false);
   const [brushLibraryBusy, setBrushLibraryBusy] = useState(false);
   const [brushLibraryNotice, setBrushLibraryNotice] = useState("");
   const lastStrokeArgsRef = useRef<Record<string, unknown> | null>(null);
-  const [artboardsOpen, setArtboardsOpen] = useState(false);
   const [artboardsByDoc, setArtboardsByDoc] = useState<Record<string, ArtboardFrame[]>>({});
-  const [depthStudioOpen, setDepthStudioOpen] = useState(false);
   const [platformCaps, setPlatformCaps] = useState<PlatformCapabilities | null>(null);
-  const [developStudioOpen, setDevelopStudioOpen] = useState(false);
-  const [adobeAssetsOpen, setAdobeAssetsOpen] = useState(false);
   const [pendingXmpPreset, setPendingXmpPreset] = useState<ImportedXmpPreset | null>(null);
   const [bugReportOpen, setBugReportOpen] = useState(false);
   const [bugReportSeed, setBugReportSeed] = useState<{
@@ -871,34 +870,18 @@ export const App: React.FC = () => {
   }, []);
 
   const [channelsStudioOpen, setChannelsStudioOpen] = useState<false | "channels" | "blendif">(false);
-  const [portraitRetouchOpen, setPortraitRetouchOpen] = useState(false);
   const [proceduralStudioOpen, setProceduralStudioOpen] = useState<false | "mesh" | "halftone">(false);
-  const [textWarpOpen, setTextWarpOpen] = useState(false);
-  const [aiBatchOpen, setAiBatchOpen] = useState(false);
-  const [relightOpen, setRelightOpen] = useState(false);
-  const [autoPolishOpen, setAutoPolishOpen] = useState(false);
-  const [nodeGraphOpen, setNodeGraphOpen] = useState(false);
-  const [vectorPathfinderOpen, setVectorPathfinderOpen] = useState(false);
-  const [smartMockupOpen, setSmartMockupOpen] = useState(false);
-  const [brandKitOpen, setBrandKitOpen] = useState(false);
   const [brandStyleLockPrompt, setBrandStyleLockPrompt] = useState<string | null>(() =>
     getActiveBrandStylePrompt()
   );
-  const [animationOpen, setAnimationOpen] = useState(false);
-  const [photoMergeOpen, setPhotoMergeOpen] = useState(false);
-  const [tetherOpen, setTetherOpen] = useState(false);
   const creativePipelineRef = useRef<symbol | null>(null);
-  const [creativeFxOpen, setCreativeFxOpen] = useState(false);
   const [hdrExposureEv, setHdrExposureEv] = useState(0);
   const [hdrHudOpen, setHdrHudOpen] = useState(false);
   const [hdrHudDismissed, setHdrHudDismissed] = useState(false);
   const [gamutWarning, setGamutWarning] = useState(false);
   const [pendingDropPaths, setPendingDropPaths] = useState<string[] | null>(null);
-  const [copilotOpen, setCopilotOpen] = useState(false);
   const [agentMode, setAgentMode] = useState(false);
-  const [agentHubOpen, setAgentHubOpen] = useState(false);
   const [agentHubTab, setAgentHubTab] = useState<AgentHubTab>("mcp");
-  const [variantSheetOpen, setVariantSheetOpen] = useState(false);
   const [isRecordingSkill, setIsRecordingSkill] = useState(false);
   const [recordedSteps, setRecordedSteps] = useState<RecordedSkillStep[]>([]);
   const [voiceListening, setVoiceListening] = useState(false);
@@ -935,9 +918,6 @@ export const App: React.FC = () => {
     if (saved?.localOnly) return { width: saved.width, height: saved.height };
     return clipboardImageSize();
   }, []);
-  const [automationOpen, setAutomationOpen] = useState(false);
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
   const [quickKeys, setQuickKeys] = useState(readQuickKeys);
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
@@ -1004,13 +984,9 @@ export const App: React.FC = () => {
   const [showTelemetry, setShowTelemetry] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [newDocOpen, setNewDocOpen] = useState(false);
-  const [exportOpen, setExportOpen] = useState(false);
-  const [canvasSizeOpen, setCanvasSizeOpen] = useState(false);
   const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([]);
   const [lastCheckpointNote, setLastCheckpointNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
-  const [compatOpen, setCompatOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const restartSessionRef = useRef<string | undefined>(undefined);
   const restartCancelOnlyRef = useRef(false);
@@ -1198,7 +1174,7 @@ export const App: React.FC = () => {
   const openBrushLibrary = useCallback(() => {
     setRadialPalettePos(null);
     setBrushLibraryNotice("");
-    setBrushLibraryOpen(true);
+    setDialogs({ brushLibraryOpen: true });
   }, []);
 
   const addBrushes = useCallback(async (tips: AbrBrushTip[], path: string) => {
@@ -1222,10 +1198,10 @@ export const App: React.FC = () => {
       const result = await importAbrBrushes(path);
       await addBrushes(result.brushes, path);
       setRadialPalettePos(null);
-      setBrushLibraryOpen(true);
+      setDialogs({ brushLibraryOpen: true });
       setBrushLibraryNotice(result.warning || ("Added " + result.brushes.length + " brushes."));
     } catch (error) {
-      setBrushLibraryOpen(true);
+      setDialogs({ brushLibraryOpen: true });
       setBrushLibraryNotice("Import failed. " + String(error));
     } finally {
       setBrushLibraryBusy(false);
@@ -1237,7 +1213,7 @@ export const App: React.FC = () => {
     setAbrTips((prev) => prev.map((b) => b.id === tip.id ? tip : b));
     activateBrush(tip);
     if (tool !== "eraser") setTool("brush");
-    setBrushLibraryOpen(false);
+    setDialogs({ brushLibraryOpen: false });
     announce("Selected " + tip.name);
   };
 
@@ -4315,7 +4291,7 @@ export const App: React.FC = () => {
           addRecentFile(path, snap.name);
         }
         if (!isRaster && !snap.oversizedSnapshot && snap.warnings.length > 0) {
-          setCompatOpen(true);
+          setDialogs({ compatOpen: true });
         }
         if (importWarning) {
           if (opts?.onImportWarning) opts.onImportWarning(importWarning);
@@ -5176,7 +5152,7 @@ export const App: React.FC = () => {
             "This project opened protected due to missing operations. Use Save Converted Copy instead of overwriting the original.",
           offerSaveCopy: true,
         });
-        setCompatOpen(true);
+        setDialogs({ compatOpen: true });
         return { ok: false };
       }
       const binding = targetTab?.smartParent;
@@ -6428,7 +6404,7 @@ export const App: React.FC = () => {
       });
       if (closingActiveNow) {
         switchActiveTab(nextDoc);
-        setCompatOpen(false);
+        setDialogs({ compatOpen: false });
       }
       setTabs((prev) => prev.filter((t) => checkpointKey(t.snapshot) !== origKey));
       announce(`Closed ${targetTab.snapshot.name}`);
@@ -6510,7 +6486,7 @@ export const App: React.FC = () => {
       // Only a completed restart retires the old session's dialogs and print.
       setSlowWorkerReq(null);
       setBusyCmd(false);
-      setCreativeFxOpen(false);
+      setDialogs({ creativeFxOpen: false });
       printRequestRef.current += 1;
       creativePipelineRef.current = null;
       restartCancelOnlyRef.current = false;
@@ -8470,7 +8446,7 @@ export const App: React.FC = () => {
           applySnapshot(res.envelope.data.snapshot, res.envelope.data.dirtyRegions);
         }
         announce(`Portrait retouch applied (${res.faceCount} face${res.faceCount === 1 ? "" : "s"} · ${res.engine})`);
-        setPortraitRetouchOpen(false);
+        setDialogs({ portraitRetouchOpen: false });
       } catch (err) {
         setBanner({ severity: "error", message: String(err) });
       } finally {
@@ -11427,7 +11403,7 @@ export const App: React.FC = () => {
         synonyms: ["create", "blank", "canvas", "preset", "clipboard size"],
         shortcut: "⌘N",
         enabled: true,
-        run: () => setNewDocOpen(true),
+        run: () => setDialogs({ newDocOpen: true }),
       },
       {
         id: "file.open",
@@ -11456,7 +11432,7 @@ export const App: React.FC = () => {
         shortcut: "⌥⇧⌘W",
         enabled: !!doc,
         disabledReason: "Open a document first",
-        run: () => setExportOpen(true),
+        run: () => setDialogs({ exportOpen: true }),
       },
       {
         id: "image.canvasSize",
@@ -11465,7 +11441,7 @@ export const App: React.FC = () => {
         synonyms: ["resize canvas", "dpi", "ppi", "print size", "resolution"],
         enabled: !!doc,
         disabledReason: "Open a document first",
-        run: () => setCanvasSizeOpen(true),
+        run: () => setDialogs({ canvasSizeOpen: true }),
       },
       {
         id: "select.maskBackground",
@@ -11848,7 +11824,7 @@ export const App: React.FC = () => {
         category: "Help",
         synonyms: ["about", "neuralchroma", "license", "gpl", "gnu", "gimp", "credits", "version"],
         enabled: true,
-        run: () => setAboutOpen(true),
+        run: () => setDialogs({ aboutOpen: true }),
       },
       {
         id: "help.diagnostics",
@@ -11856,7 +11832,7 @@ export const App: React.FC = () => {
         category: "Help",
         synonyms: ["error report", "version", "limitations", "debug", "inventory", "commands", "codecs"],
         enabled: true,
-        run: () => setDiagnosticsOpen(true),
+        run: () => setDialogs({ diagnosticsOpen: true }),
       },
       {
         id: "batch.automation",
@@ -11864,7 +11840,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["batch", "automation", "resize", "1600", "bulk export", "dry run"],
         enabled: true,
-        run: () => setAutomationOpen(true),
+        run: () => setDialogs({ automationOpen: true }),
       },
       {
         id: "help.shortcuts",
@@ -11897,7 +11873,7 @@ export const App: React.FC = () => {
         enabled: true,
         run: () => {
           void listAssistJobs().then(setAssistJobs).catch(() => {});
-          setAssistOpen(true);
+          setDialogs({ assistOpen: true });
         },
       },
       {
@@ -11915,7 +11891,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["photoshop", "lightroom", "swatches", "brushes", "actions", "styles", "gradients", "patterns", "adobe", "aco", "ase", "xmp", "abr", "grd", "pat", "asl", "atn"],
         enabled: true,
-        run: () => setAdobeAssetsOpen(true),
+        run: () => setDialogs({ adobeAssetsOpen: true }),
       },
       {
         id: "image.modeCmyk",
@@ -11955,7 +11931,7 @@ export const App: React.FC = () => {
         category: "Image",
         synonyms: ["color profile", "icc", "cmyk", "hdr", "acescg", "rec2020", "display p3", "prophoto", "adobe rgb", "soft proof"],
         enabled: !!doc,
-        run: () => setColorProfileOpen(true),
+        run: () => setDialogs({ colorProfileOpen: true }),
       },
       {
         id: "file.recipes",
@@ -11964,7 +11940,7 @@ export const App: React.FC = () => {
         synonyms: ["icons", "batch export", "scales", "nearest", "variants"],
         enabled: !!doc,
         disabledReason: "Open a document first",
-        run: () => setRecipesOpen(true),
+        run: () => setDialogs({ recipesOpen: true }),
       },
       {
         id: "layer.mergeDown",
@@ -12025,7 +12001,7 @@ export const App: React.FC = () => {
         synonyms: ["image size", "resize image", "scale image", "resample", "dimensions", "resolution"],
         shortcut: "⌥⌘I",
         enabled: !!doc,
-        run: () => setImageSizeOpen(true),
+        run: () => setDialogs({ imageSizeOpen: true }),
       },
       {
         id: "image.flipH",
@@ -12194,7 +12170,7 @@ export const App: React.FC = () => {
         category: "Image",
         synonyms: ["icc", "color profile", "display p3", "srgb", "adobe rgb", "soft proof", "16-bit", "32-bit", "grayscale", "mode", "bit depth"],
         enabled: !!doc,
-        run: () => setColorProfileOpen(true),
+        run: () => setDialogs({ colorProfileOpen: true }),
       },
       {
         id: "file.print",
@@ -12318,7 +12294,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["portrait", "face", "skin", "smooth", "eyes", "lips", "beauty", "retouch"],
         enabled: !!doc && !!activeLayer,
-        run: () => setPortraitRetouchOpen(true),
+        run: () => setDialogs({ portraitRetouchOpen: true }),
       },
       {
         id: "fx.developStudio",
@@ -12326,7 +12302,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["raw", "lightroom", "develop", "hsl", "dehaze", "clarity", "split toning", "gradient map", "tone mapping", "aces"],
         enabled: !!doc && !!activeLayer,
-        run: () => setDevelopStudioOpen(true),
+        run: () => setDialogs({ developStudioOpen: true }),
       },
       {
         id: "fx.channelsStudio",
@@ -12366,7 +12342,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["text warp", "curved text", "arc", "circle text", "path text", "logo", "emblem", "typography"],
         enabled: !!doc,
-        run: () => setTextWarpOpen(true),
+        run: () => setDialogs({ textWarpOpen: true }),
       },
       {
         id: "file.aiBatch",
@@ -12374,7 +12350,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["batch", "folder", "bulk", "ai batch", "macro", "convert", "upscale folder", "remove bg folder"],
         enabled: true,
-        run: () => setAiBatchOpen(true),
+        run: () => setDialogs({ aiBatchOpen: true }),
       },
       {
         id: "file.newFromClipboard",
@@ -12391,7 +12367,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["photo merge", "hdr bracket", "exposure fusion", "focus stack", "macro", "panorama", "stitch"],
         enabled: true,
-        run: () => setPhotoMergeOpen(true),
+        run: () => setDialogs({ photoMergeOpen: true }),
       },
       {
         id: "file.tether",
@@ -12399,7 +12375,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["tether", "camera", "watch folder", "continuity camera", "studio shoot", "auto import"],
         enabled: true,
-        run: () => setTetherOpen(true),
+        run: () => setDialogs({ tetherOpen: true }),
       },
       {
         id: "file.animation",
@@ -12407,7 +12383,7 @@ export const App: React.FC = () => {
         category: "File",
         synonyms: ["animation", "gif", "timeline", "onion skin", "motion", "ken burns", "parallax", "keyframes"],
         enabled: !!doc,
-        run: () => setAnimationOpen(true),
+        run: () => setDialogs({ animationOpen: true }),
       },
       {
         id: "fx.relight3d",
@@ -12415,7 +12391,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["relight", "3d light", "normal map", "rim light", "key light", "neon lighting", "pbr"],
         enabled: !!doc && !!activeLayer,
-        run: () => setRelightOpen(true),
+        run: () => setDialogs({ relightOpen: true }),
       },
       {
         id: "fx.nodeGraph",
@@ -12423,7 +12399,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["node graph", "nodes", "comfyui", "blender", "compositor", "pipeline", "dag", "workflow"],
         enabled: !!doc && !!activeLayer,
-        run: () => setNodeGraphOpen(true),
+        run: () => setDialogs({ nodeGraphOpen: true }),
       },
       {
         id: "ai.autoPolish",
@@ -12431,7 +12407,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["auto polish", "agent loop", "self critique", "iterative", "swarm", "polish", "ai review"],
         enabled: !!doc,
-        run: () => setAutoPolishOpen(true),
+        run: () => setDialogs({ autoPolishOpen: true }),
       },
       {
         id: "fx.vectorPathfinder",
@@ -12439,7 +12415,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["vector", "bezier", "boolean", "pathfinder", "union", "subtract", "intersect", "svg", "logo"],
         enabled: !!doc,
-        run: () => setVectorPathfinderOpen(true),
+        run: () => setDialogs({ vectorPathfinderOpen: true }),
       },
       {
         id: "fx.smartMockup",
@@ -12447,7 +12423,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["mockup", "smart object", "perspective", "billboard", "laptop", "bottle", "packaging"],
         enabled: !!doc,
-        run: () => setSmartMockupOpen(true),
+        run: () => setDialogs({ smartMockupOpen: true }),
       },
       {
         id: "design.brandKit",
@@ -12455,7 +12431,7 @@ export const App: React.FC = () => {
         category: "Design",
         synonyms: ["brand kit", "tokens", "swatches", "style lock", "design system", "colors", "palette"],
         enabled: true,
-        run: () => setBrandKitOpen(true),
+        run: () => setDialogs({ brandKitOpen: true }),
       },
       {
         id: "fx.creativeFx",
@@ -12463,7 +12439,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["plugin", "plugins", "flare", "anamorphic", "chromatic aberration", "vhs", "glitch", "pixel art", "dither", "crt", "isometric", "watercolor", "blueprint", "kaleidoscope", "aerochrome"],
         enabled: !!doc && !!activeLayer,
-        run: () => setCreativeFxOpen(true),
+        run: () => setDialogs({ creativeFxOpen: true }),
       },
       {
         id: "layer.styles",
@@ -12529,7 +12505,7 @@ export const App: React.FC = () => {
         synonyms: ["select and mask", "refine edge", "hair", "decontaminate", "feather", "cutout"],
         shortcut: "⌥⌘R",
         enabled: !!activeLayer && activeLayer.kind !== "group",
-        run: () => setSelectMaskOpen(true),
+        run: () => setDialogs({ selectMaskOpen: true }),
       },
       {
         id: "vision.autoEnhance",
@@ -12562,7 +12538,7 @@ export const App: React.FC = () => {
         synonyms: ["liquify", "push", "bloat", "pucker", "twirl", "portrait", "sculpt", "warp"],
         shortcut: "⇧⌘X",
         enabled: !!activeLayer && activeLayer.kind !== "group",
-        run: () => setLiquifyOpen(true),
+        run: () => setDialogs({ liquifyOpen: true }),
       },
       {
         id: "fx.meshWarp",
@@ -12570,7 +12546,7 @@ export const App: React.FC = () => {
         category: "Transform",
         synonyms: ["warp", "perspective", "mesh warp", "mockup", "distort", "arch", "wave"],
         enabled: !!activeLayer && activeLayer.kind !== "group",
-        run: () => setMeshWarpOpen(true),
+        run: () => setDialogs({ meshWarpOpen: true }),
       },
       {
         id: "view.rotateCW",
@@ -12660,7 +12636,7 @@ export const App: React.FC = () => {
         category: "Document",
         synonyms: ["artboards", "carousel", "instagram", "youtube thumbnails", "figma", "pages", "batch export"],
         enabled: !!doc,
-        run: () => setArtboardsOpen(true),
+        run: () => setDialogs({ artboardsOpen: true }),
       },
       {
         id: "file.captureWindows",
@@ -12680,7 +12656,7 @@ export const App: React.FC = () => {
         synonyms: ["copilot", "vision llm", "art director", "semantic mask", "auto name", "reference look", "natural language"],
         shortcut: "⇧⌘P",
         enabled: !!doc,
-        run: () => setCopilotOpen(true),
+        run: () => setDialogs({ copilotOpen: true }),
       },
       {
         id: "ai.agentHub",
@@ -12690,7 +12666,7 @@ export const App: React.FC = () => {
         enabled: true,
         run: () => {
           setAgentHubTab("mcp");
-          setAgentHubOpen(true);
+          setDialogs({ agentHubOpen: true });
         },
       },
       {
@@ -12699,7 +12675,7 @@ export const App: React.FC = () => {
         category: "AI",
         synonyms: ["variants", "contact sheet", "a/b", "branch", "compare looks", "grading"],
         enabled: !!doc,
-        run: () => setVariantSheetOpen(true),
+        run: () => setDialogs({ variantSheetOpen: true }),
       },
       {
         id: "ai.voiceStudio",
@@ -12730,7 +12706,7 @@ export const App: React.FC = () => {
         category: "Effects",
         synonyms: ["depth", "bokeh", "depth of field", "fog", "relight", "3d lighting", "portrait blur"],
         enabled: !!activeLayer && activeLayer.kind !== "group",
-        run: () => setDepthStudioOpen(true),
+        run: () => setDialogs({ depthStudioOpen: true }),
       },
       {
         id: "ai.liveSketch",
@@ -13201,7 +13177,7 @@ export const App: React.FC = () => {
         enabled: true,
         run: () => {
           setMcpInitialTarget(null);
-          setMcpOpen(true);
+          setDialogs({ mcpOpen: true });
         },
       },
       ...mcpServers.flatMap((srv) =>
@@ -13223,7 +13199,7 @@ export const App: React.FC = () => {
           enabled: true,
           run: () => {
             setMcpInitialTarget({ serverId: srv.id, toolName: toolSpec.name });
-            setMcpOpen(true);
+            setDialogs({ mcpOpen: true });
           },
         }))
       ),
@@ -13300,6 +13276,8 @@ export const App: React.FC = () => {
       },
     ],
     [
+      workday,
+      handleCheckForUpdates,
       aboutOpen,
       activeLayer,
       openBrushLibrary,
@@ -13614,7 +13592,7 @@ export const App: React.FC = () => {
         if (e.shiftKey) {
           void handleCreateLayer("layer");
         } else {
-          setNewDocOpen(true);
+          setDialogs({ newDocOpen: true });
         }
         return;
       }
@@ -13635,7 +13613,7 @@ export const App: React.FC = () => {
       }
       if (mod && e.altKey && e.shiftKey && matchLetterShortcut(e, "w")) {
         e.preventDefault();
-        if (doc) setExportOpen(true);
+        if (doc) setDialogs({ exportOpen: true });
         return;
       }
       if (mod && e.altKey && e.shiftKey && matchLetterShortcut(e, "e")) {
@@ -13655,7 +13633,7 @@ export const App: React.FC = () => {
       }
       if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "p")) {
         e.preventDefault();
-        if (doc) setCopilotOpen(true);
+        if (doc) setDialogs({ copilotOpen: true });
         return;
       }
       if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "a")) {
@@ -13670,7 +13648,7 @@ export const App: React.FC = () => {
       }
       if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e, "x")) {
         e.preventDefault();
-        if (activeLayer && activeLayer.kind !== "group") setLiquifyOpen(true);
+        if (activeLayer && activeLayer.kind !== "group") setDialogs({ liquifyOpen: true });
         return;
       }
       if (!mod && e.altKey && (e.code === "BracketLeft" || e.code === "BracketRight" || e.code === "Digit0")) {
@@ -13686,17 +13664,17 @@ export const App: React.FC = () => {
       }
       if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "r")) {
         e.preventDefault();
-        if (activeLayer && activeLayer.kind !== "group") setSelectMaskOpen(true);
+        if (activeLayer && activeLayer.kind !== "group") setDialogs({ selectMaskOpen: true });
         return;
       }
       if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "i")) {
         e.preventDefault();
-        if (doc) setImageSizeOpen(true);
+        if (doc) setDialogs({ imageSizeOpen: true });
         return;
       }
       if (mod && e.altKey && !e.shiftKey && matchLetterShortcut(e, "c")) {
         e.preventDefault();
-        if (doc) setCanvasSizeOpen(true);
+        if (doc) setDialogs({ canvasSizeOpen: true });
         return;
       }
       if (mod && !e.altKey && matchLetterShortcut(e, "c")) {
@@ -14393,23 +14371,23 @@ export const App: React.FC = () => {
         return;
       }
       if (runWorkflowCommand(id)) return;
-      if (id === "file.new") setNewDocOpen(true);
+      if (id === "file.new") setDialogs({ newDocOpen: true });
       else if (id === "file.newFromClipboard") void handleNewFromClipboard();
-      else if (id === "file.photoMerge") setPhotoMergeOpen(true);
-      else if (id === "file.tether") setTetherOpen(true);
-      else if (id === "file.animation" && doc) setAnimationOpen(true);
+      else if (id === "file.photoMerge") setDialogs({ photoMergeOpen: true });
+      else if (id === "file.tether") setDialogs({ tetherOpen: true });
+      else if (id === "file.animation" && doc) setDialogs({ animationOpen: true });
       else if (id === "file.open") void handleBrowseOpen();
       else if (id === "file.placeLinked") void handlePlaceLinked();
-      else if (id === "file.adobeAssets") setAdobeAssetsOpen(true);
+      else if (id === "file.adobeAssets") setDialogs({ adobeAssetsOpen: true });
       else if (id === "file.save") void handleSaveProject();
       else if (id === "file.saveCopy") void handleSaveCopy();
       else if (id === "file.export") {
-        if (doc) setExportOpen(true);
+        if (doc) setDialogs({ exportOpen: true });
       } else if (id === "file.recipes") {
-        if (doc) setRecipesOpen(true);
-      } else if (id === "file.batch") setAutomationOpen(true);
-      else if (id === "file.aiBatch") setAiBatchOpen(true);
-      else if (id === "file.artboards" && doc) setArtboardsOpen(true);
+        if (doc) setDialogs({ recipesOpen: true });
+      } else if (id === "file.batch") setDialogs({ automationOpen: true });
+      else if (id === "file.aiBatch") setDialogs({ aiBatchOpen: true });
+      else if (id === "file.artboards" && doc) setDialogs({ artboardsOpen: true });
       else if (id === "file.captureWindows") void handleCaptureLayeredWindows();
       else if (id === "file.print") void handlePrintDocument();
       else if (id === "file.close") {
@@ -14433,11 +14411,11 @@ export const App: React.FC = () => {
       else if (id === "image.precF16") void handleConvertPrecision("f16");
       else if (id === "image.prec32") void handleConvertPrecision("f32");
       else if (id === "image.colorProfile") {
-        if (doc) setColorProfileOpen(true);
+        if (doc) setDialogs({ colorProfileOpen: true });
       } else if (id === "image.imageSize") {
-        if (doc) setImageSizeOpen(true);
+        if (doc) setDialogs({ imageSizeOpen: true });
       } else if (id === "image.canvasSize") {
-        if (doc) setCanvasSizeOpen(true);
+        if (doc) setDialogs({ canvasSizeOpen: true });
       } else if (id === "image.cropTool") setTool("crop");
       else if (id === "image.rotateCW") void handleRotateImage90("cw");
       else if (id === "image.rotateCCW") void handleRotateImage90("ccw");
@@ -14507,10 +14485,10 @@ export const App: React.FC = () => {
         void handleStartEffectPreview(activeLayer.id, "gegl:median-blur", "Denoise", { radius: 2, percentile: 50 });
       } else if (id === "effect.pixelate" && activeLayer) {
         void handleStartEffectPreview(activeLayer.id, "gegl:pixelize", "Pixelate", { sizeX: 12, sizeY: 12 });
-      } else if (id === "effect.assist") setAssistOpen(true);
+      } else if (id === "effect.assist") setDialogs({ assistOpen: true });
       else if (id === "effect.mcp") {
         setMcpInitialTarget(null);
-        setMcpOpen(true);
+        setDialogs({ mcpOpen: true });
       }
       else if (id === "view.fit") controllerRef.current?.fitToViewport();
       else if (id === "view.actual") controllerRef.current?.setActualPixels();
@@ -14543,31 +14521,31 @@ export const App: React.FC = () => {
       else if (id === "paint.symmetryVertical") setSymmetryMode("vertical");
       else if (id === "paint.symmetryQuad") setSymmetryMode("quad");
       else if (id === "paint.symmetryRadial8") setSymmetryMode("radial-8");
-      else if (id === "effect.liquify" && activeLayer) setLiquifyOpen(true);
-      else if (id === "effect.meshWarp" && activeLayer) setMeshWarpOpen(true);
-      else if (id === "effect.depthStudio" && activeLayer) setDepthStudioOpen(true);
-      else if (id === "effect.developStudio" && activeLayer) setDevelopStudioOpen(true);
+      else if (id === "effect.liquify" && activeLayer) setDialogs({ liquifyOpen: true });
+      else if (id === "effect.meshWarp" && activeLayer) setDialogs({ meshWarpOpen: true });
+      else if (id === "effect.depthStudio" && activeLayer) setDialogs({ depthStudioOpen: true });
+      else if (id === "effect.developStudio" && activeLayer) setDialogs({ developStudioOpen: true });
       else if (id === "effect.channelsStudio" && activeLayer) setChannelsStudioOpen("channels");
-      else if (id === "effect.portraitRetouch" && activeLayer) setPortraitRetouchOpen(true);
+      else if (id === "effect.portraitRetouch" && activeLayer) setDialogs({ portraitRetouchOpen: true });
       else if (id === "effect.ocrText" && activeLayer) void handleOcrDerasterizeText();
       else if (id === "effect.explodeLayers" && activeLayer) void handleExplodeToLayers();
       else if (id === "effect.proceduralStudio" && doc) setProceduralStudioOpen("mesh");
-      else if (id === "effect.textWarp" && doc) setTextWarpOpen(true);
-      else if (id === "effect.relight3d" && activeLayer) setRelightOpen(true);
-      else if (id === "effect.nodeGraph" && activeLayer) setNodeGraphOpen(true);
-      else if (id === "effect.vectorPathfinder" && doc) setVectorPathfinderOpen(true);
-      else if (id === "effect.smartMockup" && doc) setSmartMockupOpen(true);
-      else if (id === "effect.brandKit") setBrandKitOpen(true);
-      else if (id === "effect.creativeFx" && activeLayer) setCreativeFxOpen(true);
-      else if (id === "effect.autoPolish" && doc) setAutoPolishOpen(true);
-      else if (id === "effect.copilot" && doc) setCopilotOpen(true);
+      else if (id === "effect.textWarp" && doc) setDialogs({ textWarpOpen: true });
+      else if (id === "effect.relight3d" && activeLayer) setDialogs({ relightOpen: true });
+      else if (id === "effect.nodeGraph" && activeLayer) setDialogs({ nodeGraphOpen: true });
+      else if (id === "effect.vectorPathfinder" && doc) setDialogs({ vectorPathfinderOpen: true });
+      else if (id === "effect.smartMockup" && doc) setDialogs({ smartMockupOpen: true });
+      else if (id === "effect.brandKit") setDialogs({ brandKitOpen: true });
+      else if (id === "effect.creativeFx" && activeLayer) setDialogs({ creativeFxOpen: true });
+      else if (id === "effect.autoPolish" && doc) setDialogs({ autoPolishOpen: true });
+      else if (id === "effect.copilot" && doc) setDialogs({ copilotOpen: true });
       else if (id === "effect.agentHub") {
         setAgentHubTab("mcp");
-        setAgentHubOpen(true);
+        setDialogs({ agentHubOpen: true });
       } else if (id === "effect.provenance") {
         setAgentHubTab("provenance");
-        setAgentHubOpen(true);
-      } else if (id === "effect.variants" && doc) setVariantSheetOpen(true);
+        setDialogs({ agentHubOpen: true });
+      } else if (id === "effect.variants" && doc) setDialogs({ variantSheetOpen: true });
       else if (id === "effect.voiceStudio") handleToggleVoiceStudio();
       else if (id === "view.agentMode") setAgentMode((v) => !v);
       else if (id === "effect.liveSketch" && activeLayer) {
@@ -14589,7 +14567,7 @@ export const App: React.FC = () => {
       else if (id === "select.rangeMask") setLutRangeOpen("range");
       else if (id === "select.subject") void handleLocalVision("lift-subject", { invertMask: false });
       else if (id === "select.sky") void handleLocalVision("select-sky");
-      else if (id === "select.refineEdge") setSelectMaskOpen(true);
+      else if (id === "select.refineEdge") setDialogs({ selectMaskOpen: true });
       else if (id === "effect.autoEnhance") void handleLocalVision("auto-enhance");
       else if (id === "effect.superRes") setColorStudioOpen("enhance");
       else if (id === "effect.colorWheels") setColorStudioOpen("wheels");
@@ -14623,10 +14601,10 @@ export const App: React.FC = () => {
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
       else if (id === "help.manual") setManualOpen(true);
       else if (id === "help.reportBug") openBugReport();
-      else if (id === "help.checkUpdates") workday ? setAboutOpen(true) : void handleCheckForUpdates(true);
-      else if (id === "help.about") setAboutOpen(true);
+      else if (id === "help.checkUpdates") workday ? setDialogs({ aboutOpen: true }) : void handleCheckForUpdates(true);
+      else if (id === "help.about") setDialogs({ aboutOpen: true });
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
-      else if (id === "help.diagnostics") setDiagnosticsOpen(true);
+      else if (id === "help.diagnostics") setDialogs({ diagnosticsOpen: true });
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -14671,6 +14649,8 @@ export const App: React.FC = () => {
       unlistenDrop?.();
     };
   }, [
+    workday,
+    handleCheckForUpdates,
     aboutOpen,
     activeLayer,
     announce,
@@ -14946,7 +14926,7 @@ export const App: React.FC = () => {
                 recentFiles={prefs.recentFiles}
                 recoverable={recoverable}
                 onQuickCreate={(req) => void handleCreateDocument(req)}
-                onOpenNewDialog={() => setNewDocOpen(true)}
+                onOpenNewDialog={() => setDialogs({ newDocOpen: true })}
                 onBrowseOpen={() => void handleBrowseOpen()}
                 onOpenPath={(p) => void openAnyPath(p)}
                 onOpenRecovery={(rec, alsoSource) => {
@@ -14970,15 +14950,15 @@ export const App: React.FC = () => {
                       })
                     )
                 }
-                onOpenBatch={() => setAutomationOpen(true)}
+                onOpenBatch={() => setDialogs({ automationOpen: true })}
                 onOpenMcpStudio={() => {
                   setMcpInitialTarget(null);
-                  setMcpOpen(true);
+                  setDialogs({ mcpOpen: true });
                 }}
                 mcpServerCount={mcpServers.filter((s) => s.cachedTools.length > 0).length}
                 onOpenShortcuts={() => setKeyboardHelpOpen(true)}
                 onOpenManual={() => setManualOpen(true)}
-                onOpenAbout={() => setAboutOpen(true)}
+                onOpenAbout={() => setDialogs({ aboutOpen: true })}
                 onReportBug={() => openBugReport()}
               />
             )}
@@ -15007,7 +14987,7 @@ export const App: React.FC = () => {
                   className="brand-lockup brand-lockup-btn"
                   title={`About NeuralChroma — The AI-Age Image Studio (v${appVersion} · GPL-3.0-or-later)`}
                   aria-label="About NeuralChroma"
-                  onClick={() => setAboutOpen(true)}
+                  onClick={() => setDialogs({ aboutOpen: true })}
                 >
                   <img src={appIconUrl} alt="" className="brand-icon" width={22} height={22} />
                   {tabs.length === 0 && <span className="brand-mark">NeuralChroma</span>}
@@ -15084,7 +15064,7 @@ export const App: React.FC = () => {
                             onClick={(ev) => {
                               ev.stopPropagation();
                               switchActiveTab(tab.snapshot.document);
-                              setCompatOpen(true);
+                              setDialogs({ compatOpen: true });
                             }}
                           >
                             {tab.snapshot.warnings.length} warn
@@ -15109,7 +15089,7 @@ export const App: React.FC = () => {
                     className="icon-btn header-icon-btn"
                     aria-label="New Document"
                     title="New Document (⌘N)"
-                    onClick={() => setNewDocOpen(true)}
+                    onClick={() => setDialogs({ newDocOpen: true })}
                   >
                     <Plus size={14} weight="bold" aria-hidden="true" />
                   </button>
@@ -15191,7 +15171,7 @@ export const App: React.FC = () => {
                       type="button"
                       className="studio-pill-btn is-accent"
                       disabled={busyCmd}
-                      onClick={() => setExportOpen(true)}
+                      onClick={() => setDialogs({ exportOpen: true })}
                       title="Export PNG, TIFF, JPEG, or WebP (⌥⇧⌘W)"
                     >
                       <Export size={14} weight="bold" aria-hidden="true" />
@@ -15236,7 +15216,7 @@ export const App: React.FC = () => {
                   className={`ai-mcp-trigger ${mcpOpen ? "is-active" : ""}`}
                   onClick={() => {
                     setMcpInitialTarget(null);
-                    setMcpOpen(true);
+                    setDialogs({ mcpOpen: true });
                   }}
                   title="AI & MCP Studio — Connect Hedra, Magnific, Higgsfield, Scenario, or any MCP server"
                 >
@@ -15256,7 +15236,7 @@ export const App: React.FC = () => {
                   title="Agent Hub · Local MCP Server, Macro Skill Recorder & C2PA Provenance"
                   onClick={() => {
                     setAgentHubTab("mcp");
-                    setAgentHubOpen(true);
+                    setDialogs({ agentHubOpen: true });
                   }}
                 >
                   <PlugsConnected size={16} weight={isRecordingSkill ? "fill" : "regular"} color={isRecordingSkill ? "#F87171" : undefined} aria-hidden="true" />
@@ -15268,7 +15248,7 @@ export const App: React.FC = () => {
                     className={`icon-btn header-icon-btn ${variantSheetOpen ? "is-active" : ""}`}
                     aria-label="Open A/B Visual Variant Contact Sheet"
                     title="A/B Visual Variant Contact Sheet (4-Way Look Branching)"
-                    onClick={() => setVariantSheetOpen(true)}
+                    onClick={() => setDialogs({ variantSheetOpen: true })}
                   >
                     <SquaresFour size={16} weight={variantSheetOpen ? "fill" : "regular"} aria-hidden="true" />
                   </button>
@@ -15439,7 +15419,7 @@ export const App: React.FC = () => {
                   type="button"
                   className="icon-btn header-icon-btn"
                   aria-label="Diagnostics and Engine Inventory"
-                  onClick={() => setDiagnosticsOpen(true)}
+                  onClick={() => setDialogs({ diagnosticsOpen: true })}
                   title="Diagnostics, Engine Inventory & 84 Commands"
                 >
                   <Info size={16} weight="regular" aria-hidden="true" />
@@ -16065,7 +16045,7 @@ export const App: React.FC = () => {
                 {!inlineAiOpen && !maskEditor && hasActiveSelection && (
                   <div className="glass-island context-pill is-selection-pill">
                     {activeLayer && activeLayer.kind!=="group" && <button type="button" className="pill-toggle"
-                      disabled={busyCmd} onClick={()=>setSelectMaskOpen(true)} title="Preview this selection as a layer mask">Select and Mask…</button>}
+                      disabled={busyCmd} onClick={()=>setDialogs({ selectMaskOpen: true })} title="Preview this selection as a layer mask">Select and Mask…</button>}
                     {tool !== "refine-edge" && <button type="button" className="pill-toggle" disabled={busyCmd}
                       onClick={() => runWorkflowCommand("tool.refineEdge")}>Refine Edge Brush</button>}
                     <button type="button" className="pill-toggle" disabled={busyCmd}
@@ -16127,7 +16107,7 @@ export const App: React.FC = () => {
                         disabled={busyCmd}
                         onClick={() => {
                           void listAssistJobs().then(setAssistJobs).catch(() => {});
-                          setAssistOpen(true);
+                          setDialogs({ assistOpen: true });
                         }}
                       >
                         Repair…
@@ -17169,7 +17149,7 @@ export const App: React.FC = () => {
                     }}
                     onOpenFullStudio={(srvId) => {
                       setMcpInitialTarget(srvId ? { serverId: srvId } : null);
-                      setMcpOpen(true);
+                      setDialogs({ mcpOpen: true });
                     }}
                     onInsertAssetAsLayer={handleInsertMcpAssetAsLayer}
                     onDiscardLayer={(id) => handleDeleteLayer(id, true)}
@@ -17331,7 +17311,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="view-pill is-warning"
-                      onClick={() => setCompatOpen(true)}
+                      onClick={() => setDialogs({ compatOpen: true })}
                     >
                       Compatibility ({doc.warnings.length} warning
                       {doc.warnings.length === 1 ? "" : "s"})
@@ -17444,7 +17424,7 @@ export const App: React.FC = () => {
                           <button
                             type="button"
                             className="pill-toggle"
-                            onClick={() => setCanvasSizeOpen(true)}
+                            onClick={() => setDialogs({ canvasSizeOpen: true })}
                           >
                             Canvas Size &amp; Resolution…
                           </button>
@@ -17626,7 +17606,7 @@ export const App: React.FC = () => {
                         onSelectVariation={handleSelectAiVariation}
                         onOpenInStudio={(srvId, toolName) => {
                           setMcpInitialTarget({ serverId: srvId, toolName });
-                          setMcpOpen(true);
+                          setDialogs({ mcpOpen: true });
                         }}
                       />
                     )}
@@ -18282,7 +18262,7 @@ export const App: React.FC = () => {
           if (targetId && targetId !== activeDocId) {
             switchActiveTab(targetId);
           }
-          setExportOpen(true);
+          setDialogs({ exportOpen: true });
         }}
         onCloseWithoutSaving={() => {
           const targetId = pendingCloseTab?.snapshot.document;
@@ -18327,7 +18307,7 @@ export const App: React.FC = () => {
         open={newDocOpen}
         defaults={prefs.lastNewDoc}
         readClipboardSize={readClipboardSize}
-        onClose={() => setNewDocOpen(false)}
+        onClose={() => setDialogs({ newDocOpen: false })}
         onCreate={(req) => void handleCreateDocument(req)}
       />
 
@@ -18336,7 +18316,7 @@ export const App: React.FC = () => {
           open={exportOpen}
           doc={doc}
           platformCaps={platformCaps}
-          onClose={() => setExportOpen(false)}
+          onClose={() => setDialogs({ exportOpen: false })}
           onExport={(req) => handleExportImage(req)}
           onEstimateSize={handleEstimateExportSize}
           onOverwriteOriginal={(req) => handleOverwriteOriginal(req)}
@@ -18349,7 +18329,7 @@ export const App: React.FC = () => {
           doc={doc}
           recipes={recipes}
           busy={busyCmd}
-          onClose={() => setRecipesOpen(false)}
+          onClose={() => setDialogs({ recipesOpen: false })}
           onSaveRecipe={async (rec) => {
             const next = await saveExportRecipe(rec);
             setRecipes(next);
@@ -18421,7 +18401,7 @@ export const App: React.FC = () => {
           open={imageSizeOpen}
           doc={doc}
           busy={busyCmd}
-          onClose={() => setImageSizeOpen(false)}
+          onClose={() => setDialogs({ imageSizeOpen: false })}
           onApply={handleScaleImage}
         />
       )}
@@ -18490,12 +18470,12 @@ export const App: React.FC = () => {
           docRevision={doc.revision}
           layer={activeLayer}
           busy={busyCmd}
-          onClose={() => setSelectMaskOpen(false)}
+          onClose={() => setDialogs({ selectMaskOpen: false })}
           onLiftSubject={(inv) => handleLocalVision("lift-subject", { invertMask: inv })}
           onSelectSky={() => handleLocalVision("select-sky")}
           hasSelection={hasSelection}
-          onRefineEdge={() => { setSelectMaskOpen(false); activateGuidedTool("refine-edge"); }}
-          onRefineHair={() => { setSelectMaskOpen(false); refineHair(); }}
+          onRefineEdge={() => { setDialogs({ selectMaskOpen: false }); activateGuidedTool("refine-edge"); }}
+          onRefineHair={() => { setDialogs({ selectMaskOpen: false }); refineHair(); }}
           onApplyRefinedMask={handleLocalRefineMask}
         />
       )}
@@ -18532,7 +18512,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
-          onClose={() => setLiquifyOpen(false)}
+          onClose={() => setDialogs({ liquifyOpen: false })}
           onCommit={(rgba, w, h, meta) => handleCommitWebglLayerPixels(rgba, w, h, "Liquify", undefined, meta)}
         />
       )}
@@ -18548,7 +18528,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
-          onClose={() => setMeshWarpOpen(false)}
+          onClose={() => setDialogs({ meshWarpOpen: false })}
           onCommit={(rgba, w, h, meta) =>
             handleCommitWebglLayerPixels(rgba, w, h, "Perspective / Mesh Warp", undefined, meta)
           }
@@ -18560,11 +18540,11 @@ export const App: React.FC = () => {
       {doc && studioTool==="paint.define" && <BrushBuilder doc={doc} active={currentBrush} tips={abrTips} close={closeStudio}
         add={async(tips,path)=>{await addBrushes(tips,path);openBrushLibrary()}}/>}
       {brushLibraryOpen && (
-        <BrushLibraryDialog onDefine={doc?()=>{setBrushLibraryOpen(false);setStudioTool("paint.define")}:undefined} onRound={() => {
+        <BrushLibraryDialog onDefine={doc?()=>{setDialogs({ brushLibraryOpen: false });setStudioTool("paint.define")}:undefined} onRound={() => {
           selectRadialBrush({ id: "soft-round", label: "Soft Round", tool: tool === "eraser" ? "eraser" : "brush", size: 36, hardness: 0.25, opacity: 0.85 });
-          setBrushLibraryOpen(false);
+          setDialogs({ brushLibraryOpen: false });
         }} brushes={abrTips} activeId={currentBrush?.id ?? null} notice={brushLibraryNotice}
-          busy={brushLibraryBusy} onClose={() => setBrushLibraryOpen(false)} onImport={importBrushPack}
+          busy={brushLibraryBusy} onClose={() => setDialogs({ brushLibraryOpen: false })} onImport={importBrushPack}
           onSelect={chooseLibraryBrush} onRemove={removeLibraryBrush} />
       )}
 
@@ -18600,7 +18580,7 @@ export const App: React.FC = () => {
           docWidth={doc.width}
           docHeight={doc.height}
           busy={busyCmd}
-          onClose={() => setArtboardsOpen(false)}
+          onClose={() => setDialogs({ artboardsOpen: false })}
           onChangeArtboards={handleChangeArtboards}
           onBatchExportArtboards={handleBatchExportArtboards}
         />
@@ -18659,7 +18639,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           targetComponent="layer"
           busy={busyCmd}
-          onClose={() => setDepthStudioOpen(false)}
+          onClose={() => setDialogs({ depthStudioOpen: false })}
           onCommit={(rgba, w, h, name, meta) =>
             handleCommitWebglLayerPixels(rgba, w, h, "3D Depth FX", name, meta)
           }
@@ -18679,7 +18659,7 @@ export const App: React.FC = () => {
           initialXmpPreset={pendingXmpPreset}
           busy={busyCmd}
           onClose={() => {
-            setDevelopStudioOpen(false);
+            setDialogs({ developStudioOpen: false });
             setPendingXmpPreset(null);
           }}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>
@@ -18692,7 +18672,7 @@ export const App: React.FC = () => {
         open={adobeAssetsOpen}
         activeLayer={activeLayer}
         busy={busyCmd}
-        onClose={() => setAdobeAssetsOpen(false)}
+        onClose={() => setDialogs({ adobeAssetsOpen: false })}
         onAnnounce={announce}
         onAddSwatchesToPicker={(hexes, label) => {
           try {
@@ -18707,10 +18687,10 @@ export const App: React.FC = () => {
         }}
         onApplyXmpInDevelop={(preset) => {
           setPendingXmpPreset(preset);
-          setDevelopStudioOpen(true);
+          setDialogs({ developStudioOpen: true });
         }}
         onAddBrushes={addBrushes}
-        onOpenBrushLibrary={() => { setAdobeAssetsOpen(false); openBrushLibrary(); }}
+        onOpenBrushLibrary={() => { setDialogs({ adobeAssetsOpen: false }); openBrushLibrary(); }}
         onApplyStyleToActiveLayer={async (st, label) => {
           if (!activeLayer) return;
           await handleApplyLayerStyles(activeLayer.id, st);
@@ -18826,7 +18806,7 @@ export const App: React.FC = () => {
         open={portraitRetouchOpen}
         busy={busyCmd}
         caps={platformCaps}
-        onClose={() => setPortraitRetouchOpen(false)}
+        onClose={() => setDialogs({ portraitRetouchOpen: false })}
         onApply={handlePortraitRetouch}
       />
 
@@ -18855,7 +18835,7 @@ export const App: React.FC = () => {
           docWidth={doc.width}
           docHeight={doc.height}
           busy={busyCmd}
-          onClose={() => setTextWarpOpen(false)}
+          onClose={() => setDialogs({ textWarpOpen: false })}
           onCommitLayer={(rgba, w, h, layerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, { placeAtOrigin: true })
           }
@@ -18865,7 +18845,7 @@ export const App: React.FC = () => {
       <AiBatchFolderDialog
         open={aiBatchOpen}
         caps={platformCaps}
-        onClose={() => setAiBatchOpen(false)}
+        onClose={() => setDialogs({ aiBatchOpen: false })}
       />
 
       {doc?.session && (
@@ -18879,7 +18859,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
-          onClose={() => setRelightOpen(false)}
+          onClose={() => setDialogs({ relightOpen: false })}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>
             handleCommitWebglLayerPixels(rgba, w, h, "3D Relight Rig", asNewLayerName, meta)
           }
@@ -18893,7 +18873,7 @@ export const App: React.FC = () => {
           open={autoPolishOpen}
           documentId={doc.document}
           incarnation={doc.incarnation}
-          onClose={() => setAutoPolishOpen(false)}
+          onClose={() => setDialogs({ autoPolishOpen: false })}
           onSnapshotUpdated={(snap) =>
             applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }])
           }
@@ -18909,7 +18889,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           layer={activeLayer}
-          onClose={() => setNodeGraphOpen(false)}
+          onClose={() => setDialogs({ nodeGraphOpen: false })}
           onSnapshotUpdated={(snap, dirty) =>
             applySnapshot(snap, dirty ?? [{ x: 0, y: 0, width: snap.width, height: snap.height }])
           }
@@ -18922,7 +18902,7 @@ export const App: React.FC = () => {
           docWidth={doc.width}
           docHeight={doc.height}
           busy={busyCmd}
-          onClose={() => setVectorPathfinderOpen(false)}
+          onClose={() => setDialogs({ vectorPathfinderOpen: false })}
           onCommitLayer={(rgba, w, h, layerName) =>
             handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, { placeAtOrigin: true })
           }
@@ -18940,7 +18920,7 @@ export const App: React.FC = () => {
           docHeight={doc.height}
           layer={activeLayer}
           busy={busyCmd}
-          onClose={() => setSmartMockupOpen(false)}
+          onClose={() => setDialogs({ smartMockupOpen: false })}
           onCommitLayer={(rgba, w, h, layerName, blendMode) =>
             handleCommitWebglLayerPixels(rgba, w, h, layerName, layerName, {
               placeAtOrigin: true,
@@ -18952,7 +18932,7 @@ export const App: React.FC = () => {
 
       <BrandKitDialog
         open={brandKitOpen}
-        onClose={() => setBrandKitOpen(false)}
+        onClose={() => setDialogs({ brandKitOpen: false })}
         onPickBrushColor={(hex) => {
           setBrushColor(hex);
           announce(`Active brush color set to Brand Swatch ${hex}`);
@@ -18966,13 +18946,13 @@ export const App: React.FC = () => {
           open={animationOpen}
           doc={doc}
           activeLayer={activeLayer}
-          onClose={() => setAnimationOpen(false)}
+          onClose={() => setDialogs({ animationOpen: false })}
         />
       )}
 
       <PhotoMergeDialog
         open={photoMergeOpen}
-        onClose={() => setPhotoMergeOpen(false)}
+        onClose={() => setDialogs({ photoMergeOpen: false })}
         onMergedDocument={(snap) => {
           const defLayer = pickDefaultLayer(snap.layers);
           const initialTarget: ActiveTarget | null = defLayer
@@ -18996,7 +18976,7 @@ export const App: React.FC = () => {
       <TetherStudioDialog
         open={tetherOpen}
         hasActiveDoc={!!doc}
-        onClose={() => setTetherOpen(false)}
+        onClose={() => setDialogs({ tetherOpen: false })}
         onIncomingFile={(path, mode) => {
           if (mode === "layer" && doc) void handlePlacePathAsLayer(path);
           else void openAnyPath(path);
@@ -19014,7 +18994,7 @@ export const App: React.FC = () => {
           layer={activeLayer}
           targetComponent={activeTarget?.component === "mask" && activeLayer?.hasMask ? "mask" : "layer"}
           busy={busyCmd}
-          onClose={() => setCreativeFxOpen(false)}
+          onClose={() => setDialogs({ creativeFxOpen: false })}
           onRecover={slowWorkerReq ? () => void handleRestartWorker(false, true, slowWorkerReq.operationId) : undefined}
           onCommit={(rgba, w, h, asNewLayerName, meta) =>
             handleCommitWebglLayerPixels(rgba, w, h, asNewLayerName ?? "Pro Creative FX", asNewLayerName, meta)
@@ -19072,7 +19052,7 @@ export const App: React.FC = () => {
         <button
           type="button"
           className="glass-island brand-lock-pill"
-          onClick={() => setBrandKitOpen(true)}
+          onClick={() => setDialogs({ brandKitOpen: true })}
           title={`Brand AI Style Lock Active: ${brandStyleLockPrompt}`}
         >
           🔒 Brand Style Lock ON
@@ -19235,7 +19215,7 @@ export const App: React.FC = () => {
             onClick={() => {
               setIsRecordingSkill(false);
               setAgentHubTab("skills");
-              setAgentHubOpen(true);
+              setDialogs({ agentHubOpen: true });
             }}
           >
             <StopCircle size={12} weight="fill" aria-hidden="true" /> Save Skill
@@ -19288,7 +19268,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           activeLayerId={activeLayer?.id ?? null}
-          onClose={() => setCopilotOpen(false)}
+          onClose={() => setDialogs({ copilotOpen: false })}
           onRunPlan={handleRunCopilotPlan}
           onSnapshotUpdated={(snap) => {
             applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }]);
@@ -19312,7 +19292,7 @@ export const App: React.FC = () => {
         recordedSteps={recordedSteps}
         onToggleRecording={() => setIsRecordingSkill((v) => !v)}
         onClearRecordedSteps={() => setRecordedSteps([])}
-        onClose={() => setAgentHubOpen(false)}
+        onClose={() => setDialogs({ agentHubOpen: false })}
         onSnapshotUpdated={(snap) => {
           applySnapshot(snap, [{ x: 0, y: 0, width: snap.width, height: snap.height }]);
         }}
@@ -19326,7 +19306,7 @@ export const App: React.FC = () => {
           documentId={doc.document}
           incarnation={doc.incarnation}
           activeLayerId={activeLayer?.id ?? null}
-          onClose={() => setVariantSheetOpen(false)}
+          onClose={() => setDialogs({ variantSheetOpen: false })}
           onPromoteVariant={handlePromoteVariant}
         />
       )}
@@ -19402,7 +19382,7 @@ export const App: React.FC = () => {
           doc={doc}
           busy={busyCmd}
           onClose={() => setIndexedTarget(null)}
-          onOpenProfiles={() => { setIndexedTarget(null); setColorProfileOpen(true); }}
+          onOpenProfiles={() => { setIndexedTarget(null); setDialogs({ colorProfileOpen: true }); }}
           onApply={(options) => handleConvertMode("indexed", options)}
         />
       )}
@@ -19412,7 +19392,7 @@ export const App: React.FC = () => {
           open={colorProfileOpen && !indexedOpen}
           doc={doc}
           busy={busyCmd}
-          onClose={() => setColorProfileOpen(false)}
+          onClose={() => setDialogs({ colorProfileOpen: false })}
           onConvertMode={handleConvertMode}
           onConvertPrecision={handleConvertPrecision}
           onColorProfileAction={handleColorProfileAction}
@@ -19429,7 +19409,7 @@ export const App: React.FC = () => {
         <CanvasSizeDialog
           open={canvasSizeOpen}
           doc={doc}
-          onClose={() => setCanvasSizeOpen(false)}
+          onClose={() => setDialogs({ canvasSizeOpen: false })}
           onApply={(opts) => void handleApplyCanvasAndResolution(opts)}
         />
       )}
@@ -19441,7 +19421,7 @@ export const App: React.FC = () => {
           documentPath={doc.path}
           warnings={doc.warnings}
           compatibility={doc.compatibility}
-          onClose={() => setCompatOpen(false)}
+          onClose={() => setDialogs({ compatOpen: false })}
           onCloseDocument={() => void handleCloseDoc(doc.document)}
           onSaveConvertedCopy={() => void handleSaveCopy()}
           onJumpToLayer={(layerId) =>
@@ -19453,14 +19433,14 @@ export const App: React.FC = () => {
       <DiagnosticsDialog
         open={diagnosticsOpen}
         doc={doc}
-        onClose={() => setDiagnosticsOpen(false)}
+        onClose={() => setDialogs({ diagnosticsOpen: false })}
       />
 
       <AboutDialog
         open={aboutOpen}
         gimpVersion={worker?.gimpVersion ?? "3.2.8"}
-        onClose={() => setAboutOpen(false)}
-        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+        onClose={() => setDialogs({ aboutOpen: false })}
+        onOpenDiagnostics={() => setDialogs({ diagnosticsOpen: true })}
         onOpenShortcuts={() => setKeyboardHelpOpen(true)}
         onOpenManual={() => setManualOpen(true)}
         appVersion={appVersion}
@@ -19520,7 +19500,7 @@ export const App: React.FC = () => {
 
       <AutomationDialog
         open={automationOpen}
-        onClose={() => setAutomationOpen(false)}
+        onClose={() => setDialogs({ automationOpen: false })}
       />
 
       <KeyboardHelpDialog
@@ -19540,7 +19520,7 @@ export const App: React.FC = () => {
         activeLayer={activeLayer}
         config={assistConfig}
         jobs={assistJobs}
-        onClose={() => setAssistOpen(false)}
+        onClose={() => setDialogs({ assistOpen: false })}
         onConfigUpdated={(cfg) => setAssistConfig(cfg)}
         onJobsChanged={() => {
           void listAssistJobs().then(setAssistJobs).catch(() => {});
@@ -19556,14 +19536,14 @@ export const App: React.FC = () => {
         servers={mcpServers}
         initialServerId={mcpInitialTarget?.serverId}
         initialToolName={mcpInitialTarget?.toolName}
-        onClose={() => setMcpOpen(false)}
+        onClose={() => setDialogs({ mcpOpen: false })}
         onServersChanged={setMcpServers}
         onInsertAssetAsLayer={(job, asset, masked, recipeHint) =>
           handleInsertMcpAssetAsLayer(job, asset, masked, recipeHint)
         }
         onApplySnapshot={applySnapshot}
         onOpenAssetAsDocument={(asset) => void handleOpenMcpAssetAsDocument(asset)}
-        onOpenLocalComfy={() => setAssistOpen(true)}
+        onOpenLocalComfy={() => setDialogs({ assistOpen: true })}
       />
 
       <dialog

@@ -107,7 +107,7 @@ fn render(
 ) -> Result<String, String> {
     let op = job.operation()?;
     progress(0);
-    let even = |n: u32| (32..=4096).contains(&n) && n % 2 == 0;
+    let even = |n: u32| (32..=4096).contains(&n) && n.is_multiple_of(2);
     if !even(p.width)
         || !even(p.height)
         || !matches!(p.fps, 24 | 25 | 30 | 60)

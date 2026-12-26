@@ -31,6 +31,8 @@ if [[ ! -f _build-ref/build.ninja ]]; then
     -Dcpp_args="-I/opt/homebrew/opt/gettext/include -I/opt/homebrew/include" \
     -Dc_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib" \
     -Dcpp_link_args="-L/opt/homebrew/opt/gettext/lib -L/opt/homebrew/lib"
+else
+  meson configure _build-ref -Dmodernization-sanitize-worker=false
 fi
 (cd modernization/desktop && pnpm install --frozen-lockfile)
 bash modernization/packaging/build_macos_release.sh _build-ref "$archive"

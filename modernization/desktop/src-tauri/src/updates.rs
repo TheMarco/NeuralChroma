@@ -43,7 +43,8 @@ struct Target {
 
 fn target(app: &AppHandle, version: &str) -> Option<Target> {
     let state = app.state::<AppState>();
-    if cfg!(feature = "workday") || cfg!(debug_assertions)
+    if cfg!(feature = "workday")
+        || cfg!(debug_assertions)
         || !newer_stable(version)
         || ensure_safe_mode_evaluated(app, &state).active
         || state._instance_lock.lock().ok()?.is_none()
@@ -295,7 +296,8 @@ fn prepare(
 }
 
 fn allowed(prefs: &WorkspacePrefs, version: &str, automatic: bool) -> bool {
-    !cfg!(feature = "workday") && prefs.skipped_update_version != version
+    !cfg!(feature = "workday")
+        && prefs.skipped_update_version != version
         && (!automatic || (prefs.auto_check_updates && prefs.auto_install_updates))
 }
 
@@ -398,7 +400,7 @@ pub(super) fn install_on_exit(app: &AppHandle) {
     let config = resolve_config_dir(app);
     if app.state::<AppState>().exit_veto()
         || !allowed(&load_prefs(&config), &ready.version, ready.automatic)
-        || !target(app, &ready.version).is_some_and(|t| t.installed == ready.target.installed)
+        || target(app, &ready.version).is_none_or(|t| t.installed != ready.target.installed)
     {
         return;
     }

@@ -1,6 +1,6 @@
 # GIMP-next 1.0.0
 
-**GIMP-next** is a modernized desktop workbench built directly on the authoritative **GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**; only 10 narrow Meson build definitions `+40/−7` lines for macOS `gexiv2-0.16` discovery and the default-off `-Dmodernization-harness=false` switch).
+This document describes the GIMP-next 1.0.0 baseline. Current NeuralChroma builds include changes to four files in `app/paint`. See the [current build and compatibility guide](README-NeuralChroma.md).
 
 ## Architecture
 

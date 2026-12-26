@@ -154,7 +154,8 @@ describe("v1.4.7 Fable Adversarial Review Wave 1 Regressions", () => {
 
     // Autosave interaction guard, forceDiscard recovery cleanup, Escape editable guard, Inline AI single-layer delete
     expect(appSrc).toContain("hasActivePaintInteraction()");
-    expect(appSrc).toContain("if (guard?.forceDiscard)");
+    expect(appSrc).toContain("if (guard?.forceDiscard || guard?.reverting)");
+    expect(appSrc).toContain("await discardTabCheckpoint(targetTab, true)");
     expect(appSrc).toContain("onDiscardLayer={(id) => handleDeleteLayer(id, true)}");
     expect(appSrc).toContain("exportRecordKey(");
     expect(appSrc).toContain("tempZoomUsedRef");

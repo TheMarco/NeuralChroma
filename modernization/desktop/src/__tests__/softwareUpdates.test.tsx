@@ -86,6 +86,22 @@ it("cancels a skipped download and ignores its late completion", async () => {
   expect(prepareUpdate).toHaveBeenCalledTimes(1);
 });
 
+it("cancels the scheduled check when background updates become unavailable", async () => {
+  vi.useFakeTimers();
+  try {
+    await render({ autoCheckUpdates: true });
+    await render({ autoCheckUpdates: false });
+    await act(async () => { await vi.advanceTimersByTimeAsync(7 * 60 * 60 * 1000); });
+    expect(check).not.toHaveBeenCalled();
+    await render({ autoCheckUpdates: true, autoInstallUpdates: false });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(check).toHaveBeenCalledOnce();
+    expect(prepareUpdate).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps checks and installs optional and permits a one-time install", async () => {
   await render({ autoCheckUpdates: false });
   await act(() => updates.handleCheckForUpdates(false));

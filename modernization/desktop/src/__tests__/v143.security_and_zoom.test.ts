@@ -104,7 +104,7 @@ describe("v1.4.3 Zoom UX, Software Updates Dialog & Security Hardening Regressio
   it("AgentHub warns about plaintext bearer tokens in HTTP mode and App waits for prefsLoaded before update check", () => {
     expect(agentHubSrc).toContain("plaintext bearer token");
     expect(appSrc).toContain("const [prefsLoaded, setPrefsLoaded] = useState(false)");
-    expect(appSrc).toContain("if (!prefsLoaded || prefs.autoCheckUpdates === false");
+    expect(appSrc).toContain("!workday && prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false");
   });
 
   it("maintains strict XSS hygiene with zero dangerouslySetInnerHTML or eval sinks", () => {

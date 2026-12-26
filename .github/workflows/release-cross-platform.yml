@@ -21,6 +21,8 @@ permissions:
 
 jobs:
   build-macos:
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     if: ${{ !inputs.linux_only }}
     name: macOS (Apple Silicon .dmg + .tar.gz)
     runs-on: macos-15

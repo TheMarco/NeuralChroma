@@ -10385,9 +10385,11 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         b.build(app)
     };
 
-    let app_menu = SubmenuBuilder::new(app, "NeuralChroma")
-        .item(&item("help.about", "About NeuralChroma", None)?)
-        .item(&item("help.checkUpdates", "Check for Updates…", None)?)
+    let app_menu = SubmenuBuilder::new(app, if cfg!(feature = "workday") { "NeuralChroma Workday" } else { "NeuralChroma" })
+        .item(&item("help.about", "About NeuralChroma", None)?);
+    #[cfg(not(feature = "workday"))]
+    let app_menu = app_menu.item(&item("help.checkUpdates", "Check for Updates…", None)?);
+    let app_menu = app_menu
         .item(&item("help.diagnostics", "Engine Diagnostics & Inventory…", None)?)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
@@ -10725,8 +10727,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     let help_menu = SubmenuBuilder::new(app, "Help")
         .item(&item("help.manual", "NeuralChroma Complete Manual (18 Chapters & Index)…", Some("F1"))?)
         .separator()
-        .item(&item("help.reportBug", "Report a Bug / Send Feedback…", None)?)
-        .item(&item("help.checkUpdates", "Check for Updates…", None)?)
+        .item(&item("help.reportBug", "Report a Bug / Send Feedback…", None)?);
+    #[cfg(not(feature = "workday"))]
+    let help_menu = help_menu.item(&item("help.checkUpdates", "Check for Updates…", None)?);
+    let help_menu = help_menu
         .item(&item("help.about", "About NeuralChroma (GNU GPLv3)", None)?)
         .item(&item("help.shortcuts", "Keyboard Shortcuts & Accessibility", None)?)
         .item(&item("help.diagnostics", "Diagnostics & Engine Inventory", None)?)
@@ -10768,6 +10772,10 @@ pub fn run() {
 
     let worker = WorkerHost::new();
     let uncertain_docs = worker.uncertain_docs.clone();
+    let context = tauri::generate_context!();
+    #[cfg(feature = "workday")]
+    assert_eq!(context.config().identifier, "org.neuralchroma.studio.workday",
+        "Refusing to launch Workday with a shared desktop identifier");
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -10987,7 +10995,7 @@ pub fn run() {
             llm_auto_name_layers,
             llm_reverse_engineer_look
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building NeuralChroma Tauri application");
 
     app.run(|app_handle, event| {

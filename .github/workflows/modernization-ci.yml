@@ -2,8 +2,9 @@ name: GIMP-next Modernization CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/workday-readiness]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   frontend-and-rust-check:
@@ -48,6 +49,7 @@ jobs:
         working-directory: modernization/desktop
         run: |
           pnpm install --frozen-lockfile
+          pnpm lint
           pnpm test
           pnpm build
 
@@ -58,8 +60,35 @@ jobs:
         working-directory: modernization/desktop/src-tauri
         run: cargo test --lib -- --skip real_worker --skip host_ --skip recovery_rehearsal --skip m3_host --skip m4_host --skip m5_host --skip m6_a12 --skip m7_host
 
+  workday-bundle:
+    name: Workday identity, updates and macOS 15 package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting of Workday modules and lint the desktop host
+        working-directory: modernization/desktop/src-tauri
+        run: |
+          bash check-format.sh
+          cargo clippy --locked --features workday --lib
+          cargo test --locked --features workday --lib -- build_profile_respects update_respects
+      - name: Install the native dependencies
+        run: brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+      - name: Build from a clean checkout and launch with a temporary profile
+        run: bash modernization/packaging/build_workday.sh
+
   macos-full-modernization-suite:
     name: macOS Full Zero-GTK Worker + Meson M1–M8 Modernization Suite
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +98,7 @@ jobs:
 
       - name: Install GIMP 3.2 build dependencies via Homebrew
         run: |
-          brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+          brew install ffmpeg meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
       - name: Configure isolated Meson build with modernization harness
         run: |
@@ -112,6 +141,16 @@ jobs:
 
       - name: Run A15 offline clean-profile W1+W3 smoke test
         run: python3 modernization/tests/test_m4_smoke_a15.py _build-ci/modernization/adapter/gimp-next-worker
+
+      - name: Check slice persistence, HDR patches and large links under ASan and UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          meson configure _build-ci -Dmodernization-sanitize-worker=true
+          ninja -C _build-ci modernization/adapter/gimp-next-worker
+          otool -L _build-ci/modernization/adapter/gimp-next-worker | grep libclang_rt.asan
+          python3 modernization/tests/test_workday_large_link.py _build-ci/modernization/adapter/gimp-next-worker
 
       - name: Verify release packaging scripts and compliance notices
         run: |

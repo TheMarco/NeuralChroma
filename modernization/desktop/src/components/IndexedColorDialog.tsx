@@ -119,7 +119,7 @@ export function IndexedColorDialog({ doc, busy, onClose, onApply, onOpenProfiles
     return () => { current = false; window.clearTimeout(timer); };
   }, [doc, options]);
 
-  function useCustom(colors: string[]) {
+  function selectCustomPalette(colors: string[]) {
     setPalette("custom");
     setCustom(colors.join(" "));
     setActionError("");
@@ -136,7 +136,7 @@ export function IndexedColorDialog({ doc, busy, onClose, onApply, onOpenProfiles
       if (swatches.length < 2 || swatches.length > 256) {
         throw new Error("Choose a palette containing 2–256 colors.");
       }
-      useCustom(swatches.map(s => s.hex));
+      selectCustomPalette(swatches.map(s => s.hex));
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -186,7 +186,7 @@ export function IndexedColorDialog({ doc, busy, onClose, onApply, onOpenProfiles
               </div>
               <div className="indexed-row">
                 <strong>Preview palette{preview && options && !previewError ? " · " + colors.length : ""}</strong>
-                <button type="button" className="btn btn-xs" onClick={() => useCustom(colors)}
+                <button type="button" className="btn btn-xs" onClick={() => selectCustomPalette(colors)}
                   disabled={locked || !options || updating || !!previewError || colors.length < 2}>Use as custom</button>
               </div>
               {options && !previewError && colors.length > 0 &&

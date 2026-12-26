@@ -3052,6 +3052,97 @@ pub fn parse_atn_bytes(data: &[u8], fallback_name: &str) -> Result<Vec<CompiledP
 mod tests {
     use super::*;
 
+    mod generated_interchange;
+
+    fn example_atn(radius: f64) -> Vec<u8> {
+        let mut atn = Vec::new();
+        atn.extend_from_slice(&16u32.to_be_bytes());
+        push_unicode_str(&mut atn, "Editorial Retouch");
+        atn.push(1);
+        atn.extend_from_slice(&1u32.to_be_bytes()); // 1 action
+        atn.extend_from_slice(&0u16.to_be_bytes());
+        atn.push(0);
+        atn.push(0);
+        atn.extend_from_slice(&0u16.to_be_bytes());
+        push_unicode_str(&mut atn, "Soft Glow Pass");
+        atn.push(1);
+        atn.extend_from_slice(&2u32.to_be_bytes()); // 2 items
+        // Item 1: GsnB with Rds = 6.5
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"GsnB");
+        atn.extend_from_slice(&13u32.to_be_bytes());
+        atn.extend_from_slice(b"Gaussian Blur");
+        atn.extend_from_slice(&(-1i32).to_be_bytes()); // has descriptor
+        push_unicode_str(&mut atn, "");
+        push_key(&mut atn, "GsnB");
+        atn.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut atn, "Rds ");
+        atn.extend_from_slice(b"UntF");
+        atn.extend_from_slice(b"#Pxl");
+        atn.extend_from_slice(&radius.to_be_bytes());
+        // Item 2: unknown legacy PS op
+        atn.extend_from_slice(&[0, 1, 0, 0]);
+        atn.extend_from_slice(b"long");
+        atn.extend_from_slice(b"ZpQx");
+        atn.extend_from_slice(&10u32.to_be_bytes());
+        atn.extend_from_slice(b"Weird Step");
+        atn.extend_from_slice(&0i32.to_be_bytes()); // no descriptor
+        atn
+    }
+
+    fn example_abr(diameter: f64) -> Vec<u8> {
+        // Synthetic ABR v6.1 containing an 8BIMdesc block with brush name, diameter, spacing, hardness, scatter
+        let mut desc = Vec::new();
+        desc.extend_from_slice(&16u32.to_be_bytes());
+        push_unicode_str(&mut desc, "");
+        push_key(&mut desc, "null");
+        desc.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut desc, "Brsh");
+        desc.extend_from_slice(b"VlLs");
+        desc.extend_from_slice(&1u32.to_be_bytes());
+        desc.extend_from_slice(b"Objc");
+        push_unicode_str(&mut desc, "");
+        push_key(&mut desc, "brushPreset");
+        desc.extend_from_slice(&5u32.to_be_bytes());
+        push_test_variance(&mut desc, "szVr", 80.0, true);
+        push_key(&mut desc, "useTipDynamics");
+        desc.extend_from_slice(b"bool");
+        desc.push(0);
+        push_key(&mut desc, "Nm  ");
+        desc.extend_from_slice(b"TEXT");
+        push_unicode_str(&mut desc, "Dry Charcoal Pro");
+        push_key(&mut desc, "Sctr");
+        desc.extend_from_slice(b"UntF");
+        desc.extend_from_slice(b"#Prc");
+        desc.extend_from_slice(&42.0f64.to_be_bytes());
+        push_key(&mut desc, "Brsh");
+        desc.extend_from_slice(b"Objc");
+        push_unicode_str(&mut desc, "");
+        push_key(&mut desc, "computedBrush");
+        desc.extend_from_slice(&3u32.to_be_bytes());
+        push_key(&mut desc, "Dmtr");
+        desc.extend_from_slice(b"UntF");
+        desc.extend_from_slice(b"#Pxl");
+        desc.extend_from_slice(&diameter.to_be_bytes());
+        push_key(&mut desc, "Spcn");
+        desc.extend_from_slice(b"UntF");
+        desc.extend_from_slice(b"#Prc");
+        desc.extend_from_slice(&15.0f64.to_be_bytes());
+        push_key(&mut desc, "Hrdn");
+        desc.extend_from_slice(b"UntF");
+        desc.extend_from_slice(b"#Prc");
+        desc.extend_from_slice(&35.0f64.to_be_bytes());
+
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&6u16.to_be_bytes());
+        abr.extend_from_slice(&1u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMdesc");
+        abr.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&desc);
+        abr
+    }
+
     fn push_unicode_str(out: &mut Vec<u8>, s: &str) {
         let u: Vec<u16> = s.encode_utf16().chain(std::iter::once(0u16)).collect();
         out.extend_from_slice(&(u.len() as u32).to_be_bytes());
@@ -3289,40 +3380,7 @@ mod tests {
         assert!(pats[0].data_url.starts_with("data:image/png;base64,"));
 
         // 4. Synthetic .atn v16 action with 1 mapped step (Gaussian Blur) + 1 unmapped step
-        let mut atn = Vec::new();
-        atn.extend_from_slice(&16u32.to_be_bytes());
-        push_unicode_str(&mut atn, "Editorial Retouch");
-        atn.push(1);
-        atn.extend_from_slice(&1u32.to_be_bytes()); // 1 action
-        atn.extend_from_slice(&0u16.to_be_bytes());
-        atn.push(0);
-        atn.push(0);
-        atn.extend_from_slice(&0u16.to_be_bytes());
-        push_unicode_str(&mut atn, "Soft Glow Pass");
-        atn.push(1);
-        atn.extend_from_slice(&2u32.to_be_bytes()); // 2 items
-        // Item 1: GsnB with Rds = 6.5
-        atn.extend_from_slice(&[0, 1, 0, 0]);
-        atn.extend_from_slice(b"long");
-        atn.extend_from_slice(b"GsnB");
-        atn.extend_from_slice(&13u32.to_be_bytes());
-        atn.extend_from_slice(b"Gaussian Blur");
-        atn.extend_from_slice(&(-1i32).to_be_bytes()); // has descriptor
-        push_unicode_str(&mut atn, "");
-        push_key(&mut atn, "GsnB");
-        atn.extend_from_slice(&1u32.to_be_bytes());
-        push_key(&mut atn, "Rds ");
-        atn.extend_from_slice(b"UntF");
-        atn.extend_from_slice(b"#Pxl");
-        atn.extend_from_slice(&6.5f64.to_be_bytes());
-        // Item 2: unknown legacy PS op
-        atn.extend_from_slice(&[0, 1, 0, 0]);
-        atn.extend_from_slice(b"long");
-        atn.extend_from_slice(b"ZpQx");
-        atn.extend_from_slice(&10u32.to_be_bytes());
-        atn.extend_from_slice(b"Weird Step");
-        atn.extend_from_slice(&0i32.to_be_bytes()); // no descriptor
-
+        let atn = example_atn(6.5);
         let actions = parse_atn_bytes(&atn, "TestATN").expect("parse atn");
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].name, "Soft Glow Pass");
@@ -3341,56 +3399,9 @@ mod tests {
 
     #[test]
     fn parses_abr_v6_with_desc_brush_dynamics() {
-        // Synthetic ABR v6.1 containing an 8BIMdesc block with brush name, diameter, spacing, hardness, scatter
-        let mut desc = Vec::new();
-        desc.extend_from_slice(&16u32.to_be_bytes());
-        push_unicode_str(&mut desc, "");
-        push_key(&mut desc, "null");
-        desc.extend_from_slice(&1u32.to_be_bytes());
-        push_key(&mut desc, "Brsh");
-        desc.extend_from_slice(b"VlLs");
-        desc.extend_from_slice(&1u32.to_be_bytes());
-        desc.extend_from_slice(b"Objc");
-        push_unicode_str(&mut desc, "");
-        push_key(&mut desc, "brushPreset");
-        desc.extend_from_slice(&5u32.to_be_bytes());
-        push_test_variance(&mut desc, "szVr", 80.0, true);
-        push_key(&mut desc, "useTipDynamics");
-        desc.extend_from_slice(b"bool");
-        desc.push(0);
-        push_key(&mut desc, "Nm  ");
-        desc.extend_from_slice(b"TEXT");
-        push_unicode_str(&mut desc, "Dry Charcoal Pro");
-        push_key(&mut desc, "Sctr");
-        desc.extend_from_slice(b"UntF");
-        desc.extend_from_slice(b"#Prc");
-        desc.extend_from_slice(&42.0f64.to_be_bytes());
-        push_key(&mut desc, "Brsh");
-        desc.extend_from_slice(b"Objc");
-        push_unicode_str(&mut desc, "");
-        push_key(&mut desc, "computedBrush");
-        desc.extend_from_slice(&3u32.to_be_bytes());
-        push_key(&mut desc, "Dmtr");
-        desc.extend_from_slice(b"UntF");
-        desc.extend_from_slice(b"#Pxl");
-        desc.extend_from_slice(&84.0f64.to_be_bytes());
-        push_key(&mut desc, "Spcn");
-        desc.extend_from_slice(b"UntF");
-        desc.extend_from_slice(b"#Prc");
-        desc.extend_from_slice(&15.0f64.to_be_bytes());
-        push_key(&mut desc, "Hrdn");
-        desc.extend_from_slice(b"UntF");
-        desc.extend_from_slice(b"#Prc");
-        desc.extend_from_slice(&35.0f64.to_be_bytes());
-
-        let mut abr = Vec::new();
-        abr.extend_from_slice(&6u16.to_be_bytes());
-        abr.extend_from_slice(&1u16.to_be_bytes());
-        abr.extend_from_slice(b"8BIMdesc");
-        abr.extend_from_slice(&(desc.len() as u32).to_be_bytes());
-        abr.extend_from_slice(&desc);
-
-        let tmp = std::env::temp_dir().join("nc-test-v6-desc.abr");
+        let abr = example_abr(84.0);
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("test.abr");
         std::fs::write(&tmp, &abr).unwrap();
         let presets = parse_abr_presets_full(&tmp).expect("parse v6 abr");
         let _ = std::fs::remove_file(&tmp);
