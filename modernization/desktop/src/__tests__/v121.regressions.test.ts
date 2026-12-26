@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import protoSrc from "../protocol.ts?raw";
 import fxSrc from "../components/EffectsInspector.tsx?raw";
 import treeSrc from "../components/LayerTree.tsx?raw";

@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { AnimationStudioDialog, loadAnimationFrames } from "../components/AnimationStudioDialog";
 import { App } from "../App";
+import { StudioDialogHost } from "../StudioDialogHost";
 import { AiCopilotDialog } from "../components/AiCopilotDialog";
 import { NodeGraphDialog } from "../components/NodeGraphDialog";
 import { McpWorkflowChainsTab } from "../components/McpWorkflowChainsTab";
@@ -188,6 +189,10 @@ it("parses counted history phrases and bounds the requested steps", () => {
 type Script = (script: string) => Promise<{ ok: boolean; summary: string }>;
 function scriptHandler(node: ReactNode): Script | undefined {
   if (Array.isArray(node)) return node.map(scriptHandler).find(Boolean);
+  // This harness walks unrendered elements. Render the dialog boundary too.
+  if (isValidElement<Parameters<typeof StudioDialogHost>[0]>(node) && node.type === StudioDialogHost) {
+    return scriptHandler(StudioDialogHost(node.props));
+  }
   if (!isValidElement<{ children?: ReactNode; onRunScriptLine?: Script }>(node)) return;
   return node.props.onRunScriptLine ?? scriptHandler(node.props.children);
 }

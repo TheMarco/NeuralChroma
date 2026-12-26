@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
 import controllerSrc from "../canvas/TileCanvasController.ts?raw";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import workspacePopoverSrc from "../components/WorkspacePopover.tsx?raw";
 import blendModePickerSrc from "../components/BlendModePicker.tsx?raw";
 import textInspectorSrc from "../components/TextInspector.tsx?raw";

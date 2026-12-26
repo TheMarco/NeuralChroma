@@ -14,7 +14,7 @@ import exportDialogSrc from "../components/ExportDialog.tsx?raw";
 import lutPopoverSrc from "../components/LutAndRangePopover.tsx?raw";
 import aiCopilotSrc from "../components/AiCopilotDialog.tsx?raw";
 import tccSrc from "../canvas/TileCanvasController.ts?raw";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import { openPsdLayers } from "../utils/documentEdits";
 import type { DocumentSnapshot, ImportedPsdLayer } from "../protocol";
 

@@ -14,7 +14,7 @@ import {
   recordAppDiagnosticError,
   sanitizeDiagnosticText,
 } from "../utils/bugReport";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import mcpDialogSrc from "../components/McpStudioDialog.tsx?raw";
 import updateDialogSrc from "../components/UpdateCheckDialog.tsx?raw";
 import agentHubSrc from "../components/AgentHubDialog.tsx?raw";

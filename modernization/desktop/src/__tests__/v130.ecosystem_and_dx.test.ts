@@ -7,7 +7,7 @@ import colorPickerSrc from "../components/ColorPickerPopover.tsx?raw";
 import developSrc from "../components/DevelopStudioDialog.tsx?raw";
 import stylesSrc from "../components/LayerStylesDialog.tsx?raw";
 import updateDialogSrc from "../components/UpdateCheckDialog.tsx?raw";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import { compilePixelKernel } from "../utils/safeKernel";
 
 describe("v1.3.0 Modern Sandboxed Plugin SDK 2.0 (CSP-safe multi-param AST)", () => {

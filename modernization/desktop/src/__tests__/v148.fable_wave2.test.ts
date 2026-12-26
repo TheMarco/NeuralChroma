@@ -19,7 +19,7 @@ import automationSrc from "../components/AutomationDialog.tsx?raw";
 import studioSliderSrc from "../components/StudioSlider.tsx?raw";
 import showcaseBridgeSrc from "../utils/showcaseBridge.ts?raw";
 import tccSrc from "../canvas/TileCanvasController.ts?raw";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 
 describe("v1.4.8 Fable Adversarial Review Wave 2 Frontend Regressions", () => {
   it("H11: layerExportPngBytes, layerCommitRgbaBytes, and localDepthMapBytes use raw packed binary IPC (no JSON number[])", () => {

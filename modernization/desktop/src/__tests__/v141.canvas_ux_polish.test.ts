@@ -16,7 +16,7 @@ import {
   computeMarqueeBox,
   pointInSelectionContours,
 } from "../canvas/selectionGeometry";
-import appSrc from "../App.tsx?raw";
+import appSrc from "./studioSource";
 import controllerSrc from "../canvas/TileCanvasController.ts?raw";
 import inlineAiSrc from "../components/InlineAiBar.tsx?raw";
 import layerTreeSrc from "../components/LayerTree.tsx?raw";
