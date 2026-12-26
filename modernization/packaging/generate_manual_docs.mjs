@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Generates standalone offline searchable HTML manual (docs/manual/index.html)
 // and GitHub-native Markdown manual (docs/manual/MANUAL.md) directly from the
-// canonical TypeScript data in modernization/desktop/src/data/.
+// desktop chapter data and modernization/photoshop-workflow-coverage.md.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -24,23 +24,80 @@ function loadTsArray(fileName, exportName) {
   return ctx[exportName];
 }
 
-const part1 = loadTsArray("manualChapters1.ts", "MANUAL_CHAPTERS_PART_1");
-const part2 = loadTsArray("manualChapters2.ts", "MANUAL_CHAPTERS_PART_2");
-const part3 = loadTsArray("manualChapters3.ts", "MANUAL_CHAPTERS_PART_3");
-const chapters = [...part1, ...part2.slice(0, -1), ...part3, part2[part2.length - 1]];
-const screenshotCount = chapters.reduce(
-  (sum, ch) => sum + ch.sections.filter((s) => Boolean(s.figure)).length,
-  0
-);
-const indexRaw = fs.readFileSync(path.join(DATA_DIR, "manualIndex.ts"), "utf8");
-const idxStart = indexRaw.indexOf("export const MANUAL_INDEX");
-let idxSrc = indexRaw
-  .slice(idxStart)
-  .replace(/export\s+const\s+MANUAL_INDEX\s*:\s*[^=]+?=/, "globalThis.MANUAL_INDEX =");
-const idxCtx = {};
-vm.runInNewContext(idxSrc, idxCtx);
-const indexEntries = idxCtx.MANUAL_INDEX.sort((a, b) => a.term.localeCompare(b.term));
+// Keep the in-app and offline reference tied to the reviewed workflow guide.
+// The JSON is checked in so F1 works on a clean checkout with no build-time I/O.
+const topics = new Map([
+  ["Files, compositing and handoff", ["files", "Check which layers, masks and source artwork will still be editable after a PSD exchange."]],
+  ["Selections, masks and channels", ["selections", "Choose a selection tool and decide how to store or combine the resulting mask."]],
+  ["Painting, retouching and transforms", ["painting", "Compare brush settings, local repairs and the limits of geometric edits."]],
+  ["Photography, print and design", ["design", "Check RAW adjustments, color plates, lettering and layout exports before delivery."]],
+  ["Automation, collaboration and motion", ["automation", "Find out which tasks run locally, which need another app and which require an Adobe service."]],
+]);
+const guide = fs.readFileSync(path.join(REPO_ROOT, "modernization/photoshop-workflow-coverage.md"), "utf8");
+const compatibility = {
+  id: "photoshop-compatibility",
+  number: 19,
+  title: "Photoshop compatibility",
+  subtitle: "37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.",
+  badge: "Workday",
+  sections: [],
+};
+for (const group of guide.split(/^## /m)) {
+  const [title, ...lines] = group.split("\n");
+  if (!topics.has(title)) continue;
+  const [slug, summary] = topics.get(title);
+  const rows = lines.filter(line => line.startsWith("| ") && !/^\| (Workflow \||---)/.test(line))
+    .map(line => line.slice(1, -1).split("|").map(cell =>
+      cell.replace(/\s*\[[^\]]+\]\([^)]+\).*$/, "").replace(/[\x60*]/g, "").trim()));
+  if (!rows.length || rows.some(row => row.length !== 3 || row.some(cell => !cell))) {
+    throw new Error("Invalid workflow table in " + title);
+  }
+  compatibility.sections.push({
+    id: "compatibility-" + slug, title, summary, keywords: rows.map(row => row[0]),
+    paragraphs: slug === "files" ? [
+      "Available means you can finish the named task within the listed limits. Partial means some steps or editable data do not transfer. External requires a separate application. Out of scope covers Adobe-hosted services.",
+      "For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file."
+    ] : [],
+    table: { headers: ["Workflow", "Support", "What you can do in Workday"], rows },
+  });
+}
+const workflows = compatibility.sections.flatMap(section => section.table.rows);
+if (compatibility.sections.length !== topics.size || new Set(workflows.map(row => row[0])).size !== 37 || workflows.length !== 37)
+  throw new Error("Expected 37 distinct workflows in five groups");
 
+// Use the same chapter ordering and index as the editor.
+const context = {
+  MANUAL_CHAPTERS_PART_1: loadTsArray("manualChapters1.ts", "MANUAL_CHAPTERS_PART_1"),
+  MANUAL_CHAPTERS_PART_2: loadTsArray("manualChapters2.ts", "MANUAL_CHAPTERS_PART_2"),
+  MANUAL_CHAPTERS_PART_3: loadTsArray("manualChapters3.ts", "MANUAL_CHAPTERS_PART_3"),
+  MANUAL_WORKDAY: loadTsArray("manualWorkday.ts", "MANUAL_WORKDAY"),
+  compatibility,
+};
+const indexRaw = fs.readFileSync(path.join(DATA_DIR, "manualIndex.ts"), "utf8");
+vm.runInNewContext(indexRaw.replace(/^import .*$/gm, "")
+  .replace(/export const (MANUAL_CHAPTERS|MANUAL_INDEX): [^=]+=/g, "globalThis.$1 ="), context);
+const chapters = context.MANUAL_CHAPTERS;
+const indexEntries = context.MANUAL_INDEX.sort((a, b) => a.term.localeCompare(b.term));
+const anchors = new Map();
+const images = new Set();
+chapters.forEach((ch, i) => {
+  if (ch.number !== i+1) throw new Error("Chapter numbering mismatch in " + ch.id);
+  for (const item of [ch, ...ch.sections]) {
+    if (!/^[a-z0-9-]+$/.test(item.id) || anchors.has(item.id)) throw new Error("Invalid or duplicate manual ID " + item.id);
+    anchors.set(item.id, ch.id);
+    if (item.figure) images.add(item.figure.image);
+  }
+});
+for (const entry of indexEntries) {
+  if (anchors.get(entry.sectionId) !== entry.chapterId) throw new Error("Broken index entry " + entry.term);
+}
+for (const image of images) {
+  for (const dir of [OUT_DIR, WEBSITE_OUT_DIR]) {
+    if (!fs.existsSync(path.join(dir, "images", image + ".jpg"))) throw new Error("Missing screenshot " + image);
+  }
+}
+const screenshotCount = images.size;
+fs.writeFileSync(path.join(DATA_DIR, "manualCompatibility.json"), JSON.stringify(compatibility, null, 2) + "\n");
 fs.mkdirSync(OUT_DIR, { recursive: true });
 fs.mkdirSync(WEBSITE_OUT_DIR, { recursive: true });
 
@@ -48,12 +105,13 @@ fs.mkdirSync(WEBSITE_OUT_DIR, { recursive: true });
 // 1. Emit GitHub-native Markdown Manual (docs/manual/MANUAL.md)
 // ---------------------------------------------------------------------------
 const md = [];
-md.push("# NeuralChroma — The Complete Manual (v1.5.3)");
+md.push("# NeuralChroma — The Complete Manual");
 md.push("");
 md.push("**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
-md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**  `);
-md.push("> Open [index.html](index.html) in any browser for the **offline searchable interactive manual with instant fuzzy search, A–Z jump bar, and click-to-zoom screenshot lightbox**, or press **`F1`** anywhere inside NeuralChroma.");
+md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**`);
+md.push(">");
+md.push("> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. The public download is 1.5.3. Some tools require the separate [Workday preview for Mac](#workday). Check the [37 Photoshop workflows](#photoshop-compatibility) before exchanging files.");
 md.push("");
 md.push("## Table of Contents");
 md.push("");
@@ -159,7 +217,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NeuralChroma Complete Manual — The AI-Age Image Studio v1.5.3</title>
+<title>NeuralChroma Complete Manual — Public release and Workday preview</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -352,10 +410,39 @@ const html = `<!doctype html>
   .lightbox.open { display: flex; }
   .lightbox img { max-width: 95vw; max-height: 84vh; border-radius: 10px; border: 1px solid rgba(255,255,255,0.2); }
   .lightbox p { color: #e2e8f0; font-size: 13px; max-width: 860px; text-align: center; margin: 0; }
+  .quick-links { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chapter-picker { display: none; max-width: 100%; }
+  .compatibility th:first-child { width: 23%; }
+  .compatibility th:nth-child(2) { width: 16%; }
+  .compatibility td { line-height: 1.55; }
+  .search-box, .search-box input, main.reader, .article, .card { min-width: 0; }
+  .card { overflow-wrap: anywhere; }
   @media (max-width: 900px) {
+    header.topbar { flex-wrap: wrap; gap: 8px; padding: 10px 14px; }
+    .brand { flex-basis: 100%; }
+    .search-box { margin-left: 0; max-width: none; }
+    .topbar .btn { padding: 7px; }
+    section.card { padding: 14px; }
+    .chapter-picker { display: block; flex: 1 1 100%; min-width: 0; }
+    .article { gap: 16px; }
+    th, td { padding: 7px 5px; }
+    .sec-head { flex-wrap: wrap; }
+    .nav-foot { grid-template-columns: 1fr; }
+    body { height: 100dvh; }
     .layout { grid-template-columns: 1fr; }
     aside.sidebar { display: none; }
     main.reader { padding: 20px; }
+  }
+  @media (max-width: 640px) {
+    table, tbody, tr, td { display: block; }
+    thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+    tr { padding: 12px; }
+    tr + tr { border-top: 1px solid var(--border-strong); }
+    td { border: 0; padding: 0; line-height: 1.5; }
+    td:first-child { font-size: 14px; }
+    td + td { margin-top: 7px; }
+    td:not(:first-child)::before { content: attr(data-label) " · "; color: var(--ink-muted); font-weight: 600; }
+    .compatibility td:last-child::before { content: none; }
   }
 </style>
 </head>
@@ -363,11 +450,11 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>NeuralChroma Complete Manual</h1>
-    <small>v1.5.3 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>Public 1.5.3 and Workday preview · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>
-    <input id="searchInput" type="search" placeholder="Search everything: CMYK, PatchMatch, MCP, Blend-If, shortcuts, Photoshop terms…" aria-label="Search manual" />
+    <input id="searchInput" type="search" placeholder="Search manual" aria-label="Search manual" />
   </div>
   <button id="themeBtn" class="btn" type="button">Light / Dark</button>
   <a class="btn" href="MANUAL.md">Markdown</a>
@@ -404,7 +491,12 @@ const hi = (s, q) => {
 };
 const letterOf = (t) => { const c = t.trim().charAt(0).toUpperCase(); return /[A-Z]/.test(c) ? c : "#"; };
 
-function jump(chId, secId) {
+function jump(chId, secId, updateHash = true) {
+  const id = secId || chId;
+  if (updateHash && location.hash !== "#" + id) {
+    location.hash = id;
+    return;
+  }
   activeChapterId = chId;
   query = "";
   document.getElementById("searchInput").value = "";
@@ -414,7 +506,7 @@ function jump(chId, secId) {
     setTimeout(() => {
       const el = document.getElementById("sec-" + secId);
       if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        el.scrollIntoView({ behavior: "instant", block: "start" });
         el.classList.add("flash");
         setTimeout(() => el.classList.remove("flash"), 1800);
       }
@@ -471,16 +563,19 @@ function renderReader() {
     const hits = [];
     for (const ch of DATA.chapters) {
       for (const sec of ch.sections) {
-        const hay = [ch.title, sec.title, sec.summary, sec.menuPath||"", sec.shortcut||"", (sec.keywords||[]).join(" "), sec.paragraphs.join(" "), (sec.steps||[]).join(" "), sec.table ? sec.table.rows.map(r=>r.join(" ")).join(" ") : ""].join(" ").toLowerCase();
-        if (toks.every(t => hay.includes(t))) hits.push({ ch, sec });
+        const hay = [ch.title, ch.subtitle, sec.title, sec.summary, sec.menuPath||"", sec.shortcut||"", (sec.keywords||[]).join(" "), sec.paragraphs.join(" "), (sec.steps||[]).join(" "), sec.callout?.body||"", sec.codeBlock?.code||"", sec.table ? sec.table.rows.map(r=>r.join(" ")).join(" ") : ""].join(" ").toLowerCase();
+        if (toks.every(t => hay.includes(t))) {
+          const row = sec.table?.rows.find(r => toks.every(t => r.join(" ").toLowerCase().includes(t)));
+          hits.push({ ch, sec, snippet: row ? row.join(" · ") : sec.summary });
+        }
       }
     }
     reader.innerHTML = '<div class="article"><div>Found <strong>' + hits.length + '</strong> matching sections for “' + esc(query.trim()) + '”</div>' +
-      hits.map(({ch, sec}) =>
+      hits.map(({ch, sec, snippet}) =>
         '<section class="card" style="cursor:pointer" data-ch="' + ch.id + '" data-sec="' + sec.id + '">' +
         '<div style="font-size:11px;color:var(--accent);font-weight:700">Chapter ' + ch.number + ' · ' + esc(ch.title) + '</div>' +
         '<h3 style="margin:0">' + hi(sec.title, query) + '</h3>' +
-        '<p class="para">' + hi(sec.summary, query) + '</p></section>'
+        '<p class="para">' + hi(snippet, query) + '</p></section>'
       ).join("") + '</div>';
     reader.querySelectorAll("[data-ch]").forEach(el => el.onclick = () => jump(el.dataset.ch, el.dataset.sec));
     return;
@@ -491,6 +586,13 @@ function renderReader() {
   let out = '<article class="article"><div class="ch-head">' +
     '<span class="pill">Chapter ' + ch.number + ' of ' + DATA.chapters.length + '</span><span class="pill">' + esc(ch.badge) + '</span>' +
     '<h2>' + esc(ch.title) + '</h2><p>' + esc(ch.subtitle) + '</p></div>';
+
+  out += '<nav class="quick-links" aria-label="Manual shortcuts">' +
+    '<select class="btn chapter-picker" aria-label="Go to chapter">' +
+    DATA.chapters.map(c => '<option value="' + c.id + '"' + (c.id === ch.id ? ' selected' : '') + '>' + c.number + ' · ' + esc(c.title) + '</option>').join("") +
+    '</select>' +
+    '<a class="btn" href="#workday">Workday on Mac</a>' +
+    '<a class="btn" href="#photoshop-compatibility">37 Photoshop workflows</a></nav>';
 
   for (const sec of ch.sections) {
     out += '<section class="card" id="sec-' + sec.id + '">' +
@@ -509,8 +611,8 @@ function renderReader() {
       out += '<div class="callout"><strong>' + esc(sec.callout.title) + ':</strong> ' + fmt(sec.callout.body) + '</div>';
     }
     if (sec.table) {
-      out += '<table><thead><tr>' + sec.table.headers.map(h => '<th>' + esc(h) + '</th>').join("") + '</tr></thead><tbody>' +
-        sec.table.rows.map(r => '<tr>' + r.map((c,i) => '<td>' + (i===0 ? '<strong>'+esc(c)+'</strong>' : esc(c)) + '</td>').join("") + '</tr>').join("") +
+      out += '<table class="' + (ch.id === "photoshop-compatibility" ? "compatibility" : "") + '"><thead><tr>' + sec.table.headers.map(h => '<th>' + esc(h) + '</th>').join("") + '</tr></thead><tbody>' +
+        sec.table.rows.map(r => '<tr>' + r.map((c,i) => '<td data-label="' + esc(sec.table.headers[i]) + '">' + (i===0 ? '<strong>'+esc(c)+'</strong>' : esc(c)) + '</td>').join("") + '</tr>').join("") +
         '</tbody></table>';
     }
     if (sec.codeBlock) {
@@ -526,6 +628,7 @@ function renderReader() {
 
   reader.innerHTML = out;
   reader.querySelectorAll("[data-lb-src]").forEach(img => img.onclick = () => openLb(img.dataset.lbSrc, img.dataset.lbCap));
+  reader.querySelector(".chapter-picker").onchange = e => jump(e.target.value);
   reader.querySelectorAll(".nav-foot [data-ch]").forEach(b => b.onclick = () => jump(b.dataset.ch));
 }
 
@@ -543,7 +646,13 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") document.getElementById("lightbox").classList.remove("open");
   if (e.key === "/" && document.activeElement.id !== "searchInput") { e.preventDefault(); document.getElementById("searchInput").focus(); }
 });
-renderAll();
+function openLocation() {
+  const id = location.hash.slice(1);
+  const chapter = DATA.chapters.find(ch => ch.id === id || ch.sections.some(sec => sec.id === id));
+  jump(chapter?.id || DATA.chapters[0].id, chapter && id !== chapter.id ? id : undefined, false);
+}
+window.addEventListener("hashchange", openLocation);
+openLocation();
 </script>
 </body>
 </html>
@@ -551,4 +660,16 @@ renderAll();
 
 fs.writeFileSync(path.join(OUT_DIR, "index.html"), html, "utf8");
 fs.writeFileSync(path.join(WEBSITE_OUT_DIR, "index.html"), html, "utf8");
+// Keep the public manual card in step with the desktop and offline readers.
+const homePath = path.join(WEBSITE_OUT_DIR, "..", "index.html");
+let home = fs.readFileSync(homePath, "utf8");
+for (const [, id] of home.matchAll(/href="manual\/index\.html#([^"]+)"/g)) {
+  if (!anchors.has(id)) throw new Error("Unknown website manual link " + id);
+}
+for (const [stat, count] of Object.entries({ chapters: chapters.length, screenshots: screenshotCount, entries: indexEntries.length })) {
+  const tag = `<strong data-manual-stat="${stat}">`;
+  if (!home.includes(tag)) throw new Error(`Missing website manual stat: ${stat}`);
+  home = home.replace(new RegExp(tag + "[0-9]+</strong>"), tag + count + "</strong>");
+}
+fs.writeFileSync(homePath, home, "utf8");
 console.log(`Generated docs/manual & website/manual (MANUAL.md + index.html: ${chapters.length} chapters, ${indexEntries.length} index entries)`);

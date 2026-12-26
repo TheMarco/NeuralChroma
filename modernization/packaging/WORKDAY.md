@@ -15,6 +15,10 @@ The script checks startup with a temporary profile and verifies the ad hoc signa
 
 Workday uses `org.neuralchroma.studio.workday` and a `channel-workday` subdirectory even with a shared configuration override. It ignores public releases. Keep the stable build and the Workday folder separate. Existing files from earlier local builds with the stable identifier remain in that original profile. Save copies of any wanted Local Versions or recovery files before switching. Avoid launching the older shared-profile Workday binary.
 
+## Updating the manual
+
+Edit the chapters and index under `modernization/desktop/src/data/manual*.ts`. Edit the workflow table in [Photoshop workflow coverage](../photoshop-workflow-coverage.md). From the repository root, run `node modernization/packaging/generate_manual_docs.mjs` before committing those changes. It generates `manualCompatibility.json` for F1 Help, writes the HTML and Markdown editions to `docs/manual/` and `website/manual/`, and updates the manual counts on the homepage. Keep the chapter and section IDs stable so links into the manual continue to work.
+
 ## Focused verification
 
 After the build, run these from the repository root. The native checks cover resaved Photoshop documents, generated PSD/ABR/ATN examples, link packaging, profile isolation and movie output. The FFmpeg render is an explicit integration test. Normal Rust runs mark it ignored. Both macOS CI and release builds install FFmpeg and ffprobe and require the render to pass.

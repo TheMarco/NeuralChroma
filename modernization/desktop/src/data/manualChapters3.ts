@@ -241,21 +241,13 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
       },
       {
         id: "cross-platform-ci-and-homebrew",
-        title: "Cross-Platform GitHub Releases (macOS, Linux, Windows) & Homebrew Cask",
-        summary: "Automated multi-OS builds (.dmg, .AppImage, .deb, .msi, .exe) on every version tag plus ready-to-publish Homebrew Cask installation.",
-        keywords: ["github actions", "ci", "release", "dmg", "appimage", "deb", "msi", "windows", "linux", "homebrew", "brew", "install"],
+        title: "Public downloads and the Workday preview",
+        summary: "Use the installer for your operating system. The Workday preview has its own Mac application and profile.",
+        keywords: ["download", "install", "Homebrew", "macOS", "Linux", "Windows", "Workday", "version", "upgrade"],
         paragraphs: [
-          "NeuralChroma ships a complete cross-platform GitHub Actions release pipeline (`.github/workflows/release-cross-platform.yml`) that builds, verifies tests, and publishes native installers for macOS Apple Silicon (`.dmg` + `.tar.gz` + `SHA256SUMS.txt` + `RELEASE_BOM.json`), Linux x86_64 (`.AppImage` + `.deb`), and Windows x86_64 (`.msi` + `.exe`) automatically whenever a `v*` release tag is pushed.",
-          "NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. Checks send no telemetry. On Apple silicon Macs, Linux x86_64 AppImages and Windows x64 NSIS/MSI installations, the app downloads and verifies signed updates in the background. Keep working as usual. The update installs when you quit normally and takes effect on the next launch. Your operating system may ask for permission.",
-          "Open **Help → Check for Updates…** to see progress and release notes, skip a version, or turn off automatic installation or checks. Skipping a version cancels its pending installation. You can also install a single update on quit or use the manual download. Linux `.deb` users should update through their package manager. macOS users can copy the Homebrew upgrade command.",
-          "Hit a bug? Open **Help → Report a Bug…** (or click **Report…** on any error banner, Welcome Studio, Workspace popover, or About dialog) to launch the In-App Bug Report Composer with auto-sanitized OS/GPU/document/error diagnostics (redacting usernames and secrets) pre-filled into GitHub Issue Forms.",
-          "macOS users can also install or upgrade via the bundled Homebrew Tap & Cask definition (`Casks/neuralchroma.rb`)."
-        ],
-        codeBlock: {
-          title: "Trigger a Full Cross-Platform Release & Install via Homebrew Tap",
-          lang: "bash",
-          code: "# Tag and push to build macOS .dmg, Linux .AppImage/.deb & Windows .msi/.exe\ngit tag v1.5.3 && git push origin v1.5.3\n\n# Install on macOS via Homebrew Tap & Cask (includes `neuralchroma` CLI on PATH)\nbrew tap themarco/neuralchroma https://github.com/TheMarco/NeuralChroma\nbrew install --cask themarco/neuralchroma/neuralchroma"
-        }
+          "The public 1.5.3 release offers a Mac disk image for Apple silicon, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. On a Mac you can also install the public build with Homebrew.",
+          "Workday 1.5.4-workday.1 is a separate Mac preview. Its preferences, recovery files, plug-ins and Local Versions are stored separately. It skips public updates. Open chapter 18 for the sample projects and chapter 19 for Photoshop compatibility."
+        ]
       }
     ]
   }

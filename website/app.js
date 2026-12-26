@@ -87,10 +87,10 @@
     },
     export: {
       src: 'manual/images/15-export-studio.jpg',
-      alt: 'NeuralChroma Export Studio offering native XCF, layered 8/16-bit PSD & PSB, 4-channel CMYK TIFF, 32-bit Float HDR TIFF, WebP, HEIC, and PDF exports.',
+      alt: 'NeuralChroma Export Studio showing options for layered documents, print and web output.',
       title: 'Honest Save vs. Layered PSD/PSB & Print Export Studio',
       caption:
-        'Read & write native .xcf, multi-layer 8/16/32-bit .psd & 64-bit .psb with full EXIF/XMP/DPI/ICC preservation, Overwrite Source, ExFAT/FAT32 safe exports, 4-channel CMYK TIFF/JPEG, 32-bit HDR TIFF, WebP, HEIC & PDF.',
+        'Workday supports layered RGB PSD and PSB at 8, 16 and 32 bits per channel. Keep an XCF master to preserve local edits and inspect the handoff report before delivery.',
     },
   };
 

@@ -854,7 +854,7 @@ export const App: React.FC = () => {
                   className="icon-btn header-icon-btn"
                   aria-label="Open NeuralChroma Complete Manual"
                   onClick={() => setManualOpen(true)}
-                  title="NeuralChroma Complete Manual — 18 Chapters, 27 Screenshots & A–Z Index (F1)"
+                  title="NeuralChroma Complete Manual and A–Z Index (F1)"
                 >
                   <BookOpenText size={16} weight="duotone" aria-hidden="true" />
                 </button>

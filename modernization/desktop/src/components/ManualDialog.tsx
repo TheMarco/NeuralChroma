@@ -194,7 +194,11 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
         }
 
         // Build concise contextual snippet
-        let snippet = section.summary;
+        const matchedRow = section.table?.rows.find((row) => {
+          const text = row.join(" ").toLowerCase();
+          return tokens.every((token) => text.includes(token));
+        });
+        let snippet = matchedRow?.join(" · ") ?? section.summary;
         const firstTok = tokens[0];
         if (!snippet.toLowerCase().includes(firstTok)) {
           const matchedPara = section.paragraphs.find((p) => p.toLowerCase().includes(firstTok));
@@ -479,6 +483,16 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
                 <h1 className="manual-ch-h1">{activeChapter.title}</h1>
                 <p className="manual-ch-lead">{activeChapter.subtitle}</p>
                 <div className="manual-jump-pills">
+                  {activeChapterIndex === 0 && (
+                    <>
+                      <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("workday")}>
+                        Workday on Mac
+                      </button>
+                      <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("photoshop-compatibility")}>
+                        37 Photoshop workflows
+                      </button>
+                    </>
+                  )}
                   {activeChapter.sections.map((sec) => (
                     <button
                       key={sec.id}

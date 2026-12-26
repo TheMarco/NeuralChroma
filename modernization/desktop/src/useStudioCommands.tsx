@@ -920,9 +920,9 @@ export function useStudioCommands(workspace: StudioWorkspace) {
       },
       {
         id: "help.manual",
-        label: "NeuralChroma Complete Manual (18 Chapters, 27 Screenshots & A–Z Index)…",
+        label: "NeuralChroma Complete Manual…",
         category: "Help",
-        synonyms: ["manual", "documentation", "docs", "guide", "handbook", "tutorial", "index", "reference", "how to", "help"],
+        synonyms: ["manual", "documentation", "docs", "guide", "handbook", "tutorial", "index", "reference", "how to", "help", "Workday", "Photoshop compatibility"],
         shortcut: "F1",
         enabled: true,
         run: () => setManualOpen(true),

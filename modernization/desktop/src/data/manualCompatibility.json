@@ -1,0 +1,319 @@
+{
+  "id": "photoshop-compatibility",
+  "number": 19,
+  "title": "Photoshop compatibility",
+  "subtitle": "37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.",
+  "badge": "Workday",
+  "sections": [
+    {
+      "id": "compatibility-files",
+      "title": "Files, compositing and handoff",
+      "summary": "Check which layers, masks and source artwork will still be editable after a PSD exchange.",
+      "keywords": [
+        "Layered PSD and PSB",
+        "High-bit-depth interchange",
+        "Embedded and shared Smart Objects",
+        "Smart Filters",
+        "Adjustment layers",
+        "Fill layers",
+        "Styles and Blend If",
+        "Layer Comps"
+      ],
+      "paragraphs": [
+        "Available means you can finish the named task within the listed limits. Partial means some steps or editable data do not transfer. External requires a separate application. Out of scope covers Adobe-hosted services.",
+        "For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file."
+      ],
+      "table": {
+        "headers": [
+          "Workflow",
+          "Support",
+          "What you can do in Workday"
+        ],
+        "rows": [
+          [
+            "Layered PSD and PSB",
+            "Partial",
+            "Exchange groups, masks, clipping, common blend data, horizontal type with supported inline formats, embedded Smart Objects, solid and gradient fills, compound vector contours and supported artboards. Complex type, other shapes and unknown effects may use cached pixels or be omitted. Some files open as a composite."
+          ],
+          [
+            "High-bit-depth interchange",
+            "Partial",
+            "Read and write layered 8-, 16- and 32-bit files. Floating-point RGB and grayscale pixel layers can keep negative and above-white samples. Masks and previews have lower precision. Confirm the document profile and check HDR effects separately."
+          ],
+          [
+            "Embedded and shared Smart Objects",
+            "Partial",
+            "Convert layers, make shared or independent copies, replace contents and manually refresh a linked XCF, PNG, JPEG, WebP or TIFF. Native Smart Objects can store up to 128 MiB per cached XCF source, including linked files. Identical sources share one document cache until their contents diverge. Workday reads older layer-based caches. Use the current build to reopen newly saved Smart Object contents. Embed cached contents converts every shared instance even when the linked file is offline. Native instances support rotation and four-corner perspective within their bounds. PSD/PSB supports embedded PSD, PSB, PNG and JPEG up to 32 MiB per source. Arbitrary meshes and external Photoshop file links do not round-trip."
+          ],
+          [
+            "Smart Filters",
+            "Partial",
+            "Save local stacks of up to 32 filters and add them in one undo step. Copy a stack from another layer and optionally scale its filter mask to the destination. Mask, reorder, blend or hide filters. PSD/PSB support includes Gaussian Blur, Motion Blur, Unsharp Mask, Median, High Pass, Invert, Minimum, Maximum, Mosaic, Levels, Curves, Brightness/Contrast, Posterize and single-cutoff Threshold. Custom percentiles become Median. Mosaic cells become square."
+          ],
+          [
+            "Adjustment layers",
+            "Partial",
+            "Fifteen types use the live composite below and a mask. Channel Mixer has three output rows and constants. Selective Color has nine ranges and relative or absolute corrections. Both read and write PSD adjustment blocks. Their rendering can differ from Photoshop. White Balance is XCF-only. Gradient Map uses two colors."
+          ],
+          [
+            "Fill layers",
+            "Available",
+            "Layer → New Fill Layer provides editable solid colors, linear and radial gradients, and patterns. XCF saves the recipe. PSD/PSB can preserve solid and supported gradient fills. Pattern fills use rendered pixels."
+          ],
+          [
+            "Styles and Blend If",
+            "Partial",
+            "Eight effects support copy and paste, local presets and editable PSD settings. Blend If stores independent split endpoints for Gray, Red, Green and Blue on This Layer and Underlying Layer. Repeated instances of an effect are unsupported."
+          ],
+          [
+            "Layer Comps",
+            "Available",
+            "Capture named combinations of visibility, offsets, opacity, blend settings and mask enablement. Export selected comps as PNG, JPEG, WebP or TIFF into unused numbered files. Export stops at a name collision. XCF stores the comps. PSD/PSB carries only the current arrangement."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "compatibility-selections",
+      "title": "Selections, masks and channels",
+      "summary": "Choose a selection tool and decide how to store or combine the resulting mask.",
+      "keywords": [
+        "Save and Load Selection",
+        "Quick Mask",
+        "Object Selection and Quick Selection",
+        "Magnetic Lasso",
+        "Hair and fur refinement",
+        "Live vector masks",
+        "Channel editing and Calculations"
+      ],
+      "paragraphs": [],
+      "table": {
+        "headers": [
+          "Workflow",
+          "Support",
+          "What you can do in Workday"
+        ],
+        "rows": [
+          [
+            "Save and Load Selection",
+            "Available",
+            "Save a selection in a named alpha channel and combine it with another using Replace, Add, Subtract or Intersect. Load can invert the source. XCF and PSD/PSB retain named masks."
+          ],
+          [
+            "Quick Mask",
+            "Available",
+            "Q toggles a red overlay or grayscale view. Paint with the brush, pencil or eraser. X swaps black and white. Shift+Q opens the radial palette."
+          ],
+          [
+            "Object Selection and Quick Selection",
+            "Available",
+            "Shift+W cycles the wand tools. Brush over visible pixels to grow a region. Hover to preview Apple Vision instances, then click or box a subject. Without an instance, the tool estimates the foreground from contrast with the border."
+          ],
+          [
+            "Magnetic Lasso",
+            "Available",
+            "Trace a freehand boundary with adjustable snap width. Release to close the selection. The tool uses a preview up to 2048 pixels on the longest edge."
+          ],
+          [
+            "Hair and fur refinement",
+            "Available",
+            "Refine Edge Brush estimates fractional coverage inside a stroke. Refine Hair processes the entire selection boundary. Both use local foreground and background colors and work best with a contrasting background."
+          ],
+          [
+            "Live vector masks",
+            "Partial",
+            "Combine up to 16 linked closed contours by adding, subtracting or intersecting in Paths. Add group mask keeps the layer’s own mask intact. XCF retains path links. Supported PSD contours retain geometry and operations. Check nested masks and edge rendering on return."
+          ],
+          [
+            "Channel editing and Calculations",
+            "Available",
+            "Apply Image blends onto pixels, masks or alpha channels. Calculations combines two single-channel sources into a selection or saved alpha channel. Both support other open documents of the same dimensions. For direct component edits, select Brush or Pencil on an RGB pixel layer, choose Red, Green or Blue in the options bar, and paint with white or black. The other channels and transparency stay fixed. Choose RGB to resume normal painting."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "compatibility-painting",
+      "title": "Painting, retouching and transforms",
+      "summary": "Compare brush settings, local repairs and the limits of geometric edits.",
+      "keywords": [
+        "Photoshop brush packs",
+        "Create and share brushes",
+        "Mixer Brush",
+        "History Brush and snapshots",
+        "Patch and Content-Aware Move",
+        "Content-Aware Scale",
+        "Puppet Warp",
+        "Vanishing Point",
+        "Face-Aware Liquify"
+      ],
+      "paragraphs": [],
+      "table": {
+        "headers": [
+          "Workflow",
+          "Support",
+          "What you can do in Workday"
+        ],
+        "rows": [
+          [
+            "Photoshop brush packs",
+            "Partial",
+            "Import sampled and supported computed tips. Adjust spacing, angle, roundness, scatter, jitter, texture and a moving second tip. Save independent size and opacity pressure responses, plus tilt for angle and size. Commercial presets, bristles and arbitrary Adobe dynamics may differ. ABR export contains a sampled stamp."
+          ],
+          [
+            "Create and share brushes",
+            "Partial",
+            "Define a tip from the canvas or selection. Combine it with grain or another tip. Save dynamic settings in the local library. ABR v2 exports a single combined sampled tip with spacing and name."
+          ],
+          [
+            "Mixer Brush",
+            "Partial",
+            "Wet controls pickup and Paint mix adds foreground color. The load distance controls how fast paint runs out along a stroke. Set it to zero for continuous paint. A multi-color reservoir carried between strokes remains unsupported."
+          ],
+          [
+            "History Brush and snapshots",
+            "Available",
+            "Save named, layered snapshots in History. Brush from the matching layer or merged image with Y, restore the active layer’s pixels or open the snapshot as a new document. Snapshots last until the document closes."
+          ],
+          [
+            "Patch and Content-Aware Move",
+            "Available",
+            "Use Edit or the Healing Brush options. Drag a selected defect onto clean texture and adjust tone matching, or move the selected subject and let offline repair fill its former position. Both work on one pixel layer."
+          ],
+          [
+            "Content-Aware Scale",
+            "Available",
+            "Resize a pixel layer and its mask using seam carving. Protect an active selection or saved alpha channel. A full-canvas layer can resize the canvas too. Protection is a preference when the requested size leaves too little background."
+          ],
+          [
+            "Puppet Warp",
+            "Partial",
+            "Place and rotate pins on a triangular mesh and adjust stiffness. Reopen a warped copy in XCF to change its pins. Keep its original source layer. Bounds remain fixed and there is no pin-depth ordering."
+          ],
+          [
+            "Vanishing Point",
+            "Partial",
+            "Define up to 12 connected four-corner planes. Paint, Option-click a clone source or place a decal from a file or image clipboard. Commit to a new pixel layer. The result does not carry Photoshop’s editable perspective grid."
+          ],
+          [
+            "Face-Aware Liquify",
+            "Partial",
+            "Apple Vision locates faces locally on Mac. Select a face to adjust the eyes independently, nose, lips, smile, forehead and jaw. Detection depends on the pose. Check the preview before applying."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "compatibility-design",
+      "title": "Photography, print and design",
+      "summary": "Check RAW adjustments, color plates, lettering and layout exports before delivery.",
+      "keywords": [
+        "Camera Raw and Lightroom handoff",
+        "Auto-Align Layers",
+        "CMYK and Lab documents",
+        "Spot inks",
+        "Character and paragraph styles",
+        "Live type on paths",
+        "Artboards",
+        "Save for Web and slices"
+      ],
+      "paragraphs": [],
+      "table": {
+        "headers": [
+          "Workflow",
+          "Support",
+          "What you can do in Workday"
+        ],
+        "rows": [
+          [
+            "Camera Raw and Lightroom handoff",
+            "Partial",
+            "Develop Studio combines global tone, HSL, gradient and color controls with up to eight local radial or linear masks. Save mask presets locally. Mapped XMP fields are supported. Adobe process versions, profiles and AI masks do not transfer exactly."
+          ],
+          [
+            "Auto-Align Layers",
+            "Partial",
+            "Register the active layer against a reference by translation, rotation and scale, or perspective. Check the preview and keep the original when applying the aligned copy. Low-detail photos can lack reliable matches. Lens correction and stack-wide registration remain open."
+          ],
+          [
+            "CMYK and Lab documents",
+            "Partial",
+            "Separate the visible artwork or open a compatible process PSD to edit channel plates. Recompose an RGB preview or export a flat 8- or 16-bit CMYK or Lab PSD directly from the plates. Ordinary layered exports and layer blending remain RGB. Use an appropriate CMYK proof profile for separation."
+          ],
+          [
+            "Spot inks",
+            "Partial",
+            "Create named ink plates from a selection or start blank. Proof spot inks makes a tint preview using solidity. Show excess ink flags total CMYK coverage above the chosen limit. Both create undoable layers. Check actual overprinting and press limits in calibrated prepress software."
+          ],
+          [
+            "Character and paragraph styles",
+            "Partial",
+            "Select words in Typography to change font, size, color, bold, italic, underline or strikeout. Up to 256 ranges can remain editable in XCF. Basic mixed character formatting transfers through PSD. Named styles link to whole layers in XCF. Applying a whole-layer style may replace local formatting."
+          ],
+          [
+            "Live type on paths",
+            "Partial",
+            "Use one path with an editable text recipe for font, size, tracking, kerning, ligatures, color and baseline. Moving its anchors updates the lettering. Rasterize to paint directly. PSD exports rendered pixels."
+          ],
+          [
+            "Artboards",
+            "Partial",
+            "Layer → New Artboard Group creates a clipped group. Export a top-level artboard separately to exclude overlays from adjacent groups. Loose frames use the visible composite. PSD/PSB can preserve supported artboard bounds and group contents."
+          ],
+          [
+            "Save for Web and slices",
+            "Partial",
+            "File → Web Slices stores up to 64 named rectangular regions in XCF. Compare encoded PNG, JPEG and WebP sizes for a slice up to 4 MP. Set quality and format per slice, then export one or all. Indexed PNG and GIF use their separate export tools."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "compatibility-automation",
+      "title": "Automation, collaboration and motion",
+      "summary": "Find out which tasks run locally, which need another app and which require an Adobe service.",
+      "keywords": [
+        "Photoshop Actions",
+        "Photoshop plug-ins",
+        "Creative Cloud Libraries and review",
+        "Generative editing",
+        "Video timeline"
+      ],
+      "paragraphs": [],
+      "table": {
+        "headers": [
+          "Workflow",
+          "Support",
+          "What you can do in Workday"
+        ],
+        "rows": [
+          [
+            "Photoshop Actions",
+            "Partial",
+            "Import supported ATN steps with a report of omissions. Includes common filters, selection expansion, contraction, feather, border, smooth, select all, deselect, reselect and pixel crops. Review arguments before batching. Interactive dialogs, unknown descriptors and third-party steps can be skipped."
+          ],
+          [
+            "Photoshop plug-ins",
+            "External",
+            "Run UXP, JSX and 8BF tools in Photoshop using File → Photoshop Handoff on Mac. NeuralChroma’s own Creative FX tools can review, select, install and share up to 64 local pixel kernels or action pipelines per .ncpack.json file. Existing plug-ins are protected from replacement."
+          ],
+          [
+            "Creative Cloud Libraries and review",
+            "Out of scope",
+            "Local brand kits, linked assets and saved copies work independently. Adobe sign-in, Libraries sync, cloud co-editing and hosted review stay outside this project."
+          ],
+          [
+            "Generative editing",
+            "Partial",
+            "Inline Generative Fill, expansion and local repair are available through the editor's own workflows and configured providers. Photoshop generative layer metadata, prompts and variant history are not preserved as an editable Adobe session."
+          ],
+          [
+            "Video timeline",
+            "Partial",
+            "File → Video Timeline supports a playhead, splitting and duplicating audio and video, trims, crossfades, timed audio, levels, fades and undo/redo. Up to 24 clips and ten minutes, with a 30-second preview and MP4 output. Timeline data stays on this Mac. Photoshop timeline interchange is unsupported."
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -1,5 +1,9 @@
 # NeuralChroma recovery, Safe Mode and compatibility
 
+In Workday, press **F1** and search for **Local Versions** to reopen a saved milestone. Automatic recovery and named versions are specific to the build and profile that created them. To move a document between builds, save a separate XCF and keep the original.
+
+For a Photoshop exchange, keep the source PSD or PSB, the editable XCF and a delivery copy. Use **File → Photoshop Handoff** to check the conversion, then reopen the copy to compare layers, masks and text. In F1 Help, open **Photoshop compatibility** for the limits of each workflow.
+
 ## 1. Crash Recovery & External-Save Protection (W5)
 
 - **Automatic SHA-256 Checkpoints:** While editing an unsaved document, GIMP-next periodically saves verified XCF copies into its isolated private `recovery/` directory (`manifest.json` + alternating 2-generation `.xcf` slots) without ever touching your original file on disk.

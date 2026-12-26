@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NeuralChroma — The AI-Age Image Studio</title>
-  <meta name="description" content="The AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8. WebGL2, 32-bit HDR, CMYK prepress, local AI, and native MCP — forever free under GPL-3.0." />
+  <meta name="description" content="Download NeuralChroma 1.5.3 for Mac, Linux and Windows. Explore the Workday preview for Mac and check 37 Photoshop workflows in the searchable manual." />
   <meta property="og:title" content="NeuralChroma — The AI-Age Image Studio" />
-  <meta property="og:description" content="The image editor GIMP refused to become. Hardware-accelerated WebGL2, 32-bit HDR, CMYK prepress, offline AI, and native MCP — forever free under GPL-3.0." />
+  <meta property="og:description" content="An open-source desktop image editor built on GIMP. Explore the Workday Mac preview, from shared Smart Objects and ABR brushes to layered PSD handoff." />
   <meta property="og:type" content="website" />
   <meta property="og:image" content="https://themarco.github.io/NeuralChroma/assets/hero-optics.jpg" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -32,7 +32,7 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="#studios">Studios</a>
         <a href="#ai-native">AI &amp; MCP</a>
-        <a href="#ux-redesign">UX Redesign</a>
+        <a href="#workday">Workday</a>
         <a href="#origin">Origin</a>
         <a href="manual/index.html">Manual</a>
       </nav>
@@ -60,12 +60,12 @@
     <nav class="mobile-drawer-links" aria-label="Mobile navigation">
       <a href="#studios">Studios</a>
       <a href="#ai-native">AI &amp; MCP</a>
-      <a href="#ux-redesign">UX Redesign</a>
+      <a href="#workday">Workday</a>
       <a href="#origin">Origin Story</a>
       <a href="#compare">Compare</a>
-      <a href="manual/index.html">18-Chapter Manual</a>
+      <a href="manual/index.html">Manual</a>
       <a href="https://github.com/TheMarco/NeuralChroma" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-      <a href="#download">Download NeuralChroma</a>
+      <a href="#download">Download 1.5.3</a>
     </nav>
   </div>
 
@@ -97,11 +97,11 @@
             </p>
             <h1 class="hero-title">The image editor GIMP refused to become.</h1>
             <p class="hero-sub">
-              Hardware-accelerated WebGL2, end-to-end 16/32-bit Float HDR studios, full EXIF/XMP/ICC &amp; layered .xcf / .psd / .psb, Adobe asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), sandboxed Plugin SDK 2.0, CMYK prepress, offline AI, and session-bound Local MCP (<code>--mcp-stdio</code>) — zero subscriptions, forever free.
+              Retouch photos, paint with custom brushes and prepare layered artwork for print or the web. NeuralChroma brings a modern desktop workspace to the GIMP engine. Free and open source on Mac, Linux and Windows.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#download">Download NeuralChroma</a>
-              <a class="btn btn-secondary" href="manual/index.html">Read the Manual</a>
+              <a class="btn btn-primary" href="#download">Download 1.5.3</a>
+              <a class="btn btn-secondary" href="#workday">Explore Workday</a>
               <span class="hero-meta">macOS · Linux · Windows</span>
             </div>
           </div>
@@ -156,8 +156,8 @@
             <span class="telemetry-label">ICC proof + TAC % heatmap</span>
           </li>
           <li class="telemetry-item">
-            <span class="telemetry-value">122 Ops</span>
-            <span class="telemetry-label">Zero-GTK GEGL / Babl core</span>
+            <span class="telemetry-value">37 workflows</span>
+            <span class="telemetry-label">Workday compatibility guide</span>
           </li>
           <li class="telemetry-item">
             <span class="telemetry-value">2-Way MCP</span>
@@ -168,6 +168,55 @@
             <span class="telemetry-label">GNU GPL-3.0-or-later</span>
           </li>
         </ul>
+      </div>
+    </section>
+
+    <section class="section reveal workday" id="workday" aria-labelledby="workday-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Workday · Mac preview</p>
+          <h2 class="section-title" id="workday-title">One design, from master to handoff.</h2>
+          <p class="section-desc">Try the Solstice project in Workday 1.5.4-workday.1 for Apple silicon. This separate preview keeps its own settings and versions. The <a href="#download">public installers</a> provide 1.5.3.</p>
+        </div>
+
+        <div class="workday-grid">
+          <figure class="workday-example">
+            <fieldset>
+              <legend>Solstice color variations</legend>
+              <input type="radio" name="solstice" id="solstice-gold" checked />
+              <label for="solstice-gold">Gold</label>
+              <input type="radio" name="solstice" id="solstice-blue" />
+              <label for="solstice-blue">Blue</label>
+              <div class="workday-art">
+                <img width="960" height="600" loading="lazy" src="assets/solstice-gold.png" alt="Solstice poster with a pale sun above orange and burgundy hills" />
+                <img width="960" height="600" loading="lazy" src="assets/solstice-blue.png" alt="Solstice poster in the blue color scheme" />
+              </div>
+            </fieldset>
+            <figcaption>Solstice <span class="mono">960 × 600 px</span></figcaption>
+          </figure>
+
+          <div class="workday-guide">
+            <ul>
+              <li><a href="manual/index.html#shared-smart-objects">Reuse a Smart Object</a><p>Edit every instance together or make one copy independent.</p></li>
+              <li><a href="manual/index.html#brush-exchange">Bring in Photoshop brushes</a><p>Test an ABR tip, adjust pen pressure and export a stamp.</p></li>
+              <li><a href="manual/index.html#indexed-color-and-png">Choose a palette for the web</a><p>Try 16 colors, compare dithering and save an indexed PNG.</p></li>
+              <li><a href="manual/index.html#slices-and-layouts">Export slices and alternate layouts</a><p>Crop or scale the canvas and keep slices aligned with the artwork.</p></li>
+              <li><a href="manual/index.html#psd-handoff">Send a layered PSD or PSB</a><p>Check what stays editable, what renders as pixels and what needs a master XCF.</p></li>
+            </ul>
+            <div class="workday-actions">
+              <a class="btn btn-primary" href="manual/index.html#workday">Read the Workday guide</a>
+              <a class="btn btn-secondary" href="manual/index.html#photoshop-compatibility">37 Photoshop workflows</a>
+            </div>
+          </div>
+        </div>
+        <nav class="workday-topics" aria-label="More Workday help">
+          <a href="manual/index.html#versions-and-recovery">Local Versions</a>
+          <a href="manual/index.html#clipboard-and-paste">Copy to other apps</a>
+          <a href="manual/index.html#filter-recipes">Describe an Edit</a>
+          <a href="manual/index.html#package-project">Package linked files</a>
+          <a href="manual/index.html#movie-export">MP4 with audio</a>
+          <a href="manual/index.html#workspace-and-packs">Workspaces and plug-ins</a>
+        </nav>
       </div>
     </section>
 
@@ -359,16 +408,16 @@
             </button>
           </article>
 
-          <!-- Tile 3: Built-In Local MCP Server (v1.5.3 — 29 Tools, 122 Documented Ops, Session-Bound Native Vector/SVG Authoring) -->
+          <!-- Local MCP Server -->
           <article class="bento-tile span-5">
             <div class="bento-body">
               <div class="bento-kicker">
-                <span>Local MCP Studio · v1.5.3</span>
+                <span>Local MCP Studio · Workday</span>
                 <span class="mono">--mcp-stdio</span>
               </div>
               <h3 class="bento-title">Native Vector, SVG &amp; PSD Workflows for Claude, Cursor, Windsurf, Codex &amp; Antigravity</h3>
               <p class="bento-copy">
-                Zero token copy-pasting via <code>neuralchroma --mcp-stdio</code> (reads Keychain automatically) with strict <strong>session-bound document isolation</strong>. Exposes <strong>29 native tools</strong> &amp; <strong>122/122 documented commands</strong>: Bezier/SVG vector shapes, CAD hatches, multi-stop gradients &amp; mask fills, Layer Styles, Adjustment Layers, one-shot <strong>SVG-to-Layers</strong> import, multi-doc switcher, and exact-depth <code>atomic</code> rollback.
+                Connect a compatible client through <code>neuralchroma --mcp-stdio</code>. Workday provides <strong>29 tools</strong> and describes <strong>168 native commands</strong>. The editor limits each session to authorized documents and restricts which operations an agent can run.
               </p>
             </div>
             <div class="code-panel">
@@ -458,7 +507,7 @@
               </div>
               <div class="local-ai-item">
                 <h4><span>Brushes, Gradients &amp; Patterns</span><span class="mono">.abr · .grd · .pat</span></h4>
-                <p>Full <code>.abr</code> v6+ brush tip &amp; <code>8BIMdesc</code> dynamics decoder (spacing, hardness, angle, scatter), <code>.grd</code> gradient stops, and seamless <code>.pat</code> tile fills in pure Rust.</p>
+                Import supported sampled and computed <code>.abr</code> tips, <code>.grd</code> gradients and <code>.pat</code> tiles. In Workday, tune pressure and scatter or export a sampled tip. Some brush dynamics stay local.
               </div>
               <div class="local-ai-item">
                 <h4><span>Layer Styles &amp; Actions</span><span class="mono">.asl · .atn</span></h4>
@@ -527,7 +576,7 @@
               <span class="ux-num">06</span>
               <div>
                 <h3>Honest Save, Full Metadata &amp; Layered XCF, PSD &amp; PSB</h3>
-                <p>Read &amp; write native <code>.xcf</code>, layered 8/16/32-bit <code>.psd</code> &amp; 64-bit <code>.psb</code> (groups, Pass Through, masks, clipping), with full <strong>EXIF, XMP, DPI &amp; ICC</strong> preservation, Overwrite Source, ExFAT/FAT32 safe exports, CMYK TIFF/JPEG, 32-bit HDR TIFF, <code>.hdr</code>, WebP, HEIC &amp; PDF.</p>
+                Keep the editable master in <code>.xcf</code>. Workday reads and writes layered RGB <code>.psd</code> and <code>.psb</code> at 8, 16 and 32 bits per channel. Use Photoshop Handoff to check masks, groups and effects before sending a copy.
               </div>
             </div>
           </div>
@@ -624,7 +673,7 @@
         <div class="section-header">
           <h2 class="section-title">How NeuralChroma stacks up.</h2>
           <p class="section-desc">
-            Zero monthly lock-in. Zero proprietary AI credit walls. Full source code under GNU GPL-3.0-or-later.
+            The NeuralChroma column describes the Workday Mac preview. Check the <a href="manual/index.html#photoshop-compatibility">compatibility guide</a> for details on editable layers, brush settings and file exchange.
           </p>
         </div>
 
@@ -633,7 +682,7 @@
             <thead>
               <tr>
                 <th scope="col">Capability</th>
-                <th scope="col" class="col-neuralchroma">NeuralChroma v1.5.3</th>
+                <th scope="col" class="col-neuralchroma">NeuralChroma Workday</th>
                 <th scope="col">Adobe Photoshop</th>
                 <th scope="col">Classic GIMP 3.2</th>
               </tr>
@@ -650,7 +699,7 @@
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    Native XCF + 8/16/32-bit PSD/PSB R/W + EXIF/XMP/DPI/ICC
+                    Native XCF and layered 8/16/32-bit RGB PSD/PSB with metadata
                   </span>
                 </td>
                 <td class="compare-muted">Native PSD/PSB (no XCF)</td>
@@ -694,7 +743,7 @@
                 <td class="col-neuralchroma">
                   <span class="cell-status">
                     <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 29 tools + 122/122 schemas + session-bound SVG-to-Layers
+                    1-Click Claude/Cursor/Codex (--mcp-stdio) + 29 tools + 168 command schemas + session-bound SVG-to-Layers
                   </span>
                 </td>
                 <td class="compare-muted">Not built-in</td>
@@ -740,7 +789,7 @@
     </section>
 
     <!-- ====================================================================
-         Section 8: Cross-Platform Download & 18-Chapter Manual
+         Section 8: Cross-Platform Download & Manual
          ==================================================================== -->
     <section class="section reveal" id="download">
       <div class="container">
@@ -749,9 +798,9 @@
             <span class="eyebrow-dot" aria-hidden="true"></span>
             Cross-Platform · Forever Free
           </p>
-          <h2 class="section-title">Install NeuralChroma in seconds.</h2>
+          <h2 class="section-title">Download NeuralChroma 1.5.3.</h2>
           <p class="section-desc">
-            Native builds for macOS Apple Silicon, Linux, and Windows, backed by automated cross-platform GitHub Releases and full GPL-3.0 source code.
+            Choose a public installer for macOS 15 or later on Apple silicon, Linux or Windows. The separate Workday preview is not included in these downloads.
           </p>
         </div>
 
@@ -790,20 +839,20 @@ brew install --cask themarco/neuralchroma/neuralchroma</code></pre>
             <div>
               <h3 class="bento-title">The Complete NeuralChroma Manual</h3>
               <p class="bento-copy">
-                Every tool, shortcut, color pipeline, MCP workflow, and creative studio documented with live screenshots and instant A–Z search — readable right here in your browser or inside NeuralChroma via <span class="kbd">F1</span>.
+                Search by tool, shortcut or Photoshop term. The online guide includes the Workday preview. Press <span class="kbd">F1</span> in the app to read the manual bundled with your version.
               </p>
 
               <div class="manual-stats">
                 <div class="manual-stat">
-                  <strong>18</strong>
+                  <strong data-manual-stat="chapters">20</strong>
                   <span>Chapters</span>
                 </div>
                 <div class="manual-stat">
-                  <strong>27</strong>
-                  <span>Live Captures</span>
+                  <strong data-manual-stat="screenshots">27</strong>
+                  <span>Screenshots</span>
                 </div>
                 <div class="manual-stat">
-                  <strong>215</strong>
+                  <strong data-manual-stat="entries">251</strong>
                   <span>A–Z Entries</span>
                 </div>
               </div>

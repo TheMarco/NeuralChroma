@@ -26,44 +26,47 @@ interface ShortcutRow {
 }
 
 const CANVAS_SHORTCUTS: ShortcutRow[] = [
-  { keys: "⌘N / ⌘O", action: "New Document / Open Project or Image" },
+  { keys: "⌘N / ⌘O / ⌥⌘V", action: "New Document / Open Project or Image / New Document from Clipboard" },
   { keys: "⌘S / ⇧⌘S / ⌥⇧⌘W", action: "Save Project / Save Copy / Export Image" },
-  { keys: "⌘Z / ⇧⌘Z", action: "Undo / Redo (native single-step history)" },
-  { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste (macOS clipboard)" },
+  { keys: "⌘Z / ⇧⌘Z / Ctrl+Y", action: "Undo / Redo / Redo on Windows and Linux" },
+  { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste" },
   { keys: "⌥⌘I / ⌥⌘C", action: "Image Size (Resample) / Canvas Size" },
-  { keys: "⌘T / ⌘K / ⌘/", action: "Free Transform / Command Palette / Inline AI Bar" },
-  { keys: "⌘+ / ⌘− / ⌘0 / ⌘1", action: "Zoom In / Zoom Out / Fit to Screen / Actual 100%" },
-  { keys: "Space (hold) / ⌥+Scroll / ⌘R", action: "Pan / Smooth Wheel Zoom / Toggle Rulers & Guides" },
-  { keys: "⌘L / ⌘M / ⌘U / ⌘I / ⇧⌘U", action: "Levels / Curves / Hue-Sat / Invert / Desaturate" },
+  { keys: "⌘T / ⌘K / ⌘/", action: "Free Transform / Command Palette / Inline Generative Fill" },
+  { keys: "⌘+ / ⌘− / ⌘0 / ⌘1", action: "Zoom In / Zoom Out / Zoom to Fit / Actual Size 100%" },
+  { keys: "Space (hold) / Ctrl+Scroll or ⌘+Scroll / ⌘R", action: "Pan / Wheel Zoom / Show or Hide Rulers" },
+  { keys: "⌘L / ⌘M / ⌘U / ⌘I / ⇧⌘U", action: "Levels / Curves / Hue-Saturation / Invert / Desaturate" },
 ];
 
 const TOOL_SHORTCUTS: ShortcutRow[] = [
-  { keys: "V / ⌥+Drag / Arrows (+⇧)", action: "Move & Transform / Duplicate Layer / 1 px or 10 px Nudge" },
-  { keys: "M / ⇧M", action: "Rectangle / Elliptical Marquee (⇧ Add · ⌥ Sub · ⇧⌥ Int)" },
-  { keys: "L / ⇧L / W", action: "Freehand Lasso / Polygonal Lasso / Magic Wand" },
-  { keys: "G / ⇧G", action: "Paint Bucket / Gradient Tool (hold ⌥ for Eyedropper)" },
-  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil (hold ⌥ for Eyedropper) · Size & Hardness" },
-  { keys: "S / J / O / ⇧O / R", action: "Clone / Heal / Dodge / Burn / Smudge" },
-  { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shapes" },
-  { keys: "X / D / ⌥⌫ / ⌘⌫ / 1–9,0", action: "Swap FG-BG / Reset B&W / Fill FG-BG / Layer Opacity" },
+  { keys: "V / ⌥+Drag / Arrows (+⇧)", action: "Move / Duplicate Drag / 1 px or 10 px Nudge" },
+  { keys: "M", action: "Rectangle or Elliptical Marquee (⇧ Add · ⌥ Sub · ⇧⌥ Intersect)" },
+  { keys: "L / W / ⇧W", action: "Freehand, Polygonal or Magnetic Lasso / Magic Wand / Quick or Object Selection" },
+  { keys: "G", action: "Paint Bucket or Gradient (hold ⌥ for Eyedropper)" },
+  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil (hold ⌥ for Eyedropper) · Size and Hardness" },
+  { keys: "S / Y / J / O / R (⇧J)", action: "Clone / History Brush / Heal / Dodge-Burn Toggle / Smudge (⇧J Clipping Overlay)" },
+  { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shape" },
+  { keys: "H / Z / Q / ⇧Q / \\", action: "Hand / Zoom / Quick Mask / Radial Palette / Split Compare" },
+  { keys: "X / D / ⇧⌫ / ⌥⌫ / ⌘⌫ / 1–9,0", action: "Swap FG-BG / Reset B&W / Content-Aware Fill / Fill FG-BG / Brush or Layer Opacity" },
 ];
 
 const LAYER_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘E / ⇧⌘E / ⌥⇧⌘E", action: "Merge Down or Selected / Merge Visible / Stamp Visible" },
   { keys: "⌘J / ⇧⌘J", action: "Duplicate or Layer via Copy / Layer via Cut" },
-  { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup / Clipping Mask / New Layer" },
+  { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup Group or Inline Fill / Clipping Mask / New Layer" },
   { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer or Mask Selection / Solo Layer" },
   { keys: "⌥-Click / ⇧-Click Mask Thumb", action: "Isolate Mask View / Temporarily Disable Mask" },
   { keys: "Right-Click Layer", action: "Full Layer Menu (Merge, Flatten, Rasterize, Masks)" },
-  { keys: "⇧⌘D", action: "Reselect the last deselected area" },
-  { keys: "⌘F", action: "Repeat the last live filter" },
-  { keys: "⌘D / ⇧⌘I / ⌫", action: "Deselect / Invert Selection / Clear Selected Pixels" },
+  { keys: "⇧⌘D", action: "Reselect" },
+  { keys: "⌘F", action: "Repeat Last Filter" },
+  { keys: "⌘A / ⌘D / ⇧⌘I / ⌫", action: "Select All / Deselect / Invert Selection / Clear Selected Pixels" },
 ];
 
 const A11Y_SHORTCUTS: ShortcutRow[] = [
   { keys: "F6 / Shift + F6", action: "Cycle focus between Topbar, Tools, Canvas, and Inspector" },
+  { keys: "F2 / Tab / Ctrl+Tab", action: "Rename Active Layer / Toggle Focus Mode / Cycle Documents" },
+  { keys: "Esc", action: "Close popovers first, then cancel the active edit" },
   { keys: "Dock Splitter + Arrows", action: "Keyboard-resize Inspector and Properties split panes" },
-  { keys: "Shift + ? / F1", action: "Open this Keyboard Shortcuts & Accessibility guide" },
+  { keys: "? / F1", action: "Open this Shortcuts guide / Open the Complete Manual" },
   { keys: "--safe-mode", action: "Launch in Safe Mode (pauses optional local assist, resets dock defaults)" },
 ];
 
@@ -166,7 +169,7 @@ export const KeyboardHelpDialog: React.FC<KeyboardHelpDialogProps> = ({
     <section className="help-section quick-keys-section" aria-label="Assignable quick commands">
       <h4>Choose a shortcut</h4>
       <p className="quick-keys-hint">
-        Press Ctrl+Shift and a number from 1 to 9 to run a saved command outside text fields. Built-in shortcuts stay available.
+        Press Ctrl+Shift and a number from 1 to 9 to run a saved command outside text fields. Built-in shortcuts stay available. On Windows and Linux use Ctrl wherever a table shows ⌘.
       </p>
       <div className="quick-keys-slots" role="group" aria-label="Quick command slots">
         {QUICK_KEY_SLOTS.map((slot) => {

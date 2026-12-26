@@ -707,7 +707,7 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
     let help_menu = SubmenuBuilder::new(app, "Help")
         .item(&item(
             "help.manual",
-            "NeuralChroma Complete Manual (18 Chapters & Index)…",
+            "NeuralChroma Complete Manual…",
             Some("F1"),
         )?)
         .separator()

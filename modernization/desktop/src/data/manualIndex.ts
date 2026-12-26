@@ -1,17 +1,46 @@
 import { MANUAL_CHAPTERS_PART_1 } from "./manualChapters1";
 import { MANUAL_CHAPTERS_PART_2 } from "./manualChapters2";
 import { MANUAL_CHAPTERS_PART_3 } from "./manualChapters3";
+import { MANUAL_WORKDAY } from "./manualWorkday";
+import compatibility from "./manualCompatibility.json";
 import { ManualChapter, ManualIndexEntry } from "./manualTypes";
 
-// Chapters 1-7, 8-13, 14-17, followed by capstone Chapter 18 (Reference)
+// Keep the keyboard and troubleshooting reference at the end.
 export const MANUAL_CHAPTERS: ManualChapter[] = [
   ...MANUAL_CHAPTERS_PART_1,
   ...MANUAL_CHAPTERS_PART_2.slice(0, -1),
   ...MANUAL_CHAPTERS_PART_3,
+  ...MANUAL_WORKDAY,
+  compatibility,
   MANUAL_CHAPTERS_PART_2[MANUAL_CHAPTERS_PART_2.length - 1],
 ];
 
 export const MANUAL_INDEX: ManualIndexEntry[] = [
+  { term: "Workday preview for Apple silicon", chapterId: "workday", sectionId: "workday-start", description: "Choose a build, find sample projects and keep profiles separate" },
+  { term: "Local Versions", chapterId: "workday", sectionId: "versions-and-recovery", description: "Save a named revision and open an independent copy" },
+  { term: "Copy Merged", chapterId: "workday", sectionId: "clipboard-and-paste", description: "Copy the visible composite to another Mac app" },
+  { term: "Paste Special", chapterId: "workday", sectionId: "clipboard-and-paste", description: "Paste in place or mask an image inside or outside a selection" },
+  { term: "Indexed Color and PNG-8", chapterId: "workday", sectionId: "indexed-color-and-png", description: "Choose a palette, maximum color count and transparency" },
+  { term: "Dithering", chapterId: "workday", sectionId: "indexed-color-and-png", description: "Compare diffusion, reduced bleed and pattern dithering" },
+  { term: "Linked Smart Objects", chapterId: "workday", sectionId: "shared-smart-objects", description: "Manually refresh artwork or embed the last available source" },
+  { term: "Asset Library and Project Package", chapterId: "workday", sectionId: "package-project", description: "Collect files and relink artwork using project.json" },
+  { term: "Photoshop Handoff", chapterId: "workday", sectionId: "psd-handoff", description: "Send a layered copy to Photoshop and inspect the returned file" },
+  { term: "Describe an Edit", chapterId: "workday", sectionId: "filter-recipes", description: "Turn an offline instruction into a stack of editable filters" },
+  { term: "Filter Stacks and Smart Filters", chapterId: "workday", sectionId: "filter-recipes", description: "Copy a stack and its mask from another layer" },
+  { term: "Repeat Last Filter", chapterId: "workday", sectionId: "filter-recipes", description: "Apply the most recent eligible filter" },
+  { term: "Define Brush and Export ABR", chapterId: "workday", sectionId: "brush-exchange", description: "Turn a selection into a reusable brush tip" },
+  { term: "Web Slices", chapterId: "workday", sectionId: "slices-and-layouts", description: "Save named regions through cropping, trimming and resizing" },
+  { term: "Video Timeline", chapterId: "workday", sectionId: "movie-export", description: "Split clips, mix audio, preview and export MP4" },
+  { term: "FFmpeg and ffprobe", chapterId: "workday", sectionId: "movie-export", description: "Check requirements and time limits for movie export" },
+  { term: "Quick Commands", chapterId: "workday", sectionId: "workspace-and-packs", description: "Bind commands to Control+Shift and a digit" },
+  { term: "My workspaces", chapterId: "workday", sectionId: "workspace-and-packs", description: "Save layouts and switch between tasks" },
+  { term: "NeuralChroma plug-in packs", chapterId: "workday", sectionId: "workspace-and-packs", description: "Review a local .ncpack.json file before installing it" },
+  ...compatibility.sections.map((section) => ({
+    term: "Photoshop compatibility · " + section.title,
+    chapterId: compatibility.id,
+    sectionId: section.id,
+    description: section.summary,
+  })),
   { term: "16-bit Integer / Half-Float HDR", chapterId: "color-modes-cmyk-and-hdr", sectionId: "color-modes-bit-depths-and-profiles", description: "High-precision and half-float linear color pipelines" },
   { term: "32-bit Float Linear HDR", chapterId: "color-modes-cmyk-and-hdr", sectionId: "color-modes-bit-depths-and-profiles", description: "Unclamped VFX/cinema float precision & Radiance .hdr export" },
   { term: "3D Depth Studio (Bokeh, Fog, Relighting)", chapterId: "creative-procedural-and-warp-studios", sectionId: "liquify-mesh-warp-and-depth-studio", description: "Optical depth-of-field bokeh, atmospheric fog, and 3D relighting" },
@@ -86,7 +115,7 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Elliptical & Rectangular Marquee", chapterId: "selection-and-direct-transform", sectionId: "marquees-marching-ants-and-deselect", shortcut: "M", description: "Geometric selections with Shift/Alt boolean modifiers" },
   { term: "Expand Layer to Canvas", chapterId: "layers-masks-and-nondestructive-stack", sectionId: "layer-types-and-photoshop-operations", description: "Grow layer bounds to match full document dimensions" },
   { term: "Explode Flat Image into Layers", chapterId: "local-ai-superpowers", sectionId: "ocr-derasterize-and-explode-layers", description: "1-click separation into Clean BG + Sky + Subject + OCR Text layers" },
-  { term: "Export Image Studio", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "Export PNG, JPEG, WebP, 8/16-bit PSD & PSB, CMYK TIFF/JPEG, HDR, HEIC, PDF" },
+  { term: "Export Image Studio", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "Export PNG, JPEG, WebP, 8/16/32-bit PSD & PSB, CMYK TIFF/JPEG, HDR, HEIC, PDF" },
   { term: "Export Recipes (@1x/@2x/@3x)", chapterId: "export-batch-artboards-and-print", sectionId: "recipes-artboards-window-capture-and-ai-batch", description: "Repeatable multi-scale asset delivery recipes" },
   { term: "Eyedropper Color Sampler", chapterId: "painting-and-retouching", sectionId: "brush-retouch-and-vector-tools", shortcut: "I", description: "Sample merged or active-layer color values with out-of-gamut readouts" },
   { term: "Face Landmarks & Portrait Retouch", chapterId: "local-ai-superpowers", sectionId: "portrait-retouch-and-cross-platform-matrix", description: "Automated skin smoothing, eye brightening, and lip vibrance" },
@@ -152,8 +181,8 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Portrait Retouch Studio", chapterId: "local-ai-superpowers", sectionId: "portrait-retouch-and-cross-platform-matrix", description: "Edge-preserving skin smoothing, eye catchlights, and lip vibrance" },
   { term: "Print & PDF Export", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌘P", description: "Native print sheet rendering and PDF output" },
   { term: "ProPhoto RGB & Rec.2020 Profiles", chapterId: "color-modes-cmyk-and-hdr", sectionId: "color-modes-bit-depths-and-profiles", description: "Ultra-wide archival photography and HDR broadcast color spaces" },
-  { term: "PSB (Photoshop Large Document 64-Bit)", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "8/16-bit layered read & write with 64-bit headers up to 300,000 × 300,000 px" },
-  { term: "PSD Multi-Layer 8/16-Bit Read & Write", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "8/16-bit Lr16 layers, nested groups, layer masks, clipping masks, Unicode names & DPI" },
+  { term: "PSB (Photoshop Large Document 64-Bit)", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "8/16/32-bit layered read & write with 64-bit headers up to 300,000 × 300,000 px" },
+  { term: "PSD Multi-Layer 8/16/32-Bit Read & Write", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", shortcut: "⌥⇧⌘W", description: "Exchange layered RGB files and review per-layer compatibility before delivery" },
   { term: "Radiance .HDR Export", chapterId: "export-batch-artboards-and-print", sectionId: "save-vs-export-and-pro-formats", description: "32-bit float RGBE high-dynamic-range export for 3D lighting/VFX" },
   { term: "Refine Edge (Select & Mask)", chapterId: "selection-and-direct-transform", sectionId: "neural-select-and-refine-edge", shortcut: "⌥⌘R", description: "Smooth, feather, shift edge, and decontaminate hair/fur halos" },
   { term: "Reverse-Engineer Look (Vision-LLM)", chapterId: "agent-native-copilot-and-voice", sectionId: "vision-llm-copilot-variants-and-voice", description: "Analyze a reference photo and generate a matching GEGL filter plan" },
@@ -166,7 +195,7 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Set-of-Mark (SoM) Agent Mode", chapterId: "agent-native-copilot-and-voice", sectionId: "set-of-mark-computer-use", shortcut: "⇧⌘A", description: "Numbered tool & layer bounding overlays for computer-use agents" },
   { term: "Shape Tool (Editable Vector Shapes)", chapterId: "painting-and-retouching", sectionId: "brush-retouch-and-vector-tools", shortcut: "U", description: "First-class Rectangle, Rounded Rect, Ellipse, Line, Arrow, Star" },
   { term: "Smart Guides (Live Magenta Snapping)", chapterId: "selection-and-direct-transform", sectionId: "universal-move-and-smart-guides", description: "Figma/Photoshop alignment hairlines and pixel spacing gap badges" },
-  { term: "Smart Objects — Edit Contents, Replace Contents and Copies", chapterId: "layers-masks-and-nondestructive-stack", sectionId: "layer-types-and-photoshop-operations", shortcut: "⌘S", description: "Convert adjacent layers into embedded artwork, edit the source in a tab, and choose shared or independent copies." },
+  { term: "Smart Objects — Edit Contents, Replace Contents and Copies", chapterId: "workday", sectionId: "shared-smart-objects", shortcut: "⌘S", description: "Edit a shared source, create an independent copy or embed an offline cache" },
   { term: "Solo Layer Visibility", chapterId: "layers-masks-and-nondestructive-stack", sectionId: "layer-types-and-photoshop-operations", shortcut: "⌥Click Eye", description: "Isolate one layer instantly; Option-click again to restore all" },
   { term: "Stabilizer (Brush Ink Smoothing)", chapterId: "painting-and-retouching", sectionId: "krita-engine-symmetry-and-abr", description: "0%–92% weighted stroke smoothing for clean linework" },
   { term: "Super Resolution (2× / 4× Upscale)", chapterId: "local-ai-superpowers", sectionId: "portrait-retouch-and-cross-platform-matrix", description: "Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen" },
@@ -222,8 +251,8 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Adobe Creative Assets & Migration Hub", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Pure-Rust importer for .aco, .ase, .gpl, .xmp, .abr v6+, .grd, .pat, .asl & .atn" },
   { term: "Swatches (.aco / .ase / .gpl Read & Write)", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Import and export Photoshop/Adobe/GIMP color swatch palettes" },
   { term: "Lightroom & Camera Raw .xmp Presets", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Import single .xmp or preset folders & export grades from Develop Studio" },
-  { term: "Photoshop Brushes (.abr v6+ Dynamics)", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Decode 8BIMsamp tips and 8BIMdesc spacing/hardness/angle/scatter metadata" },
-  { term: "Photoshop Actions (.atn) → Macro Skills Compiler", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Compile .atn actions into native Macro Skills with step compatibility report" },
+  { term: "Photoshop Brushes (.abr)", chapterId: "workday", sectionId: "brush-exchange", description: "Import sampled and supported computed brushes, set pressure and tilt, or export a sampled stamp" },
+  { term: "Photoshop Actions (.atn)", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Import supported steps and review omissions before running a batch" },
   { term: "Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json)", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Multi-parameter typed pixel kernels (CSP-safe AST) & declarative Action Pipelines" },
   { term: "Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 168/168 documented commands, SVG-to-layers, Resources & Prompts" },
   { term: "SVG-to-Layers Native Importer (MCP)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Convert SVG <g>, <path>/<rect>/<circle>, gradients & <text> into native GIMP layer groups, vector shapes & live text" },

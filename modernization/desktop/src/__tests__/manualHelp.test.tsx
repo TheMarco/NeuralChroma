@@ -1,0 +1,44 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { ManualDialog } from "../components/ManualDialog";
+
+it("opens the Workday guide and finds a specific compatibility row from F1 Help", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // jsdom does not expose the native modal dialog method.
+  const dialog = HTMLDialogElement.prototype;
+  const showModal = Object.getOwnPropertyDescriptor(dialog, "showModal");
+  if (!showModal) Object.defineProperty(dialog, "showModal", {
+    configurable: true,
+    value(this: HTMLDialogElement) { this.open = true; },
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<ManualDialog open onClose={() => {}} />));
+    const guide = Array.from(host.querySelectorAll<HTMLButtonElement>(".manual-jump-pill"))
+      .find(button => button.textContent === "Workday on Mac");
+    expect(guide).toBeDefined();
+    await act(async () => guide!.click());
+    expect(host.querySelector('[data-manual-section="indexed-color-and-png"]')?.textContent).toContain("Floyd");
+
+    const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Creative Cloud Libraries");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const result = Array.from(host.querySelectorAll<HTMLButtonElement>(".manual-hit-card"))
+      .find(button => button.querySelector(".manual-hit-snippet")?.textContent?.includes("Creative Cloud Libraries"));
+    expect(result).toBeDefined();
+    await act(async () => result!.click());
+    expect(host.querySelector("main h1")?.textContent).toBe("Photoshop compatibility");
+    expect(host.querySelectorAll("main tbody tr")).toHaveLength(37);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    if (!showModal) Reflect.deleteProperty(dialog, "showModal");
+    vi.unstubAllGlobals();
+  }
+});
