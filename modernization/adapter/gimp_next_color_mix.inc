@@ -1,11 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-typedef struct {
-  gint kind;
-  gboolean relative;
-  gdouble v[36];
-} NcColorMix;
-
-static gboolean
+gboolean
 nc_read_mix (JsonObject *args, NcColorMix *mix)
 {
   const gchar *kind=get_string (args,"kind");

@@ -28,7 +28,7 @@ snapshot_channels (GimpImage *image)
   return result;
 }
 
-static GimpChannel *
+GimpChannel *
 find_alpha_channel (GimpImage   *image,
                     const gchar *value,
                     gboolean     allow_selection)
