@@ -10,3 +10,5 @@ JsonArray *nc_web_slices (gint width, gint height, JsonArray *list, gboolean cli
 JsonArray *nc_web_merge (gint width, gint height, JsonArray *stored, JsonArray *submitted);
 JsonArray *nc_web_transform (JsonArray *stored, double xx, double xy, double yx, double yy,
                              double tx, double ty);
+JsonArray *nc_web_retarget (JsonArray *stored, gint sw, gint sh, gint w, gint h,
+                            const guint32 *map);

@@ -1500,10 +1500,14 @@ def check_editor_workflows(client: Client, directory: Path) -> None:
         call("history.undo")
         assert not client.state["selection"]["empty"]
     call("history.redo")
+    badge = dict(id="badge", name="Badge", x=16, y=20, width=8, height=6, format="png", quality=85)
+    call("document.slices", slices=[badge])
     for mode in ("transparent", "top-left", "bottom-right"):
         call("image.trim", mode=mode)
+        assert client.state["webSlices"] == [dict(badge, x=4, y=6)]
         assert (client.state["width"], client.state["height"]) == (24, 18)
         call("history.undo")
+    assert client.state["webSlices"] == [badge]
     call("image.convertMode", mode="indexed", maxColors=4)
     colors = client.state["colorProfile"]["indexedColors"]
     original = client.projection()

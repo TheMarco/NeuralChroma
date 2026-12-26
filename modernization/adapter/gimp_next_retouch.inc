@@ -439,7 +439,17 @@ retarget_command (Request *r)
     return fail (r,"INVALID_ARGUMENT","Invalid seam map or insufficient memory","path");
 
   gimp_image_undo_group_start (image,GIMP_UNDO_GROUP_DRAWABLE_MOD,label);
-  if (resize) gimp_image_resize (image,gimp_get_user_context (image->gimp),w,h,0,0,NULL);
+  if (resize)
+    {
+      g_autoptr (JsonArray) old = document_list (image, NC_SLICES);
+      if (json_array_get_length (old))
+        {
+          g_autoptr (JsonArray) slices =
+            nc_web_retarget (old, gimp_image_get_width (image), gimp_image_get_height (image), w, h, map);
+          document_store (image, NC_SLICES, slices, TRUE);
+        }
+      gimp_image_resize (image,gimp_get_user_context (image->gimp),w,h,0,0,NULL);
+    }
   gimp_item_resize (item,gimp_get_user_context (image->gimp),
                     gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)) ?
                     GIMP_FILL_TRANSPARENT : GIMP_FILL_BACKGROUND,w,h,0,0);

@@ -146,8 +146,7 @@ trim_image (Request *r)
     }
   if (right < left || (left == 0 && top == 0 && right == w-1 && bottom == h-1))
     return fail (r, "INVALID_ARGUMENT", "There is no matching border to trim", "mode");
-  gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
-                   left, top, right-left+1, bottom-top+1, FALSE);
+  crop_with_slices (image, left, top, right-left+1, bottom-top+1, FALSE);
   r->doc->revision++;
   return TRUE;
 }

@@ -5492,6 +5492,15 @@ change_path (Request *r)
   return TRUE;
 }
 
+static void
+crop_with_slices (GimpImage *image, gint x, gint y, gint w, gint h, gboolean trim)
+{
+  gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_CROP, 1, 0, 0, 1, -x, -y);
+  gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
+                   x, y, w, h, trim);
+  if (grouped) gimp_image_undo_group_end (image);
+}
+
 static gboolean
 crop_image (Request *r)
 {
@@ -5511,12 +5520,7 @@ crop_image (Request *r)
   if (json_object_has_member (args, "deletePixels") && ! get_bool (args, "deletePixels", &trim))
     return invalid (r, "deletePixels");
 
-  {
-    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_CROP, 1, 0, 0, 1, -x, -y);
-    gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
-                     x, y, w, h, trim);
-    if (grouped) gimp_image_undo_group_end (image);
-  }
+  crop_with_slices (image, x, y, w, h, trim);
   r->doc->revision++;
   return TRUE;
 }

@@ -9,6 +9,7 @@ for user save (document.slices) and export (document.exportRegion), including
 duplicates and sizes. Mirrors check_web_regions in test_v121_regressions.py.
 """
 
+import struct
 from pathlib import Path
 
 from test_m4_acceptance import Client
@@ -64,6 +65,19 @@ def check_workday_slices(client: Client, td: Path) -> None:
     assert client.state["webSlices"] == [
         dict(hero, x=19, y=4, width=20, height=22), dict(edge, x=0, y=40)
     ]
+    call("history.undo")
+    assert client.state["webSlices"] == slices
+    # Content-aware resize keeps x=2..47, with no uniform scaling.
+    # Include the top bit of a 64-slice membership mask.
+    many = [dict(hero, id=str(i)) for i in range(63)] + [edge]
+    call("document.slices", slices=many)
+    seam = td / "slice-seams.bin"
+    seam.write_bytes(b"".join(struct.pack("<I", y*50 + x+2) for y in range(42) for x in range(46)))
+    call("layer.applyRetarget", layerId=base, kind="scale", path=str(seam),
+         width=46, height=42, resizeCanvas=True)
+    assert client.state["webSlices"] == [dict(s, x=2) for s in many[:-1]] + [dict(edge, x=38, width=8)]
+    call("history.undo")
+    assert client.state["webSlices"] == many
     call("history.undo")
     assert client.state["webSlices"] == slices
     # Shrink so edge falls fully off-canvas: hero survives, edge is omitted.
