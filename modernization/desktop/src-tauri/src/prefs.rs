@@ -440,11 +440,17 @@ mod tests {
         };
         let config: serde_json::Value = serde_json::from_str(manifest).unwrap();
         assert_eq!(config["version"], env!("NC_APP_VERSION"));
+        let desktop: serde_json::Value =
+            serde_json::from_str(include_str!("../../package.json")).unwrap();
+        let package = env!("CARGO_PKG_VERSION");
+        assert_eq!(desktop["version"], package);
         if workday {
-            let desktop: serde_json::Value =
-                serde_json::from_str(include_str!("../../package.json")).unwrap();
-            assert_eq!(config["version"], desktop["version"]);
-            assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
+            let suffix = env!("NC_APP_VERSION")
+                .strip_prefix(&format!("{package}-workday."))
+                .expect("Workday must use the release version with a preview suffix");
+            assert!(suffix.parse::<u32>().is_ok());
+        } else {
+            assert_eq!(config["version"], package);
         }
         let base = PathBuf::from("default");
         let (dir, channel) = build_config_dir(base, Some("stable"), Some("shared"));
