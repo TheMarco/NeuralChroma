@@ -666,7 +666,7 @@ static GimpRasterizableInterface *iface;
 void
 nc_text_install_hooks (void)
 {
-  GimpLayerClass    *text_class = g_type_class_ref (GIMP_TYPE_TEXT_LAYER);
+  text_class = g_type_class_ref (GIMP_TYPE_TEXT_LAYER);
   iface = g_type_interface_peek (text_class, GIMP_TYPE_RASTERIZABLE);
 
   /* GIMP 3.2.8 bypasses the text "changed" signal on conversion and
