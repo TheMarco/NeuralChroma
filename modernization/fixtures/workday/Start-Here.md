@@ -2,7 +2,7 @@
 
 Launch **NeuralChroma Workday.app** on macOS 15 or later. This local test build uses separate preferences, plug-ins, recovery files and Local Versions. It never installs public releases. To update, open a newer Workday build in its own folder. Open copies of the examples if you want to keep the originals.
 
-Press **F1** in Workday and choose **Workday on Mac** for step-by-step instructions. Search for **clipboard**, **indexed color**, **ABR** or **MP4** to jump to a task. Open **Photoshop compatibility** to look up all 37 workflows, including what remains editable and where you need another application.
+Press **F1** in Workday and choose **What’s new in 1.6** for step-by-step instructions. Search for **clipboard**, **indexed color**, **ABR** or **MP4** to jump to a task. Open **Photoshop compatibility** to look up all 37 workflows, including what remains editable and where you need another application.
 
 ## Try the sample projects
 

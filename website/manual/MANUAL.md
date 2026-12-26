@@ -4,7 +4,7 @@
 
 > **20 Chapters · 27 Real High-Resolution Screenshots · 251 A–Z Master Index Entries**
 >
-> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. The public download is 1.5.3. Some tools require the separate [Workday preview for Mac](#workday). Check the [37 Photoshop workflows](#photoshop-compatibility) before exchanging files.
+> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.6](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
 ## Table of Contents
 
@@ -53,7 +53,7 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (Workday · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Built-In Local MCP Server (1.6 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8/16/32-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
@@ -74,9 +74,9 @@
 17. **[Adobe Asset Migration, Plugin SDK 2.0, Creative FX & Releases](#plugins-creative-fx-and-ci)** — *Pure-Rust Photoshop/Lightroom asset migration (.aco/.ase/.xmp/.abr/.grd/.pat/.asl/.atn), modern sandboxed Plugin SDK 2.0, 10 Pro FX, and multi-OS releases*
    - [Adobe Creative Assets & Migration Hub (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)](#adobe-creative-assets-migration-hub)
    - [Pro Creative FX Suite (10 Effects) & Modern Sandboxed Plugin SDK 2.0](#pro-creative-fx-and-plugin-sandbox)
-   - [Public downloads and the Workday preview](#cross-platform-ci-and-homebrew)
-18. **[Workday on Mac](#workday)** — *Keep a master, edit shared artwork and prepare copies for print, the web or Photoshop.*
-   - [Choose a build and open the sample files](#workday-start)
+   - [Choose an installer and check for updates](#cross-platform-ci-and-homebrew)
+18. **[What’s new in 1.6](#workday)** — *Keep a master, edit shared artwork and prepare copies for print, the web or Photoshop.*
+   - [Start a project in NeuralChroma 1.6](#workday-start)
    - [Save a milestone and return to it later](#versions-and-recovery)
    - [Copy an image into another app](#clipboard-and-paste) (`⌘C · ⇧⌘C · ⌘X · ⌘V`)
    - [Choose the palette, color count and dithering](#indexed-color-and-png)
@@ -88,7 +88,7 @@
    - [Export web slices and layout variations](#slices-and-layouts)
    - [Trim video and mix audio for MP4](#movie-export)
    - [Save a workspace, bind commands and review plug-in packs](#workspace-and-packs)
-19. **[Photoshop compatibility](#photoshop-compatibility)** — *37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.*
+19. **[Photoshop compatibility](#photoshop-compatibility)** — *37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.*
    - [Files, compositing and handoff](#compatibility-files)
    - [Selections, masks and channels](#compatibility-selections)
    - [Painting, retouching and transforms](#compatibility-painting)
@@ -114,7 +114,7 @@
 
 **An AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8 licensed under GPL-3.0-or-later.**
 
-Using the Workday preview on Mac? Start with chapter 18 for guided projects and chapter 19 for the Photoshop compatibility tables. The public 1.5.3 release has an earlier feature set. Screenshots throughout this manual may show earlier builds.
+New to NeuralChroma 1.6? Start with chapter 18 for guided projects and chapter 19 for the Photoshop compatibility reference. Some screenshots show earlier versions.
 
 NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
 
@@ -776,7 +776,7 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (Workday · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
+### Built-In Local MCP Server (1.6 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
@@ -786,7 +786,11 @@ Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's
 
 Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag (exposed cleanly via `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio` and on PATH via Homebrew) automatically discovers your active port and OS Keychain token without pasting secrets into config files. Every external MCP session stays bound to its target document and live worker session (so clicking another tab never misroutes agent edits, and agents cannot undo your own manual edits).
 
-29 High-Level Native Authoring & Power Tools + 100% Command Schema Coverage: Agents author genuine non-destructive layered PSD/XCF artwork instead of flat PNG cutouts using vector shapes (`neuralchroma_add_shape`: rect, ellipse, explicit `(x1,y1,x2,y2)` line/arrow, polygon, polyline, arbitrary SVG Bezier `path`, rotation, linear/radial `fillGradient`, CAD `fillPattern`, dashed strokes), one-shot native SVG-to-Layers import (`neuralchroma_import_svg_as_layers`: `<g>` → Layer Groups, `<path>/<rect>/<circle>` → vector shapes/gradients, `<text>` → live text), Photoshop workflows (`neuralchroma_fill_gradient` onto layers or masks, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_group_layers`), typography & multi-document controls (`neuralchroma_add_text` with anchor/rotation/letterSpacing/boxWidth, `neuralchroma_list_fonts`, `neuralchroma_list_documents`, `neuralchroma_activate_document`), plus 4 live MCP Resources and 5 workflow Prompts.
+Call `neuralchroma_describe_command` with a query such as shared smart object or web slices. Set `batchOnly` to true to get commands available to your session in a document batch. The same filter works on `neuralchroma_list_commands`. Check `mcp.atomic` before asking for rollback. Conditional commands depend on the provided arguments.
+
+Use `neuralchroma_scene_graph` to inspect Smart Object IDs, artboards, saved selections, layer comps, history snapshots, indexed colors and visible web slices. Use `layer.duplicate` for shared instances or `smart.copy` for independent contents. For a palette, start with `image.previewIndexed` and apply the options with `image.convertMode`.
+
+The agent cannot set the system clipboard, pick files or send host filesystem paths. Use the editor for linked files, ABR export, packaging and video. For pixels, use `neuralchroma_add_image_layer` and `neuralchroma_export_preview`.
 
 168/168 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 168 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.
 
@@ -1115,31 +1119,31 @@ return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.
 ```
 
 <a id="cross-platform-ci-and-homebrew"></a>
-### Public downloads and the Workday preview
+### Choose an installer and check for updates
 
-**Use the installer for your operating system. The Workday preview has its own Mac application and profile.**
+**Choose an installer for your operating system and check the version in the Help menu.**
 
-The public 1.5.3 release offers a Mac disk image for Apple silicon, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. On a Mac you can also install the public build with Homebrew.
+NeuralChroma offers a disk image for Apple silicon Macs running macOS 15 or later, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. Check the release page for available versions.
 
-Workday 1.5.4-workday.1 is a separate Mac preview. Its preferences, recovery files, plug-ins and Local Versions are stored separately. It skips public updates. Open chapter 18 for the sample projects and chapter 19 for Photoshop compatibility.
+Open chapter 18 for the 1.6 workflows and chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates.
 
 ---
 
 <a id="workday"></a>
-## Chapter 18: Workday on Mac
+## Chapter 18: What’s new in 1.6
 
 *Keep a master, edit shared artwork and prepare copies for print, the web or Photoshop.*
 
 <a id="workday-start"></a>
-### Choose a build and open the sample files
+### Start a project in NeuralChroma 1.6
 
-**Workday 1.5.4-workday.1 is a separate preview for Apple silicon. The public 1.5.3 download has an earlier set of tools.**
+**Use an XCF for your master, then export copies for print, the web or another editor.**
 
-If you have the Workday folder, launch NeuralChroma Workday.app on macOS 15 or later. Check the version at the top of this manual inside the app. If a command is missing, check which build you opened first.
+Check the version at the top of this manual inside the app. The instructions in this chapter use NeuralChroma 1.6. The Mac examples use Command for standard shortcuts.
 
-Workday keeps preferences, plug-ins, recovery files and Local Versions in its own profile. Install a newer Workday build manually. The public updater cannot replace this copy.
+Moving from the optional Workday preview? Reopen your projects in NeuralChroma. The preview has a separate profile, so save any Local Versions you need as ordinary XCF files before switching.
 
-Start with a copy of Solstice Edit.xcf for filters, Solstice Web.xcf for slices or Solstice Print.xcf for spot inks. Look in Interchange for layered PSD and PSB examples, including files saved again by Photoshop. The sample names in this chapter refer to the Workday folder.
+The sample projects live in modernization/fixtures/workday in the source repository. Open a copy of Solstice Edit.xcf for filters, Solstice Web.xcf for slices or Solstice Print.xcf for spot inks. The menu instructions also work with your own artwork.
 
 > [!IMPORTANT]
 > **Before switching builds:** Save your work to a normal XCF file and keep an independent backup. Older builds may show only the rendered pixels of Smart Objects saved by Workday.
@@ -1228,7 +1232,7 @@ Layered RGB exchange supports 8-, 16- and 32-bit documents. Float RGB and graysc
 
 PSD and PSB support embedded PSD, PSB, PNG and JPEG sources up to 32 MiB per source. External Photoshop file links do not round-trip. Keep XCF for warp pins, path lettering, named styles, layer comps and pattern recipes.
 
-Photoshop-only plug-ins and scripts run in Photoshop. Workday does not connect to Creative Cloud Libraries, shared review or co-editing.
+Photoshop-only plug-ins and scripts run in Photoshop. NeuralChroma does not connect to Creative Cloud Libraries, shared review or co-editing.
 
 1. Save the XCF. Export a PSD or PSB and read the compatibility notes for each layer. Check which objects will be embedded and which effects will render to pixels.
 2. On a Mac with Photoshop installed, use Photoshop Handoff to choose a depth and a new folder. Save the edited copy in Photoshop, then choose Open saved copy in Handoff. The two documents are independent.
@@ -1308,7 +1312,7 @@ For an action file, use File → Import Adobe Assets and review the skipped ATN 
 <a id="photoshop-compatibility"></a>
 ## Chapter 19: Photoshop compatibility
 
-*37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.*
+*37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.*
 
 <a id="compatibility-files"></a>
 ### Files, compositing and handoff
@@ -1319,7 +1323,7 @@ Available means you can finish the named task within the listed limits. Partial 
 
 For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file.
 
-| Workflow | Support | What you can do in Workday |
+| Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
 | Layered PSD and PSB | Partial | Exchange groups, masks, clipping, common blend data, horizontal type with supported inline formats, embedded Smart Objects, solid and gradient fills, compound vector contours and supported artboards. Complex type, other shapes and unknown effects may use cached pixels or be omitted. Some files open as a composite. |
 | High-bit-depth interchange | Partial | Read and write layered 8-, 16- and 32-bit files. Floating-point RGB and grayscale pixel layers can keep negative and above-white samples. Masks and previews have lower precision. Confirm the document profile and check HDR effects separately. |
@@ -1335,7 +1339,7 @@ For step-by-step instructions, see chapter 18. The Photoshop return checks cover
 
 **Choose a selection tool and decide how to store or combine the resulting mask.**
 
-| Workflow | Support | What you can do in Workday |
+| Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
 | Save and Load Selection | Available | Save a selection in a named alpha channel and combine it with another using Replace, Add, Subtract or Intersect. Load can invert the source. XCF and PSD/PSB retain named masks. |
 | Quick Mask | Available | Q toggles a red overlay or grayscale view. Paint with the brush, pencil or eraser. X swaps black and white. Shift+Q opens the radial palette. |
@@ -1350,7 +1354,7 @@ For step-by-step instructions, see chapter 18. The Photoshop return checks cover
 
 **Compare brush settings, local repairs and the limits of geometric edits.**
 
-| Workflow | Support | What you can do in Workday |
+| Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
 | Photoshop brush packs | Partial | Import sampled and supported computed tips. Adjust spacing, angle, roundness, scatter, jitter, texture and a moving second tip. Save independent size and opacity pressure responses, plus tilt for angle and size. Commercial presets, bristles and arbitrary Adobe dynamics may differ. ABR export contains a sampled stamp. |
 | Create and share brushes | Partial | Define a tip from the canvas or selection. Combine it with grain or another tip. Save dynamic settings in the local library. ABR v2 exports a single combined sampled tip with spacing and name. |
@@ -1367,7 +1371,7 @@ For step-by-step instructions, see chapter 18. The Photoshop return checks cover
 
 **Check RAW adjustments, color plates, lettering and layout exports before delivery.**
 
-| Workflow | Support | What you can do in Workday |
+| Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
 | Camera Raw and Lightroom handoff | Partial | Develop Studio combines global tone, HSL, gradient and color controls with up to eight local radial or linear masks. Save mask presets locally. Mapped XMP fields are supported. Adobe process versions, profiles and AI masks do not transfer exactly. |
 | Auto-Align Layers | Partial | Register the active layer against a reference by translation, rotation and scale, or perspective. Check the preview and keep the original when applying the aligned copy. Low-detail photos can lack reliable matches. Lens correction and stack-wide registration remain open. |
@@ -1383,7 +1387,7 @@ For step-by-step instructions, see chapter 18. The Photoshop return checks cover
 
 **Find out which tasks run locally, which need another app and which require an Adobe service.**
 
-| Workflow | Support | What you can do in Workday |
+| Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
 | Photoshop Actions | Partial | Import supported ATN steps with a report of omissions. Includes common filters, selection expansion, contraction, feather, border, smooth, select all, deselect, reselect and pixel crops. Review arguments before batching. Interactive dialogs, unknown descriptors and third-party steps can be skipped. |
 | Photoshop plug-ins | External | Run UXP, JSX and 8BF tools in Photoshop using File → Photoshop Handoff on Mac. NeuralChroma’s own Creative FX tools can review, select, install and share up to 64 local pixel kernels or action pipelines per .ncpack.json file. Existing plug-ins are protected from replacement. |
@@ -1462,7 +1466,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 | Eraser paints background color instead of transparency | Layer lacks an alpha channel | Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency) |
 | Painting hides pixels instead of applying color | Editing Layer Mask instead of Pixels | Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels |
 | Colors look duller than expected on screen | CMYK Print Soft-Proofing is active | Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off) |
-| A Workday menu is missing | The public build is open | Check the version in Help and open NeuralChroma Workday.app. Its profile and updates are separate. |
+| A menu in the manual is missing | An older build may be open | Check the version in F1 Help. Chapter 18 describes NeuralChroma 1.6. |
 | A web slice disappeared after a crop | The rectangle is outside the canvas | Undo the crop or expand the canvas with the correct offset. Saving other slices retains hidden regions. |
 | A Smart Object link is offline | The source moved | Relink from the package’s Links folder or embed the cached version for all instances. |
 | MP4 export cannot start | Missing local media or tools | Check source paths, FFmpeg, ffprobe and the destination name. A previous export is never overwritten. |
@@ -1768,7 +1772,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Web Slices](#slices-and-layouts)** — Save named regions through cropping, trimming and resizing
 - **[WebGL2 Tile Viewport](#studio-ui-anatomy)** — 60fps GPU tile rendering with HDR EV, clipping, and gamut shaders
 - **[Welcome Studio](#welcome-and-opening-files)** — Recent documents, calibrated presets, and studio launchpad
-- **[Workday preview for Apple silicon](#workday-start)** — Choose a build, find sample projects and keep profiles separate
+- **[What’s new in NeuralChroma 1.6](#workday-start)** — Choose a build, find sample projects and keep profiles separate
 - **[Workspaces (Essentials / Photo / Design / Pro)](#studio-ui-anatomy)** — Curated layouts plus one-click Reset Workspace & Panels
 - **[Wrap-Around 3×3 Tiling](#canvas-navigation-and-view-modes)** — Seamless texture painting across repeating tile edges
 ### X

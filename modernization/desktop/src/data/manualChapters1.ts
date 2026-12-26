@@ -15,7 +15,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         menuPath: "Help → About NeuralChroma (GNU GPLv3)",
         keywords: ["neuralchroma", "origin", "marco", "license", "gpl", "gimp", "fork", "about", "history"],
         paragraphs: [
-          "Using the Workday preview on Mac? Start with chapter 18 for guided projects and chapter 19 for the Photoshop compatibility tables. The public 1.5.3 release has an earlier feature set. Screenshots throughout this manual may show earlier builds.",
+          "New to NeuralChroma 1.6? Start with chapter 18 for guided projects and chapter 19 for the Photoshop compatibility reference. Some screenshots show earlier versions.",
           "NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.",
           "Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up. Application icon artwork by Synthetic Beef (https://xp9.com/).",
           "NeuralChroma is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources. Hit an issue? Open Help → Report a Bug… (or click Report… on any error banner) to generate a pre-filled, privacy-redacted GitHub bug report."

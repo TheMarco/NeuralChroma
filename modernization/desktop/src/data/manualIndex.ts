@@ -16,7 +16,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
 ];
 
 export const MANUAL_INDEX: ManualIndexEntry[] = [
-  { term: "Workday preview for Apple silicon", chapterId: "workday", sectionId: "workday-start", description: "Choose a build, find sample projects and keep profiles separate" },
+  { term: "What’s new in NeuralChroma 1.6", chapterId: "workday", sectionId: "workday-start", description: "Choose a build, find sample projects and keep profiles separate" },
   { term: "Local Versions", chapterId: "workday", sectionId: "versions-and-recovery", description: "Save a named revision and open an independent copy" },
   { term: "Copy Merged", chapterId: "workday", sectionId: "clipboard-and-paste", description: "Copy the visible composite to another Mac app" },
   { term: "Paste Special", chapterId: "workday", sectionId: "clipboard-and-paste", description: "Paste in place or mask an image inside or outside a selection" },

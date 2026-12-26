@@ -486,7 +486,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
                   {activeChapterIndex === 0 && (
                     <>
                       <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("workday")}>
-                        Workday on Mac
+                        What’s new in 1.6
                       </button>
                       <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("photoshop-compatibility")}>
                         37 Photoshop workflows

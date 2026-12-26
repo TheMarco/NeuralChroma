@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { ManualDialog } from "../components/ManualDialog";
 
-it("opens the Workday guide and finds a specific compatibility row from F1 Help", async () => {
+it("opens the 1.6 guide and finds a specific compatibility row from F1 Help", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   // jsdom does not expose the native modal dialog method.
   const dialog = HTMLDialogElement.prototype;
@@ -19,7 +19,7 @@ it("opens the Workday guide and finds a specific compatibility row from F1 Help"
   try {
     await act(async () => root.render(<ManualDialog open onClose={() => {}} />));
     const guide = Array.from(host.querySelectorAll<HTMLButtonElement>(".manual-jump-pill"))
-      .find(button => button.textContent === "Workday on Mac");
+      .find(button => button.textContent === "What’s new in 1.6");
     expect(guide).toBeDefined();
     await act(async () => guide!.click());
     expect(host.querySelector('[data-manual-section="indexed-color-and-png"]')?.textContent).toContain("Floyd");

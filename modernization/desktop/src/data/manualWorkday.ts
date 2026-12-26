@@ -4,19 +4,19 @@ export const MANUAL_WORKDAY: ManualChapter[] = [
   {
     id: "workday",
     number: 18,
-    title: "Workday on Mac",
+    title: "What’s new in 1.6",
     subtitle: "Keep a master, edit shared artwork and prepare copies for print, the web or Photoshop.",
-    badge: "Workday",
+    badge: "NeuralChroma 1.6",
     sections: [
       {
         id: "workday-start",
-        title: "Choose a build and open the sample files",
-        summary: "Workday 1.5.4-workday.1 is a separate preview for Apple silicon. The public 1.5.3 download has an earlier set of tools.",
+        title: "Start a project in NeuralChroma 1.6",
+        summary: "Use an XCF for your master, then export copies for print, the web or another editor.",
         keywords: ["workday", "install", "version", "macOS", "settings", "updates", "examples", "solstice", "start here"],
         paragraphs: [
-          "If you have the Workday folder, launch NeuralChroma Workday.app on macOS 15 or later. Check the version at the top of this manual inside the app. If a command is missing, check which build you opened first.",
-          "Workday keeps preferences, plug-ins, recovery files and Local Versions in its own profile. Install a newer Workday build manually. The public updater cannot replace this copy.",
-          "Start with a copy of Solstice Edit.xcf for filters, Solstice Web.xcf for slices or Solstice Print.xcf for spot inks. Look in Interchange for layered PSD and PSB examples, including files saved again by Photoshop. The sample names in this chapter refer to the Workday folder."
+          "Check the version at the top of this manual inside the app. The instructions in this chapter use NeuralChroma 1.6. The Mac examples use Command for standard shortcuts.",
+          "Moving from the optional Workday preview? Reopen your projects in NeuralChroma. The preview has a separate profile, so save any Local Versions you need as ordinary XCF files before switching.",
+          "The sample projects live in modernization/fixtures/workday in the source repository. Open a copy of Solstice Edit.xcf for filters, Solstice Web.xcf for slices or Solstice Print.xcf for spot inks. The menu instructions also work with your own artwork."
         ],
         callout: { kind: "warning", title: "Before switching builds", body: "Save your work to a normal XCF file and keep an independent backup. Older builds may show only the rendered pixels of Smart Objects saved by Workday." }
       },
@@ -104,7 +104,7 @@ export const MANUAL_WORKDAY: ManualChapter[] = [
         paragraphs: [
           "Layered RGB exchange supports 8-, 16- and 32-bit documents. Float RGB and grayscale pixel layers can retain values below black and above white. Previews and masks have lower precision. Check the profile and inspect actual layers after reopening.",
           "PSD and PSB support embedded PSD, PSB, PNG and JPEG sources up to 32 MiB per source. External Photoshop file links do not round-trip. Keep XCF for warp pins, path lettering, named styles, layer comps and pattern recipes.",
-          "Photoshop-only plug-ins and scripts run in Photoshop. Workday does not connect to Creative Cloud Libraries, shared review or co-editing."
+          "Photoshop-only plug-ins and scripts run in Photoshop. NeuralChroma does not connect to Creative Cloud Libraries, shared review or co-editing."
         ],
         steps: [
           "Save the XCF. Export a PSD or PSB and read the compatibility notes for each layer. Check which objects will be embedded and which effects will render to pixels.",

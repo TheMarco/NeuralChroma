@@ -38,8 +38,8 @@ const compatibility = {
   id: "photoshop-compatibility",
   number: 19,
   title: "Photoshop compatibility",
-  subtitle: "37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.",
-  badge: "Workday",
+  subtitle: "37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.",
+  badge: "1.6",
   sections: [],
 };
 for (const group of guide.split(/^## /m)) {
@@ -58,7 +58,7 @@ for (const group of guide.split(/^## /m)) {
       "Available means you can finish the named task within the listed limits. Partial means some steps or editable data do not transfer. External requires a separate application. Out of scope covers Adobe-hosted services.",
       "For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file."
     ] : [],
-    table: { headers: ["Workflow", "Support", "What you can do in Workday"], rows },
+    table: { headers: ["Workflow", "Support", "What you can do in NeuralChroma"], rows },
   });
 }
 const workflows = compatibility.sections.flatMap(section => section.table.rows);
@@ -111,7 +111,7 @@ md.push("**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** 
 md.push("");
 md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**`);
 md.push(">");
-md.push("> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. The public download is 1.5.3. Some tools require the separate [Workday preview for Mac](#workday). Check the [37 Photoshop workflows](#photoshop-compatibility) before exchanging files.");
+md.push("> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.6](#workday) and [37 Photoshop workflows](#photoshop-compatibility).");
 md.push("");
 md.push("## Table of Contents");
 md.push("");
@@ -217,7 +217,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NeuralChroma Complete Manual — Public release and Workday preview</title>
+<title>NeuralChroma Complete Manual — NeuralChroma 1.6</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -450,7 +450,7 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>NeuralChroma Complete Manual</h1>
-    <small>Public 1.5.3 and Workday preview · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>Version 1.6 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>
@@ -591,7 +591,7 @@ function renderReader() {
     '<select class="btn chapter-picker" aria-label="Go to chapter">' +
     DATA.chapters.map(c => '<option value="' + c.id + '"' + (c.id === ch.id ? ' selected' : '') + '>' + c.number + ' · ' + esc(c.title) + '</option>').join("") +
     '</select>' +
-    '<a class="btn" href="#workday">Workday on Mac</a>' +
+    '<a class="btn" href="#workday">What’s new in 1.6</a>' +
     '<a class="btn" href="#photoshop-compatibility">37 Photoshop workflows</a></nav>';
 
   for (const sec of ch.sections) {

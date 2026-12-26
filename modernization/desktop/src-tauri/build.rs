@@ -16,13 +16,19 @@ fn main() {
     };
     let manifest: serde_json::Value = serde_json::from_str(config).expect("desktop configuration");
     let version = manifest["version"].as_str().expect("desktop version");
+    let package = env!("CARGO_PKG_VERSION");
     if cfg!(feature = "workday") {
-        assert_eq!(
-            version,
-            env!("CARGO_PKG_VERSION"),
+        assert!(
+            version.starts_with(&format!("{package}-workday.")),
             "Workday version mismatch"
         );
+    } else {
+        assert_eq!(version, package, "Release version mismatch");
     }
+    let frontend: serde_json::Value =
+        serde_json::from_str(include_str!("../package.json")).expect("frontend package");
+    assert_eq!(frontend["version"], package, "Frontend version mismatch");
+    println!("cargo:rerun-if-changed=../package.json");
     println!("cargo:rustc-env=NC_APP_VERSION={version}");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     tauri_build::build()

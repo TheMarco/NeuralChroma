@@ -241,12 +241,12 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
       },
       {
         id: "cross-platform-ci-and-homebrew",
-        title: "Public downloads and the Workday preview",
-        summary: "Use the installer for your operating system. The Workday preview has its own Mac application and profile.",
+        title: "Choose an installer and check for updates",
+        summary: "Choose an installer for your operating system and check the version in the Help menu.",
         keywords: ["download", "install", "Homebrew", "macOS", "Linux", "Windows", "Workday", "version", "upgrade"],
         paragraphs: [
-          "The public 1.5.3 release offers a Mac disk image for Apple silicon, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. On a Mac you can also install the public build with Homebrew.",
-          "Workday 1.5.4-workday.1 is a separate Mac preview. Its preferences, recovery files, plug-ins and Local Versions are stored separately. It skips public updates. Open chapter 18 for the sample projects and chapter 19 for Photoshop compatibility."
+          "NeuralChroma offers a disk image for Apple silicon Macs running macOS 15 or later, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. Check the release page for available versions.",
+          "Open chapter 18 for the 1.6 workflows and chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates."
         ]
       }
     ]

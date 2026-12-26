@@ -31,6 +31,10 @@ Each signature covers the exact package name, size and SHA-256 digest. The app c
 
 ## Local releases
 
+The release script reads the version from `tauri.conf.json`. Keep the regular desktop Cargo package, lockfile and frontend versions identical. The isolated test build adds a `-workday.N` suffix to that version.
+
+On a newer Apple silicon development Mac, set `NC_MAC_RUNTIME_ARCHIVE` to the pinned 1.5.3 macOS arm64 tarball if Homebrew dependencies exceed the deployment target. Use the same pkg-config paths as Meson. This option takes only verified third-party runtime libraries and modules from the archive. The app, worker, helper and GIMP libraries come from the current build. The release manifest records headers, linked and packaged versions and module load checks.
+
 The existing Mac build script signs the final archive when `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_PROFILE` and the update key are available. Upload the resulting `.tar.gz.update.json` alongside the notarized archive and DMG. To sign other final release packages locally, run the signer from the repository root with their paths.
 
 ```sh

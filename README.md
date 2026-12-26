@@ -13,11 +13,11 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → NeuralChroma Complete Manual…`** inside NeuralChroma
 > - [Illustrated manual for this branch](docs/manual/MANUAL.md) · [Offline reader](docs/manual/index.html)
 
-## What’s in the Workday preview
+## What’s new in NeuralChroma 1.6
 
-The public installers provide **1.5.3**. This branch also includes **1.5.4-workday.1**, a [separate Apple silicon Mac build](modernization/packaging/WORKDAY.md) for macOS 15 or later. Workday keeps its own settings, plug-ins, recovery files and Local Versions. Public updates do not replace it.
+NeuralChroma 1.6.0 uses the regular app name, profile and update channel. See [GitHub Releases](https://github.com/TheMarco/NeuralChroma/releases) for published installers. The optional [Workday test build](modernization/packaging/WORKDAY.md) keeps its own preferences and Local Versions.
 
-Start with [Workday on Mac](docs/manual/MANUAL.md#workday) or press **F1** in the preview. The [Solstice examples](modernization/fixtures/workday/Start-Here.md) walk through the tools.
+Start with [What’s new in 1.6](docs/manual/MANUAL.md#workday) or press **F1** in the app. The [Solstice examples](modernization/fixtures/workday/Start-Here.md) walk through the tools.
 
 - [Edit a shared Smart Object](docs/manual/MANUAL.md#shared-smart-objects), [package linked sources](docs/manual/MANUAL.md#package-project) and [check a Photoshop handoff](docs/manual/MANUAL.md#psd-handoff).
 - [Transfer brush tips](docs/manual/MANUAL.md#brush-exchange), [describe a live filter](docs/manual/MANUAL.md#filter-recipes) and [paste pixels into another app](docs/manual/MANUAL.md#clipboard-and-paste).
@@ -56,7 +56,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Non-Destructive Editable AI Layers (`✦ AI`)**: Every generated or inline-filled layer stores its reproducible recipe (provider, tool, prompt, seed, parameters, cost) so you can edit prompts, re-roll seeds, flip between reversible takes (`v1`/`v2`/`v3`), or copy the JSON recipe right from the Layer Inspector.
 - **Built-In Local MCP Server — Full Native Vector, Photoshop & SVG Authoring (`--mcp-stdio` + `http://127.0.0.1:47321/mcp`)**:
   - **Zero-Config 1-Click Client Setup & `neuralchroma` CLI Alias**: Install into **Claude Desktop, Cursor, Windsurf, or Antigravity** with 1 click (or copy `claude mcp add` / `codex mcp add` commands). NeuralChroma's native `--mcp-stdio` bridge (`/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio`, linked onto PATH by Homebrew) automatically discovers your active port and OS Keychain bearer token so configs never break across restarts or token rotations!
-  - **Workday command reference (168 native commands), session isolation and batch queries**: `neuralchroma_describe_command` documents every single native GIMP command (`path.*`, `paint.*`, `shape.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `layer.reorder`, `layer.align`, `select.lasso`, `select.stroke`, `document.state`, etc.), every external MCP session stays bound to its document and live worker session (`STALE_SESSION` guard + strict undo ownership), and `neuralchroma_batch_execute` preserves each step's native `data` payload (`text.listFonts`, `session.documents`, `layerId`, `pathId`, `color`, `histogram`) plus `$lastLayer` / `$lastPath` chaining and exact-`undoDepth` atomic rollback.
+  - **Command discovery** covers 168 native commands and four Vision shortcuts. Set `batchOnly` to true on `neuralchroma_list_commands` or `neuralchroma_describe_command` to limit results to document edits and queries available to agents. Check `mcp.atomic` before requesting rollback. File paths, clipboard access and interactive exports stay under user control.
   - **29 Native Semantic & Power Tools + One-Shot SVG-to-Layers Importer**:
     - **Illustrator/CAD-Grade Vector Shapes (`neuralchroma_add_shape`)**: Polygons, polylines, full SVG 1.1 cubic-Bezier/arc `path`, arbitrary rotation & pivot, multi-stop linear/radial `fillGradient`, CAD hatch/crosshatch/dots/grid `fillPattern`, dashed strokes, `lineCap`/`lineJoin`, independent `fillOpacity`/`strokeOpacity`, and explicit `(x1, y1, x2, y2)` line/arrow endpoints.
     - **Native SVG-to-Layers (`neuralchroma_import_svg_as_layers`)**: Pure-Rust SVG compiler turning `<g>` → Layer Groups, `<defs>` gradients + `<path>/<rect>/<circle>/<polygon>` → native vector shapes, and `<text>`/`<tspan>` → live editable GIMP text layers in a single atomic call.
@@ -84,8 +84,8 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
 | Format | Read (Layered) | Write (Layered) |
 |---|---|---|
 | **`.xcf`** (GIMP 3.2.8 native) | Full native read (layers, groups, masks, channels, paths, vectors, text, 8/16/32-bit, live GEGL filters) | Full native write via `gimp-next-worker` (verified bi-directional round-trip with stock GNU GIMP 3.2.8) |
-| **`.psd`** (Photoshop) | 8 / 16 / 32-bit (depth-preserved with linear float alpha), RGB / Grayscale / CMYK, nested groups & Pass Through, group & user masks (`-2`/`-3`), clipping masks, Unicode names, EXIF/XMP/DPI/ICC (`1005`/`1039`/`1058`/`1060`), PackBits RLE & ZIP/ZIP-Predicted, bounded composite fallback for damaged channels | **8-, 16- and 32-bit RGB in Workday** with supported editable layers and pixel fallbacks, nested groups (`lsct`), layer masks, clipping masks, extended blend modes, opacity, visibility, Unicode names (`luni`), DPI (`1005`), ICC (`1039`), EXIF (`1058`), XMP (`1060`), and merged composite |
-| **`.psb`** (Photoshop Large Document) | Full layered reader with 64-bit section/layer/channel lengths, `u32` RLE scanline tables & full EXIF/XMP/DPI/ICC metadata | **8-, 16- and 32-bit RGB in Workday** with 64-bit section lengths, `u32` RLE scanline tables & full metadata (up to `300,000 × 300,000 px`) |
+| **`.psd`** (Photoshop) | 8 / 16 / 32-bit (depth-preserved with linear float alpha), RGB / Grayscale / CMYK, nested groups & Pass Through, group & user masks (`-2`/`-3`), clipping masks, Unicode names, EXIF/XMP/DPI/ICC (`1005`/`1039`/`1058`/`1060`), PackBits RLE & ZIP/ZIP-Predicted, bounded composite fallback for damaged channels | **8-, 16- and 32-bit RGB in 1.6** with supported editable layers and pixel fallbacks, nested groups (`lsct`), layer masks, clipping masks, extended blend modes, opacity, visibility, Unicode names (`luni`), DPI (`1005`), ICC (`1039`), EXIF (`1058`), XMP (`1060`), and merged composite |
+| **`.psb`** (Photoshop Large Document) | Full layered reader with 64-bit section/layer/channel lengths, `u32` RLE scanline tables & full EXIF/XMP/DPI/ICC metadata | **8-, 16- and 32-bit RGB in 1.6** with 64-bit section lengths, `u32` RLE scanline tables & full metadata (up to `300,000 × 300,000 px`) |
 
 ### 4. Creative, Painting & Procedural Tools
 - **WebGL2 Liquify Persona (`⇧⌘X`)** and **Perspective / Bézier Mesh Warp**.
@@ -165,7 +165,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.5.3-macos-arm64.dmg`, `NeuralChroma-1.5.3-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.6.0-macos-arm64.dmg`, `NeuralChroma-1.6.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 Under **Help → Check for Updates…**, you can turn off background installation, disable checks entirely or skip a release. By default NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. It sends no telemetry or unique identifiers. When a signed update is available, the app downloads the signature and package over HTTPS. Your OS may request permission. See [release signing and distribution](modernization/packaging/AUTOMATIC_UPDATES.md) for maintainer setup.
 

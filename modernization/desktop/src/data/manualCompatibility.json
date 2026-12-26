@@ -2,8 +2,8 @@
   "id": "photoshop-compatibility",
   "number": 19,
   "title": "Photoshop compatibility",
-  "subtitle": "37 workflows in the Workday Mac preview. Keep an XCF master and inspect a copy before delivery.",
-  "badge": "Workday",
+  "subtitle": "37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.",
+  "badge": "1.6",
   "sections": [
     {
       "id": "compatibility-files",
@@ -27,7 +27,7 @@
         "headers": [
           "Workflow",
           "Support",
-          "What you can do in Workday"
+          "What you can do in NeuralChroma"
         ],
         "rows": [
           [
@@ -91,7 +91,7 @@
         "headers": [
           "Workflow",
           "Support",
-          "What you can do in Workday"
+          "What you can do in NeuralChroma"
         ],
         "rows": [
           [
@@ -152,7 +152,7 @@
         "headers": [
           "Workflow",
           "Support",
-          "What you can do in Workday"
+          "What you can do in NeuralChroma"
         ],
         "rows": [
           [
@@ -222,7 +222,7 @@
         "headers": [
           "Workflow",
           "Support",
-          "What you can do in Workday"
+          "What you can do in NeuralChroma"
         ],
         "rows": [
           [
@@ -284,7 +284,7 @@
         "headers": [
           "Workflow",
           "Support",
-          "What you can do in Workday"
+          "What you can do in NeuralChroma"
         ],
         "rows": [
           [

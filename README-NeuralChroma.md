@@ -1,10 +1,10 @@
-# NeuralChroma — The AI-Age Image Studio (stable 1.5.3 and Workday 1.5.4-workday.1)
+# NeuralChroma — The AI-Age Image Studio (1.6.0)
 
 **NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, with changes in `app/paint/gimpbrushcore.{c,h}` and `app/paint/gimppaintcore.{c,h}`).
 
-## Using Workday
+## Using NeuralChroma 1.6
 
-Press **F1** for the built-in manual. [Workday on Mac](docs/manual/MANUAL.md#workday) covers the example files, shared sources, clipboard, indexed color, brushes, web slices and video. Check the [Photoshop compatibility reference](docs/manual/MANUAL.md#photoshop-compatibility) before exchanging files. Keep an editable XCF master.
+Press **F1** for the built-in manual. [What’s new in 1.6](docs/manual/MANUAL.md#workday) covers the example files, shared sources, clipboard, indexed color, brushes, web slices and video. Check the [Photoshop compatibility reference](docs/manual/MANUAL.md#photoshop-compatibility) before exchanging files. Keep an editable XCF master.
 
 ## License — GNU GPLv3+ (`GPL-3.0-or-later`)
 

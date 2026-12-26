@@ -1,14 +1,14 @@
 # Photoshop workflows in NeuralChroma
 
-**Mac desktop • 1.5.4-workday.1 · 37 workflows**
+**Mac desktop • NeuralChroma 1.6.0 · 37 workflows**
 
 The most consequential gap is **what stays editable after a PSD comes back from a collaborator**. A design can look right when opened and still have lost its type, adjustments or source artwork. For a job that needs an editable Photoshop handoff, keep the original PSD, save your NeuralChroma master as XCF, and inspect an exported copy before delivery.
 
 This guide covers the NeuralChroma desktop editor. **Available** means the named workflow can be completed here, subject to the limits in the row. **Partial** identifies a specific missing step or transfer limitation. **External** requires another application. **Out of scope** identifies Adobe-hosted services excluded from the standalone editor. Adobe links describe the corresponding Photoshop tools.
 
-## Workday update
+## Changes in 1.6
 
-This build has a separate application identity and profile, including plug-ins, preferences, recovery and Local Versions. It skips the public updater. Use a new Workday build to update it.
+NeuralChroma 1.6 uses the standard application identity and profile. When moving from the optional Workday preview, save any named versions you need as XCF files before opening them in NeuralChroma.
 
 Project packages preserve source names with numbered prefixes. The manifest records the source ID and referencing layers, including group names. Use the supplied map to relink same-named files. Crop, Trim, canvas offsets, scaling, flips and quarter turns move slices with the image. Content-Aware Scale uses the bounding box of surviving pixels when it resizes the canvas. The Web Slices dialog displays only visible portions. Saving names, quality or formats preserves the original bounds and off-canvas slices. Drawing a new rectangle replaces its bounds. Undo or extend the canvas to see hidden slices again. The limit of 64 includes hidden slices.
 
@@ -44,7 +44,7 @@ The native recovery rehearsal terminated the worker and confirmed that its recov
 
 ## Try the six earlier batches
 
-Open **Solstice Web.xcf** from the Workday build folder. Choose File → Web Slices to compare three file formats or export the saved crops. In Paths, edit **Solar disc** to reshape the vector mask or **Title arc** to move the lettering. The two captions share the **Folio** character style. Change the size of one, then choose **Layer → Character & Paragraph Styles** and redefine Folio to update the other. Switch between Golden hour and Blue hour in Comps. **File → Export Layer Comps** writes each selection into a new file without changing the current view.
+Open **Solstice Web.xcf** from the sample projects folder. Choose File → Web Slices to compare three file formats or export the saved crops. In Paths, edit **Solar disc** to reshape the vector mask or **Title arc** to move the lettering. The two captions share the **Folio** character style. Change the size of one, then choose **Layer → Character & Paragraph Styles** and redefine Folio to update the other. Switch between Golden hour and Blue hour in Comps. **File → Export Layer Comps** writes each selection into a new file without changing the current view.
 
 | Batch | Where to start | What to keep in mind |
 | --- | --- | --- |

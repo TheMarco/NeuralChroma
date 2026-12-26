@@ -90,7 +90,7 @@
       alt: 'NeuralChroma Export Studio showing options for layered documents, print and web output.',
       title: 'Honest Save vs. Layered PSD/PSB & Print Export Studio',
       caption:
-        'Workday supports layered RGB PSD and PSB at 8, 16 and 32 bits per channel. Keep an XCF master to preserve local edits and inspect the handoff report before delivery.',
+        'NeuralChroma 1.6 supports layered RGB PSD and PSB at 8, 16 and 32 bits per channel. Keep an XCF master to preserve local edits and inspect the handoff report before delivery.',
     },
   };
 

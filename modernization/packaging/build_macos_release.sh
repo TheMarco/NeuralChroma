@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packages a self-contained, verified macOS arm64 NeuralChroma 1.5.3 release bundle
+# Packages a self-contained, verified macOS arm64 NeuralChroma release bundle
 # (The AI-Age Image Studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8)
 # with zero-GTK gimp-next-worker, relocated libgimp* frameworks, compliance notices,
 # SHA-256 checksums, Bill of Materials JSON, and live standalone A15 verification.
@@ -10,11 +10,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
 export MACOSX_DEPLOYMENT_TARGET=15.0
-VERSION="1.5.3"
+VERSION="$(node -p 'require(process.argv[1]).version' "$REPO_ROOT/modernization/desktop/src-tauri/tauri.conf.json")"
 DISPLAY_NAME=NeuralChroma
 BUNDLE_ID=org.neuralchroma.studio
 XCF_RANK=Owner
 WORKDAY_RUNTIME="${2:-}"
+# Newer local SDKs can otherwise pull in a Homebrew runtime that requires
+# a newer macOS. This option selects only the verified third-party dylibs.
+RUNTIME_ARCHIVE="${WORKDAY_RUNTIME:-${NC_MAC_RUNTIME_ARCHIVE:-}}"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
@@ -92,8 +95,8 @@ for rel in "${GIMP_LIBS[@]}"; do
   chmod 755 "${APP_DIR}/Contents/Frameworks/${base}"
 done
 
-if [[ -n "$WORKDAY_RUNTIME" ]]; then
-  python3 "$REPO_ROOT/modernization/packaging/workday.py" runtime "$WORKDAY_RUNTIME" "$APP_DIR"
+if [[ -n "$RUNTIME_ARCHIVE" ]]; then
+  python3 "$REPO_ROOT/modernization/packaging/workday.py" runtime "$RUNTIME_ARCHIVE" "$APP_DIR"
 else
 # Copy GEGL and Babl plugin modules into Contents/Resources/{gegl,babl}-modules
 # (no dots in folder names so Apple codesign never mistakes them for nested bundles)
@@ -117,7 +120,7 @@ fi
 
 # Recursively bundle all non-system (Homebrew / build-tree) dylibs into Contents/Frameworks
 # so NeuralChroma.app runs on clean macOS machines with zero Homebrew dependencies installed.
-python3 - "${APP_DIR}" "${BUILD_DIR}" "$WORKDAY_RUNTIME" <<'PY'
+python3 - "${APP_DIR}" "${BUILD_DIR}" "$RUNTIME_ARCHIVE" <<'PY'
 import os, shutil, subprocess, sys
 from pathlib import Path
 
@@ -462,7 +465,7 @@ RUST_VER="$(rustc --version)"
 CLANG_VER="$(cc --version | head -n 1)"
 NODE_VER="$(node --version)"
 
-python3 - "${OUT_DIR}/RELEASE_BOM.json" "${VERSION}" "${ARCH}" "${GIT_REV}" "${RUST_VER}" "${CLANG_VER}" "${NODE_VER}" "${APP_DIR}" "${REPO_ROOT}/modernization/protocol/schemas/protocol-v1.schema.json" "${ACTUAL_MIN_MACOS}" <<'PY'
+python3 - "${OUT_DIR}/RELEASE_BOM.json" "${VERSION}" "${ARCH}" "${GIT_REV}" "${RUST_VER}" "${CLANG_VER}" "${NODE_VER}" "${APP_DIR}" "${REPO_ROOT}/modernization/protocol/schemas/protocol-v1.schema.json" "${ACTUAL_MIN_MACOS}" "$RUNTIME_ARCHIVE" "$REPO_ROOT" "$BUILD_DIR" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 out, ver, arch, rev, rust, clang, node, app_dir, proto_path, min_macos = sys.argv[1:11]
@@ -492,6 +495,12 @@ bom = {
         "Contents/Resources/PLATFORM_LIMITATIONS.md",
     ],
 }
+if sys.argv[11]:
+    sys.path.insert(0, str(Path(sys.argv[12]) / "modernization/packaging"))
+    from workday_runtime import verify_runtime
+    from workday import RUNTIME
+    bom["runtimeArchiveSHA256"] = RUNTIME
+    bom["dependencies"] = verify_runtime(Path(app_dir), Path(sys.argv[13]))
 Path(out).write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
 PY
 
