@@ -16,7 +16,7 @@ from test_worker_protocol import FIXTURES
 
 CATEGORIES = {"document", "session", "image", "layer", "mask", "text",
               "select", "paint", "opacity", "filter", "path", "history",
-              "export", "assist", "batch", "color", "projection", "shape", "edit"}
+              "export", "assist", "batch", "color", "projection", "shape", "edit", "channel", "smart"}
 CODECS = {"xcf": "gimp:xcf", "png": "gegl:png", "jpeg": "gegl:jpg",
           "webp": "gegl:webp", "tiff": "gegl:tiff", "hdr": "gegl:rgbe"}
 GRANTS = {"read:file", "write:destination", "edit:document", "read:document", "read:selection"}
@@ -52,9 +52,10 @@ def check_inventory(client):
 def check_commands(client):
     listed = client.call("session.commands")
     assert listed["protocol"] == 1
-    assert listed["count"] == len(listed["commands"]) >= 84
+    assert listed["count"] == len(listed["commands"]) >= 168
     commands = {entry["id"]: entry for entry in listed["commands"]}
     assert len(commands) == listed["count"]
+    assert {entry["category"] for entry in commands.values()} == CATEGORIES
     for cid, entry in commands.items():
         assert entry["version"] == 1, cid
         assert entry["category"] == cid.split(".")[0] and entry["category"] in CATEGORIES

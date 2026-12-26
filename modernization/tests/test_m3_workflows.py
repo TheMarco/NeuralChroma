@@ -15,7 +15,7 @@ from test_worker_protocol import HEADER, read_exact
 
 PNG = b"\x89PNG\r\n\x1a\n"
 ART = b"\xd0\x28\x40"
-EMPTY = dict(empty=True, x=0, y=0, width=0, height=0)
+EMPTY = dict(empty=True, canReselect=False, x=0, y=0, width=0, height=0)
 
 
 def illustration():
@@ -109,7 +109,8 @@ class Workflow:
 
 
 def sel_box(selection):
-    return {k: v for k, v in selection.items() if k != "contours"}
+    assert isinstance(selection["canReselect"], bool)
+    return {k: v for k, v in selection.items() if k not in ("contours", "canReselect")}
 
 
 def check_selection(client):
@@ -133,7 +134,9 @@ def check_selection(client):
     assert sel_box(client.state["selection"]) == dict(empty=False, x=40, y=30, width=160, height=120)
     assert len(client.state["selection"]["contours"]) == 1
     call("select.clear")
-    assert client.state["selection"] == EMPTY
+    assert client.state["selection"] == dict(EMPTY, canReselect=True)
+    call("select.reselect")
+    assert sel_box(client.state["selection"]) == dict(empty=False, x=40, y=30, width=160, height=120)
 
 
 def exercise(client, directory):
@@ -163,7 +166,7 @@ def exercise(client, directory):
     assert call("document.snapshot")["snapshot"] == initial
     call("select.contiguous", **target, x=0, y=0)
     selected = client.state
-    assert {k: v for k, v in selected["selection"].items() if k != "contours"} == dict(
+    assert sel_box(selected["selection"]) == dict(
         empty=False, x=0, y=0, width=240, height=180
     )
     assert len(selected["selection"]["contours"]) >= 1
