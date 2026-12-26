@@ -51,11 +51,13 @@ Choose **File → Asset Library & Project Package**. Add **Solstice - Blue.png**
 
 - **Filter** includes Filter Stacks, Puppet Warp, Vanishing Point and Face-Aware Liquify. Use an unlocked pixel layer for transforms. Face detection runs locally on portrait layers.
 - **Layer** includes Auto-Align Layers, Type on Path and New Artboard Group. **New Adjustment Layer** includes Channel Mixer and Selective Color.
-- **Layer → Smart Objects** includes perspective and linked file controls. Refresh links manually. XCF stores a cached copy up to 128 MiB per Smart Object source.
+- **Layer → Smart Objects** includes perspective and linked file controls. Refresh links manually. XCF stores a single cached copy up to 128 MiB for each distinct Smart Object source. Use this Workday build to reopen edited Smart Objects. Older builds may show only their rendered pixels.
 - Select **Brush** or **Pencil** on an RGB pixel layer. In the bottom toolbar change **RGB** to **Red**, **Green** or **Blue**. Use white to raise that component or black to lower it on existing pixels. Select **RGB** for regular painting.
 - **View → Mixer Brush** uses Wet for pickup and Paint mix for foreground color.
 
 ## Keep an editable master
+
+When you crop, trim or scale an image, the slices move with it. Saving the visible layout preserves off-canvas slices. Expand the canvas or undo the crop to reveal them.
 
 Use XCF for the original artwork, warp sources and pins, styles, path lettering, comps and slices. Inspect the PSD compatibility report before delivering a copy. Complex text, patterns and unsupported effects may use saved pixels. Check rendering in the receiving app. RGB and grayscale pixel data support floating point. Masks and previews use lower precision.
 
