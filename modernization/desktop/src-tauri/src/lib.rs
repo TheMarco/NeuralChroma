@@ -71,7 +71,7 @@ use mcp_auth::{
 };
 use prefs::{
     evaluate_startup_safe_mode, load_prefs, mark_startup_healthy_on_disk,
-    resolve_channel_config_dir, save_prefs, SafeModeStatus, WorkspacePrefs,
+    save_prefs, SafeModeStatus, WorkspacePrefs,
 };
 use recipes::{delete_recipe, load_recipes, portable_recipe_json, upsert_recipe, ExportRecipe};
 use recovery::{
@@ -443,6 +443,9 @@ pub(crate) fn select_platform_download_asset(
 
 #[tauri::command]
 async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    if cfg!(feature = "workday") {
+        return Err("Workday is updated manually and does not check public releases.".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let current = env!("CARGO_PKG_VERSION").to_string();
         let os = std::env::consts::OS.to_string();
@@ -2007,7 +2010,7 @@ fn resolve_config_and_channel(app: &AppHandle) -> (PathBuf, String) {
         .unwrap_or_else(|_| std::env::temp_dir().join("gimp-next-config"));
     let channel_env = std::env::var("GIMP_NEXT_CHANNEL").ok();
     let dir_env = std::env::var("GIMP_NEXT_CONFIG_DIR").ok();
-    resolve_channel_config_dir(base, channel_env.as_deref(), dir_env.as_deref())
+    prefs::build_config_dir(base, channel_env.as_deref(), dir_env.as_deref())
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
@@ -3395,7 +3398,7 @@ async fn get_diagnostics_report(app: AppHandle, state: State<'_, AppState>) -> R
         };
         Ok(json!({
             "appName": "NeuralChroma",
-            "appVersion": env!("CARGO_PKG_VERSION"),
+            "appVersion": app.package_info().version.to_string(),
             "channel": channel,
             "frozenSchemaVersion": 1,
             "safeMode": safe_mode,

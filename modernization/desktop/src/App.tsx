@@ -942,10 +942,12 @@ export const App: React.FC = () => {
   const [keyboardHelpOpen, setKeyboardHelpOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
+  const workday = safeMode?.channel === "workday";
+  const appVersion = workday ? "1.5.4-workday.1" : "1.5.3";
   const {
     updateDialogOpen, setUpdateDialogOpen, updateChecking, updateResult, updateError,
     install: updateInstall, handleCheckForUpdates, cancelPending, installOnQuit,
-  } = useSoftwareUpdates(prefs, prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false, checkForUpdates);
+  } = useSoftwareUpdates(prefs, !workday && prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false, checkForUpdates);
   const activeLocale = useMemo(
     () => resolveLocale(prefs.locale ?? "system"),
     [prefs.locale]
@@ -8978,18 +8980,6 @@ export const App: React.FC = () => {
     }
   }, [banner]);
 
-  // Wait for saved preferences and Safe Mode before making any background requests.
-  useEffect(() => {
-    if (!prefsLoaded || prefs.autoCheckUpdates === false || safeMode?.active !== false) return;
-    const check = () => void handleCheckForUpdates(false);
-    const timer = window.setTimeout(check, 3000);
-    const interval = window.setInterval(check, 6 * 60 * 60 * 1000);
-    return () => {
-      window.clearTimeout(timer);
-      window.clearInterval(interval);
-    };
-  }, [prefsLoaded, prefs.autoCheckUpdates, prefs.autoInstallUpdates, safeMode?.active, handleCheckForUpdates]);
-
   // Hook Macro Skill Recorder directly into protocol docCommand pipeline
   useEffect(() => {
     if (!isRecordingSkill) {
@@ -11849,7 +11839,7 @@ export const App: React.FC = () => {
         label: "Check for Updates…",
         category: "Help",
         synonyms: ["update", "updates", "upgrade", "new version", "latest release", "download"],
-        enabled: true,
+        enabled: !workday,
         run: () => void handleCheckForUpdates(true),
       },
       {
@@ -14633,7 +14623,7 @@ export const App: React.FC = () => {
       } else if (id === "view.metrics") setShowTelemetry((v) => !v);
       else if (id === "help.manual") setManualOpen(true);
       else if (id === "help.reportBug") openBugReport();
-      else if (id === "help.checkUpdates") void handleCheckForUpdates(true);
+      else if (id === "help.checkUpdates") workday ? setAboutOpen(true) : void handleCheckForUpdates(true);
       else if (id === "help.about") setAboutOpen(true);
       else if (id === "help.shortcuts") setKeyboardHelpOpen(true);
       else if (id === "help.diagnostics") setDiagnosticsOpen(true);
@@ -15015,7 +15005,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="brand-lockup brand-lockup-btn"
-                  title="About NeuralChroma — The AI-Age Image Studio (v1.5.3 · GPL-3.0-or-later)"
+                  title={`About NeuralChroma — The AI-Age Image Studio (v${appVersion} · GPL-3.0-or-later)`}
                   aria-label="About NeuralChroma"
                   onClick={() => setAboutOpen(true)}
                 >
@@ -19473,7 +19463,8 @@ export const App: React.FC = () => {
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onOpenShortcuts={() => setKeyboardHelpOpen(true)}
         onOpenManual={() => setManualOpen(true)}
-        onCheckUpdates={() => void handleCheckForUpdates(true)}
+        appVersion={appVersion}
+        onCheckUpdates={workday ? undefined : () => void handleCheckForUpdates(true)}
         onReportBug={() => openBugReport()}
       />
 
@@ -19483,7 +19474,7 @@ export const App: React.FC = () => {
         initialTitle={bugReportSeed.title}
         initialSummary={bugReportSeed.summary}
         diagnosticsContext={{
-          appVersion: "1.5.3",
+          appVersion,
           osLabel: platformCaps?.os,
           archLabel: platformCaps?.arch,
           reducedGlass,
@@ -19497,7 +19488,7 @@ export const App: React.FC = () => {
       />
 
       <UpdateCheckDialog
-        open={updateDialogOpen}
+        open={!workday && updateDialogOpen}
         checking={updateChecking}
         result={updateResult}
         error={updateError}

@@ -20,6 +20,7 @@ import { openExternalUrl } from "../protocol";
 interface AboutDialogProps {
   open: boolean;
   gimpVersion?: string;
+  appVersion?: string;
   onClose: () => void;
   onOpenDiagnostics: () => void;
   onOpenShortcuts: () => void;
@@ -43,6 +44,7 @@ function launchExternal(url: string): void {
 export const AboutDialog: React.FC<AboutDialogProps> = ({
   open,
   gimpVersion = "3.2.8",
+  appVersion = "1.5.3",
   onClose,
   onOpenDiagnostics,
   onOpenShortcuts,
@@ -133,7 +135,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               <h1 id="about-neuralchroma-title" className="about-title">
                 NeuralChroma
               </h1>
-              <span className="about-ver-pill tabular">v1.5.3</span>
+              <span className="about-ver-pill tabular">v{appVersion}</span>
             </div>
             <p className="about-fullname">Half Chromatic Optics · Half Neural Machine</p>
             <p className="about-tagline">

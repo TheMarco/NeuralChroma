@@ -43,7 +43,7 @@ struct Target {
 
 fn target(app: &AppHandle, version: &str) -> Option<Target> {
     let state = app.state::<AppState>();
-    if cfg!(debug_assertions)
+    if cfg!(feature = "workday") || cfg!(debug_assertions)
         || !newer_stable(version)
         || ensure_safe_mode_evaluated(app, &state).active
         || state._instance_lock.lock().ok()?.is_none()
@@ -295,7 +295,7 @@ fn prepare(
 }
 
 fn allowed(prefs: &WorkspacePrefs, version: &str, automatic: bool) -> bool {
-    prefs.skipped_update_version != version
+    !cfg!(feature = "workday") && prefs.skipped_update_version != version
         && (!automatic || (prefs.auto_check_updates && prefs.auto_install_updates))
 }
 
@@ -384,6 +384,9 @@ pub(super) async fn prepare_update(
 }
 
 pub(super) fn install_on_exit(app: &AppHandle) {
+    if cfg!(feature = "workday") {
+        return;
+    }
     let updater = app.state::<Updater>();
     let Ok(mut queue) = updater.0.lock() else {
         return;
@@ -612,6 +615,13 @@ mod tests {
             "999.0.1.1",
         ] {
             assert!(!newer_stable(bad));
+        }
+        if cfg!(feature = "workday") {
+            prefs.auto_check_updates = true;
+            prefs.auto_install_updates = true;
+            assert!(!allowed(&prefs, version, true));
+            assert!(!allowed(&prefs, version, false));
+            return;
         }
         assert!(allowed(&prefs, version, true));
         prefs.auto_check_updates = false;

@@ -182,20 +182,25 @@ fn load_fallback_token(config_dir: &Path) -> Option<String> {
 }
 
 pub fn resolve_default_config_dir_no_tauri() -> PathBuf {
+    let identifier = if cfg!(feature = "workday") {
+        "org.neuralchroma.studio.workday"
+    } else {
+        "org.neuralchroma.studio"
+    };
     let base = if cfg!(target_os = "macos") {
         std::env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|h| h.join("Library/Application Support/org.neuralchroma.studio"))
+            .map(|h| h.join("Library/Application Support").join(identifier))
     } else if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .map(|a| a.join("org.neuralchroma.studio"))
+            .map(|a| a.join(identifier))
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|c| c.join("org.neuralchroma.studio"))
+            .map(|c| c.join(identifier))
     }
     .unwrap_or_else(|| std::env::temp_dir().join("gimp-next-config"));
 
@@ -203,7 +208,7 @@ pub fn resolve_default_config_dir_no_tauri() -> PathBuf {
     let dir_env = std::env::var("GIMP_NEXT_CONFIG_DIR")
         .or_else(|_| std::env::var("NEURALCHROMA_CONFIG_DIR"))
         .ok();
-    crate::prefs::resolve_channel_config_dir(base, channel_env.as_deref(), dir_env.as_deref()).0
+    crate::prefs::build_config_dir(base, channel_env.as_deref(), dir_env.as_deref()).0
 }
 
 #[derive(Clone, Debug)]

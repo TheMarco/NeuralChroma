@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useEffect, useCallback, useRef, useState } from "react";
 import { cancelUpdate, prepareUpdate, type UpdateCheckResult, type WorkspacePrefs } from "./protocol";
 
 export type InstallStatus =
@@ -82,6 +82,18 @@ export function useSoftwareUpdates(
     setInstall({ phase: "idle" });
     void cancelUpdate().catch((error) => setInstall({ phase: "failed", message: String(error) }));
   }, []);
+
+  // Wait for saved preferences and Safe Mode before making any background requests.
+  useEffect(() => {
+    if (!autoEnabled) return;
+    const check = () => void handleCheckForUpdates(false);
+    const timer = window.setTimeout(check, 3000);
+    const interval = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+    };
+  }, [autoEnabled, prefs.autoInstallUpdates, handleCheckForUpdates]);
 
   return {
     updateDialogOpen, setUpdateDialogOpen, updateChecking, updateResult, updateError,

@@ -648,7 +648,11 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 #[allow(dead_code)]
-pub(crate) const KEYCHAIN_SERVICE: &str = "org.neuralchroma.mcp";
+pub(crate) const KEYCHAIN_SERVICE: &str = if cfg!(feature = "workday") {
+    "org.neuralchroma.workday.mcp"
+} else {
+    "org.neuralchroma.mcp"
+};
 pub(crate) const KEYCHAIN_SENTINEL: &str = "__KEYCHAIN__";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ fn default_auto_expand_layer() -> bool {
 }
 
 fn default_auto_check_updates() -> bool {
-    true
+    !cfg!(feature = "workday")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,8 +102,8 @@ impl Default for WorkspacePrefs {
             layout_locked: false,
             auto_expand_layer: true,
             auto_start_agent_mcp: false,
-            auto_check_updates: true,
-            auto_install_updates: true,
+            auto_check_updates: default_auto_check_updates(),
+            auto_install_updates: default_auto_check_updates(),
             show_layer_boundary: false,
             skipped_update_version: String::new(),
             inspector_width: 320,
@@ -117,6 +117,10 @@ impl Default for WorkspacePrefs {
 
 impl WorkspacePrefs {
     pub fn sanitized(mut self) -> Self {
+        if cfg!(feature = "workday") {
+            self.auto_check_updates = false;
+            self.auto_install_updates = false;
+        }
         if self.schema_version == 0 {
             self.schema_version = 1;
         }
@@ -184,6 +188,20 @@ pub fn prefs_file_path(config_dir: &Path) -> PathBuf {
 
 fn startup_state_path(config_dir: &Path) -> PathBuf {
     config_dir.join("startup-state.json")
+}
+
+pub(crate) fn build_config_dir(
+    base: PathBuf,
+    channel: Option<&str>,
+    explicit: Option<&str>,
+) -> (PathBuf, String) {
+    if cfg!(feature = "workday") {
+        // An inherited stable launch environment must never select its profile.
+        let root = explicit.map(str::trim).filter(|s| !s.is_empty())
+            .map(PathBuf::from).unwrap_or(base);
+        return (root.join("channel-workday"), "workday".into());
+    }
+    resolve_channel_config_dir(base, channel, explicit)
 }
 
 /// Isolates settings/recovery directories per release channel (dev / beta / rc / stable)
@@ -410,6 +428,25 @@ mod tests {
         assert_eq!(s4.reason.as_deref(), Some("explicit_flag"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_profile_respects_release_boundary() {
+        let base = PathBuf::from("default");
+        let (dir, channel) = build_config_dir(base, Some("stable"), Some("shared"));
+        let mut prefs = WorkspacePrefs::default();
+        prefs.auto_install_updates = true;
+        prefs.auto_check_updates = true;
+        let prefs = prefs.sanitized();
+        if cfg!(feature = "workday") {
+            assert_eq!(dir, PathBuf::from("shared/channel-workday"));
+            assert_eq!(channel, "workday");
+            assert!(!prefs.auto_check_updates && !prefs.auto_install_updates);
+        } else {
+            assert_eq!(dir, PathBuf::from("shared"));
+            assert_eq!(channel, "stable");
+            assert!(prefs.auto_check_updates && prefs.auto_install_updates);
+        }
     }
 
     #[test]

@@ -5,6 +5,12 @@ license = "GPL-3.0-or-later"
 description = "NeuralChroma 1.5.3 Tauri 2 desktop studio powered by zero-GTK GNU GIMP 3.2.8 C worker"
 edition = "2021"
 
+[features]
+workday = []
+
+[profile.workday]
+inherits = "release"
+
 [lib]
 name = "gimp_next_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
