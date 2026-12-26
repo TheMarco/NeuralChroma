@@ -38,6 +38,11 @@ def check_large_link(client, td):
     print("XCF bytes with four instances", shared.stat().st_size)
     assert shared.stat().st_size < xcf.stat().st_size + 1024**2
     call("layer.delete", layerId=original)
+    call("layer.delete", layerIds=copies)
+    deleted = Path(td) / "deleted.xcf"
+    call("document.save", destPath=str(deleted))
+    assert deleted.stat().st_size < 1024**2
+    call("history.undo")
     for layer in copies:
         call("smart.rasterize", layerId=layer)
     released = Path(td) / "released.xcf"

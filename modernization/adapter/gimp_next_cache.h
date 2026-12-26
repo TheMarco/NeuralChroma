@@ -14,4 +14,5 @@ gchar *nc_cache_store (GimpImage *image, GBytes *bytes, gboolean undo);
 void nc_cache_import_legacy (GimpImage *image);
 void nc_cache_copy_referenced (GimpImage *from, GimpImage *to, gboolean undo);
 void nc_cache_prune (GimpImage *image);
-gboolean nc_has_cache (GimpImage *image);
+GPtrArray *nc_cache_watch_removals (GimpImage *image);
+void nc_cache_unwatch (GimpImage *image, GPtrArray *watched);

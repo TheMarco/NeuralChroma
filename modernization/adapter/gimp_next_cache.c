@@ -165,11 +165,33 @@ nc_cache_prune (GimpImage *image)
       }
 }
 
-gboolean
-nc_has_cache (GimpImage *image)
+/* Removal runs inside GIMP's own undo group. Observe it only during
+ * destructive commands, never during undo/redo. Starting an outer group
+ * before argument validation would dirty the image and clear redo on error. */
+static void
+layer_removed (GimpItem *item, GimpImage *image)
 {
-  g_auto (GStrv) names = gimp_image_parasite_list (image);
-  for (guint i = 0; names[i]; i++)
-    if (g_str_has_prefix (names[i], CACHE_PREFIX)) return TRUE;
-  return FALSE;
+  nc_cache_prune (image);
+}
+
+GPtrArray *
+nc_cache_watch_removals (GimpImage *image)
+{
+  g_autoptr (GList) layers = gimp_image_get_layer_list (image);
+  GPtrArray *watched = g_ptr_array_new_with_free_func (g_object_unref);
+  for (GList *l = layers; l; l = l->next)
+    if (gimp_item_parasite_find (l->data, SMART_META))
+      {
+        g_ptr_array_add (watched, g_object_ref (l->data));
+        g_signal_connect (l->data, "removed", G_CALLBACK (layer_removed), image);
+      }
+  return watched;
+}
+
+void
+nc_cache_unwatch (GimpImage *image, GPtrArray *watched)
+{
+  for (guint i = 0; i < watched->len; i++)
+    g_signal_handlers_disconnect_by_func (g_ptr_array_index (watched, i), layer_removed, image);
+  g_ptr_array_unref (watched);
 }

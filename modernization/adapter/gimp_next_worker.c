@@ -12777,19 +12777,14 @@ run_with_damage (Request           *r,
       clear_mode_preview_baselines (r->doc, TRUE);
       flush_projection (r->doc->image);
     }
-  if ((str_eq (r->command, "layer.delete") || str_eq (r->command, "layer.mergeDown") ||
-       spec->run == merge_visible_cmd || spec->run == merge_selected_cmd ||
-       spec->run == flatten_image_cmd || spec->run == crop_image) &&
-      nc_has_cache (r->doc->image))
+  if (str_eq (r->command, "layer.delete") || str_eq (r->command, "layer.mergeDown") ||
+      str_eq (r->command, "layer.rasterize") || spec->run == merge_visible_cmd || spec->run == merge_selected_cmd ||
+      spec->run == flatten_image_cmd || spec->run == crop_image)
     {
       GimpImage *image = r->doc->image;
-      GimpUndoType group = spec->run == crop_image ? GIMP_UNDO_GROUP_IMAGE_CROP :
-                           str_eq (r->command, "layer.delete") ? GIMP_UNDO_GROUP_IMAGE_ITEM_REMOVE :
-                           GIMP_UNDO_GROUP_IMAGE_LAYERS_MERGE;
-      gboolean started = gimp_image_undo_group_start (image, group, NULL);
+      GPtrArray *watched = nc_cache_watch_removals (image);
       ok = spec->run (r);
-      if (ok) nc_cache_prune (image);
-      if (started) gimp_image_undo_group_end (image);
+      nc_cache_unwatch (image, watched);
     }
   else
     ok = spec->run (r);
