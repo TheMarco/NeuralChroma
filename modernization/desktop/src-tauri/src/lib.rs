@@ -5,6 +5,7 @@ mod agent_server;
 mod assist;
 mod automation;
 mod command_schemas;
+mod mcp_catalog;
 mod commands;
 mod formats;
 mod psd_edit;

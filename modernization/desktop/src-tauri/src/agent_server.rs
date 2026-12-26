@@ -608,6 +608,13 @@ pub fn resolve_preferred_binary_path() -> String {
 // --- Compact Scene Graph & Set-of-Mark Annotated Preview Renderer (Pure Rust!) ---
 
 pub fn compact_scene_graph(snapshot: &Value) -> Value {
+    fn copy_fields(from: &Value, to: &mut Value, fields: &[&str]) {
+        for &key in fields {
+            if let Some(value) = from.get(key) {
+                to[key] = value.clone();
+            }
+        }
+    }
     fn summarize_layers(arr: &[Value], counter: &mut usize) -> Vec<Value> {
         let mut out = Vec::new();
         for node in arr {
@@ -630,6 +637,18 @@ pub fn compact_scene_graph(snapshot: &Value) -> Value {
                 "clipped": node.get("clipped").and_then(Value::as_bool).unwrap_or(false),
                 "hasMask": node.get("hasMask").and_then(Value::as_bool).unwrap_or(false),
             });
+            if let Some(smart) = node.get("smartObject").filter(|o| o.is_object()) {
+                // Linked filenames and cached file bytes are private to the desktop.
+                let mut summary = json!({"linked": smart["linkedFile"].as_str().is_some_and(|s| !s.is_empty())});
+                copy_fields(smart, &mut summary, &["id", "version", "format", "sourceWidth", "sourceHeight", "quad"]);
+                item["smartObject"] = summary;
+            }
+            copy_fields(node, &mut item, &["vectorMask", "hasFilterMask", "filterMaskVersion", "artboard"]);
+            if let Some(fill) = node.get("fillSource").filter(|o| o.is_object()) {
+                let mut summary = json!({});
+                copy_fields(fill, &mut summary, &["kind", "color", "color2", "angle", "scale"]);
+                item["fillSource"] = summary;
+            }
             if let Some(txt) = node.get("text") {
                 item["text"] = txt.clone();
             }
@@ -672,20 +691,45 @@ pub fn compact_scene_graph(snapshot: &Value) -> Value {
         .map(|a| summarize_layers(a, &mut mark_counter))
         .unwrap_or_default();
 
-    json!({
+    let mut graph = json!({
         "document": snapshot.get("document"),
         "incarnation": snapshot.get("incarnation"),
         "revision": snapshot.get("revision"),
         "name": snapshot.get("name"),
         "width": snapshot.get("width"),
         "height": snapshot.get("height"),
-        "baseType": snapshot.get("baseType"),
+        "baseType": snapshot["colorProfile"].get("baseType").or_else(|| snapshot.get("baseType")),
         "precision": snapshot.get("precision"),
         "colorProfile": snapshot.get("colorProfile").and_then(|c| c.get("name")),
         "selection": snapshot.get("selection"),
         "history": snapshot.get("history"),
         "layers": layers
-    })
+    });
+    if let Some(colors) = snapshot["colorProfile"].get("indexedColors") {
+        graph["indexedColors"] = colors.clone();
+    }
+    for (key, fields) in [
+        ("webSlices", &["id", "name", "x", "y", "width", "height", "format", "quality"][..]),
+        ("layerComps", &["id", "name", "visibility", "position", "appearance"]),
+        ("alphaChannels", &["id", "name", "visible", "locked"]),
+        ("historySnapshots", &["id", "name", "revision"]),
+        ("typeStyles", &["id", "kind", "name"]),
+        ("paths", &["id", "name", "visible"]),
+    ] {
+        if let Some(entries) = snapshot[key].as_array().filter(|a| !a.is_empty()) {
+            graph[key] = Value::Array(entries.iter().map(|v| {
+                let mut item = json!({});
+                copy_fields(v, &mut item, fields);
+                if key == "alphaChannels" && v["plate"].is_object() {
+                    let mut plate = json!({});
+                    copy_fields(&v["plate"], &mut plate, &["mode", "index", "setId", "colorHex", "solidity"]);
+                    item["plate"] = plate;
+                }
+                item
+            }).collect());
+        }
+    }
+    graph
 }
 
 /// Downscales RGBA8 image to fit `max_edge`, draws Set-of-Mark numbered bounding boxes onto pixels,
@@ -1110,7 +1154,8 @@ pub fn mcp_server_instructions() -> &'static str {
      3. For layer targets use an exact layerId, a case-insensitive layer name, \"active\", \"$activeLayer\", \"top\", or \"bottom\". Only inside `neuralchroma_batch_execute`, use `$lastLayer` for the most recent layerId returned by a successful step in that batch.\n\
      4. Pass `\"returnPreview\": true` on any editing tool to receive the updated scene graph AND an inline PNG preview in the same turn.\n\
      5. Call `neuralchroma_describe_command` for native command schemas and Vision shortcuts. In `neuralchroma_batch_execute`, step data omits `snapshot` and `dirtyRegions`. Use `\"atomic\": true` to roll back undoable edits on failure.\n\
-     6. Security sandbox: direct host filesystem paths are blocked for external agents; transfer images cleanly via base64 (`neuralchroma_add_image_layer` / `neuralchroma_export_preview`)."
+     6. To discover safe edits, set batchOnly to true in neuralchroma_describe_command and check mcp.atomic. Use layer.duplicate for shared Smart Object instances and smart.copy for independent contents. Inspect webSlices, layerComps and indexedColors before changing them.\n\
+     7. Clipboard, packaging, video rendering and file pickers require interactive use. Security sandbox: direct host filesystem paths are blocked for external agents; transfer images cleanly via base64 (`neuralchroma_add_image_layer` / `neuralchroma_export_preview`)."
 }
 
 pub fn build_mcp_resources_list() -> Vec<Value> {
@@ -1130,7 +1175,7 @@ pub fn build_mcp_resources_list() -> Vec<Value> {
         json!({
             "uri": "neuralchroma://reference/commands.json",
             "name": "NeuralChroma Protocol v1 Command Reference",
-            "description": "Complete categorized parameter reference and JSON examples for all 120 native GIMP 3.2.8 engine commands + 4 Vision shortcuts.",
+            "description": "Searchable command reference for native editing and Vision, with batch permissions, rollback support and examples.",
             "mimeType": "application/json"
         }),
         json!({
@@ -1772,11 +1817,12 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_describe_command",
-            "description": "Returns exact parameter schemas, types, defaults, return fields, and copy-paste JSON examples for ALL 120 native GIMP 3.2.8 commands + 4 Vision shortcuts (filterable by keyword such as 'path', 'paint', 'style', 'gradient', 'shape', 'group', 'adjustment', 'select').",
+            "description": "Search worker commands and Vision shortcuts by menu term or command ID. Includes argument schemas, examples, batch access and atomic rollback support. Try 'shared smart object', 'ABR', 'web slices' or 'indexed color'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional search filter (matches command name, category, summary, and argument names)" }
+                    "query": { "type": "string", "description": "Search by command, category, menu terms or argument names" },
+                    "batchOnly": { "type": "boolean", "default": false, "description": "Only return commands usable in a document batch" }
                 }
             }
         }),
@@ -1844,8 +1890,10 @@ pub fn build_mcp_tools_list(skills: &[SavedAgentSkill]) -> Vec<Value> {
         }),
         json!({
             "name": "neuralchroma_list_commands",
-            "description": "Lists the live worker registry, effects and required grants. Use neuralchroma_describe_command for arguments, return fields and external agent restrictions.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Lists the live worker registry, effects, required grants, MCP access and atomic rollback policy. Use neuralchroma_describe_command for arguments and examples.",
+            "inputSchema": { "type": "object", "properties": {
+                "batchOnly": { "type":"boolean", "default":false, "description":"Only return native commands usable in a document batch" }
+            } }
         }),
         json!({
             "name": "neuralchroma_vision_action",
@@ -3163,7 +3211,7 @@ mod tests {
     }
 
     #[test]
-    fn describe_command_covers_100_percent_of_all_120_worker_commands_and_29_mcp_tools() {
+    fn describe_command_covers_worker_commands_and_mcp_tools() {
         let all = describe_protocol_commands(None);
         let cmds = all["commands"].as_array().expect("commands array");
         let documented: std::collections::HashSet<&str> = cmds

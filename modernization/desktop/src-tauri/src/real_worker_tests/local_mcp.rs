@@ -1207,3 +1207,160 @@ fn round10_mcp_binding_identity_and_cancelled_launch() {
         .contains("CANCELLED"));
     assert!(worker::Operation::begin(&docs, "layer.exportPng").is_err());
 }
+
+#[test]
+fn real_worker_mcp_discovery_matches_access_and_edits_shared_artwork() {
+    let (host, snap) = wave2_document(json!({"width":64,"height":48,"background":"white"}));
+    let worker = Arc::new(host);
+    let agent = Arc::new(agent_server::AgentServerManager::new());
+    let call = |tool, args| mcp_test_call(&worker, &agent, "studio", tool, args);
+    let data = |tool, args| {
+        let result = call(tool, args);
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let listing = data("neuralchroma_list_commands", json!({"batchOnly":true}));
+    let names: std::collections::BTreeSet<_> = listing["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listing["count"], names.len());
+    for meta in registry::COMMANDS
+        .iter()
+        .filter(|m| m.vision_action.is_none())
+    {
+        let allowed = meta.json_allowed
+            && !meta.external_file_blocked
+            && validate_document_scope(meta.name).is_ok();
+        assert_eq!(names.contains(meta.name), allowed, "{}", meta.name);
+    }
+    let describe = |query: &str| {
+        data(
+            "neuralchroma_describe_command",
+            json!({"query":query, "batchOnly":true}),
+        )
+    };
+    let shared = describe("shared smart object");
+    assert!(shared["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["command"] == "layer.duplicate" && c["mcp"]["atomic"] == "supported"));
+    assert_eq!(describe("smart.link")["matchCount"], 0);
+    assert_eq!(
+        describe("image.convertMode")["commands"][0]["mcp"]["atomic"],
+        "conditional"
+    );
+    let target = json!({"document":snap["document"],"incarnation":snap["incarnation"]});
+    let scene = || data("neuralchroma_scene_graph", target.clone());
+    let root = scene()["layers"][0]["id"].clone();
+    let batch = |steps: Value| {
+        let mut args = target.clone();
+        args["steps"] = steps;
+        data("neuralchroma_batch_execute", args)
+    };
+    let example = |cmd: &str| {
+        let info = describe(cmd);
+        info["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["command"] == cmd)
+            .unwrap()["example"]
+            .clone()
+    };
+    batch(
+        json!([example("document.slices"),example("document.layerComp"),
+        {"command":"smart.convert","arguments":{"layerIds":[root]}},
+        {"command":"layer.duplicate","arguments":{"layerId":"$lastLayer"}},
+        {"command":"smart.copy","arguments":{"layerId":"$lastLayer"}}]),
+    );
+    let graph = scene();
+    assert_eq!(graph["webSlices"][0]["name"], "Hero");
+    assert_eq!(graph["layerComps"][0]["name"], "Alternative");
+    let ids: Vec<_> = graph["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["smartObject"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        2
+    );
+    for command in [
+        "smart.link",
+        "paint.exportAbr",
+        "edit.copyToPng",
+        "layer.pastePng",
+        "document.exportRegion",
+        "clipboard.read",
+    ] {
+        let mut args = target.clone();
+        args["atomic"] = json!(true);
+        args["steps"] = json!([{"command":command,"arguments":{}}]);
+        let error = call("neuralchroma_batch_execute", args);
+        assert_eq!(error["isError"], true, "{command}: {error}");
+    }
+    assert_eq!(scene()["revision"], graph["revision"]);
+}
+
+#[test]
+fn compact_mcp_graph_omits_private_source_paths_and_tile_payloads() {
+    let graph = agent_server::compact_scene_graph(&json!({
+        "colorProfile":{"indexedColors":["#101010","#ffffff"]},
+        "layers":[{"smartObject":{"linkedFile":"/private/source.psd","format":"psd","id":"logo"},
+        "fillSource":{"kind":"pattern","tile":"private bytes"}}],
+        "alphaChannels":[{"id":"spot","plate":{"mode":"spot","profile":"/private/p.icc"}}]
+    }));
+    assert!(!graph.to_string().contains("private"));
+    assert_eq!(graph["layers"][0]["smartObject"]["linked"], true);
+    assert_eq!(graph["alphaChannels"][0]["plate"]["mode"], "spot");
+    assert_eq!(graph["indexedColors"][0], "#101010");
+}
+
+#[test]
+fn real_worker_mcp_filter_and_palette_workflow_uses_discovered_examples() {
+    let (host, snap) = wave2_document(json!({"width":32,"height":24,"background":"white"}));
+    let worker = Arc::new(host);
+    let agent = Arc::new(agent_server::AgentServerManager::new());
+    let call = |tool, args| {
+        let response = mcp_test_call(&worker, &agent, "colors", tool, args);
+        assert_eq!(response["isError"], false, "{response}");
+        serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let target = json!({"document":snap["document"],"incarnation":snap["incarnation"]});
+    let scene = || call("neuralchroma_scene_graph", target.clone());
+    let active = scene()["layers"][0]["id"].clone();
+    assert!(active.is_string());
+    let examples = call("neuralchroma_describe_command", json!({"batchOnly":true}));
+    let run = |cmd: &str, layer: &Value| {
+        let mut example = examples["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["command"] == cmd)
+            .unwrap()["example"]
+            .clone();
+        if example["arguments"]["layerId"] == "$activeLayer" {
+            example["arguments"]["layerId"] = layer.clone();
+        }
+        let mut args = target.clone();
+        args["steps"] = json!([example]);
+        call("neuralchroma_batch_execute", args)
+    };
+    run("filter.applyStack", &active);
+    assert_eq!(
+        scene()["layers"][0]["filters"][0]["op"],
+        "gegl:invert-gamma"
+    );
+    run("image.previewIndexed", &active);
+    run("image.convertMode", &active);
+    let indexed = scene();
+    assert_eq!(indexed["baseType"], "indexed");
+    let colors = indexed["indexedColors"].as_array().unwrap();
+    assert!(!colors.is_empty() && colors.len() <= 32);
+}

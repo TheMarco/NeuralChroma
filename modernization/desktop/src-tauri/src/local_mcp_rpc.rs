@@ -1251,7 +1251,7 @@ pub(super) fn handle_neuralchroma_mcp_rpc(
                 }),
                 "neuralchroma_describe_command" => {
                     let query = args.get("query").and_then(Value::as_str);
-                    let desc = agent_server::describe_protocol_commands(query);
+                    let desc = crate::command_schemas::describe_filtered(query, args["batchOnly"] == true);
                     Ok(vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&desc).unwrap_or_default() })])
                 }
                 "neuralchroma_export_preview" => resolve_doc().and_then(|binding| {
@@ -1350,7 +1350,8 @@ pub(super) fn handle_neuralchroma_mcp_rpc(
                 }),
                 "neuralchroma_list_commands" | "aimp_list_commands" => {
                     let res = session_request("session.commands", json!({}));
-                    res.map(|(_, env)| {
+                    res.map(|(_, mut env)| {
+                        crate::mcp_catalog::annotate_list(&mut env["data"], args["batchOnly"] == true);
                         vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&env["data"]).unwrap_or_default() })]
                     })
                 }

@@ -128,7 +128,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "smart.copy", "layer", true, true, true,
-            "Duplicate a Smart Object with an independent source.",
+            "Duplicate a Smart Object with an independent source. For a shared instance use layer.duplicate.",
             json!({"layerId": "string"}),
             "{ layerId, snapshot, dirtyRegions }", json!({"layerId": "layer-1"}),
         ),
@@ -185,7 +185,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "filter.applyStack", "filter", true, true, true,
             "Add a stack of editable filters in one undo group.",
-            json!({"layerId": "string", "filters": "1 to 32 filter objects, top first", "maskFromLayer":"optional source layer ID to copy coverage"}), "{ snapshot, dirtyRegions }", json!({}),
+            json!({"layerId":"string","filters":"1..32 objects with operation and properties, top first","maskFromLayer":"optional source layer ID to copy coverage"}),
+            "{ snapshot, dirtyRegions }", json!({"layerId":"$activeLayer","filters":[{"operation":"gegl:invert-gamma","properties":{}}]}),
         ),
         cmd_entry(
             "document.exportComp", "document", false, false, false,
@@ -194,8 +195,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "paint.captureTip", "paint", false, false, true,
-            "Sample visible darkness and selection coverage for a brush tip.",
-            json!({}), "{ result }", json!({}),
+            "Sample visible darkness and selection coverage for a brush tip. Use the mask with paint.begin brushPreset. File import and export stay in the editor.",
+            json!({}), "{ width, height, mask (base64 coverage) }", json!({}),
         ),
         cmd_entry(
             "paint.exportAbr", "paint", false, false, false,
@@ -210,7 +211,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "layer.artboard", "layer", true, true, true,
             "Create a clipped layer group with fixed frame bounds.",
-            json!({"name": "string", "x": "int", "y": "int", "width": "int", "height": "int", "layerId": "optional artwork"}), "{ snapshot, dirtyRegions }", json!({}),
+            json!({"name": "string", "x": "int", "y": "int", "width": "positive int", "height": "positive int", "layerId": "optional artwork"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"name":"Cover","x":0,"y":0,"width":16,"height":16}),
         ),
         cmd_entry(
             "image.plates", "image", true, true, true,
@@ -235,7 +237,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "document.slices", "document", true, true, true,
             "Store web slices with the XCF document.",
-            json!({"slices": "array"}), "{ snapshot, dirtyRegions }", json!({}),
+            json!({"slices":"All visible slices, 0..64. Each has a unique nonempty id (<=128 bytes), name (<=512 bytes), integer x,y,width,height inside the canvas, format png|jpeg|webp and quality 1..100. Preserve IDs when renaming or changing quality. Omitted visible slices are removed. Hidden slices stay in the document."}),
+            "{ snapshot, dirtyRegions }", json!({"slices":[{"id":"hero","name":"Hero","x":0,"y":0,"width":16,"height":16,"format":"png","quality":90}]}),
         ),
         cmd_entry(
             "document.layerComp", "document", true, true, true,
@@ -669,7 +672,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.duplicate", "layer", true, true, true,
-            "Duplicate one or more layers or groups in a single undo step (including masks, filters, and parasites).",
+            "Duplicate layers or groups with masks and filters in one undo step. A Smart Object becomes a shared instance. Use smart.copy for independent contents.",
             json!({ "layerId": "string?", "layerIds": "string[]? (multi-layer single undo)", "dx": "int? (-32768..32768)", "dy": "int? (-32768..32768)" }),
             "{ layerId, layerIds, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
@@ -1628,8 +1631,24 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
 }
 
 pub fn describe_protocol_commands(query: Option<&str>) -> Value {
-    let catalog = all_protocol_command_schemas();
+    describe_filtered(query, false)
+}
+
+pub(crate) fn describe_filtered(query: Option<&str>, batch_only: bool) -> Value {
+    let mut catalog = all_protocol_command_schemas();
+    for entry in &mut catalog {
+        let command = entry["command"].as_str().unwrap_or_default();
+        let access = crate::mcp_catalog::access(command);
+        let aliases = crate::mcp_catalog::aliases(command);
+        entry["mcp"] = access;
+        if !aliases.is_empty() {
+            entry["keywords"] = json!(aliases);
+        }
+    }
     let total_documented = catalog.len();
+    if batch_only {
+        catalog.retain(|entry| entry["mcp"]["batchAllowed"] == true);
+    }
     let q_raw = query.map(str::trim).unwrap_or("");
     let tokens: Vec<String> = q_raw
         .to_ascii_lowercase()
@@ -1644,7 +1663,8 @@ pub fn describe_protocol_commands(query: Option<&str>) -> Value {
             .into_iter()
             .filter(|entry| {
                 let hay = format!(
-                    "{} {} {} {} {}",
+                    "{} {} {} {} {} {}",
+                    entry["keywords"].as_str().unwrap_or(""),
                     entry.get("command").and_then(Value::as_str).unwrap_or(""),
                     entry.get("category").and_then(Value::as_str).unwrap_or(""),
                     entry.get("summary").and_then(Value::as_str).unwrap_or(""),
@@ -1663,6 +1683,8 @@ pub fn describe_protocol_commands(query: Option<&str>) -> Value {
     json!({
         "query": q_raw,
         "totalDocumented": total_documented,
+        "batchOnly": batch_only,
+        "limits": crate::mcp_catalog::LIMITS,
         "matchCount": matches.len(),
         "tip": "Returns describe successful data before batch trimming. In neuralchroma_batch_execute, step data omits snapshot and dirtyRegions. Use layer names, active, $activeLayer, top or bottom as layer references. $lastLayer and $lastPath refer to the most recently created layer and path in this batch.",
         "commands": matches
