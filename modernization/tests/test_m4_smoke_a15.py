@@ -149,17 +149,29 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
                 stderr=subprocess.PIPE,
                 env=env,
             )
+            verify_workday = env.get("NC_VERIFY_WORKDAY") == "1"
+            profile = shared / "channel-workday"
+            # App setup creates this lock in the selected profile. Cold macOS
+            # runners can still be loading the GUI after the initial smoke window.
+            deadline = time.monotonic() + 30
             time.sleep(2.5)
+            if verify_workday:
+                while (app.poll() is None and time.monotonic() < deadline
+                       and not (profile / "neuralchroma.instance.lock").is_file()):
+                    time.sleep(0.1)
             rc = app.poll()
             assert rc is None, f"Desktop binary exited prematurely under clean profile: rc={rc}"
             app.terminate()
             _, err = app.communicate(timeout=5)
             assert err == b"", f"Desktop binary stderr under clean profile: {err!r}"
             assert tree_digest(stock_gimp_dir) == stock_before, "Desktop binary touched stock GIMP profile"
-            if env.get("NC_VERIFY_WORKDAY") == "1":
-                assert {p.name for p in shared.iterdir()} == {"workspace-prefs.json", "channel-workday"}
+            if verify_workday:
+                entries = {p.name for p in shared.iterdir()}
+                assert entries == {"workspace-prefs.json", "channel-workday"}, sorted(entries)
                 assert (shared / "workspace-prefs.json").read_text() == "stable profile sentinel"
-                assert any((shared / "channel-workday").iterdir()), "Workday profile was not initialized"
+                assert (profile / "neuralchroma.instance.lock").is_file(), (
+                    "Workday did not initialize its profile", sorted(p.name for p in profile.iterdir())
+                )
 
     print("A15_W1_W3_OFFLINE_CLEAN_PROFILE_SMOKE_PASS")
 
