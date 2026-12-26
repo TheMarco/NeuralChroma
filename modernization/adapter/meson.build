@@ -23,6 +23,7 @@ m1_worker_exe = executable('gimp-next-worker',
   adapter_sources,
   'gimp_next_worker.c',
   'gimp_next_png8.c',
+  'gimp_next_slices.c',
   include_directories: [ rootInclude, rootAppInclude ],
   c_args: [
     libapp_c_args,

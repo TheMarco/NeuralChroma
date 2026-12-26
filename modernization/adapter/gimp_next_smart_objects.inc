@@ -4,21 +4,34 @@
 #include "xcf/xcf.h"
 #include "gegl/gimp-gegl-apply-operation.h"
 
+/* Native XCF never crosses the 32 MiB IPC frame. Keep this below the
+ * 256 MiB per-parasite limit in app/xcf/xcf-load.c, including on reload. */
+#define SMART_XCF_LIMIT (128u * 1024 * 1024)
+
+static gpointer
+smart_resize_cache (gpointer data, gsize size)
+{
+  return size > SMART_XCF_LIMIT ? NULL : g_try_realloc (data, size);
+}
+
 static GBytes *
 smart_encode (Request   *r,
               GimpImage *image)
 {
-  g_autoptr (GOutputStream) out = g_memory_output_stream_new_resizable ();
+  g_autoptr (GOutputStream) out = g_memory_output_stream_new (NULL, 0, smart_resize_cache, g_free);
   g_autoptr (GError) error = NULL;
 
   if (! xcf_save_stream (image->gimp, image, out, NULL, NULL, &error))
     {
-      fail (r, "FAILED", error ? error->message : "Could not embed layer contents", "sourceDocument");
+      if (g_memory_output_stream_get_size (G_MEMORY_OUTPUT_STREAM (out)) >= SMART_XCF_LIMIT)
+        fail (r, "FRAME_TOO_LARGE", "Smart Object cache exceeds 128 MiB as XCF. Reduce source dimensions or flatten a copy.", "sourceDocument");
+      else
+        fail (r, "FAILED", error ? error->message : "Could not embed layer contents", "sourceDocument");
       return NULL;
     }
-  if (g_memory_output_stream_get_data_size (G_MEMORY_OUTPUT_STREAM (out)) > MAX_BINARY)
+  if (g_memory_output_stream_get_data_size (G_MEMORY_OUTPUT_STREAM (out)) > SMART_XCF_LIMIT)
     {
-      fail (r, "FRAME_TOO_LARGE", "Embedded contents exceed 32 MiB. Use Place Linked Asset.", "sourceDocument");
+      fail (r, "FRAME_TOO_LARGE", "Smart Object cache exceeds 128 MiB as XCF. Reduce source dimensions or flatten a copy.", "sourceDocument");
       return NULL;
     }
   return g_memory_output_stream_steal_as_bytes (G_MEMORY_OUTPUT_STREAM (out));
@@ -34,7 +47,7 @@ smart_decode (Request *r, GimpItem *item)
   g_autoptr (GError) error = NULL;
   GimpImage *image;
 
-  if (! bytes || size < 14 || size > MAX_BINARY || memcmp (bytes, "gimp xcf ", 9))
+  if (! bytes || size < 14 || size > SMART_XCF_LIMIT || memcmp (bytes, "gimp xcf ", 9))
     {
       fail (r, "INVALID_TARGET", "Missing or unsupported embedded document", "layerId");
       return NULL;

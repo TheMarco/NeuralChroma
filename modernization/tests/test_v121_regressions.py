@@ -917,7 +917,11 @@ def check_production_tools(client: Client, td: Path) -> None:
     check_dynamic_tips(client)
     check_rgb_paint(client)
     check_saved_warp_rig(client, td)
+    from test_workday_slices import check_workday_slices
+    from test_workday_patch import check_workday_patch
     check_web_regions(client, td)
+    check_workday_slices(client, td)
+    check_workday_patch(client, td)
     check_linked_design(client, td)
     check_mixer_brush(client, td)
     check_path_type_and_boards(client, td)

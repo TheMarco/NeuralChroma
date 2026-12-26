@@ -77,6 +77,26 @@ retouch_row (GeglBuffer *buffer, const Babl *format, gint x, gint y, gint w, gfl
                    GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
 }
 
+/* Work in the image's own transfer curve: routing linear samples through a
+ * gamma transfer would distort tone math on read and write-back. */
+static const Babl *
+retouch_format (GimpImage *image, GeglBuffer *pixels)
+{
+  gboolean linear = gimp_babl_trc (gimp_image_get_precision (image)) == GIMP_TRC_LINEAR;
+  return babl_format_with_space (linear ? "RGBA float" : "R'G'B'A float",
+                                 gegl_buffer_get_format (pixels));
+}
+
+/* Half and float channels carry HDR light; clamping the adaptation shift to
+ * [0,1] would destroy above-white and negative samples. Integer channels keep
+ * the historical clamp. Alpha always stays bounded inside retouch_mix. */
+static gboolean
+retouch_hdr (GimpImage *image)
+{
+  GimpComponentType ctype = gimp_image_get_component_type (image);
+  return ctype == GIMP_COMPONENT_TYPE_HALF || ctype == GIMP_COMPONENT_TYPE_FLOAT;
+}
+
 /* Estimate a per-channel tone correction on the outside of the actual
  * selection boundary. A defect inside the selection must not bias it. */
 static void
@@ -189,12 +209,13 @@ retouch_command (Request *r)
   g_autofree guint8 *stroke = NULL;
   g_autoptr (GeglBuffer) result = NULL;
   g_autofree gfloat *a = NULL, *b = NULL, *coverage = NULL;
-  gboolean painted = FALSE;
+  gboolean painted = FALSE, hdr;
   gint w;
 
   if (! layer) return FALSE;
   source = pixels = gimp_drawable_get_buffer (drawable);
-  format = babl_format_with_space ("R'G'B'A float", gegl_buffer_get_format (pixels));
+  hdr = retouch_hdr (r->doc->image);
+  format = retouch_format (r->doc->image, pixels);
   area = (GeglRectangle){ 0,0,gimp_item_get_width (item),gimp_item_get_height (item) };
   gimp_item_get_offset (item, &ox, &oy);
   if (json_object_has_member (r->args, "opacity") &&
@@ -258,7 +279,11 @@ retouch_command (Request *r)
           gfloat amount = opacity * (mask ? coverage[i] : 1) * (stroke ? stroke[j*w+i]/255.f : 1);
           if (amount <= 0) continue;
           if (patch && adaptation)
-            for (gint c = 0; c < 3; c++) b[4*i+c] = CLAMP (b[4*i+c]+shift[c],0,1);
+            for (gint c = 0; c < 3; c++)
+              {
+                gfloat v = b[4*i+c] + shift[c];
+                b[4*i+c] = hdr ? v : CLAMP (v, 0, 1);
+              }
           retouch_mix (a+4*i,b+4*i,amount);
           painted = TRUE;
         }
@@ -281,7 +306,7 @@ retouch_move (Request *r, GimpLayer *layer, const guint8 *repair)
   GimpChannel *sel = gimp_image_get_mask (image);
   GeglBuffer *pixels = gimp_drawable_get_buffer (drawable);
   GeglBuffer *mask = gimp_drawable_get_buffer (GIMP_DRAWABLE (sel));
-  const Babl *fmt = babl_format_with_space ("R'G'B'A float", gegl_buffer_get_format (pixels));
+  const Babl *fmt = retouch_format (image, pixels);
   const Babl *fish = babl_fish (babl_format ("R'G'B'A u8"), fmt);
   g_autoptr (GeglBuffer) result = NULL;
   g_autofree gfloat *a = NULL, *b = NULL, *coverage = NULL;

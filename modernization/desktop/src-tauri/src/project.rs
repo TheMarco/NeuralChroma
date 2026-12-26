@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Named versions are user-owned XCF files. They do not rotate with recovery checkpoints.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 
@@ -22,6 +22,82 @@ fn dependencies(nodes: &Value, paths: &mut BTreeSet<String>, fonts: &mut BTreeSe
             }
         }
         dependencies(&node["children"], paths, fonts);
+    }
+}
+
+fn sanitize_file_part(raw: &str, max: usize, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['_', '.']).to_owned();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn stable_source_id(source: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn collected_name(index: usize, path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artwork");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("dat");
+    format!(
+        "{:03}-{}.{}",
+        index + 1,
+        sanitize_file_part(stem, 48, "artwork"),
+        sanitize_file_part(ext, 10, "dat")
+    )
+}
+
+fn link_layers(nodes: &Value, ancestors: &mut Vec<String>, out: &mut BTreeMap<String, Vec<Value>>) {
+    for node in nodes.as_array().into_iter().flatten() {
+        let name = node["name"].as_str().unwrap_or("Untitled").to_string();
+        let mut position = ancestors.clone();
+        position.push(name.clone());
+        let human_path = position.join(" / ");
+        let smart = node["smartObject"]["id"].as_str();
+        for kind in ["link", "smartObject"] {
+            let source = if kind == "link" {
+                &node["link"]["path"]
+            } else {
+                &node["smartObject"]["linkedFile"]
+            };
+            if let Some(p) = source.as_str().filter(|p| !p.is_empty()) {
+                let entry = out.entry(p.to_string()).or_default();
+                let mut reference = json!({"layer": name, "path": human_path, "kind": kind});
+                if let Some(id) = node["id"].as_str() {
+                    reference["layerId"] = json!(id);
+                }
+                if let Some(id) = smart {
+                    reference["smartObject"] = json!(id);
+                }
+                if !entry.contains(&reference) {
+                    entry.push(reference);
+                }
+            }
+        }
+        ancestors.push(name);
+        link_layers(&node["children"], ancestors, out);
+        ancestors.pop();
     }
 }
 
@@ -206,6 +282,10 @@ pub(super) fn capture(
     if !chosen.is_empty() {
         fs::create_dir(staging.path().join("Links")).map_err(|e| e.to_string())?;
     }
+    let mut layer_refs: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if is_pack {
+        link_layers(&snap["layers"], &mut Vec::new(), &mut layer_refs);
+    }
     for (i, source) in links.iter().enumerate() {
         let path = Path::new(source);
         let name = path
@@ -218,8 +298,7 @@ pub(super) fn capture(
                     "Choose a regular local artwork file or deselect {name}."
                 ));
             }
-            let ext = path.extension().unwrap().to_string_lossy();
-            let rel = format!("Links/{:03}-Artwork.{ext}", i + 1);
+            let rel = format!("Links/{}", collected_name(i, path));
             let mut input = fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
             let mut output =
                 fs::File::create_new(staging.path().join(&rel)).map_err(|e| e.to_string())?;
@@ -229,7 +308,12 @@ pub(super) fn capture(
         } else {
             None
         };
-        files.push(json!({"file":name, "copy":copied}));
+        files.push(json!({
+            "file": name,
+            "id": stable_source_id(source),
+            "copy": copied,
+            "layers": layer_refs.get(source).cloned().unwrap_or_default(),
+        }));
     }
     let created = recovery::now_ms();
     let metadata = json!({"format":if is_pack {"nc-package-1"} else {"nc-version-1"},
@@ -240,10 +324,23 @@ pub(super) fn capture(
         let mut guide=String::from("Open Artwork.xcf in NeuralChroma. Keep Links next to it.\nThe XCF retains the original references. In File > Asset Library & Project Package, use Relink to choose a collected file when changing computers.\n\nLinked artwork\n");
         for f in &files {
             guide += &format!(
-                "{} → {}\n",
+                "{} [{}] → {}\n",
                 f["file"],
+                f["id"].as_str().unwrap_or("?"),
                 f["copy"].as_str().unwrap_or("Not collected")
             );
+            for layer in f["layers"].as_array().into_iter().flatten() {
+                guide += &format!(
+                    "  - {} ({}) [{}]",
+                    layer["layer"].as_str().unwrap_or("Untitled"),
+                    layer["path"].as_str().unwrap_or(""),
+                    layer["kind"].as_str().unwrap_or("link")
+                );
+                if let Some(smart) = layer["smartObject"].as_str() {
+                    guide += &format!(" Smart Object {smart}");
+                }
+                guide.push('\n');
+            }
         }
         guide += "\nInstall these typefaces separately if needed\n";
         for f in &fonts {
@@ -260,6 +357,50 @@ pub(super) fn capture(
     manifest.sync_all().map_err(|e| e.to_string())?;
     let root = staging.keep();
     Ok(json!({"folder":root,"path":project,"collected":chosen.len(),"fonts":fonts.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_basenames_stay_distinct_and_readable() {
+        let first = Path::new("/a/logo.png");
+        let second = Path::new("/b/logo.png");
+        let a = collected_name(0, first);
+        let b = collected_name(1, second);
+        assert_ne!(a, b);
+        for name in [&a, &b] {
+            assert!(name.contains("logo"), "{name}");
+            assert!(name.ends_with(".png"), "{name}");
+        }
+        assert!(a.starts_with("001-"));
+        assert!(b.starts_with("002-"));
+        assert_ne!(
+            stable_source_id("/a/logo.png"),
+            stable_source_id("/b/logo.png")
+        );
+    }
+
+    #[test]
+    fn duplicate_sources_share_identity_and_list_shared_layers() {
+        let layers = json!([
+            {"name": "Hero", "id": "l1", "link": {"path": "/a/tex.png"},
+             "smartObject": {"linkedFile": "/a/tex.png", "id": "so-7"}},
+            {"name": "Group", "children": [
+                {"name": "Hero copy", "id": "l2", "link": {"path": "/a/tex.png"},
+                 "smartObject": {"linkedFile": "", "id": "so-7"}},
+            ]},
+        ]);
+        let mut refs = BTreeMap::new();
+        link_layers(&layers, &mut Vec::new(), &mut refs);
+        assert_eq!(refs.len(), 1);
+        let entry = refs["/a/tex.png"].clone();
+        assert_eq!(entry.len(), 3);
+        assert!(entry.iter().any(|r| r["path"] == "Group / Hero copy"));
+        assert!(entry.iter().all(|r| r["smartObject"] == "so-7"));
+        assert_eq!(entry[2]["layerId"], "l2");
+    }
 }
 
 #[tauri::command]

@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Standalone larger-file regression for the native Smart Object cache."""
+import random
+import struct
+import zlib
+from pathlib import Path
+
+def check_large_link(client, td):
+    call = client.call
+    p=Path(td)/"source.png"
+    rng=random.Random(22)
+    size=3456
+    def chunk(tag, data):
+        return struct.pack(">I", len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
+    with p.open("wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0)))
+        z=zlib.compressobj(0)
+        for i in range(0,size,64):
+            f.write(chunk(b"IDAT",z.compress(b"".join(b"\0"+rng.randbytes(3*size) for _ in range(64)))))
+        f.write(chunk(b"IDAT",z.flush()))
+        f.write(chunk(b"IEND",b""))
+    base=call("document.create",width=96,height=80,background="white")["snapshot"]["layers"][0]["id"]
+    layer=call("smart.convert",layerIds=[base])["layerId"]
+    obj=client.state["layers"][0]["smartObject"]
+    call("smart.link",objectId=obj["id"],version=obj["version"],path=str(p))
+    xcf=Path(td)/"linked.xcf"
+    call("document.save",destPath=str(xcf))
+    print("XCF bytes", xcf.stat().st_size)
+    assert xcf.stat().st_size>32*1024**2
+    call("document.close")
+    p.rename(p.with_suffix(".offline"))
+    call("document.open",path=str(xcf))
+    obj=client.state["layers"][0]["smartObject"]
+    assert obj["linkedFile"]==str(p)
+    call("smart.link",objectId=obj["id"],version=obj["version"],embed=True)
+    call("document.openSmart",layerId=client.state["layers"][0]["id"])
+    assert client.state["width"]==size
+    print("linked cache reopened offline")

@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Workday web-slice layout persistence against the live gimp-next-worker binary.
+
+Covers: shrinking the canvas must not wipe surviving slices. Snapshots clip
+partially out-of-bounds slices to the canvas and omit fully off-canvas ones
+individually, preserving order and metadata. Strict validation stays in place
+for user save (document.slices) and export (document.exportRegion), including
+duplicates and sizes. Mirrors check_web_regions in test_v121_regressions.py.
+"""
+
+from pathlib import Path
+
+from test_m4_acceptance import Client
+
+
+def check_workday_slices(client: Client, td: Path) -> None:
+    call = client.call
+    base = call("document.create", width=50, height=42, background="white")["snapshot"]["layers"][0]["id"]
+    call("layer.fill", layerId=base, colorHex="#3388aa")
+    hero = dict(id="hero", name="Hero", x=4, y=3, width=22, height=20, format="png", quality=90)
+    edge = dict(id="edge", name="Edge", x=40, y=32, width=10, height=10, format="png", quality=90)
+    slices = [hero, edge]
+    call("document.slices", slices=slices)
+    assert client.state["webSlices"] == slices
+    # Strict user save still rejects overflow, duplicates and bad sizes.
+    call("document.slices", slices=[dict(hero, width=51)], error="INVALID_ARGUMENT")
+    call("document.slices", slices=[hero, dict(edge, id="hero")], error="INVALID_ARGUMENT")
+    call("document.slices", slices=[dict(hero, quality=0)], error="INVALID_ARGUMENT")
+    assert client.state["webSlices"] == slices
+    # Strict export still rejects out-of-bounds regions.
+    bounds = {k: hero[k] for k in ("x", "y", "width", "height", "format", "quality")}
+    call("document.exportRegion", destPath=str(td / "hero.png"), **bounds)
+    call("document.exportRegion", destPath=str(td / "bad.png"),
+         **dict(bounds, width=51), error="INVALID_ARGUMENT")
+    assert client.state["webSlices"] == slices
+    # Shrink so edge falls fully off-canvas: hero survives, edge is omitted.
+    cropped = call("image.crop", x=0, y=0, width=30, height=42)["snapshot"]
+    assert (cropped["width"], cropped["height"]) == (30, 42)
+    assert client.state["webSlices"] == [hero]
+    call("history.undo")
+    assert client.state["webSlices"] == slices
+    call("history.redo")
+    assert client.state["webSlices"] == [hero]
+    # Partial overlap is intersected with the canvas, order and metadata kept.
+    call("history.undo")
+    cropped = call("image.crop", x=0, y=0, width=45, height=42)["snapshot"]
+    assert (cropped["width"], cropped["height"]) == (45, 42)
+    clipped = [hero, dict(edge, width=5)]
+    assert client.state["webSlices"] == clipped
+    # Save preserves the surviving layout without editing it.
+    call("document.save", destPath=str(td / "workday.xcf"))
+    assert client.state["webSlices"] == clipped
+    call("document.close")
+    call("document.open", path=str(td / "workday.xcf"))
+    assert client.state["webSlices"] == clipped
+    # Strict writes still enforced after reopen.
+    call("document.slices", slices=[dict(hero, width=51)], error="INVALID_ARGUMENT")
+    call("document.slices", slices=[hero, dict(edge, id="hero")], error="INVALID_ARGUMENT")
+    assert client.state["webSlices"] == clipped
+    call("document.close")

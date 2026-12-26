@@ -1,54 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define NC_SLICES "nc-web-slices-v1"
 
-static gboolean
-web_rect (GimpImage *image, JsonObject *o, GeglRectangle *bounds)
-{
-  gint64 x, y, w, h, q;
-  const gchar *fmt = get_string (o,"format");
-  if (! (str_eq (fmt,"png") || str_eq (fmt,"jpeg") || str_eq (fmt,"webp")) ||
-      ! get_int (o,"quality",&q) || q < 1 || q > 100 ||
-      ! get_int (o,"x",&x) || x < 0 || x >= gimp_image_get_width (image) ||
-      ! get_int (o,"y",&y) || y < 0 || y >= gimp_image_get_height (image) ||
-      ! get_int (o,"width",&w) || w < 1 || w > gimp_image_get_width (image) - x ||
-      ! get_int (o,"height",&h) || h < 1 || h > gimp_image_get_height (image) - y)
-    return FALSE;
-  *bounds = (GeglRectangle) { x,y,w,h };
-  return TRUE;
-}
-
-static JsonArray *
-web_validated (GimpImage *image, JsonArray *list)
-{
-  g_autoptr (JsonArray) clean = json_array_new ();
-  if (json_array_get_length (list) > 64) return NULL;
-  for (guint i = 0; i < json_array_get_length (list); i++)
-    {
-      JsonObject *item;
-      const gchar *keys[] = {"id","name","x","y","width","height","format","quality"};
-      GeglRectangle b;
-      JsonObject *o = comp_object (list,i);
-      const gchar *name = o ? get_string (o,"name") : NULL;
-      const gchar *id = o ? get_string (o,"id") : NULL;
-      if (! name || ! *name || strlen (name) > 512 || ! id || ! *id ||
-          strlen (id) > 128 || ! web_rect (image,o,&b))
-        return NULL;
-      for (guint j = 0; j < i; j++)
-        if (str_eq (id,get_string (comp_object (list,j),"id"))) return NULL;
-      item = json_object_new ();
-      for (guint k = 0; k < G_N_ELEMENTS (keys); k++)
-        json_object_set_member (item,keys[k],json_node_copy (json_object_get_member (o,keys[k])));
-      json_array_add_object_element (clean,item);
-    }
-  return g_steal_pointer (&clean);
-}
+#include "gimp_next_slices.h"
 
 static JsonArray *
 snapshot_slices (GimpImage *image)
 {
   g_autoptr (JsonArray) list = document_list (image,NC_SLICES);
-  JsonArray *clean = web_validated (image,list);
-  return clean ? clean : json_array_new ();
+  return nc_web_slices (gimp_image_get_width (image), gimp_image_get_height (image), list, TRUE);
 }
 
 static gboolean
@@ -57,7 +16,8 @@ save_slices (Request *r)
   JsonNode *node = json_object_get_member (r->args,"slices");
   g_autoptr (JsonArray) clean = NULL;
   if (! node || ! JSON_NODE_HOLDS_ARRAY (node)) return invalid (r,"slices");
-  clean = web_validated (r->doc->image,json_node_get_array (node));
+  clean = nc_web_slices (gimp_image_get_width (r->doc->image), gimp_image_get_height (r->doc->image),
+                         json_node_get_array (node), FALSE);
   if (! clean) return invalid (r,"slices");
   document_store (r->doc->image,NC_SLICES,clean,TRUE);
   r->doc->revision++;
@@ -76,7 +36,8 @@ export_region (Request *r)
   gboolean ok;
   if (! dest || ! g_path_is_absolute (dest) || g_file_test (dest,G_FILE_TEST_EXISTS) ||
       g_file_test (dest,G_FILE_TEST_IS_SYMLINK)) return invalid (r,"destPath");
-  if (! web_rect (original->image,r->args,&b)) return invalid (r,"bounds");
+  if (! nc_web_rect (gimp_image_get_width (original->image), gimp_image_get_height (original->image),
+                     r->args, &b, FALSE)) return invalid (r,"bounds");
   if (id)
     {
       GimpLayer *layer = find_layer (original->image,id);
