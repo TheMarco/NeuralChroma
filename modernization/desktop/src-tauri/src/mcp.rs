@@ -9040,7 +9040,7 @@ for line in sys.stdin:
 mode, log, png = sys.argv[1:]
 def text(value): return {'type':'text','text':json.dumps(value)}
 def record(msg):
-    with open(log, 'a') as f: print(msg, file=f)
+    with open(log, 'a', newline='') as f: print(msg, file=f)
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
@@ -10661,7 +10661,7 @@ for line in sys.stdin:
         elif name == 'job_get':
             result = {'isError': True, 'content': [{'type':'text','text':'Job failed'}]}
         elif name == 'asset_download':
-            with open(dl_log, 'a') as f: print(req['params']['arguments']['asset_id'], file=f)
+            with open(dl_log, 'a', newline='') as f: print(req['params']['arguments']['asset_id'], file=f)
             result = {'content':[{'type':'image','mimeType':'image/png','data':full}]}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 "#;
@@ -11223,7 +11223,7 @@ for line in sys.stdin:
             let mock = r#"import json, sys
 log, full = sys.argv[1], sys.argv[2]
 def record(m):
-    with open(log, 'a') as f: print(m, file=f)
+    with open(log, 'a', newline='') as f: print(m, file=f)
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
@@ -11748,11 +11748,11 @@ for line in sys.stdin:
                 payload = {'job_id':jid,'status':'success','result':{'jobs':[]}}
         elif name == 'job_get':
             jid = args['job_id']
-            with open(sys.argv[2],'a') as log: print('polled',jid,file=log)
+            with open(sys.argv[2], 'a', newline='') as log: print('polled',jid,file=log)
             payload = {'id':jid,'status':'completed','result':{'asset_id':'asset_render_'+jid}}
             if jid == 'D': payload = {'id':'D','state':'failed','result':{'asset_id':'asset_bad_D'}}
         elif name == 'asset_download':
-            with open(sys.argv[2],'a') as log: print(args['asset_id'],file=log)
+            with open(sys.argv[2], 'a', newline='') as log: print(args['asset_id'],file=log)
             payload = {'image_url':sys.argv[1]}
         result = {'content':[text(payload)]}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -11835,7 +11835,7 @@ for line in sys.stdin:
     if 'id' not in req: continue
     result = {}
     if req['method'] == 'tools/call':
-        with open(sys.argv[1],'a') as log: print(req['params']['name'],file=log)
+        with open(sys.argv[1], 'a', newline='') as log: print(req['params']['name'],file=log)
         result = {'content':[{'type':'text','text':json.dumps({'upload':x})} for x in [{'parts':[]},{'id':'u1'}]]}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
 "#;
@@ -11976,9 +11976,9 @@ for line in sys.stdin:
             jid = args['job_id']
             blocks = [text({'job_id':'X','status':'completed','asset_id':'asset_foreign_X'}),
                       text({'job_id':jid,'status':'completed','asset_id':'asset_output_'+jid})]
-            with open(sys.argv[2], 'a') as log: print('polled', jid, file=log)
+            with open(sys.argv[2], 'a', newline='') as log: print('polled', jid, file=log)
         elif name == 'asset_download':
-            with open(sys.argv[2], 'a') as log: print(args['asset_id'], file=log)
+            with open(sys.argv[2], 'a', newline='') as log: print(args['asset_id'], file=log)
             blocks = [text({'image_url':sys.argv[1]})]
         result = {'content':blocks}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
@@ -12109,7 +12109,7 @@ for line in sys.stdin:
     if req['method'] == 'tools/call':
         name = req['params']['name']
         args = req['params']['arguments']
-        with open(sys.argv[2], 'a') as log: print(name, file=log)
+        with open(sys.argv[2], 'a', newline='') as log: print(name, file=log)
         if name == 'generate':
             result = {"content":[{"type":"text","text":"running model"}, text({"jobs":[
                 {"id":"job_A","status":"completed"},{"id":"job_B","status":"queued"}]})]}
@@ -12222,7 +12222,7 @@ for line in sys.stdin:
     if req['method'] == 'tools/call':
         name = req['params']['name']
         args = req['params']['arguments']
-        with open(sys.argv[2], 'a') as log: print(name, file=log)
+        with open(sys.argv[2], 'a', newline='') as log: print(name, file=log)
         result = {"status":"success","type":"image","src":sys.argv[1]}
         if name == 'generate':
             result['job'] = {"id":"job_42","status":"running"}
