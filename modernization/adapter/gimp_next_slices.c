@@ -3,22 +3,7 @@
 #include <string.h>
 #include "gimp_next_slices.h"
 
-static const gchar *
-get_string (JsonObject *o, const gchar *key)
-{
-  JsonNode *n = json_object_get_member (o, key);
-  return n && json_node_get_value_type (n) == G_TYPE_STRING ? json_node_get_string (n) : NULL;
-}
-
-static gboolean
-get_int (JsonObject *o, const gchar *key, gint64 *value)
-{
-  JsonNode *n = json_object_get_member (o, key);
-  if (!n || json_node_get_value_type (n) != G_TYPE_INT64)
-    return FALSE;
-  *value = json_node_get_int (n);
-  return TRUE;
-}
+#include "gimp_next_json.h"
 
 /* Stored rectangles may predate a resize. Intersect with the canvas
  * using subtraction to avoid overflow. New edits and exports stay strict. */
