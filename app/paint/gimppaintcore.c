@@ -159,6 +159,7 @@ static void
 gimp_paint_core_init (GimpPaintCore *core)
 {
   core->ID = global_core_ID++;
+  core->component_mask = GIMP_COMPONENT_MASK_ALL;
   core->undo_buffers = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                               NULL, g_object_unref);
   core->original_bounds = g_hash_table_new_full (g_direct_hash, g_direct_equal,
@@ -491,7 +492,8 @@ gimp_paint_core_start (GimpPaintCore     *core,
             }
 
           gimp_applicator_set_affect (applicator,
-                                      gimp_drawable_get_active_mask (iter->data));
+                                      gimp_drawable_get_active_mask (iter->data) &
+                                      core->component_mask);
           gimp_applicator_set_dest_buffer (applicator,
                                            gimp_drawable_get_buffer (iter->data));
         }
@@ -1274,7 +1276,7 @@ gimp_paint_core_paste (GimpPaintCore            *core,
 {
   gint               width  = gegl_buffer_get_width  (core->paint_buffer);
   gint               height = gegl_buffer_get_height (core->paint_buffer);
-  GimpComponentMask  affect = gimp_drawable_get_active_mask (drawable);
+  GimpComponentMask  affect = gimp_drawable_get_active_mask (drawable) & core->component_mask;
   GeglBuffer        *undo_buffer;
 
   undo_buffer = g_hash_table_lookup (core->undo_buffers, drawable);
@@ -1491,7 +1493,7 @@ gimp_paint_core_replace (GimpPaintCore            *core,
   width  = gegl_buffer_get_width  (core->paint_buffer);
   height = gegl_buffer_get_height (core->paint_buffer);
 
-  affect = gimp_drawable_get_active_mask (drawable);
+  affect = gimp_drawable_get_active_mask (drawable) & core->component_mask;
 
   if (! affect)
     return;

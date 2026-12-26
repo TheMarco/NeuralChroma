@@ -7,13 +7,28 @@ mod automation;
 mod command_schemas;
 mod commands;
 mod formats;
+mod psd_edit;
+mod psd_paths;
+mod delivery;
+mod press;
+mod plugin_pack;
+mod movie;
+mod psd_effects;
+mod psd_adjust;
+mod psd_placed;
+mod psd_type;
 mod llm;
+#[cfg(target_os = "macos")]
+mod macos_clipboard;
 mod vision;
+mod retarget;
+mod local_retarget;
 mod mcp;
 mod mcp_auth;
 mod prefs;
 mod recipes;
 mod recovery;
+mod project;
 mod svg_import;
 mod updates;
 mod worker;
@@ -3494,7 +3509,7 @@ async fn doc_command(
                     if !is_bg_cleanup {
                         let force_activate = matches!(
                             command.as_str(),
-                            "document.create" | "document.open" | "document.importImage"
+                            "document.create" | "document.open" | "document.importImage" | "document.duplicate" | "document.openSmart" | "document.openFilterMask"
                         );
                         let keep_lid = handles
                             .agent
@@ -3560,6 +3575,45 @@ async fn doc_command(
     }
 }
 
+// The instance map is only a preview. A click commits the chosen mask through
+// select.edge with the originating document, incarnation and base revision.
+#[tauri::command]
+async fn object_labels(
+    state: State<'_, AppState>, document: String, incarnation: u64, expected_session: String,
+    revision: i64, width: i32, height: i32, scale: f64,
+) -> Result<Response, String> {
+    validate_tile_rect(width, height, scale).map_err(host_error)?;
+    let worker = Arc::clone(&state.worker);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut files = TempFileGuard::default();
+        let dir = std::env::temp_dir();
+        let input = files.path(&dir, "nc-objects", "png");
+        let output = files.path(&dir, "nc-labels", "bin");
+        let (env, rgba, _) = worker.lock().map_err(|_| "Worker lock poisoned")?
+            .request_bound("projection.readRect", Some(&expected_session), Some(&document),
+                           Some(incarnation), Some(revision), json!({
+                               "x":0, "y":0, "width":width, "height":height, "scale":scale
+                           })).map_err(host_error)?;
+        if env["ok"] != true || rgba.len() != width as usize * height as usize * 4 ||
+           env["data"]["revision"].as_i64() != Some(revision) {
+            return Err("The document changed during object detection".to_owned());
+        }
+        image::save_buffer_with_format(&input, &rgba, width as u32, height as u32,
+            image::ExtendedColorType::Rgba8, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        let meta = vision::run_macos_helper(&|| Ok(()),
+            &["object-labels", &input.to_string_lossy(), &output.to_string_lossy()])?;
+        let w = meta["width"].as_u64().unwrap_or(0);
+        let h = meta["height"].as_u64().unwrap_or(0);
+        let mut bytes = std::fs::read(output).map_err(|e| e.to_string())?;
+        if !(1..=1536).contains(&w) || !(1..=1536).contains(&h) || bytes.len() != (w*h) as usize {
+            return Err("Invalid object map".to_owned());
+        }
+        bytes.extend_from_slice(&(w as u16).to_le_bytes());
+        bytes.extend_from_slice(&(h as u16).to_le_bytes());
+        Ok(Response::new(bytes))
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn projection_tile(
@@ -3572,6 +3626,7 @@ async fn projection_tile(
     width: i32,
     height: i32,
     scale: Option<f64>,
+    mask_view: Option<serde_json::Value>,
 ) -> Result<Response, String> {
     let resolved_scale = scale.unwrap_or(1.0);
     validate_tile_rect(width, height, resolved_scale)
@@ -3595,7 +3650,8 @@ async fn projection_tile(
                     "y": y,
                     "width": width,
                     "height": height,
-                    "scale": resolved_scale
+                    "scale": resolved_scale,
+                    "maskView": mask_view
                 }),
             )
             .map_err(|e| serde_json::to_string(&e.to_envelope_json("host")).unwrap_or(e.message))?;
@@ -3685,6 +3741,31 @@ async fn import_external_image(state: State<'_, AppState>, app: AppHandle, path:
     })
     .await
     .map_err(|e| format!("External import task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn stage_smart_source(
+    state: State<'_, AppState>, app: AppHandle, session: String, document: String,
+    incarnation: u64, revision: i64, layer_id: String,
+) -> Result<String, String> {
+    let worker = state.worker.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (env, bytes, _) = worker.lock().map_err(|_| "Worker lock poisoned")?
+            .request_bound("smart.bytes", Some(&session), Some(&document), Some(incarnation),
+                Some(revision), json!({"layerId":layer_id})).map_err(host_error)?;
+        if env["ok"] != true { return Err(worker_step_error(&env)); }
+        let ext = match env["data"]["format"].as_str() {
+            Some(ext @ ("psd" | "psb" | "png" | "jpg")) => ext,
+            _ => return Err("Unsupported embedded format".into()),
+        };
+        let dir = resolve_config_dir(&app).join("external-imports");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file = tempfile::Builder::new().prefix("embedded-").suffix(&format!(".{ext}"))
+            .tempfile_in(&dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())?;
+        let (_, path) = file.keep().map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().into_owned())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3815,6 +3896,7 @@ fn export_psd_nodes_bottom_up(
     // GIMP snapshot lists layers top-to-bottom; Photoshop PSD/PSB stores them bottom-to-top:
     // GroupEnd (</Layer group>) -> children bottom-to-top -> GroupStart (folder header).
     for node in nodes.iter().rev() {
+        if node["styleCompanion"] == true { continue; }
         let lid = node.get("id").and_then(Value::as_str).unwrap_or("");
         let kind = node.get("kind").and_then(Value::as_str).unwrap_or("layer");
         let name = node.get("name").and_then(Value::as_str).unwrap_or("Layer").to_string();
@@ -3848,7 +3930,7 @@ fn export_psd_nodes_bottom_up(
             }
             let mask = if has_mask {
                 *seq += 1;
-                Some(export_layer_mask_for_psd(source, lid, bit_depth, work_dir, stem, *seq)
+                Some(export_layer_mask_for_psd(source, lid, bit_depth.min(16), work_dir, stem, *seq)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
             } else {
                 None
@@ -3890,13 +3972,13 @@ fn export_psd_nodes_bottom_up(
         let raw = std::fs::read(&raw_path).unwrap_or_default();
         let _ = std::fs::remove_file(&raw_path);
         let mask = if has_mask {
-            Some(export_layer_mask_for_psd(source, lid, bit_depth, work_dir, stem, idx)
+            Some(export_layer_mask_for_psd(source, lid, bit_depth.min(16), work_dir, stem, idx)
                 .ok_or_else(|| format!("Failed exporting PSD mask for '{name}' ({lid})"))?)
         } else {
             None
         };
         let expected = (lw as usize).checked_mul(lh as usize)
-            .and_then(|n| n.checked_mul(if bit_depth == 16 { 8 } else { 4 }));
+            .and_then(|n| n.checked_mul(bit_depth as usize/2));
         if raw.is_empty() || expected != Some(raw.len()) {
             return Err(format!("Missing or incomplete pixels for PSD layer '{name}' ({lid})"));
         }
@@ -3935,10 +4017,26 @@ fn export_document_psd_internal(
     work_dir: &Path,
     stem: &str,
 ) -> Result<Value, String> {
+    export_psd_at_depth(worker, document, incarnation, expected_session, dest, is_psb,
+                        requested_bit_depth, work_dir, stem, 0)
+}
+
+fn export_psd_at_depth(
+    worker: &Mutex<WorkerHost>,
+    document: &str,
+    incarnation: u64,
+    expected_session: &str,
+    dest: &Path,
+    is_psb: bool,
+    requested_bit_depth: Option<u32>,
+    work_dir: &Path,
+    stem: &str,
+    depth: usize,
+) -> Result<Value, String> {
     let mut host = worker.lock().map_err(|_| "Worker lock poisoned")?;
     let operation = worker::Operation::begin(&host.uncertain_docs, "document.exportPsd").map_err(host_error)?;
     let (snap_env, metadata, _) = host
-        .request_bound("document.snapshot", Some(expected_session), Some(document), Some(incarnation), None, json!({"psdMetadata":true}))
+        .request_bound("document.snapshot", Some(expected_session), Some(document), Some(incarnation), None, json!({"psdMetadata":true,"psdLinear":requested_bit_depth==Some(32)}))
         .map_err(host_error)?;
     drop(host);
     if snap_env.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -3967,7 +4065,8 @@ fn export_document_psd_internal(
     }
 
     let bit_depth: u16 = match requested_bit_depth {
-        Some(16) | Some(32) => 16,
+        Some(32) => 32,
+        Some(16) => 16,
         Some(8) => 8,
         _ => {
             if doc_precision.starts_with("u16")
@@ -3989,9 +4088,36 @@ fn export_document_psd_internal(
         &source, nodes, bit_depth, work_dir, stem, &mut seq, &mut psd_layers,
     )?;
 
+    let mut edits = psd_edit::export_blocks(&source, nodes, &psd_layers, work_dir, depth, (doc_w,doc_h))?;
+    for (index,tags) in &edits.tags {
+        if tags.iter().any(|(key,_)|key==b"vmsk") {
+            psd_layers[*index].mask=None;
+        }
+    }
+    let channels = snap["alphaChannels"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let plane_len = doc_w as usize * doc_h as usize * (bit_depth as usize / 8);
+    formats::check_alpha_budget(channels.len(), plane_len)?;
+    if !channels.is_empty() {
+        edits.display_info.extend(1u32.to_be_bytes());
+        // Transparency is the first composite channel after RGB.
+        edits.display_info.extend([0,0,255,255,0,0,0,0,0,0,0,100,1]);
+    }
+    for channel in channels {
+        let plate=&channel["plate"];
+        let spot=plate["mode"]=="spot";
+        let color=if spot {plate["colorHex"].as_str().and_then(|s|u32::from_str_radix(s.trim_start_matches('#'),16).ok()).unwrap_or(0)}else{0xff0000};
+        edits.display_info.extend(0u16.to_be_bytes());
+        for shift in [16,8,0] { edits.display_info.extend((((color>>shift)&255) as u16*257).to_be_bytes()); }
+        edits.display_info.extend(0u16.to_be_bytes());
+        edits.display_info.extend((plate["solidity"].as_u64().unwrap_or(if spot{100}else{50}).min(100) as u16).to_be_bytes());
+        edits.display_info.push(if spot{2}else{1});
+        let name = channel["name"].as_str().ok_or("Missing alpha channel name")?;
+        edits.alphas.push((name.to_owned(), vec![0; if bit_depth==32{plane_len/2}else{plane_len}]));
+    }
+
     // Read composite projection RGBA in tiled chunks at 8-bit or 16-bit
-    let mut composite8 = if bit_depth == 8 {
-        vec![0u8; (doc_w as usize) * (doc_h as usize) * 4]
+    let mut composite8 = if bit_depth != 16 {
+        vec![0u8; plane_len * 4]
     } else {
         Vec::new()
     };
@@ -4031,7 +4157,31 @@ fn export_document_psd_internal(
                         *out = u16::from_ne_bytes([pair[0], pair[1]]);
                     }
                 } else {
-                    composite8[dst..dst + row_len].copy_from_slice(&bin[src..src + row_len]);
+                    let stride=bit_depth as usize/8;
+                    composite8[dst*stride..(dst + row_len)*stride].copy_from_slice(&bin[src*stride..(src + row_len)*stride]);
+                }
+            }
+            // Read from the same locked revision as the merged image. Keep
+            // coverage separate from the fourth (transparency) plane.
+            for (channel, (_, plane)) in channels.iter().zip(&mut edits.alphas) {
+                operation.check_active()?;
+                let (env, bytes, _) = source.read_locked(&mut host, "projection.readRect", json!({
+                    "x": tx, "y": ty, "width": tw, "height": th, "bitDepth": bit_depth.min(16),
+                    "maskView": {"channelId":channel["id"], "grayscale":true, "opacity":1.0}
+                }))?;
+                let bps = bit_depth.min(16) as usize / 8;
+                if env["ok"] != true || bytes.len() != row_len * th as usize * bps {
+                    return Err(format!("Failed reading alpha channel at ({tx}, {ty})"));
+                }
+                for (y, src) in bytes.chunks_exact(row_len * bps).enumerate() {
+                    let offset = ((ty as usize + y) * doc_w as usize + tx as usize) * bps;
+                    for (dst, rgba) in plane[offset..].chunks_exact_mut(bps).zip(src.chunks_exact(4 * bps)) {
+                        if bps == 2 {
+                            dst.copy_from_slice(&u16::from_ne_bytes([rgba[0], rgba[1]]).to_be_bytes());
+                        } else {
+                            dst[0] = rgba[0];
+                        }
+                    }
                 }
             }
             tx += tw;
@@ -4049,6 +4199,13 @@ fn export_document_psd_internal(
         .iter()
         .filter(|l| l.kind == PsdLayerKind::GroupStart)
         .count();
+    // Photoshop spot plates use black for full ink. Native channels use white.
+    for (channel,(_,plane)) in channels.iter().zip(&mut edits.alphas) {
+        if channel["plate"]["mode"]=="spot" { for byte in plane.iter_mut() { *byte=!*byte; } }
+        if bit_depth==32 {
+            *plane=plane.chunks_exact(2).flat_map(|v|(u16::from_be_bytes([v[0],v[1]]) as f32 / 65535.).to_be_bytes()).collect();
+        }
+    }
     let mask_count = psd_layers.iter().filter(|l| l.mask.is_some()).count();
 
     let staged = ExportStage::new(dest.parent().unwrap_or(Path::new(".")), if is_psb { "psb" } else { "psd" })?;
@@ -4065,7 +4222,7 @@ fn export_document_psd_internal(
         &psd_layers,
         &composite8,
         if bit_depth == 16 { Some(&composite16) } else { None },
-        PsdMetadata { icc, exif, xmp }, &|| operation.check_active(),
+        PsdMetadata { icc, exif, xmp, edits: Some(&edits) }, &|| operation.check_active(),
     )?;
     operation.publish(staged.verified_path()?, dest)?;
     let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
@@ -5221,6 +5378,23 @@ async fn local_explode_to_layers(
 }
 
 #[tauri::command]
+async fn portrait_landmarks(
+    app: AppHandle, state: State<'_, AppState>, document: String, incarnation: u64,
+    expected_session: String, layer_id: String,
+) -> Result<Value, String> {
+    let state = state.async_handles();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = resolve_config_dir(&app).join("vision-work");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut temps = TempFileGuard::default();
+        let png = temps.path(&dir, "landmarks", "png");
+        let export = LayerExport::capture(&state.worker, &expected_session, &document,
+            incarnation, None, &layer_id, &png, false)?;
+        vision::run_macos_helper(&|| export.operation.check_active(), &["face-landmarks", &png.to_string_lossy()])
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn local_portrait_retouch(
     app: AppHandle,
@@ -5382,6 +5556,10 @@ async fn local_refine_mask(
     incarnation: u64,
     expected_session: String,
     layer_id: String,
+    expected_revision: Option<i64>,
+    selection: Option<bool>,
+    preview: Option<bool>,
+    as_copy: Option<bool>,
     smooth: f32,
     feather: f32,
     contrast: f32,
@@ -5403,7 +5581,7 @@ async fn local_refine_mask(
             &expected_session,
             &document,
             incarnation,
-            None,
+            expected_revision,
             &layer_id,
             &src_png,
             false,
@@ -5411,16 +5589,28 @@ async fn local_refine_mask(
         let (w, h) = (export.width, export.height);
 
         let (_, _, mut src_rgba) = formats::decode_image_checked(&src_png, &|| export.operation.check_active())?;
-        let matte_rgba = vision::run_macos_helper(&|| export.operation.check_active(), &[
-            "lift-subject",
-            &src_png.to_string_lossy(),
-            &raw_matte.to_string_lossy(),
-        ]).and_then(|_| formats::decode_image_checked(&raw_matte, &|| export.operation.check_active()))
-            .ok()
-            .filter(|(mw, mh, _)| *mw as usize == w && *mh as usize == h)
-            .map(|(_, _, bytes)| bytes)
-            .map_or_else(|| vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &src_rgba, w, h), Ok)?;
-        let matte_gray: Vec<u8> = matte_rgba.chunks_exact(4).map(|px| px[3]).collect();
+        let matte_gray = if selection.unwrap_or(false) {
+            let mask = temps.path(&dir, "selection", "gray");
+            let env = export.request("layer.exportPng", json!({
+                "layerId": layer_id, "raw": true, "selection": true, "path": mask,
+            }))?;
+            if env["ok"] != true { return Err(worker_step_error(&env)); }
+            let gray = std::fs::read(mask).map_err(|e| e.to_string())?;
+            if gray.len() != w * h { return Err("Incomplete selection coverage".into()); }
+            if !gray.iter().any(|&x| x != 0) { return Err("Selection is outside this layer".into()); }
+            gray
+        } else {
+            let matte_rgba = vision::run_macos_helper(&|| export.operation.check_active(), &[
+                "lift-subject",
+                &src_png.to_string_lossy(),
+                &raw_matte.to_string_lossy(),
+            ]).and_then(|_| formats::decode_image_checked(&raw_matte, &|| export.operation.check_active()))
+                .ok()
+                .filter(|(mw, mh, _)| *mw as usize == w && *mh as usize == h)
+                .map(|(_, _, bytes)| bytes)
+                .map_or_else(|| vision::fallback_lift_subject_matte(&|| export.operation.check_active(), &src_rgba, w, h), Ok)?;
+            matte_rgba.chunks_exact(4).map(|px| px[3]).collect()
+        };
         let refined = vision::refine_matte_and_decontaminate(&|| export.operation.check_active(),
             &mut src_rgba,
             &matte_gray,
@@ -5432,21 +5622,28 @@ async fn local_refine_mask(
             shift_edge,
             decontaminate,
         )?;
-        let mut out_matte_rgba = vec![255u8; w * h * 4];
-        for (i, &v) in refined.iter().enumerate() {
-            if i % 4096 == 0 { export.operation.check_active()?; }
-            out_matte_rgba[i * 4] = v;
-            out_matte_rgba[i * 4 + 1] = v;
-            out_matte_rgba[i * 4 + 2] = v;
-            out_matte_rgba[i * 4 + 3] = v;
+        drop(matte_gray);
+        if preview.unwrap_or(false) {
+            for (px, coverage) in src_rgba.chunks_exact_mut(4).zip(refined) {
+                px[3] = ((px[3] as u16 * coverage as u16 + 127) / 255) as u8;
+            }
+            let image = image::RgbaImage::from_raw(w as u32, h as u32, src_rgba).ok_or("Invalid layer bounds")?;
+            let thumb = image::DynamicImage::ImageRgba8(image).thumbnail(680, 500).to_rgba8();
+            let png = formats::encode_rgba_png_checked(&|| export.operation.check_active(),
+                thumb.width(), thumb.height(), thumb.as_raw())?;
+            return export.operation.finish(json!({"png":agent_server::encode_base64_str(&png)}));
         }
-        let matte_png_bytes = formats::encode_rgba_png_checked(&|| export.operation.check_active(), w as u32, h as u32, &out_matte_rgba)?;
-        std::fs::write(&final_matte, &matte_png_bytes).map_err(|e| format!("write matte failed: {e}"))?;
+        image::save_buffer(&final_matte, &refined, w as u32, h as u32, image::ColorType::L8)
+            .map_err(|e| format!("Write matte failed: {e}"))?;
 
         if decontaminate > 0.01 {
             std::fs::write(&decon_raw, &src_rgba).map_err(|e| format!("write decon failed: {e}"))?;
         }
         export.begin_batch()?.transaction_emitting(&app, "local-refine-mask", |batch| {
+            let layer_id = if as_copy.unwrap_or(false) {
+                let copy = batch.commit("layer.duplicate", json!({"layerId":layer_id}))?;
+                copy["data"]["layerId"].as_str().ok_or("Missing duplicate layer")?.to_string()
+            } else { layer_id };
             if decontaminate > 0.01 {
                 batch.commit(
                     "layer.replacePixels",
@@ -5571,6 +5768,7 @@ struct StudioCommit {
     offset_x: Option<i32>,
     offset_y: Option<i32>,
     place_at_origin: Option<bool>,
+    warp_rig: Option<Value>,
 }
 
 fn unpack_studio_frame(bytes: &[u8]) -> Result<(StudioCommit, Vec<u8>), String> {
@@ -5640,7 +5838,7 @@ fn commit_studio_pixels(
 ) -> Result<Value, String> {
     let depth = validate_studio_pixels(&meta, &rgba)?;
     let StudioCommit {document, incarnation, layer_id, component, width, height, as_new_layer_name,
-        offset_x, offset_y, place_at_origin, expected_session, base_revision, ..} = meta;
+        offset_x, offset_y, place_at_origin, expected_session, base_revision, warp_rig, ..} = meta;
     // The protocol uses signed revisions, with -1 reserved for an unbound edit.
     let base_revision = base_revision.map(i64::try_from).transpose()
         .map_err(|_| "Studio baseRevision exceeds the worker's revision range")?;
@@ -5658,7 +5856,7 @@ fn commit_studio_pixels(
             let snap = fetch_snapshot_locked(&mut host, Some(&expected_session), &document, incarnation)?;
             find_layer_bounds(&snap, &layer_id).map(|(x, y, _, _)| (x as i32, y as i32)).unwrap_or_default()
         };
-        ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y, "raw":true,
+        ("layer.pastePng", json!({"path":path, "name":name, "x":x, "y":y, "raw":true,"warpRig":warp_rig,
             "bitDepth":depth, "width":width, "height":height}))
     } else {
         let mut replace = json!({"layerId":layer_id, "path":path, "raw":true, "bitDepth":depth,
@@ -6171,52 +6369,8 @@ fn transfer_clipboard_png(op: &worker::Operation, path: &Path, write: bool) -> R
 
 #[cfg(target_os = "macos")]
 fn transfer_clipboard_png(op: &worker::Operation, path: &Path, write: bool) -> Result<bool, String> {
-    let script = if write {
-        r#"on run argv
-            set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)
-            return "ok"
-        end run"#
-    } else {
-        r#"on run argv
-            try
-                set d to the clipboard as «class PNGf»
-                set kind to "png"
-            on error
-                try
-                    set d to the clipboard as «class TIFF»
-                    set kind to "tiff"
-                on error number -1700
-                    return "none"
-                end try
-            end try
-            set f to open for access (POSIX file (item 1 of argv)) with write permission
-            set eof f to 0
-            write d to f
-            close access f
-            return kind
-        end run"#
-    };
-    let out = vision::command_output(&|| op.check_active(), crate::cli_command("/usr/bin/osascript")
-        .args(["-e", script]).arg(path)).map_err(|e| format!("Cannot launch osascript: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Clipboard operation failed: {}", String::from_utf8_lossy(&out.stderr)));
-    }
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "none" => return Ok(false),
-        "tiff" => {
-            let tmp = path.with_extension("tiff");
-            std::fs::rename(path, &tmp).map_err(|e| format!("Stage clipboard TIFF: {e}"))?;
-            let result = vision::command_output(&|| op.check_active(), crate::cli_command("/usr/bin/sips")
-                .args(["-s", "format", "png"]).arg(&tmp).arg("--out").arg(path));
-            let _ = std::fs::remove_file(tmp);
-            let result = result.map_err(|e| format!("Cannot launch sips: {e}"))?;
-            if !result.status.success() {
-                return Err(format!("Clipboard TIFF conversion failed: {}", String::from_utf8_lossy(&result.stderr)));
-            }
-        }
-        _ => {}
-    }
-    Ok(true)
+    op.check_active()?;
+    macos_clipboard::transfer(path, write)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -10246,6 +10400,7 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("file.newFromClipboard", "New Document from Clipboard", Some("CmdOrCtrl+Alt+V"))?)
         .item(&item("file.open", "Open Project or Image…", Some("CmdOrCtrl+O"))?)
         .item(&item("file.placeLinked", "Place Linked Asset…", None)?)
+        .item(&item("paint.importAbr", "Import Photoshop Brushes (.abr)…", None)?)
         .item(&item("file.adobeAssets", "Import Adobe Assets (.aco, .ase, .xmp, .abr, .grd, .pat, .asl, .atn)…", None)?)
         .separator()
         .item(&item("file.photoMerge", "Photo Merge Studio (HDR Bracket, Focus Stack, Panorama)…", None)?)
@@ -10254,11 +10409,20 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .separator()
         .item(&item("file.save", "Save Project", Some("CmdOrCtrl+S"))?)
         .item(&item("file.saveCopy", "Save Copy…", Some("CmdOrCtrl+Shift+S"))?)
+        .item(&item("file.revert", "Revert to Saved…", None)?)
+        .item(&item("file.quickExport", "Quick Export…", None)?)
+        .item(&item("file.saveWeb", "Save for Web…", None)?)
         .item(&item("file.export", "Export Image…", Some("CmdOrCtrl+Alt+Shift+W"))?)
         .separator()
         .item(&item("file.recipes", "Export Recipes…", None)?)
         .item(&item("file.batch", "Batch Automation…", None)?)
         .item(&item("file.aiBatch", "AI Batch Folder Studio…", None)?)
+        .item(&item("file.versions", "Local Versions…", None)?)
+        .item(&item("file.assets", "Asset Library & Project Package…", None)?)
+        .item(&item("file.webSlices", "Web Slices…", None)?)
+        .item(&item("file.photoshop", "Photoshop Handoff…", None)?)
+        .item(&item("file.movie", "Video Timeline…", None)?)
+        .item(&item("file.exportComps", "Export Layer Comps…", None)?)
         .item(&item("file.artboards", "Multi-Artboards & Batch Export…", None)?);
     #[cfg(target_os = "macos")]
     {
@@ -10275,15 +10439,26 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("file.close", "Close Document", Some("CmdOrCtrl+W"))?)
         .build()?;
 
+    let paste_special = SubmenuBuilder::new(app, "Paste Special")
+        .item(&item("edit.pasteInPlace", "Paste in Place", None)?)
+        .item(&item("edit.pasteInside", "Paste Into Selection", None)?)
+        .item(&item("edit.pasteOutside", "Paste Outside Selection", None)?)
+        .build()?;
     let edit_menu = SubmenuBuilder::new(app, "Edit")
         .item(&item("edit.undo", "Undo", None)?)
         .item(&item("edit.redo", "Redo", None)?)
         .separator()
-        .item(&PredefinedMenuItem::cut(app, None)?)
-        .item(&PredefinedMenuItem::copy(app, None)?)
-        .item(&item("edit.copyMerged", "Copy Merged", None)?)
+        .item(&item("edit.cut", "Cut", cfg!(target_os = "macos").then_some("CmdOrCtrl+X"))?)
+        .item(&item("edit.copy", "Copy", cfg!(target_os = "macos").then_some("CmdOrCtrl+C"))?)
+        .item(&item("edit.copyMerged", "Copy Merged", Some("CmdOrCtrl+Shift+C"))?)
         .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&paste_special)
         .item(&item("edit.clearPixels", "Clear Selected Pixels", None)?)
+        .item(&item("tool.patch", "Patch Tool", None)?)
+        .item(&item("tool.contentMove", "Content-Aware Move", None)?)
+        .item(&item("edit.contentScale", "Content-Aware Scale…", None)?)
+        .item(&item("history.capture", "New History Snapshot…", None)?)
+        .item(&item("tool.historyBrush", "History Brush", None)?)
         .item(&item("edit.contentAwareFill", "Content-Aware Fill (Offline Inpaint)", Some("Shift+Backspace"))?)
         .separator()
         .item(&item("edit.fillFg", "Fill with Foreground Color", None)?)
@@ -10294,10 +10469,17 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let image_menu = SubmenuBuilder::new(app, "Image")
+        .item(&item("image.duplicate", "Duplicate", None)?)
+        .item(&item("image.plates", "Color Separations & Spot Channels…", None)?)
+        .item(&item("image.applyImage", "Apply Image…", None)?)
+        .item(&item("image.calculations", "Calculations…", None)?)
+        .item(&item("image.trim", "Trim…", None)?)
+        .item(&item("image.colorTable", "Color Table…", None)?)
+        .separator()
         .item(&item("image.modeRgb", "Mode: RGB Color", None)?)
         .item(&item("image.modeCmyk", "Mode: CMYK Print (Live ICC Proof)", None)?)
         .item(&item("image.modeGray", "Mode: Grayscale", None)?)
-        .item(&item("image.modeIndexed", "Mode: Indexed Color (256-Color)", None)?)
+        .item(&item("image.modeIndexed", "Mode: Indexed Color…", None)?)
         .separator()
         .item(&item("image.prec8", "Bit Depth: 8-bit/Channel", None)?)
         .item(&item("image.prec16", "Bit Depth: 16-bit/Channel", None)?)
@@ -10320,16 +10502,62 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("image.alignCenter", "Center Active Layer", None)?)
         .build()?;
 
+    let smart_objects = SubmenuBuilder::new(app, "Smart Objects")
+        .item(&item("smart.convert", "Convert to Smart Object", None)?)
+        .item(&item("layer.placement", "Smart Object Perspective…", None)?)
+        .item(&item("layer.smartLink", "Linked Smart Object…", None)?)
+        .item(&item("smart.edit", "Edit Contents", None)?)
+        .separator()
+        .item(&item("smart.shared", "Duplicate Shared Instance", None)?)
+        .item(&item("smart.copy", "New Smart Object via Copy", None)?)
+        .separator()
+        .item(&item("smart.rasterize", "Rasterize Smart Object", None)?)
+        .build()?;
+    let adjustments = SubmenuBuilder::new(app, "New Adjustment Layer")
+        .item(&item("layer.adjCurves", "Curves", None)?)
+        .item(&item("layer.mixer", "Channel Mixer…", None)?)
+        .item(&item("layer.selective", "Selective Color…", None)?)
+        .item(&item("layer.adjLevels", "Levels", None)?)
+        .item(&item("layer.adjBrightness", "Brightness / Contrast", None)?)
+        .item(&item("layer.adjExposure", "Exposure", None)?)
+        .item(&item("layer.adjHueSat", "Hue / Saturation", None)?)
+        .item(&item("layer.adjColorBalance", "Color Balance", None)?)
+        .item(&item("layer.adjTemperature", "White Balance", None)?)
+        .item(&item("layer.adjVibrance", "Vibrance / Saturation", None)?)
+        .item(&item("layer.adjBw", "Black & White", None)?)
+        .item(&item("layer.adjGradient", "Gradient Map", None)?)
+        .item(&item("layer.adjPosterize", "Posterize", None)?)
+        .item(&item("layer.adjThreshold", "Threshold", None)?)
+        .item(&item("layer.adjInvert", "Invert", None)?)
+        .build()?;
+    let fill_layers = SubmenuBuilder::new(app, "New Fill Layer")
+        .item(&item("fill.solid", "Solid Color…", None)?)
+        .item(&item("fill.gradient", "Gradient…", None)?)
+        .item(&item("fill.pattern", "Pattern…", None)?)
+        .build()?;
     let layer_menu = SubmenuBuilder::new(app, "Layer")
+        .item(&smart_objects)
         .item(&item("layer.new", "New Layer", Some("CmdOrCtrl+Shift+N"))?)
-        .item(&item("layer.adjCurves", "New Adjustment Layer: Curves", None)?)
-        .item(&item("layer.adjLevels", "New Adjustment Layer: Levels", None)?)
-        .item(&item("layer.adjHueSat", "New Adjustment Layer: Hue / Saturation", None)?)
-        .item(&item("layer.adjBw", "New Adjustment Layer: Black & White", None)?)
+        .item(&fill_layers)
+        .item(&item("fill.edit", "Edit Fill Layer…", None)?)
+        .item(&item("fill.rasterize", "Rasterize Fill Layer", None)?)
+        .item(&item("layer.typeStyles", "Character & Paragraph Styles…", None)?)
+        .item(&item("layer.unlinkVector", "Unlink Vector Mask", None)?)
+        .item(&item("layer.autoAlign", "Auto-Align Layers…", None)?)
+        .item(&item("layer.pathType", "Type on Path…", None)?)
+        .item(&item("layer.rasterizePathType", "Rasterize Path Type", None)?)
+        .item(&item("layer.board", "New Artboard Group…", None)?)
+        .item(&item("layer.comps", "Layer Comps…", None)?)
+        .item(&adjustments)
+        .item(&item("filter.editMask", "Paint Smart Filter Mask…", None)?)
+        .item(&item("filter.selectionMask", "Smart Filter Mask from Selection", None)?)
         .separator()
         .item(&item("layer.clippingMask", "Create / Release Clipping Mask", None)?)
         .item(&item("layer.styles", "Layer Styles (fx)…", None)?)
         .separator()
+        .item(&item("layer.copyStyle", "Copy Layer Style", None)?)
+        .item(&item("layer.pasteStyle", "Paste Layer Style", None)?)
+        .item(&item("layer.copyToDocument", "Copy Layers to Document…", None)?)
         .item(&item("layer.group", "Group Layers", None)?)
         .item(&item("layer.ungroup", "Ungroup Layers", None)?)
         .item(&item("layer.duplicate", "Duplicate / Layer via Copy", None)?)
@@ -10355,9 +10583,28 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("layer.delete", "Delete Layer", None)?)
         .build()?;
 
+    let modify_selection = SubmenuBuilder::new(app, "Modify")
+        .item(&item("select.grow", "Expand…", None)?)
+        .item(&item("select.shrink", "Contract…", None)?)
+        .item(&item("select.feather", "Feather…", None)?)
+        .item(&item("select.smooth", "Smooth…", None)?)
+        .item(&item("select.border", "Border…", None)?)
+        .build()?;
     let select_menu = SubmenuBuilder::new(app, "Select")
         .item(&item("select.all", "Select All", None)?)
         .item(&item("select.clear", "Deselect", None)?)
+        .item(&item("tool.quickSelection", "Quick Selection Tool", None)?)
+        .item(&item("tool.objectSelection", "Object Selection Tool", None)?)
+        .item(&item("tool.magneticLasso", "Magnetic Lasso Tool", None)?)
+        .item(&item("tool.refineEdge", "Refine Edge Brush", None)?)
+        .item(&item("select.refineHair", "Refine Hair", None)?)
+        .item(&item("select.quickMask", "Quick Mask (Q)", None)?)
+        .item(&item("select.save", "Save Selection…", None)?)
+        .item(&item("select.load", "Load Selection…", None)?)
+        .item(&item("channel.manage", "Alpha Channels…", None)?)
+        .item(&item("select.reselect", "Reselect", Some("CmdOrCtrl+Shift+D"))?)
+        .item(&modify_selection)
+        .item(&item("select.transform", "Transform Selection…", None)?)
         .item(&item("select.invert", "Invert Selection", None)?)
         .item(&item("select.fromAlpha", "Select Layer Transparency", None)?)
         .separator()
@@ -10371,6 +10618,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .build()?;
 
     let effects_menu = SubmenuBuilder::new(app, "Filter")
+        .item(&item("effect.describe", "Describe an Edit…", None)?)
+        .item(&item("effect.stacks", "Filter Stacks…", None)?)
+        .item(&item("effect.repeat", "Repeat Last Filter", Some("CmdOrCtrl+F"))?)
+        .separator()
         .item(&item("effect.brightness", "Brightness & Contrast…", None)?)
         .item(&item("effect.exposure", "Exposure…", None)?)
         .item(&item("effect.levels", "Levels…", None)?)
@@ -10385,6 +10636,8 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.unsharp", "Unsharp Mask (Sharpen)…", None)?)
         .item(&item("effect.highPass", "High Pass…", None)?)
         .item(&item("effect.denoise", "Denoise / Median…", None)?)
+        .item(&item("effect.minimum", "Minimum…", None)?)
+        .item(&item("effect.maximum", "Maximum…", None)?)
         .separator()
         .item(&item("effect.dropshadow", "Drop Shadow…", None)?)
         .item(&item("effect.grain", "Film Grain / Noise…", None)?)
@@ -10408,7 +10661,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("effect.brandKit", "Brand Kit, Design Tokens & AI Style-Lock…", None)?)
         .item(&item("effect.creativeFx", "Pro Creative FX Suite & Custom Plugin Sandbox…", None)?)
         .item(&item("effect.freqSep", "Frequency Separation (Portrait Retouch)", None)?)
+        .item(&item("effect.face", "Face-Aware Liquify…", None)?)
         .item(&item("effect.liquify", "Liquify Persona (WebGL2)…", Some("CmdOrCtrl+Shift+X"))?)
+        .item(&item("effect.pin", "Puppet Warp…", None)?)
+        .item(&item("effect.plane", "Vanishing Point…", None)?)
         .item(&item("effect.meshWarp", "Perspective & Bézier Mesh Warp…", None)?)
         .item(&item("effect.depthStudio", "3D Depth Studio (Optical Bokeh, Fog & Relighting)…", None)?)
         .separator()
@@ -10442,7 +10698,10 @@ fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&item("view.rotateCCW", "Rotate Canvas View -15° (⌥[)", None)?)
         .item(&item("view.mirror", "Mirror Canvas View Horizontally", None)?)
         .item(&item("view.wrapAround", "Seamless 3×3 Wrap-Around Tiling", None)?)
-        .item(&item("paint.radialPalette", "Krita Radial Brush Palette (Q)", None)?)
+        .item(&item("paint.define", "Define Brush & Export ABR…", None)?)
+        .item(&item("paint.mixer", "Mixer Brush", None)?)
+        .item(&item("paint.brushLibrary", "Brush Library…", None)?)
+        .item(&item("paint.radialPalette", "Krita Radial Brush Palette (Shift+Q)", None)?)
         .item(&item("paint.symmetryVertical", "Symmetry: Vertical Mirror", None)?)
         .item(&item("paint.symmetryQuad", "Symmetry: 4-Way Quad", None)?)
         .item(&item("paint.symmetryRadial8", "Symmetry: 8-Axis Mandala", None)?)
@@ -10597,6 +10856,9 @@ pub fn run() {
             plugins_list,
             plugins_save,
             plugins_import_file,
+            plugin_pack::review_plugin_pack,
+            plugin_pack::install_plugin_pack,
+            plugin_pack::export_plugin_pack,
             plugins_export_file,
             plugins_delete,
             plugins_run_pipeline,
@@ -10637,6 +10899,7 @@ pub fn run() {
             mcp_quick_add,
             open_external_url,
             import_external_image,
+            stage_smart_source,
             cleanup_external_import_files,
             export_external_format,
             prepare_print_png,
@@ -10645,8 +10908,10 @@ pub fn run() {
             local_depth_map_bytes,
             local_vision_resolve_conflict,
             local_content_aware_fill,
+            local_retarget::local_retarget,
             local_ocr_derasterize_text,
             local_explode_to_layers,
+            portrait_landmarks,
             local_portrait_retouch,
             local_match_color,
             local_refine_mask,
@@ -10663,7 +10928,14 @@ pub fn run() {
             import_adobe_styles,
             import_adobe_actions,
             capture_macos_layered_windows,
+            movie::movie_probe,
+            movie::movie_render,
+            delivery::web_regions,
+            press::process_psd,
+            delivery::photoshop_handoff,
             export_artboards_batch,
+            #[cfg(target_os = "macos")]
+            macos_clipboard::clipboard_text_action,
             clipboard_temp_png_path,
             clipboard_release_png,
             clipboard_write_png,
@@ -10675,11 +10947,15 @@ pub fn run() {
             recovery_list,
             recovery_discard,
             recovery_checkpoint,
+            project::project_versions,
+            project::project_capture,
+            project::project_assets,
             worker_status,
             worker_restart,
             get_default_fixtures,
             get_diagnostics_report,
             doc_command,
+            object_labels,
             projection_tile,
             layer_thumbnail,
             agent_server_start,
@@ -11634,6 +11910,57 @@ mod m3_recovery_rehearsal {
     }
 
     #[test]
+    fn host_saved_alpha_channels_roundtrip_at_native_depth() {
+        let work = std::env::temp_dir().join(unique_work_stem("nc-saved-channels"));
+        fs::create_dir_all(&work).unwrap();
+        let mut host = WorkerHost::new();
+        host.restart().unwrap();
+        for (depth, psb) in [(8u32, false), (16, true)] {
+            let (created, _, _) = host.request("document.create", None, None, None,
+                json!({"width":41,"height":37,"background":"transparent"})).unwrap();
+            let doc = created["data"]["document"].as_str().unwrap();
+            let inc = created["data"]["incarnation"].as_u64().unwrap();
+            let run = |host: &mut WorkerHost, cmd, args| {
+                let (env, pixels, _) = host.request(cmd, Some(doc), Some(inc), None, args).unwrap();
+                assert_eq!(env["ok"], true, "{cmd}: {env}");
+                (env["data"].clone(), pixels)
+            };
+            if depth == 16 {
+                run(&mut host, "image.convertPrecision", json!({"precision":"u16"}));
+            }
+            run(&mut host, "select.ellipse", json!({"x":4,"y":5,"width":29,"height":22,"feather":2}));
+            let view = |id: &str| json!({"x":0,"y":0,"width":41,"height":37,"bitDepth":depth,
+                "maskView":{"channelId":id,"opacity":1,"grayscale":true}});
+            let (_, expected) = run(&mut host, "projection.readRect", view("selection"));
+            run(&mut host, "select.save", json!({"name":"Café Ω"}));
+            run(&mut host, "channel.manage", json!({"action":"create","name":"Empty"}));
+            run(&mut host, "select.clear", json!({}));
+            let file = work.join(if psb { "saved.psb" } else { "saved.psd" });
+            let session = host.session_id().unwrap().to_owned();
+            let worker = Mutex::new(host);
+            export_document_psd_internal(&worker, doc, inc, &session, &file, psb, Some(depth),
+                &work, &unique_work_stem("export")).unwrap();
+            host = worker.into_inner().unwrap();
+            let imported = formats::prepare_external_import(&file, &work).unwrap();
+            let names: Vec<_> = imported.alpha_channels.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, ["Empty", "Café Ω"], "{:?}", imported.warnings);
+            let (restored, _) = run(&mut host, "channel.fromPng",
+                json!({"name":"Reloaded","path":imported.alpha_channels[1].path}));
+            run(&mut host, "select.load", json!({"channelId":restored["channelId"]}));
+            let (_, actual) = run(&mut host, "projection.readRect", view("selection"));
+            assert_eq!(actual.len(), expected.len());
+            let mismatch = actual.iter().zip(&expected).position(|(a,b)| a != b);
+            assert_eq!(mismatch, None, "{depth}-bit channel coverage changed");
+            let png = work.join("composite.png");
+            formats::decode_psd_composite_to_png(&file, &png).unwrap();
+            assert!(image::open(png).unwrap().to_rgba8().pixels().all(|p| p[3] == 0));
+            run(&mut host, "document.close", json!({}));
+        }
+        host.shutdown();
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
     fn host_psd_roundtrip_preserves_groups_masks_and_clipping() {
         let _bin = locate_worker_binary().expect("gimp-next-worker must be built");
         let work_dir = std::env::temp_dir().join("neuralchroma-host-psd-roundtrip");
@@ -11876,6 +12203,10 @@ mod unit_tests {
     fn command_registry_is_unique_complete_and_gates_last_layer_aliases() {
         let mut names = std::collections::HashSet::new();
         let creators = [
+            "smart.convert",
+            "smart.copy",
+            "layer.copyFromDocument",
+            "layer.fillSource",
             "layer.create",
             "layer.duplicate",
             "layer.viaCopy",
@@ -11904,8 +12235,8 @@ mod unit_tests {
             };
             assert_eq!(meta.alias_effect, expected, "{}", meta.name);
         }
-        assert_eq!(names.len(), 126);
-        assert_eq!(worker::allowed_json_commands().len(), 120);
+        assert_eq!(names.len(), 172);
+        assert_eq!(worker::allowed_json_commands().len(), 164);
         for name in creators {
             assert!(names.contains(name), "{name}");
         }
@@ -13027,7 +13358,7 @@ mod real_worker_tests {
         let native: BTreeSet<_> = commands.iter().map(|c| c["id"].as_str().unwrap()).collect();
         assert_eq!(native.len(), commands.len(), "duplicate worker command");
 
-        let binary = ["projection.readRect", "layer.thumbnail"];
+        let binary = ["projection.readRect", "layer.thumbnail", "smart.bytes", "filter.maskBytes"];
         let routes: BTreeSet<_> = worker::allowed_json_commands().iter().copied().chain(binary).collect();
         assert_eq!(routes.len(), worker::allowed_json_commands().len() + binary.len());
         assert_eq!(native, routes);
@@ -13164,6 +13495,50 @@ mod real_worker_tests {
             .unwrap();
         assert_eq!(env["ok"], true, "{cmd}: {env}");
         env["data"].clone()
+    }
+
+    #[test]
+    fn retouch_offline_move_protected_scale_and_stale_result() {
+        let (worker, doc) = wave2_document(json!({"width":64,"height":40,"background":"white"}));
+        let call = |cmd, args| protected_test_request(&worker, &doc, cmd, args);
+        let layer = doc["layers"][0]["id"].as_str().unwrap();
+        let session = worker.lock().unwrap().session_id().unwrap().to_string();
+        let mut temps = TempFileGuard::default();
+        let raw = temps.path(&std::env::temp_dir(), "test-retarget", "rgba");
+        let out = temps.path(&std::env::temp_dir(), "test-retarget", "bin");
+        let capture = |snap: &Value| LayerExport::capture(&worker, &session,
+            doc["document"].as_str().unwrap(), doc["incarnation"].as_u64().unwrap(),
+            snap["revision"].as_i64(), layer, &raw, true).unwrap();
+        let plan = |src: &LayerExport<'_>, edit| local_retarget::prepare(src, layer,
+            &raw, &out, serde_json::from_value(edit).unwrap()).unwrap();
+        call("select.rect",json!({"x":8,"y":12,"width":10,"height":10}));
+        call("layer.fill",json!({"layerId":layer,"colorHex":"#ff0000"}));
+        let saved = call("select.save",json!({"name":"Protect"}));
+        let channel = &saved["snapshot"]["alphaChannels"][0]["id"];
+        let src = capture(&saved["snapshot"]);
+        let args = plan(&src, json!({"kind":"move","dx":25,"dy":0}));
+        let moved = src.request("layer.applyRetarget", args.clone()).unwrap();
+        assert_eq!(moved["ok"], true, "{moved}");
+        assert_eq!(moved["data"]["snapshot"]["selection"]["x"], 33);
+        assert_eq!(src.request("layer.applyRetarget", args).unwrap()["ok"], false);
+        drop(src);
+        let inspect = capture(&moved["data"]["snapshot"]);
+        let rgba = std::fs::read(&raw).unwrap();
+        assert!(rgba[4*(16*64+12)+1] > 235);
+        assert_eq!(rgba[4*(16*64+37)+1], 0);
+        drop(inspect);
+        call("history.undo",json!({}));
+        let cleared = call("select.clear",json!({}));
+        let src = capture(&cleared["snapshot"]);
+        let args = plan(&src, json!({"kind":"scale","width":48,"height":40,
+            "protection":channel,"resizeCanvas":true}));
+        let scaled = src.request("layer.applyRetarget",args).unwrap();
+        assert_eq!(scaled["ok"],true,"{scaled}");
+        assert_eq!(scaled["data"]["snapshot"]["width"],48);
+        drop(src);
+        let _inspect = capture(&scaled["data"]["snapshot"]);
+        let rgba = std::fs::read(&raw).unwrap();
+        assert_eq!(rgba.chunks_exact(4).filter(|p| p[1] == 0).count(),100);
     }
 
     fn wave2_document(args: Value) -> (Mutex<WorkerHost>, Value) {
@@ -15480,6 +15855,47 @@ mod real_worker_tests {
     }
 
     #[test]
+    fn exported_abr_recovers_name_spacing_and_mask() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let call = |cmd: &str, args| protected_test_request(&worker,&snap,cmd,args);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brush.abr");
+        let sample = call("paint.captureTip",json!({}));
+        let preset = json!({"width":sample["width"],"height":sample["height"],"mask":sample["mask"],
+            "spacing":0.37,"roundness":100,"scatter":0,"angle":0,"sampled":true,
+            "pressureSize":false,"sizeJitter":0,"opacityJitter":0});
+        call("paint.exportAbr",json!({"brushPreset":preset,"destPath":path,"name":"Tinta 雪"}));
+        let set = adobe_assets::parse_abr_presets_with_report(&path).unwrap();
+        assert_eq!(set.brushes.len(),1);
+        let tip=&set.brushes[0];
+        assert_eq!(tip.name,"Tinta 雪");
+        assert!((tip.spacing-0.37).abs()<0.001);
+        assert_eq!(tip.mask.as_deref(),sample["mask"].as_str());
+    }
+
+    #[test]
+    fn abr_import_paints_the_sampled_nib_and_undo_restores_the_layer() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/NeuralChroma Inks.abr");
+        let set = adobe_assets::parse_abr_presets_with_report(&path).unwrap();
+        assert_eq!(set.brushes.len(), 8);
+        let nib = &set.brushes[0];
+        assert_eq!(nib.name, "Flat Nib");
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        let begin = request("paint.begin", json!({
+            "tool":"brush", "layerId":snap["layers"][0]["id"], "component":"layer",
+            "brushSize":48, "hardness":1.0, "colorHex":"#ff0000", "pressureToOpacity":nib.pressure_opacity,
+            "brushPreset":nib, "coords":{"x":32,"y":32,"pressure":1.0}
+        }));
+        request("paint.commit", json!({"strokeId":begin["strokeId"]}));
+        let pixel = |x, y| request("color.sample", json!({"x":x,"y":y,"scope":"merged","radius":1}))["srgbHex"].clone();
+        assert_eq!(pixel(22, 22), "#ff0000");
+        assert_eq!(pixel(42, 22), "#2060c0");
+        request("history.undo", json!({}));
+        assert_eq!(pixel(22, 22), "#2060c0");
+    }
+
+    #[test]
     fn atomic_busy_interaction_does_not_undo_or_cancel_human_stroke() {
         let Some((worker, snap)) = protected_test_document() else { return };
         let layer = &snap["layers"][0]["id"];
@@ -16629,6 +17045,465 @@ mod real_worker_tests {
         }
 
         base_jpg
+    }
+
+    // Opt in to retaining disposable samples for verification by another editor.
+    // The normal test run stays fully isolated in temporary directories.
+    fn keep_exchange_sample(path:&Path){
+        if let Some(dir)=std::env::var_os("NC_INTERCHANGE_DIR"){
+            let target=PathBuf::from(dir).join(path.file_name().unwrap());
+            if !target.exists(){
+                let mut out=std::fs::File::create_new(target).unwrap();
+                std::io::copy(&mut std::fs::File::open(path).unwrap(),&mut out).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="Requires Photoshop-resaved files in NC_INTERCHANGE_DIR"]
+    fn verify_photoshop_resaved_examples(){
+        let dir=PathBuf::from(std::env::var_os("NC_INTERCHANGE_DIR").unwrap());
+        for name in ["artwork-returned.psd","from-large.psd","effects-returned.psd","hdr-returned.psd","card-returned.psd"] {
+            let decode=tempfile::tempdir().unwrap();
+            let result=formats::prepare_external_import(&dir.join(name),decode.path()).unwrap();
+            let objects:Vec<_>=result.layers.iter().filter(|l|l.smart_object.is_some()).collect();
+            let fills=result.layers.iter().filter(|l|l.fill_source.is_some()).count();
+            let boards=result.layers.iter().filter(|l|l.artboard.is_some()).count();
+            let filters=objects.iter().filter_map(|l|l.smart_filters.as_ref()).map(Vec::len).sum::<usize>();
+            let effects=objects.iter().filter(|l|l.styles.is_some()).count();
+            let adjustments=result.layers.iter().filter(|l|l.adjustment.is_some()).count();
+            eprintln!("{name} objects {} filters {filters} styled {effects} adjustments {adjustments} boards {boards} fills {fills} warnings {:?}",objects.len(),result.warnings);
+            match name {
+                "artwork-returned.psd"|"from-large.psd"=>{
+                    assert_eq!(objects.len(),2);
+                    assert!(result.layers.iter().any(|l|l.text.as_ref().is_some_and(|t|t["content"]=="Edited in Photoshop")));
+                }
+                "effects-returned.psd"=>{assert_eq!(objects.len(),1);assert_eq!(effects,1);assert_eq!(filters,14);assert_eq!(adjustments,14);}
+                "hdr-returned.psd"=>{assert_eq!(result.bit_depth,32);assert!(result.layers.iter().all(|l|l.float_path.is_some()));}
+                _=>{assert_eq!(fills,1);assert_eq!(boards,1);}
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_and_artboard_psd_exchange() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        let stops=json!([{"hex":"#aa1080","position":0},{"hex":"#cc7788","position":0.25},{"hex":"#123456","position":1}]);
+        let board=request("layer.artboard",json!({"name":"Card","x":2,"y":3,"width":41,"height":50}));
+        request("layer.fillSource",json!({"action":"create","name":"Sunrise","parentId":board["layerId"],"position":0,"config":{
+            "kind":"gradient","color":"#aa1080","color2":"#123456","style":"radial","angle":37,"scale":110,"pattern":"checker","stops":stops}}));
+        let file=tmp.path().join("card.psd");
+        export_document_psd_internal(&worker,doc,inc,&session,&file,false,Some(16),tmp.path(),"card").unwrap();
+        keep_exchange_sample(&file);
+        let result=formats::prepare_external_import(&file,tmp.path()).unwrap();
+        let board=result.layers.iter().find(|l|l.name=="Card").unwrap();
+        assert_eq!(board.artboard,Some(json!({"x":2,"y":3,"width":41,"height":50})));
+        let layer=result.layers.iter().find(|l|l.name=="Sunrise").unwrap();
+        assert_eq!(layer.parent_id.as_ref(),Some(&board.id));
+        let gradient=layer.fill_source.as_ref().unwrap();
+        assert_eq!(gradient["style"],"radial");
+        assert_eq!(gradient["stops"][1],stops[1]);
+        assert_eq!(gradient["angle"],37.);
+    }
+
+    #[test]
+    fn float_interchange_preserves_hdr_rgb_and_transparency() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        request("image.convertPrecision",json!({"precision":"f32"}));
+        let raw=tmp.path().join("hdr.raw");
+        let samples=[2.75f32,-0.125,0.1723,0.75];
+        let data=samples.map(f32::to_ne_bytes).concat().repeat(16);
+        std::fs::write(&raw,&data).unwrap();
+        request("layer.pastePng",json!({"name":"HDR","path":raw,"raw":true,"linear":true,"width":4,"height":4,"bitDepth":32,"x":0,"y":0}));
+        request("select.rect",json!({"x":1,"y":1,"width":2,"height":2}));
+        request("select.save",json!({"name":"Holdout"}));
+        for ext in ["psd","psb"]{
+            let file=tmp.path().join(format!("hdr.{ext}"));
+            export_document_psd_internal(&worker,doc,inc,&session,&file,ext=="psb",Some(32),tmp.path(),ext).unwrap();
+            keep_exchange_sample(&file);
+            let result=formats::prepare_external_import(&file,&tmp.path().join(ext)).unwrap();
+            assert_eq!(result.bit_depth,32,"{:?}",result.warnings);
+            let hdr=result.layers.iter().find(|l|l.name=="HDR").unwrap();
+            let bytes=std::fs::read(hdr.float_path.as_ref().unwrap()).unwrap();
+            assert_eq!(bytes.len(),data.len());
+            for (i,p) in bytes.chunks_exact(4).enumerate(){
+                let x=f32::from_ne_bytes(p.try_into().unwrap());
+                assert!((x-samples[i%4]).abs()<0.0001,"{x} vs {}",samples[i%4]);
+            }
+            assert_eq!(result.alpha_channels[0].name,"Holdout");
+        }
+    }
+
+    #[test]
+    fn local_versions_and_link_package() {
+        let (worker, snap)=wave2_document(json!({"width":50,"height":40,"background":"white"}));
+        let session=worker.lock().unwrap().session_id().unwrap().to_owned();
+        let dir=tempfile::tempdir().unwrap();
+        let file=dir.path().join("icon.png");
+        image::RgbaImage::from_pixel(10,9,image::Rgba([31,65,102,255])).save(&file).unwrap();
+        let request=|cmd,args|protected_test_request(&worker,&snap,cmd,args);
+        let after=request("layer.placeLinked",json!({"path":file,"x":2,"y":1}));
+        let revision=after["snapshot"]["revision"].as_i64().unwrap();
+        let save=|folder:Value,assets:Value,rev:i64|{
+            project::capture(&worker,dir.path(),serde_json::from_value(json!({
+                "document":snap["document"],"session":session,"incarnation":snap["incarnation"],
+                "revision":rev,"label":"Blue concept","folder":folder,"assets":assets
+            })).unwrap())
+        };
+        let first=save(Value::Null,json!([]),revision).unwrap();
+        let versions=dir.path().join("project-versions");
+        let list=project::versions(&versions).unwrap();
+        assert_eq!(list[0]["label"],"Blue concept");
+        assert_eq!(list[0]["path"],first["path"]);
+        assert!(save(Value::Null,json!([]),revision-1).is_err());
+        assert_eq!(project::versions(&versions).unwrap().as_array().unwrap().len(),1);
+        assert!(save(json!(dir.path()),json!(["irrelevant.png"]),revision).is_err());
+        let packed=save(json!(dir.path()),json!([file]),revision).unwrap();
+        assert_eq!(packed["collected"],1);
+        let dest=PathBuf::from(packed["folder"].as_str().unwrap());
+        assert_eq!(std::fs::read(dest.join("Links/001-Artwork.png")).unwrap(),std::fs::read(&file).unwrap());
+        assert!(dest.join("Read me.txt").is_file());
+        assert_eq!(request("document.snapshot",json!({}))["snapshot"]["revision"],revision);
+        let (env,_,_)=worker.lock().unwrap().request("document.open",None,None,None,json!({"path":first["path"],"asCopy":true})).unwrap();
+        assert_eq!(env["data"]["snapshot"]["path"],"","{env}");
+        assert_eq!(env["data"]["snapshot"]["dirty"],true);
+        assert_eq!(env["data"]["snapshot"]["layers"].as_array().unwrap().len(),2);
+    }
+
+    #[test]
+    fn compound_psd_mask_parts() {
+        let (worker, snap) = wave2_document(json!({"width":64,"height":56,"background":"#c84e20"}));
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let tmp = tempfile::tempdir().unwrap();
+        let req = |cmd,args| protected_test_request(&worker,&snap,cmd,args);
+        let rect = |name, l, r| req("path.create",json!({"name":name,"closed":true,"points":[
+            {"x":l,"y":4},{"x":r,"y":4},{"x":r,"y":48},{"x":l,"y":48}]}));
+        let first = rect("Outer",4,60);
+        let second = rect("Cutout",10,18);
+        let layer = &snap["layers"][0]["id"];
+        req("path.vectorMask",json!({"action":"link","layerId":layer,"pathId":first["pathId"]}));
+        req("path.vectorMask",json!({"action":"combine","layerId":layer,"pathId":second["pathId"],"operation":"subtract"}));
+        let file = tmp.path().join("compound.psd");
+        export_document_psd_internal(&worker,snap["document"].as_str().unwrap(),snap["incarnation"].as_u64().unwrap(),&session,&file,false,Some(8),tmp.path(),"combo").unwrap();
+        keep_exchange_sample(&file);
+        for src in [file, std::env::var_os("NC_INTERCHANGE_DIR").map(PathBuf::from).unwrap_or_else(||tmp.path().to_owned()).join("compound-returned.psd")] {
+            if !src.exists() { continue; }
+            let out = tempfile::tempdir().unwrap();
+            let decoded = formats::prepare_external_import(&src,out.path()).unwrap();
+            let path = decoded.layers.iter().find_map(|l|l.vector_path.as_ref()).expect("compound mask");
+            assert_eq!(path["points"].as_array().unwrap().len(), 4);
+            assert_eq!(path["parts"][0]["op"], "subtract");
+            assert_eq!(path["parts"][0]["points"][0]["x"], 10.0);
+        }
+    }
+
+    #[test]
+    fn mixed_type_native_psd() {
+        let (worker,snap)=wave2_document(json!({"width":420,"height":160,"background":"white"}));
+        let session=worker.lock().unwrap().session_id().unwrap().to_owned();
+        let tmp=tempfile::tempdir().unwrap();
+        let req=|cmd,args|protected_test_request(&worker,&snap,cmd,args);
+        req("text.create",json!({"content":"Look across the sea","font":"Helvetica","fontSize":24,"colorHex":"#112233","x":12,"y":30,
+            "styleRuns":[{"start":5,"end":11,"fontSize":36,"colorHex":"#cc3300","bold":true},{"start":16,"end":19,"italic":true,"underline":true}]}));
+        let file=tmp.path().join("inline.psd");
+        export_document_psd_internal(&worker,snap["document"].as_str().unwrap(),snap["incarnation"].as_u64().unwrap(),&session,&file,false,Some(8),tmp.path(),"mixed").unwrap();
+        keep_exchange_sample(&file);
+        for src in [file,std::env::var_os("NC_INTERCHANGE_DIR").map(PathBuf::from).unwrap_or_else(||tmp.path().to_owned()).join("inline-returned.psd")] {
+            if !src.exists(){continue;}
+            let out=tempfile::tempdir().unwrap();
+            let decoded=formats::prepare_external_import(&src,out.path()).unwrap();
+            let text=decoded.layers.iter().find_map(|l|l.text.as_ref()).expect("editable type");
+            let runs=&text["styleRuns"];
+            assert_eq!(runs[0]["start"],5,"{text}");
+            assert_eq!(runs[0]["end"],11);
+            assert_eq!(runs[0]["colorHex"],"#cc3300");
+            assert_eq!(runs[0]["bold"],true);
+            assert_eq!(runs[1]["italic"],true);
+            assert_eq!(runs[1]["underline"],true);
+        }
+    }
+
+    #[test]
+    fn process_plate_psd_keeps_original_channels() {
+        for (mode,depth,n) in [("cmyk",8,4),("lab",16,3),("cmyk",16,4),("lab",8,3)] {
+            let (worker,doc)=wave2_document(json!({"width":36,"height":24,"background":"#bc3411","precision":"u16-non-linear"}));
+            let session=worker.lock().unwrap().session_id().unwrap().to_owned();
+            let req=|cmd,args|protected_test_request(&worker,&doc,cmd,args);
+            let separated=req("image.plates",json!({"mode":mode}));
+            req("image.plates",json!({"mode":"spot","name":"Copper","colorHex":"#ec7123","solidity":65}));
+            let snapshot=req("document.snapshot",json!({}));
+            let source=PsdSource{worker:&worker,document:doc["document"].as_str().unwrap(),
+                incarnation:doc["incarnation"].as_u64().unwrap(),session:&session,
+                revision:snapshot_revision(&snapshot["snapshot"]).unwrap()};
+            let folder=tempfile::tempdir().unwrap();
+            let file=folder.path().join(format!("{mode}-{depth}.psd"));
+            let mut data=Vec::new();
+            press::write_plates(&source,separated["setId"].as_str().unwrap(),depth,&mut data,||Ok(())).unwrap();
+            assert_eq!(data[25],if mode=="cmyk"{4}else{9});
+            std::fs::write(&file,&data).unwrap();
+            keep_exchange_sample(&file);
+            let result=formats::prepare_external_import(&file,folder.path()).unwrap();
+            assert_eq!(result.alpha_channels.len(),n+2,"{mode} {depth}: {:?}",result.warnings);
+            assert_eq!(result.alpha_channels[n+1].spot_color.as_deref(),Some("#ec7123"));
+            assert_eq!(result.alpha_channels[n+1].solidity,Some(65));
+            if let Some(folder)=std::env::var_os("NC_INTERCHANGE_DIR"){
+                let returned=PathBuf::from(folder).join(format!("{mode}-{depth}-returned.psd"));
+                if returned.exists(){
+                    let other=tempfile::tempdir().unwrap();
+                    let back=formats::prepare_external_import(&returned,other.path()).unwrap();
+                    assert_eq!(back.alpha_channels.len(),n+2,"{mode} returned {:?}",back.warnings);
+                    assert_eq!(back.alpha_channels[n+1].name,"Copper");
+                    assert!(back.alpha_channels[n+1].spot_color.is_some());
+                    for i in 0..n {
+                        let before=image::open(&result.alpha_channels[i].path).unwrap().to_luma16();
+                        let after=image::open(&back.alpha_channels[i].path).unwrap().to_luma16();
+                        assert!(before[(0,0)][0].abs_diff(after[(0,0)][0])<=3,"{mode} {depth} {i}");
+                    }
+                }
+            }
+            let step=depth as usize/8;
+            let pixel_start=data.len()-36*24*(n+2)*step;
+            for (i,plate) in result.alpha_channels.iter().take(n+1).enumerate(){
+                assert_eq!(plate.process.as_ref().unwrap()["index"],i);
+                let plane=image::open(&plate.path).unwrap().into_luma16();
+                let raw=&data[pixel_start+36*24*step*i..];
+                let mut expected=if step==1{raw[0] as u16*257}else{u16::from_be_bytes([raw[0],raw[1]])};
+                if mode=="cmyk" && i<n {expected=!expected;}
+                assert_eq!(plane[(0,0)][0],expected);
+            }
+            let proof=image::open(result.raster_path.unwrap()).unwrap().into_rgb8();
+            for (&a,b) in proof[(0,0)].0.iter().zip([188,52,17]) {assert!(a.abs_diff(b)<8,"{mode}: {:?}",proof[(0,0)]);}
+        }
+    }
+
+    #[test]
+    fn photoshop_interchange_vector_fill_and_spot() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        let path=request("path.create",json!({"name":"Outline","closed":true,"points":[
+            {"x":6,"y":4},{"x":54,"y":4,"handleOutX":61,"handleOutY":24},{"x":42,"y":60},{"x":6,"y":60}]}));
+        request("path.vectorMask",json!({"action":"link","layerId":snap["layers"][0]["id"],"pathId":path["pathId"]}));
+        let fill=request("layer.fillSource",json!({"action":"create","name":"Ink backdrop","config":{
+            "kind":"solid","color":"#e8853a","color2":"#ffffff","style":"linear","angle":0,"scale":100,"pattern":"checker"}}));
+        request("layer.setVisibility",json!({"layerId":fill["layerId"],"visible":false}));
+        request("select.rect",json!({"x":8,"y":8,"width":28,"height":30}));
+        request("image.plates",json!({"mode":"spot","name":"Copper","colorHex":"#db8741"}));
+        request("select.clear",json!({}));
+        let folder=std::env::var_os("NC_INTERCHANGE_DIR").map(PathBuf::from).unwrap_or_else(||tmp.path().to_owned());
+        let file=tmp.path().join("exchange.psd");
+        export_document_psd_internal(&worker,doc,inc,&session,&file,false,Some(8),tmp.path(),"proof").unwrap();
+        keep_exchange_sample(&file);
+        for candidate in [file,folder.join("returned.psd")]{
+            if !candidate.exists(){continue;}
+            let decode=tempfile::tempdir().unwrap();
+            let result=formats::prepare_external_import(&candidate,decode.path()).unwrap();
+            assert!(result.layers.iter().any(|l|l.vector_path.as_ref().is_some_and(|p|p["points"].as_array().unwrap().len()==4 && p["points"][1]["handleOutX"]==61.0)),"no vector in {candidate:?}");
+            assert!(result.layers.iter().any(|l|l.fill_source.as_ref().is_some_and(|f|f["color"]=="#e8853a")),"no solid in {candidate:?}");
+            let spot=result.alpha_channels.iter().find(|c|c.name=="Copper").expect("named spot");
+            assert_eq!(spot.spot_color.as_deref(),Some("#db8741"));
+            let mask=image::open(&spot.path).unwrap().to_luma8();
+            assert_eq!(mask.get_pixel(12,12)[0],255);
+            assert_eq!(mask.get_pixel(2,2)[0],0);
+            let restored=request("channel.fromPng",json!({"name":"Imported ink","path":spot.path,"spotColor":spot.spot_color,"solidity":spot.solidity}));
+            assert_eq!(restored["snapshot"]["alphaChannels"][0]["plate"]["mode"],"spot");
+            request("history.undo",json!({}));
+        }
+    }
+
+    #[test]
+    fn live_effects_remain_editable_in_layered_psd_and_psb() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        let obj = request("smart.convert", json!({"layerIds":[snap["layers"][0]["id"]]}));
+        let id = &obj["layerId"];
+        let quad=json!([0.25,0.0,0.75,0.0,1.0,1.0,0.0,1.0]);
+        request("smart.resize",json!({"layerId":id,"width":64,"height":64,"quad":quad}));
+        let preview = request("filter.previewBegin", json!({"layerId":id,"operation":"gegl:gaussian-blur",
+            "properties":{"stdDevX":7,"stdDevY":7}}));
+        let fx = request("filter.commitLive", json!({"previewId":preview["previewId"]}));
+        request("filter.revise", json!({"layerId":id,"filterId":fx["filterId"],"blendMode":"multiply","opacity":0.45}));
+        for op in ["gimp:posterize","gimp:threshold","gegl:motion-blur-linear", "gegl:unsharp-mask", "gegl:median-blur",
+            "gegl:high-pass", "gegl:invert-gamma"] {
+            let preview = request("filter.previewBegin", json!({"layerId":id,"operation":op,"properties":{}}));
+            request("filter.commitLive", json!({"previewId":preview["previewId"]}));
+        }
+        let level_settings = json!({"inLow":0.2,"inHigh":0.8,"outLow":0.0,"outHigh":1.0,"gamma":1.35,
+            "levelChannels":{"red":{"gamma":0.8},"green":{"outHigh":0.6},"blue":{"inLow":0.2,"gamma":1.5}}});
+        for (op, properties) in [
+            ("gimp:levels", level_settings.clone()),
+            ("gegl:pixelize", json!({"sizeX":18,"sizeY":18})),
+            ("gegl:median-blur", json!({"percentile":0,"radius":4})),
+            ("gegl:median-blur", json!({"percentile":100,"radius":2})),
+            ("gegl:brightness-contrast", json!({"brightness":-0.35,"contrast":1.1})),
+            ("gimp:curves", json!({"channel":"red","points":[[0,0],[0.4,0.6],[1,1]],
+                "channels":{"blue":[[0,0.2],[1,1]]}})),
+        ] {
+            let preview = request("filter.previewBegin", json!({"layerId":id,"operation":op,"properties":properties}));
+            request("filter.commitLive", json!({"previewId":preview["previewId"]}));
+        }
+        request("select.rect", json!({"x":0,"y":0,"width":10,"height":12}));
+        request("filter.mask", json!({"layerId":id,"action":"selection"}));
+        request("select.clear", json!({}));
+        request("layer.applyStyle", json!({"layerId":id,"styles":{
+            "dropShadow":{"enabled":true,"blur":4,"distance":3,"opacity":0.6,"color":"#234567"},
+            "stroke":{"enabled":true,"size":3,"position":"outside","opacity":0.8,"color":"#f9154e"},
+            "outerGlow":{"enabled":true,"radius":7,"opacity":0.5,"color":"#abbccd"},
+            "innerGlow":{"enabled":true,"radius":4,"opacity":0.6,"color":"#ccbbaa"},
+            "innerShadow":{"enabled":true,"blur":2,"distance":3,"opacity":0.3,"color":"#666666"},
+            "bevel":{"enabled":true,"size":3,"opacity":0.4},
+            "colorOverlay":{"enabled":true,"opacity":0.5,"color":"#982867"},
+            "gradientOverlay":{"enabled":true,"angle":45,"startColor":"#8899aa","endColor":"#dd66cc","opacity":0.3},
+            "blendIf":{"enabled":true,"thisLayer":[0,15,178,213],"underlying":[0,0,255,255],
+                "channels":{"green":{"thisLayer":[12,26,191,234],"underlying":[8,24,255,255]}}}
+        }}));
+        let adj = request("layer.addAdjustment", json!({"kind":"levels"}));
+        request("filter.revise", json!({"layerId":adj["layerId"],"filterId":adj["filterId"],
+            "properties":level_settings}));
+        request("layer.addAdjustment", json!({"kind":"gradient-map","startColor":"#FFEEDD","endColor":"#AACCEE"}));
+        let other_kinds = ["curves", "color-balance", "hue-saturation", "brightness-contrast",
+            "exposure", "bw-mono", "vibrance", "posterize", "threshold", "invert"];
+        for kind in other_kinds {
+            request("layer.addAdjustment", json!({"kind":kind}));
+        }
+        request("layer.addAdjustment",json!({"kind":"channel-mixer","values":[110,-10,0,0,0,100,0,0,0,0,100,0]}));
+        request("layer.addAdjustment",json!({"kind":"selective-color","values":vec![5;36],"relative":true}));
+        for (ext, bits) in [("psd", 8), ("psb", 16)] {
+            let path = tmp.path().join(format!("effects.{ext}"));
+            export_document_psd_internal(&worker, doc, inc, &session, &path, ext == "psb",
+                Some(bits), tmp.path(), "effects").unwrap();
+            keep_exchange_sample(&path);
+            let result = formats::prepare_external_import(&path, &tmp.path().join(ext)).unwrap();
+            assert_eq!(result.layers.len(), 5 + other_kinds.len(), "{:?}",result.warnings);
+            let object = result.layers.iter().find(|l|l.smart_object.is_some()).unwrap();
+            let styles = object.styles.as_ref().unwrap();
+            for name in ["dropShadow","stroke","outerGlow","innerGlow","innerShadow","bevel","colorOverlay","gradientOverlay"] {
+                assert_eq!(styles[name]["enabled"],true,"{name} {styles}");
+            }
+            assert_eq!(styles["blendIf"]["thisLayer"],json!([0,15,178,213]));
+            let filters = object.smart_filters.as_ref().unwrap();
+            assert_eq!(styles["blendIf"]["channels"]["green"]["underlying"], json!([8,24,255,255]));
+            assert_eq!(filters.len(), 14);
+            assert_eq!(object.smart_object.as_ref().unwrap()["quad"],quad);
+            assert_eq!(filters[11]["operation"],"gimp:threshold");
+            assert_eq!(filters[12]["operation"],"gimp:posterize");
+            assert_eq!(filters[0]["operation"], "gimp:curves");
+            assert_eq!(filters[0]["properties"]["channels"]["blue"][0][1], 0.2);
+            assert_eq!(filters[1]["properties"]["brightness"], -0.35);
+            assert_eq!(filters[2]["properties"]["percentile"], 100);
+            assert_eq!(filters[3]["properties"]["percentile"], 0);
+            assert_eq!(filters[4]["properties"]["sizeX"], 18.0);
+            assert_eq!(filters[5]["properties"]["levelChannels"]["blue"]["gamma"], 1.5);
+            assert_eq!(filters[6]["operation"], "gegl:invert-gamma");
+            let filter = &filters[13];
+            assert_eq!(filter["operation"],"gegl:gaussian-blur");
+            assert_eq!(filter["blendMode"],"multiply");
+            assert!((filter["opacity"].as_f64().unwrap()-0.45).abs()<0.01);
+            let pixels = std::fs::read(object.filter_mask_path.as_ref().unwrap()).unwrap();
+            assert_eq!((pixels[0],pixels[15]),(255,0));
+            let adjustments: Vec<_> = result.layers.iter().filter_map(|l|l.adjustment.as_ref()).collect();
+            assert_eq!(adjustments[0]["properties"]["inLow"],0.2);
+            assert_eq!(adjustments[0]["properties"]["gamma"],1.35);
+            assert_eq!(adjustments[0]["properties"]["levelChannels"]["green"]["outHigh"],0.6);
+            assert_eq!(adjustments[0]["properties"]["levelChannels"]["red"]["gamma"],0.8);
+            assert_eq!(adjustments[1]["properties"]["startColor"],"#FFEEDD");
+            assert_eq!(adjustments.len(), 4 + other_kinds.len());
+            for (i, kind) in other_kinds.iter().enumerate() {
+                assert_eq!(adjustments[i + 2]["kind"], *kind);
+            }
+            // Verify the decoded editor properties against the installed operations.
+            if ext == "psb" {
+                let (dest, blank) = wave2_document(json!({"width":64, "height":64}));
+                let restore = |cmd: &str, args| protected_test_request(&dest, &blank, cmd, args);
+                let pasted = restore("layer.pastePng", json!({"path":object.png_path,"x":object.x,"y":object.y}));
+                let layer = &pasted["layerId"];
+                let mut args = object.smart_object.clone().unwrap();
+                args["layerId"] = layer.clone();
+                restore("smart.attach", args);
+                for filter in filters.iter().rev() {
+                    let start = restore("filter.previewBegin", json!({"layerId":layer,"name":filter["name"],
+                        "operation":filter["operation"],"properties":filter["properties"]}));
+                    let end = restore("filter.commitLive", json!({"previewId":start["previewId"]}));
+                    restore("filter.revise", json!({"layerId":layer, "filterId":end["filterId"],
+                        "blendMode":filter["blendMode"], "opacity":filter["opacity"]}));
+                }
+                restore("filter.mask", json!({"layerId":layer,"action":"import","path":object.filter_mask_path}));
+                restore("layer.applyStyle", json!({"layerId":layer,"styles":styles}));
+                for adj in adjustments {
+                    let props = &adj["properties"];
+                    let mut args = json!({"kind":adj["kind"]});
+                    if adj["kind"] == "gradient-map" {
+                        args["startColor"] = props["startColor"].clone();
+                        args["endColor"] = props["endColor"].clone();
+                    }
+                    if adj["kind"]=="channel-mixer" || adj["kind"]=="selective-color" {
+                        args["values"]=props["values"].clone();
+                        args["relative"]=props["relative"].clone();
+                    }
+                    let created = restore("layer.addAdjustment", args);
+                    if !created["filterId"].is_null() && props != &json!({}) {
+                        restore("filter.revise", json!({"layerId":created["layerId"],"filterId":created["filterId"],
+                            "properties":props}));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smart_object_export_preserves_shared_embedded_source_and_type() {
+        let Some((worker, snap)) = protected_test_document() else { return };
+        let session = worker.lock().unwrap().session_id().unwrap().to_owned();
+        let doc = snap["document"].as_str().unwrap();
+        let inc = snap["incarnation"].as_u64().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let request = |cmd: &str, args| protected_test_request(&worker, &snap, cmd, args);
+        let text = request("text.create", json!({"content":"Live Ω","fontSize":16,"x":3,"y":12,"colorHex":"#f31515"}));
+        let obj = request("smart.convert", json!({"layerIds":[text["layerId"]]}));
+        request("layer.duplicate", json!({"layerId":obj["layerId"],"dy":22}));
+        request("text.create", json!({"content":"Title","fontSize":12,"x":5,"y":1,"colorHex":"#00ff00"}));
+        for (ext, bits) in [("psd", 8), ("psb", 16)] {
+            let path = tmp.path().join(format!("artwork.{ext}"));
+            export_document_psd_internal(&worker, doc, inc, &session, &path, ext == "psb",
+                Some(bits), tmp.path(), "demo").unwrap();
+            keep_exchange_sample(&path);
+            let result = formats::prepare_external_import(&path, &tmp.path().join(ext)).unwrap();
+            let placed: Vec<_> = result.layers.iter().filter_map(|l| l.smart_object.as_ref()).collect();
+            assert_eq!(placed.len(), 2, "{:?}", result.warnings);
+            assert_eq!(placed[0], placed[1]);
+            assert!(result.layers.iter().any(|l| l.text.as_ref().is_some_and(|t| t["content"] == "Title")));
+            let contents = Path::new(placed[0]["path"].as_str().unwrap());
+            let inner = formats::prepare_external_import(contents, &tmp.path().join("inner")).unwrap();
+            assert_eq!(inner.layers[0].text.as_ref().unwrap()["content"], "Live Ω");
+            let preview = result.layers.iter().find(|l| l.smart_object.is_some()).unwrap();
+            let pasted = request("layer.pastePng", json!({"path":preview.png_path,"x":preview.x,"y":preview.y}));
+            let mut args = placed[0].clone();
+            args["layerId"] = pasted["layerId"].clone();
+            let attached = request("smart.attach", args);
+            assert_eq!(attached["snapshot"]["layers"][0]["smartObject"]["format"], "psd");
+            let (env, raw, _) = worker.lock().unwrap().request("smart.bytes", Some(doc), Some(inc),
+                None, json!({"layerId":pasted["layerId"]})).unwrap();
+            assert_eq!(env["ok"], true);
+            assert_eq!(raw, std::fs::read(contents).unwrap());
+            request("layer.delete", json!({"layerId":pasted["layerId"]}));
+        }
     }
 
     #[test]

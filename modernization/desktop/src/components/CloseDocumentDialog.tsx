@@ -11,6 +11,8 @@ export interface ExportRecord {
 interface CloseDocumentDialogProps {
   open: boolean;
   doc: DocumentSnapshot | null;
+  smartParent?: string;
+  filterMask?: boolean;
   exportRecord: ExportRecord | null;
   onCancel: () => void;
   onSaveProjectAndClose: () => void;
@@ -21,6 +23,8 @@ interface CloseDocumentDialogProps {
 export const CloseDocumentDialog: React.FC<CloseDocumentDialogProps> = ({
   open,
   doc,
+  smartParent,
+  filterMask,
   exportRecord,
   onCancel,
   onSaveProjectAndClose,
@@ -77,7 +81,9 @@ export const CloseDocumentDialog: React.FC<CloseDocumentDialogProps> = ({
               : `Save changes to “${doc.name}” before closing?`}
           </h2>
           <p className="close-doc-subtitle">
-            {exportedCurrent
+            {smartParent && filterMask ? `Update the filter mask in “${smartParent}”, then save the parent project.`
+              : smartParent ? `Update shared instances in “${smartParent}”, then save the parent project to keep the changes on disk.`
+              : exportedCurrent
               ? `“${exportFileName}” already has your latest edits. Would you also like to save an editable .xcf project with your layers and live effects?`
               : "Save an editable .xcf project to keep your layers and effects, or export a standard image file (PNG, JPEG, WebP, TIFF)."}
           </p>
@@ -118,7 +124,7 @@ export const CloseDocumentDialog: React.FC<CloseDocumentDialogProps> = ({
           onClick={onSaveProjectAndClose}
         >
           <FloppyDisk size={14} aria-hidden="true" />
-          Save Project (.xcf)
+          {smartParent && filterMask ? "Update Filter Mask" : smartParent ? "Update Smart Object" : "Save Project (.xcf)"}
         </button>
       </div>
     </dialog>

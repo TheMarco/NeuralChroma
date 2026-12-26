@@ -306,6 +306,15 @@ export function resolveCanvasCursor(ctx: CursorContext): string {
     return CURSORS.selectCross[op];
   }
 
+  if (ctx.tool === "patch" || ctx.tool === "content-move") return ctx.hasSelection ? "move" : "crosshair";
+  if (ctx.tool === "history-brush") return "crosshair";
+
+  if (ctx.tool === "magnetic-lasso" || ctx.tool === "object-select" || ctx.tool === "quick-select") {
+    const op = resolveEffectiveSelectionOp(ctx.selectionMode, ctx.shiftHeld, ctx.altHeld, ctx.hasSelection ?? true);
+    return ctx.tool === "magnetic-lasso" ? CURSORS.lasso[op] : ctx.tool === "object-select" ? CURSORS.wand[op] : "crosshair";
+  }
+  if (ctx.tool === "refine-edge") return "crosshair";
+
   if (ctx.tool === "lasso" || ctx.tool === "poly-lasso") {
     if (ctx.tool === "poly-lasso" && ctx.closeLoopReady) return CURSORS.lassoClose;
     const op = resolveEffectiveSelectionOp(

@@ -47,6 +47,8 @@ interface LayerTreeProps {
   onRenameLayer: (layerId: string, nextName: string) => void;
   onReorderLayer: (layerId: string, direction: "up" | "down") => void;
   onMoveLayerTo?: (layerId: string, parentId: string | null, index: number) => void;
+  onEditFill?: (layer: LayerNode) => void;
+  onEditSmartObject?: (layer: LayerNode) => void;
   onDuplicateLayer: (layerId: string) => void;
   onDeleteLayer: (layerId: string) => void;
   onExpandLayerToCanvas?: (layerId: string) => void;
@@ -87,6 +89,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   onRenameLayer,
   onReorderLayer,
   onMoveLayerTo,
+  onEditFill,
+  onEditSmartObject,
   onDuplicateLayer,
   onDeleteLayer,
   onExpandLayerToCanvas,
@@ -329,7 +333,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     const isRenaming = renamingId === node.id;
     const isDragging = draggedId === node.id;
     const dropPos = dropHint?.targetId === node.id ? dropHint.position : null;
-    const kindGlyph =
+    const kindGlyph = node.smartObject ? "SO" :
       node.kind === "group"
         ? "G"
         : node.kind === "text"
@@ -650,7 +654,20 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                       ↳
                     </span>
                   )}
-                  <span
+                  {node.fillSource ? (
+                    <button type="button" className="layer-kind-pill is-shape"
+                      style={{ width: "auto", padding: "0 4px", cursor: "pointer" }}
+                      aria-label={`Edit fill of ${node.name}`} disabled={disabled}
+                      title="Edit fill layer" onClick={ev => { ev.stopPropagation(); onEditFill?.(node); }}
+                    >Fill</button>
+                  ) : node.smartObject ? (
+                    <button type="button" className="layer-kind-pill is-link"
+                      style={{ width: "auto", padding: "0 4px", cursor: "pointer" }}
+                      aria-label={`Edit Smart Object contents of ${node.name}`}
+                      title="Edit Smart Object contents"
+                      onClick={(ev) => { ev.stopPropagation(); onEditSmartObject?.(node); }}
+                    >SO</button>
+                  ) : <span
                     className={`layer-kind-pill ${node.adjustment ? "is-adj" : node.shape ? "is-shape" : `is-${node.kind}`}`}
                     title={`Layer type: ${node.adjustment ? `adjustment (${node.adjustment.kind})` : node.shape ? "parametric shape" : node.kind}`}
                   >
@@ -665,7 +682,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                     ) : (
                       <ImageIcon size={10} aria-hidden="true" />
                     )}
-                  </span>
+                  </span>}
                   <span
                     className="layer-name"
                     title="Double-click to rename"
@@ -719,6 +736,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
                   {node.mode && node.mode !== "normal" ? ` · ${node.mode}` : ""}
                   {node.showMask ? " · Viewing mask" : ""}
                   {node.filters.length > 0 ? ` · ${node.filters.length} fx` : ""}
+                  {node.hasFilterMask ? " · Filter Mask" : ""}
                   {node.kind === "layer" &&
                   docWidth &&
                   docHeight &&
@@ -816,7 +834,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               } else if (fx.operation === "gegl:exposure" && fx.properties.exposure !== undefined) {
                 const ev = Number(fx.properties.exposure);
                 summary = `${ev >= 0 ? "+" : ""}${ev.toFixed(2)} EV`;
-              } else if (fx.operation === "gegl:levels") {
+              } else if (fx.operation === "gegl:levels" || fx.operation === "gimp:levels") {
                 summary = `${Number(fx.properties.inLow ?? 0).toFixed(2)}–${Number(
                   fx.properties.inHigh ?? 1
                 ).toFixed(2)}`;

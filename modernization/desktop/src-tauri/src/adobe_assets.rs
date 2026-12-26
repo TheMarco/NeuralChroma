@@ -1119,6 +1119,7 @@ pub enum AdbValue {
         fields: HashMap<String, AdbValue>,
     },
     List(Vec<AdbValue>),
+    Property { class_id: String, key: String },
     Double(f64),
     UnitFloat {
         unit: String,
@@ -1136,7 +1137,7 @@ pub enum AdbValue {
 }
 
 impl AdbValue {
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         let v = match self {
             AdbValue::Double(v) => *v,
             AdbValue::UnitFloat { value, .. } => *value,
@@ -1160,33 +1161,40 @@ impl AdbValue {
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             AdbValue::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             AdbValue::String(s) => Some(s.as_str()),
             AdbValue::Enum { value, .. } => Some(value.as_str()),
             _ => None,
         }
     }
-    fn field(&self, k: &str) -> Option<&AdbValue> {
+    pub(crate) fn field(&self, k: &str) -> Option<&AdbValue> {
         if let AdbValue::Objc { fields, .. } = self {
             fields.get(k).or_else(|| fields.get(k.trim()))
         } else {
             None
         }
     }
-    fn as_list(&self) -> Option<&[AdbValue]> {
+    pub(crate) fn as_list(&self) -> Option<&[AdbValue]> {
         if let AdbValue::List(v) = self {
             Some(v.as_slice())
         } else {
             None
         }
     }
+}
+
+pub(crate) fn psd_descriptor(data: &[u8]) -> Option<(AdbValue, usize)> {
+    let mut r = BeReader::new(data);
+    if r.u32()? != 16 { return None; }
+    let descriptor = read_descriptor_object(&mut r, 0)?;
+    Some((descriptor, r.pos))
 }
 
 fn read_descriptor_object(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
@@ -1285,13 +1293,15 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
             if count > 256 {
                 return None;
             }
+            let mut references = Vec::new();
             for _ in 0..count {
                 let ref_type = r.fourcc()?;
                 match ref_type.as_str() {
                     "prop" => {
                         let _ = r.unicode_string()?;
-                        let _ = r.key_string()?;
-                        let _ = r.key_string()?;
+                        let class_id = r.key_string()?;
+                        let key = r.key_string()?;
+                        references.push(AdbValue::Property { class_id, key });
                     }
                     "Clss" => {
                         let _ = r.unicode_string()?;
@@ -1300,8 +1310,9 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
                     "Enmr" => {
                         let _ = r.unicode_string()?;
                         let _ = r.key_string()?;
-                        let _ = r.key_string()?;
-                        let _ = r.key_string()?;
+                        let type_id = r.key_string()?;
+                        let value = r.key_string()?;
+                        references.push(AdbValue::Enum { type_id, value });
                     }
                     "rele" | "Idnt" | "indx" => {
                         let _ = r.unicode_string()?;
@@ -1316,7 +1327,7 @@ fn read_descriptor_value(r: &mut BeReader, depth: usize) -> Option<AdbValue> {
                     _ => return None,
                 }
             }
-            Some(AdbValue::Raw(Vec::new()))
+            Some(AdbValue::List(references))
         }
         _ => None,
     }
@@ -1370,7 +1381,7 @@ fn descriptor_color_to_hex(val: &AdbValue) -> Option<String> {
 // 4. UPGRADED .ABR v6+ BRUSHES WITH 8BIMdesc DYNAMICS
 // ===========================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedBrushPreset {
     pub name: String,
@@ -1385,9 +1396,36 @@ pub struct ImportedBrushPreset {
     pub size_jitter: f32,
     pub opacity_jitter: f32,
     pub data_url: String,
+    #[serde(default)]
+    pub sampled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
+    #[serde(default)]
+    pub pressure_size: bool,
+    #[serde(default)]
+    pub pressure_opacity: bool,
 }
 
-fn synth_round_brush_png(hardness: f32, roundness: f32, angle_deg: f32) -> Result<String, String> {
+/// Photoshop brush-variance control type: `bVTy == 2` (or the matching pressure
+/// enum) means pen pressure drives that variance channel (`szVr`/`opVr`).
+fn brush_variance_uses_pressure(variance: &AdbValue) -> bool {
+    let Some(control) = variance.field("bVTy") else {
+        return false;
+    };
+    match control {
+        AdbValue::Long(n) => *n == 2,
+        AdbValue::LargeInt(n) => *n == 2,
+        AdbValue::Double(f) => *f == 2.0,
+        AdbValue::UnitFloat { value, .. } => *value == 2.0,
+        AdbValue::Enum { value, .. } | AdbValue::String(value) => {
+            let v = value.trim().to_ascii_lowercase();
+            matches!(v.as_str(), "2" | "pnpr" | "pnps" | "pprs" | "pressure" | "penpressure" | "styluspressure")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn synth_round_brush_png(hardness: f32, roundness: f32, angle_deg: f32) -> Result<String, String> {
     let sz = 64u32;
     let mut rgba = vec![0u8; (sz * sz * 4) as usize];
     let rad = angle_deg.to_radians();
@@ -1446,7 +1484,9 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
     let version = u16::from_be_bytes([data[0], data[1]]);
     let subver = u16::from_be_bytes([data[2], data[3]]);
 
-    let mut sampled_by_key: HashMap<String, (u32, u32, String)> = HashMap::new();
+    let mut sampled_by_key: HashMap<String, (u32, u32, String, String)> = HashMap::new();
+    let mut missing_sampled = 0usize;
+    let mut unsupported_shapes = 0usize;
     let mut presets: Vec<ImportedBrushPreset> = Vec::new();
     let mut total_in_file: usize = 0;
     let mut warning: Option<String> = None;
@@ -1521,7 +1561,20 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
                                 };
                                 if let Some(raw) = raw_opt {
                                     if raw.len() >= needed {
-                                        total_decoded_bytes = total_decoded_bytes.saturating_add(raw.len());
+                                        let pixel_count = (w as usize).saturating_mul(h as usize);
+                                        let mut gray = vec![0u8; pixel_count];
+                                        if bpp == 1 {
+                                            gray.copy_from_slice(&raw[..pixel_count]);
+                                        } else {
+                                            for (i, g) in gray.iter_mut().enumerate() {
+                                                *g = raw[i * bpp];
+                                            }
+                                        }
+                                        let (mask_bytes, mw, mh) =
+                                            crate::vision::scale_gray_alpha_to_mask(&gray, w, h, 1024);
+                                        total_decoded_bytes = total_decoded_bytes
+                                            .saturating_add(raw.len())
+                                            .saturating_add(mask_bytes.len());
                                         let scale = (w.max(h) as f32 / 128.0).max(1.0);
                                         let ow = ((w as f32 / scale).round() as u32).max(2);
                                         let oh = ((h as f32 / scale).round() as u32).max(2);
@@ -1539,7 +1592,8 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
                                             }
                                         }
                                         if let Ok(url) = rgba_to_png_data_url(ow, oh, &rgba) {
-                                            sampled_by_key.insert(key, (w, h, url));
+                                            let mask_b64 = crate::vision::encode_base64(&mask_bytes);
+                                            sampled_by_key.insert(key, (mw, mh, url, mask_b64));
                                             idx += 1;
                                         }
                                     }
@@ -1567,6 +1621,8 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
                         MAX_BRUSHES_IMPORT
                     ));
                 }
+                // Many presets may reference one tip. Bound serialized copies as well as decoding.
+                let mut emitted_bytes = 0usize;
                 for (i, item) in list.iter().take(MAX_BRUSHES_IMPORT).enumerate() {
                     let bname = item
                         .field("Nm  ")
@@ -1575,35 +1631,44 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("{stem} {}", i + 1));
                     let brsh = item.field("Brsh").unwrap_or(item);
+                    // Bristle and erodible tips require a physical simulation.
+                    if matches!(brsh, AdbValue::Objc { class_id, .. } if matches!(class_id.as_str(), "dTips" | "dBrush")) {
+                        unsupported_shapes += 1;
+                        continue;
+                    }
                     let diameter = finite_or(brsh.field("Dmtr").and_then(AdbValue::as_f64).unwrap_or(48.0), 48.0).clamp(1.0, 5000.0) as f32;
-                    let spacing = (finite_or(brsh.field("Spcn").and_then(AdbValue::as_f64).unwrap_or(25.0), 25.0) / 100.0).clamp(0.02, 4.0) as f32;
+                    let spacing = (finite_or(brsh.field("Spcn").or_else(|| item.field("Spcn")).and_then(AdbValue::as_f64).unwrap_or(25.0), 25.0) / 100.0).clamp(0.02, 4.0) as f32;
                     let hardness = finite_or(brsh.field("Hrdn").and_then(AdbValue::as_f64).unwrap_or(80.0), 80.0).clamp(0.0, 100.0) as f32;
                     let angle = finite_or(brsh.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0).clamp(-360.0, 360.0) as f32;
                     let roundness = finite_or(brsh.field("Rndn").and_then(AdbValue::as_f64).unwrap_or(100.0), 100.0).clamp(5.0, 100.0) as f32;
-                    let scatter = finite_or(item.field("Sctr").and_then(AdbValue::as_f64).unwrap_or(0.0), 0.0).clamp(0.0, 1000.0) as f32;
-                    let size_jitter = finite_or(
-                        item.field("szVr")
-                            .and_then(|v| v.field("jitter"))
-                            .and_then(AdbValue::as_f64)
-                            .unwrap_or(0.0),
-                        0.0,
-                    )
-                    .clamp(0.0, 100.0) as f32;
-                    let opacity_jitter = finite_or(
-                        item.field("opVr")
-                            .and_then(|v| v.field("jitter"))
-                            .and_then(AdbValue::as_f64)
-                            .unwrap_or(0.0),
-                        0.0,
-                    )
-                    .clamp(0.0, 100.0) as f32;
-
+                    // A disabled section can still contain settings saved by Photoshop.
+                    let enabled = |key| item.field(key).and_then(AdbValue::as_bool) != Some(false);
+                    let variance = |key, toggle| {
+                        if enabled(toggle) { item.field(key).or_else(|| brsh.field(key)) } else { None }
+                    };
+                    let jitter = |v: &AdbValue| v.field("jitter").or_else(|| v.field("Jttr")).and_then(AdbValue::as_f64);
+                    let scatter = if enabled("useScatter") {
+                        item.field("scatterDynamics").and_then(jitter)
+                            .or_else(|| item.field("Sctr").or_else(|| brsh.field("Sctr")).and_then(AdbValue::as_f64))
+                            .unwrap_or(0.0).clamp(0.0, 1000.0) as f32
+                    } else { 0.0 };
                     let sampled_key = brsh.field("sampledData").and_then(AdbValue::as_str);
-                    if let Some((w, h, url)) = sampled_key.and_then(|k| sampled_by_key.get(k)) {
+                    let sz_variance = variance("szVr", "useTipDynamics");
+                    let op_variance = variance("opVr", "usePaintDynamics");
+                    let size_jitter = sz_variance.and_then(jitter).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+                    let opacity_jitter = op_variance.and_then(jitter).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+                    let pressure_size = sz_variance.map(brush_variance_uses_pressure).unwrap_or(false);
+                    let pressure_opacity = op_variance.map(brush_variance_uses_pressure).unwrap_or(false);
+                    if let Some((mw, mh, url, mask)) = sampled_key.and_then(|k| sampled_by_key.get(k)) {
+                        emitted_bytes = emitted_bytes.saturating_add(mask.len() + url.len());
+                        if emitted_bytes > MAX_DECODED_BYTES_PER_FILE * 4 / 3 {
+                            warning = Some(format!("Imported {} of {} presets before reaching the brush library memory limit.", presets.len(), list.len()));
+                            break;
+                        }
                         presets.push(ImportedBrushPreset {
                             name: bname,
-                            width: (*w).min(256),
-                            height: (*h).min(256),
+                            width: *mw,
+                            height: *mh,
                             diameter,
                             spacing,
                             hardness,
@@ -1612,27 +1677,57 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
                             scatter,
                             size_jitter,
                             opacity_jitter,
+                            sampled: true,
+                            mask: Some(mask.clone()),
+                            pressure_size,
+                            pressure_opacity,
                             data_url: url.clone(),
                         });
-                    } else if let Ok(url) = synth_round_brush_png(hardness, roundness, angle) {
-                        presets.push(ImportedBrushPreset {
-                            name: bname,
-                            width: 64,
-                            height: 64,
-                            diameter,
-                            spacing,
-                            hardness,
-                            angle,
-                            roundness,
-                            scatter,
-                            size_jitter,
-                            opacity_jitter,
-                            data_url: url,
-                        });
+                    } else if sampled_key.is_none() && !matches!(
+                        brsh, AdbValue::Objc { class_id, .. } if class_id == "sampledBrush"
+                    ) {
+                        if let Ok(url) = synth_round_brush_png(hardness, roundness, angle) {
+                            presets.push(ImportedBrushPreset {
+                                name: bname,
+                                width: 64,
+                                height: 64,
+                                diameter,
+                                spacing,
+                                hardness,
+                                angle,
+                                roundness,
+                                scatter,
+                                size_jitter,
+                                opacity_jitter,
+                                sampled: false,
+                                mask: None,
+                                pressure_size,
+                                pressure_opacity,
+                                data_url: url,
+                            });
+                        }
+                    } else {
+                        // A referenced sampled tip that failed to decode must never
+                        // fall back to a generated circle; skip it and warn.
+                        missing_sampled += 1;
                     }
                 }
             }
         }
+    }
+
+    if unsupported_shapes > 0 {
+        let note = format!("Skipped {unsupported_shapes} unsupported bristle or erodible tips.");
+        warning = Some(warning.map_or_else(|| note.clone(), |w| format!("{w} {note}")));
+    }
+    if missing_sampled > 0 {
+        let note = format!(
+            "{missing_sampled} brush(es) reference sampled tips that were missing or unsupported and were skipped (no substitute generated)."
+        );
+        warning = Some(match warning.take() {
+            Some(w) => format!("{w} {note}"),
+            None => note,
+        });
     }
 
     if !presets.is_empty() {
@@ -1644,26 +1739,19 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
     }
 
     // Fallback to v1/v2 or headless sampled tips from vision::parse_abr_brushes
-    let legacy = crate::vision::parse_abr_brushes(path)?;
-    let count = legacy.len();
-    let brushes: Vec<ImportedBrushPreset> = legacy
-        .into_iter()
-        .map(|t| ImportedBrushPreset {
-            name: clean_adobe_localized_name(&t.name),
-            width: t.width,
-            height: t.height,
-            diameter: t.width.max(t.height) as f32,
-            spacing: t.spacing,
-            hardness: 100.0,
-            angle: 0.0,
-            roundness: 100.0,
-            scatter: 0.0,
-            size_jitter: 0.0,
-            opacity_jitter: 0.0,
-            data_url: t.data_url,
-        })
-        .collect();
-    let fallback_warn = if count >= MAX_BRUSHES_IMPORT {
+    if unsupported_shapes > 0 && sampled_by_key.is_empty() {
+        return Err(warning.unwrap_or_else(|| "This pack has no supported brush tips.".into()));
+    }
+    drop(sampled_by_key);
+    let mut brushes = crate::vision::parse_abr_brushes(&data, stem)?;
+    for brush in &mut brushes {
+        brush.name = clean_adobe_localized_name(&brush.name);
+    }
+    let count = brushes.len();
+    let declared = if version == 1 || version == 2 { subver as usize } else { total_in_file };
+    let fallback_warn = if declared > count {
+        Some(format!("Imported {count} of {declared} presets. Some were unsupported, incomplete or exceeded size limits."))
+    } else if count >= MAX_BRUSHES_IMPORT {
         Some(format!(
             "Imported {count} brushes (capped at {MAX_BRUSHES_IMPORT} per file for memory safety)."
         ))
@@ -1671,7 +1759,7 @@ pub fn parse_abr_presets_with_report(path: &Path) -> Result<ImportedBrushSet, St
         warning
     };
     Ok(ImportedBrushSet {
-        total_in_file: brushes.len(),
+        total_in_file: declared.max(count),
         brushes,
         warning: fallback_warn,
     })
@@ -2101,7 +2189,7 @@ pub struct ImportedLayerStyle {
     pub mapped_effects: Vec<String>,
 }
 
-fn compile_lefx_to_layer_styles(lefx: &AdbValue, fallback_name: &str) -> ImportedLayerStyle {
+pub(crate) fn compile_lefx_to_layer_styles(lefx: &AdbValue, fallback_name: &str) -> ImportedLayerStyle {
     let mut mapped = Vec::new();
     let mut global_angle = 135.0;
 
@@ -2351,7 +2439,62 @@ fn map_ps_action_item(
     desc: Option<&AdbValue>,
 ) -> Result<(RecordedSkillStep, String), Option<String>> {
     let ev = event_key.trim();
+    let mapped=|cmd:&str,args:serde_json::Value|Ok((RecordedSkillStep{
+        command:cmd.into(),arguments:args,label:Some(display_name.to_owned())
+    },format!("Mapped {display_name} to {cmd}")));
     match ev {
+        "Expn"|"expand"|"Cntc"|"contract"|"Fthr"|"feather"|"Brdr"|"border"|"Smth"|"smooth"=>{
+            let mode=match ev{
+                "Expn"|"expand"=>"grow","Cntc"|"contract"=>"shrink","Fthr"|"feather"=>"feather",
+                "Brdr"|"border"=>"border",_=>"smooth"
+            };
+            let radius=desc.and_then(|d|["By  ","Rds ","Wdth","SampleRadius","radius"].iter()
+                .find_map(|key|d.field(key))).and_then(AdbValue::as_pixel_f64)
+                .filter(|v|(1.0..=200.).contains(v))
+                .ok_or_else(||Some(format!("Expected a 1–200 px selection radius for {display_name}")))?;
+            mapped("select.refine",json!({"mode":mode,"radius":radius}))
+        }
+        "selectAll"=>mapped("select.all",json!({})),
+        "deselect"=>mapped("select.clear",json!({})),
+        "Resl"|"reselect"=>mapped("select.reselect",json!({})),
+        "Crop"|"crop"=>{
+            let d=desc.ok_or(None)?;
+            if d.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.)!=0. ||
+                ["Wdth","Hght","Rslt"].iter().any(|k|d.field(k).is_some()) {
+                return Err(Some("Rotated or resampled crop requires manual review.".into()));
+            }
+            let rect=d.field("T   ").or_else(||d.field("Rctn")).ok_or(None)?;
+            let edge=|k:&str|rect.field(k).and_then(AdbValue::as_pixel_f64)
+                .filter(|v|(0.0..=300000.).contains(v)&&v.fract()==0.).map(|v|v as i64).ok_or(None);
+            let (x,y,right,bottom)=(edge("Left")?,edge("Top " )?,edge("Rght")?,edge("Btom")?);
+            if right<=x||bottom<=y{return Err(None);}
+            mapped("image.crop",json!({"x":x,"y":y,"width":right-x,"height":bottom-y,"deletePixels":false}))
+        }
+        "MtnB" | "motionBlur" | "Mdn" | "median" | "HghP" | "highPass" | "Msc" | "mosaic" |
+        "Mnm" | "minimum" | "Mxm" | "maximum" | "Pstr" | "posterize" | "Thrs" | "thresholdClassEvent" => {
+            let number=|k:&str,default:f64| desc.and_then(|d|d.field(k)).and_then(AdbValue::as_f64).unwrap_or(default);
+            let radius=number("Rds ",3.);
+            let (op,props,name)=match ev {
+                "MtnB"|"motionBlur" => ("gegl:motion-blur-linear",json!({"angle":number("Angl",0.).clamp(-180.,180.),
+                    "length":number("Dstn",14.).clamp(0.,300.)}),"Motion Blur"),
+                "Msc"|"mosaic" => {
+                    let size=number("ClSz",12.).round().clamp(1.,256.);
+                    ("gegl:pixelize",json!({"sizeX":size,"sizeY":size}),"Mosaic")
+                },
+                "HghP"|"highPass"=>("gegl:high-pass",json!({"stdDev":radius.clamp(0.1,100.),"contrast":1.}),"High Pass"),
+                "Pstr"|"posterize"=>("gimp:posterize",json!({"levels":number("Lvls",8.).round().clamp(2.,64.)}),"Posterize"),
+                "Thrs"|"thresholdClassEvent"=>("gimp:threshold",json!({"low":number("Lvl ",128.).clamp(0.,255.)/255.,"high":1.}),"Threshold"),
+                _=>{
+                    let (percentile,title)=match ev {
+                        "Mnm"|"minimum"=>(0,"Minimum"),"Mxm"|"maximum"=>(100,"Maximum"),_=>(50,"Median")
+                    };
+                    ("gegl:median-blur",json!({"radius":radius.round().clamp(0.,50.),"percentile":percentile}),title)
+                }
+            };
+            Ok((RecordedSkillStep{command:"filter.commitLive".into(),
+                arguments:json!({"layerId":"$activeLayer","name":name,"operation":op,"properties":props}),
+                label:Some(name.into())},format!("Mapped {name} to an editable filter")))
+        }
         "GsnB" | "gaussianBlur" => {
             let r = desc
                 .and_then(|d| d.field("Rds "))
@@ -2645,6 +2788,20 @@ fn map_ps_action_item(
         )),
         "setd" | "set" => {
             if let Some(to) = desc.and_then(|d| d.field("T   ")) {
+                if let AdbValue::Enum { type_id, value } = to {
+                    // An ordinal alone does not identify the target of a Set action.
+                    let target = desc.and_then(|d| d.field("null")).and_then(AdbValue::as_list);
+                    let selection = matches!(target, Some([AdbValue::Property { class_id, key }])
+                        if matches!(class_id.as_str(), "Chnl" | "channel")
+                            && matches!(key.as_str(), "fsel" | "selection"));
+                    if selection && matches!(type_id.trim(), "Ordn" | "ordinal") {
+                        match value.trim() {
+                            "Al" | "all" => return mapped("select.all", json!({})),
+                            "None" | "none" => return mapped("select.clear", json!({})),
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(op) = to.field("Opct").and_then(AdbValue::as_f64) {
                     return Ok((
                         RecordedSkillStep {
@@ -3196,7 +3353,11 @@ mod tests {
         desc.extend_from_slice(b"Objc");
         push_unicode_str(&mut desc, "");
         push_key(&mut desc, "brushPreset");
-        desc.extend_from_slice(&3u32.to_be_bytes());
+        desc.extend_from_slice(&5u32.to_be_bytes());
+        push_test_variance(&mut desc, "szVr", 80.0, true);
+        push_key(&mut desc, "useTipDynamics");
+        desc.extend_from_slice(b"bool");
+        desc.push(0);
         push_key(&mut desc, "Nm  ");
         desc.extend_from_slice(b"TEXT");
         push_unicode_str(&mut desc, "Dry Charcoal Pro");
@@ -3235,11 +3396,153 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(presets.len(), 1);
         assert_eq!(presets[0].name, "Dry Charcoal Pro");
+        assert!(!presets[0].pressure_size);
+        assert_eq!(presets[0].size_jitter, 0.0);
         assert!((presets[0].diameter - 84.0).abs() < 0.01);
         assert!((presets[0].spacing - 0.15).abs() < 0.01);
         assert!((presets[0].hardness - 35.0).abs() < 0.01);
         assert!((presets[0].scatter - 42.0).abs() < 0.01);
         assert!(presets[0].data_url.starts_with("data:image/png;base64,"));
+        assert!(!presets[0].sampled);
+        assert!(presets[0].mask.is_none());
+    }
+
+    fn push_test_variance(out: &mut Vec<u8>, key: &str, jitter: f64, pressure: bool) {
+        push_key(out, key);
+        out.extend_from_slice(b"Objc");
+        push_unicode_str(out, "");
+        push_key(out, "Vrnc");
+        out.extend_from_slice(&2u32.to_be_bytes());
+        push_key(out, "jitter");
+        out.extend_from_slice(b"doub");
+        out.extend_from_slice(&jitter.to_be_bytes());
+        push_key(out, "bVTy");
+        if pressure {
+            out.extend_from_slice(b"long");
+            out.extend_from_slice(&2i32.to_be_bytes());
+        } else {
+            out.extend_from_slice(b"bool");
+            out.push(0);
+        }
+    }
+
+    #[test]
+    fn abr_v6_sampled_preset_carries_true_mask_and_pressure_flags() {
+        // Non-circular 4x2 tip: opaque left half, transparent right half.
+        let pixels: Vec<u8> = vec![255, 255, 0, 0, 255, 255, 0, 0];
+        let mut tip = Vec::new();
+        tip.push(36u8);
+        tip.extend_from_slice(b"78901234-0123-4567-8901-123456789abc");
+        tip.extend_from_slice(&[0u8; 10]); // subver-1 tip header
+        tip.extend_from_slice(&0i32.to_be_bytes()); // top
+        tip.extend_from_slice(&0i32.to_be_bytes()); // left
+        tip.extend_from_slice(&2i32.to_be_bytes()); // bottom
+        tip.extend_from_slice(&4i32.to_be_bytes()); // right
+        tip.extend_from_slice(&8u16.to_be_bytes()); // 8-bit
+        tip.push(0u8); // raw
+        tip.extend_from_slice(&pixels);
+        let mut samp_sec = Vec::new();
+        samp_sec.extend_from_slice(&(tip.len() as u32).to_be_bytes());
+        samp_sec.extend_from_slice(&tip);
+        while samp_sec.len() % 4 != 0 {
+            samp_sec.push(0);
+        }
+
+        let mut item = Vec::new();
+        item.extend_from_slice(b"Objc");
+        push_unicode_str(&mut item, "");
+        push_key(&mut item, "brushPreset");
+        item.extend_from_slice(&5u32.to_be_bytes());
+        push_key(&mut item, "Nm  ");
+        item.extend_from_slice(b"TEXT");
+        push_unicode_str(&mut item, "Half Block");
+        push_key(&mut item, "Brsh");
+        item.extend_from_slice(b"Objc");
+        push_unicode_str(&mut item, "");
+        push_key(&mut item, "sampledBrush");
+        item.extend_from_slice(&3u32.to_be_bytes());
+        push_key(&mut item, "Dmtr");
+        item.extend_from_slice(b"UntF");
+        item.extend_from_slice(b"#Pxl");
+        item.extend_from_slice(&48.0f64.to_be_bytes());
+        push_key(&mut item, "Spcn");
+        item.extend_from_slice(b"UntF");
+        item.extend_from_slice(b"#Prc");
+        item.extend_from_slice(&25.0f64.to_be_bytes());
+        push_key(&mut item, "sampledData");
+        item.extend_from_slice(b"TEXT");
+        push_unicode_str(&mut item, "78901234-0123-4567-8901-123456789abc");
+        push_test_variance(&mut item, "scatterDynamics", 150.0, false);
+        push_test_variance(&mut item, "szVr", 30.0, true);
+        push_test_variance(&mut item, "opVr", 40.0, true);
+
+        let mut ghost = Vec::new();
+        ghost.extend_from_slice(b"Objc");
+        push_unicode_str(&mut ghost, "");
+        push_key(&mut ghost, "brushPreset");
+        ghost.extend_from_slice(&2u32.to_be_bytes());
+        push_key(&mut ghost, "Nm  ");
+        ghost.extend_from_slice(b"TEXT");
+        push_unicode_str(&mut ghost, "Ghost Tip");
+        push_key(&mut ghost, "Brsh");
+        ghost.extend_from_slice(b"Objc");
+        push_unicode_str(&mut ghost, "");
+        push_key(&mut ghost, "sampledBrush");
+        ghost.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut ghost, "sampledData");
+        ghost.extend_from_slice(b"TEXT");
+        push_unicode_str(&mut ghost, "missing-tip");
+
+        let mut desc = Vec::new();
+        desc.extend_from_slice(&16u32.to_be_bytes());
+        push_unicode_str(&mut desc, "");
+        push_key(&mut desc, "null");
+        desc.extend_from_slice(&1u32.to_be_bytes());
+        push_key(&mut desc, "Brsh");
+        desc.extend_from_slice(b"VlLs");
+        desc.extend_from_slice(&2u32.to_be_bytes());
+        desc.extend_from_slice(&item);
+        desc.extend_from_slice(&ghost);
+
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&6u16.to_be_bytes());
+        abr.extend_from_slice(&1u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMsamp");
+        abr.extend_from_slice(&(samp_sec.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&samp_sec);
+        if samp_sec.len() % 2 == 1 {
+            abr.push(0);
+        }
+        abr.extend_from_slice(b"8BIMdesc");
+        abr.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&desc);
+        if desc.len() % 2 == 1 {
+            abr.push(0);
+        }
+
+        let tmp = std::env::temp_dir().join("nc-test-v6-sampled-mask.abr");
+        std::fs::write(&tmp, &abr).unwrap();
+        let set = parse_abr_presets_with_report(&tmp).expect("parse v6 sampled abr");
+        let _ = std::fs::remove_file(&tmp);
+        // The ghost preset references a missing tip: skipped, never a circle.
+        assert_eq!(set.total_in_file, 2);
+        assert_eq!(set.brushes.len(), 1);
+        assert!(set.warning.as_deref().unwrap_or("").contains("skipped"));
+        let p = &set.brushes[0];
+        assert_eq!(p.name, "Half Block");
+        assert!(p.sampled);
+        assert_eq!((p.width, p.height), (4, 2));
+        assert!((p.diameter - 48.0).abs() < 0.01);
+        assert!((p.spacing - 0.25).abs() < 0.01);
+        assert_eq!(p.scatter, 150.0);
+        assert_eq!((p.size_jitter, p.opacity_jitter), (30.0, 40.0));
+        assert!(p.pressure_size);
+        assert!(p.pressure_opacity);
+        assert!(p.data_url.starts_with("data:image/png;base64,"));
+        let mask = crate::agent_server::decode_base64_str(p.mask.as_deref().expect("sampled mask")).unwrap();
+        assert_eq!(mask.len(), 8);
+        assert_eq!(mask, pixels, "mask must carry the true non-circular tip bytes");
+        assert_ne!(mask[0], mask[2]);
     }
 
     #[test]
@@ -3377,6 +3680,46 @@ mod tests {
         pat_many[6..10].copy_from_slice(&600u32.to_be_bytes());
         let capped_report = parse_pat_bytes_with_report(&pat_many, "capped").expect("parse capped");
         assert!(capped_report.warning.is_some());
+    }
+
+    #[test]
+    fn atn_selection_and_crop_steps() {
+        let px=|n| AdbValue::UnitFloat{unit:"#Pxl".into(),value:n};
+        let obj=|fields|AdbValue::Objc{class_name:String::new(),class_id:String::new(),fields};
+        let reference = |class: &[u8; 4]| {
+            let mut buf = b"obj \0\0\0\x01prop\0\0\0\0\0\0\0\0".to_vec();
+            buf.extend(class);
+            buf.extend(b"\0\0\0\0fsel");
+            read_descriptor_value(&mut BeReader::new(&buf), 0).unwrap()
+        };
+        for (value, command) in [("Al  ", "select.all"), ("None", "select.clear")] {
+            let ordinal = AdbValue::Enum { type_id: "Ordn".into(), value: value.into() };
+            let set = |class| obj(HashMap::from([
+                ("null".into(), reference(class)), ("T   ".into(), ordinal.clone())
+            ]));
+            assert_eq!(map_ps_action_item("setd", "Set", Some(&set(b"Chnl"))).unwrap().0.command, command);
+            assert!(map_ps_action_item("setd", "Set", Some(&set(b"Lyr "))).is_err());
+        }
+        let rect=obj(HashMap::from([("Top ".into(),px(6.)),("Left".into(),px(8.)),("Rght".into(),px(28.)),("Btom".into(),px(60.))]));
+        let crop=obj(HashMap::from([("T   ".into(),rect)]));
+        assert_eq!(map_ps_action_item("Crop","Crop",Some(&crop)).unwrap().0.arguments,json!({"x":8,"y":6,"width":20,"height":54,"deletePixels":false}));
+        for (key,mode) in [("Expn","grow"),("Cntc","shrink"),("Fthr","feather"),("Brdr","border"),("Smth","smooth")] {
+            let param=obj(HashMap::from([("Rds ".into(),px(7.))]));
+            let (step,_)=map_ps_action_item(key,key,Some(&param)).unwrap();
+            assert_eq!(step.arguments["mode"],mode);
+            assert!(map_ps_action_item(key,key,None).is_err());
+        }
+    }
+
+    #[test]
+    fn atn_extra_filter_mappings() {
+        for (key,op) in [("MtnB","gegl:motion-blur-linear"),("Mdn ","gegl:median-blur"),
+            ("Mnm ","gegl:median-blur"),("Mxm ","gegl:median-blur"),("Pstr","gimp:posterize"),
+            ("Thrs","gimp:threshold"),("HghP","gegl:high-pass"),("Msc ","gegl:pixelize")] {
+            let (step,_) = map_ps_action_item(key,key,None).unwrap();
+            assert_eq!(step.arguments["operation"],op);
+            assert_eq!(step.command,"filter.commitLive");
+        }
     }
 
     #[test]

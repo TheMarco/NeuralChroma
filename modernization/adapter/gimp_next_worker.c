@@ -14,6 +14,7 @@
 #include <json-glib/json-glib.h>
 
 #include "gimp_next_session.h"
+#include "gimp_next_png8.h"
 
 #include "libgimpbase/gimpbase.h"
 #include "libgimpcolor/gimpcolor.h"
@@ -23,6 +24,7 @@
 #include "gegl/gimp-babl.h"
 #include "operations/operations-types.h"
 #include "operations/gimpcurvesconfig.h"
+#include "operations/gimplevelsconfig.h"
 #include "operations/gimpcolorbalanceconfig.h"
 #include "core/gimpcurve.h"
 #include "core/gimp.h"
@@ -30,6 +32,7 @@
 #include "core/gimpboundary.h"
 #include "core/gimpchannel.h"
 #include "core/gimpchannel-select.h"
+#include "core/gimpchannel-combine.h"
 #include "core/gimpcontainer.h"
 #include "core/gimpcontext.h"
 #include "core/gimpdatafactory.h"
@@ -39,22 +42,28 @@
 #include "core/gimpdrawable-gradient.h"
 #include "core/gimpdrawable-transform.h"
 #include "core/gimpdrawablefilter.h"
+#include "gegl/gimp-gegl-apply-operation.h"
 #include "core/gimpfilter.h"
 #include "core/gimpdrawable-stroke.h"
 #include "core/gimpfilloptions.h"
 #include "core/gimpgradient.h"
 #include "core/gimpstrokeoptions.h"
 #include "path/path-types.h"
+#include "path/gimpanchor.h"
+#include "core/gimpscanconvert.h"
 #include "path/gimppath.h"
 #include "path/gimpbezierstroke.h"
 #include "core/gimpgrouplayer.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-quick-mask.h"
 #include "core/gimpimage-color-profile.h"
 #include "core/gimpimage-colormap.h"
+#include "core/gimpimage-convert-data.h"
 #include "core/gimpimage-convert-indexed.h"
 #include "core/gimpimage-convert-precision.h"
 #include "core/gimpimage-convert-type.h"
 #include "core/gimpimage-crop.h"
+#include "core/gimpimage-duplicate.h"
 #include "core/gimpimage-flip.h"
 #include "core/gimpimage-merge.h"
 #include "core/gimpimage-metadata.h"
@@ -88,6 +97,7 @@ str_eq (const gchar *a,
 #include "core/gimpundostack.h"
 #include "operations/layer-modes/gimp-layer-modes.h"
 #include "text/gimpfont.h"
+#include <pango/pango.h>
 #include "text/gimptext.h"
 #include "text/gimptextlayer.h"
 #include "text/text-enums.h"
@@ -138,6 +148,8 @@ typedef struct
   gboolean            protected_open;
   gboolean            faithful;
   gboolean            metadata_dirty;
+  GeglBuffer         *last_selection;
+  GPtrArray          *history_sources;
 
   /* At most one transaction may be active in a document. */
   gchar              *interaction;
@@ -655,6 +667,7 @@ static const FilterSpec filter_specs[] =
     { "focus",      "focus",       0.0,   1.0, 0.30 },
     { "x",          "x",           0.0,   1.0, 0.50 },
     { "y",          "y",           0.0,   1.0, 0.50 } } },
+  { "gimp:levels", "Levels", { { NULL } } },
   { "gimp:curves", "Curves", { { NULL } } },
   { "gimp:color-balance", "Color Balance", { { NULL } } }
 };
@@ -835,6 +848,31 @@ snapshot_curves (GeglNode   *node,
   g_object_unref (config);
 }
 
+static void
+snapshot_levels (GeglNode   *node,
+                 JsonObject *props)
+{
+  GimpLevelsConfig *config = NULL;
+  JsonObject       *channels;
+
+  gegl_node_get (node, "config", &config, NULL);
+  if (! config) return;
+  channels = json_object_new ();
+  for (guint i = 0; i <= 3; i++)
+    {
+      JsonObject *row = i == 0 ? props : json_object_new ();
+
+      json_object_set_double_member (row, "inLow",   config->low_input[i]);
+      json_object_set_double_member (row, "inHigh",  config->high_input[i]);
+      json_object_set_double_member (row, "gamma",   config->gamma[i]);
+      json_object_set_double_member (row, "outLow",  config->low_output[i]);
+      json_object_set_double_member (row, "outHigh", config->high_output[i]);
+      if (i) json_object_set_object_member (channels, curve_channels[i], row);
+    }
+  json_object_set_object_member (props, "levelChannels", channels);
+  g_object_unref (config);
+}
+
 static JsonArray *
 snapshot_filters (GimpDrawable *drawable)
 {
@@ -867,8 +905,17 @@ snapshot_filters (GimpDrawable *drawable)
       json_object_set_string_member (entry, "name", gimp_object_get_name (item));
       json_object_set_string_member (entry, "operation", operation);
       json_object_set_boolean_member (entry, "visible", gimp_filter_get_active (GIMP_FILTER (filter)));
+      {
+        const gchar *nick = NULL;
+        gimp_enum_get_value (GIMP_TYPE_LAYER_MODE, gimp_drawable_filter_get_paint_mode (filter),
+                             NULL, &nick, NULL, NULL);
+        json_object_set_string_member (entry, "blendMode", nick ? nick : "replace");
+        json_object_set_double_member (entry, "opacity", gimp_drawable_filter_get_opacity (filter));
+      }
       spec = filter_spec (operation);
-      if (str_eq (operation, "gimp:curves"))
+      if (str_eq (operation, "gimp:levels"))
+        snapshot_levels (node, props);
+      else if (str_eq (operation, "gimp:curves"))
         snapshot_curves (node, props);
       else if (str_eq (operation, "gimp:color-balance"))
         snapshot_color_balance (node, props);
@@ -899,6 +946,8 @@ snapshot_filters (GimpDrawable *drawable)
     }
   return result;
 }
+
+#include "gimp_next_inline.inc"
 
 static gboolean has_text_rotation (GimpText *text);
 
@@ -944,6 +993,7 @@ snapshot_text (GimpTextLayer *layer)
     json_object_set_double_member (result, "boxWidth", text ? text->box_width : 0.0);
     json_object_set_double_member (result, "boxHeight", text ? text->box_height : 0.0);
     json_object_set_boolean_member (result, "hasMarkup", text && text->markup != NULL);
+    if (text && text->markup) snapshot_inline (result,text->markup);
   }
   return result;
 }
@@ -968,6 +1018,20 @@ snapshot_link (GimpLinkLayer *layer)
   return result;
 }
 
+#define NC_BOARD "nc-artboard-v1"
+#define NC_PATH_TYPE "nc-path-type-v1"
+#define NC_VECTOR "nc-vector-path-v1"
+#define NC_PARTS "nc-vector-parts-v1"
+static JsonArray *vector_parts (GimpItem *mask);
+#define NC_TYPE "nc-type-style-v1"
+static JsonArray *snapshot_styles (GimpImage *image);
+static GimpItem *linked_path (GimpItem *item);
+static gboolean path_in_use (GimpImage *image, GimpItem *path);
+#define NC_FILTER_MASK "nc-filter-mask-v1"
+#define NC_FILTER_MASK_VERSION "nc-filter-mask-version"
+static const gchar *parasite_string (GimpItem *item, const gchar *name);
+#define SMART_META "nc-embedded-meta-v1"
+#define SMART_DATA "nc-embedded-source-v1"
 #define SHAPE_PARASITE_NAME "gimp-next-shape-v1"
 #define ADJUSTMENT_PARASITE_NAME "aimp-adjustment-v1"
 #define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
@@ -1084,6 +1148,53 @@ snapshot_layers (GimpContainer *layers)
         JsonObject *styles = snapshot_parasite_json (item, STYLES_PARASITE_NAME);
         JsonObject *ai_recipe = snapshot_parasite_json (item, AI_RECIPE_PARASITE_NAME);
 
+        JsonObject *smart = snapshot_parasite_json (item, SMART_META);
+        JsonObject *type = snapshot_parasite_json (item, NC_PATH_TYPE);
+        JsonObject *fill = snapshot_parasite_json (item, NC_FILL_META);
+        JsonObject *board = snapshot_parasite_json (item, NC_BOARD);
+        if (board && mask)
+          {
+            gint bx,by,bw,bh,ox,oy;
+            gimp_item_get_offset (item,&ox,&oy);
+            if (gimp_item_bounds (GIMP_ITEM (mask),&bx,&by,&bw,&bh))
+              {
+                json_object_set_int_member (board,"x",ox+bx);
+                json_object_set_int_member (board,"y",oy+by);
+                json_object_set_int_member (board,"width",bw);
+                json_object_set_int_member (board,"height",bh);
+              }
+            json_object_set_object_member (entry,"artboard",board);
+          }
+        else if (board) json_object_unref (board);
+        if (type)
+          {
+            GimpItem *path=linked_path (item);
+            if (path) set_id (entry,"typePathId","path",gimp_item_get_id (path));
+            json_object_set_object_member (entry,"pathType",type);
+          }
+        if (fill) json_object_set_object_member (entry, "fillSource", fill);
+        {
+          JsonObject *rig = snapshot_parasite_json (item,"nc-warp-rig-v1");
+          gint64 tattoo;
+          GimpLayer *source;
+          if (rig && get_int (rig,"tattoo",&tattoo) && tattoo > 0 && tattoo <= G_MAXUINT32 &&
+              (source = gimp_image_get_layer_by_tattoo (gimp_item_get_image (item),tattoo)) && GIMP_ITEM (source) != item &&
+              gimp_item_get_width (GIMP_ITEM (source)) == gimp_item_get_width (item) &&
+              gimp_item_get_height (GIMP_ITEM (source)) == gimp_item_get_height (item))
+            {
+              set_id (rig,"sourceId","layer",gimp_item_get_id (GIMP_ITEM (source)));
+              json_object_set_object_member (entry,"warpRig",rig);
+            }
+          else if (rig) json_object_unref (rig);
+        }
+        if (gimp_item_parasite_find (item, FX_OWNER_PARASITE_NAME))
+          json_object_set_boolean_member (entry, "styleCompanion", TRUE);
+        if (gimp_item_parasite_find (item, NC_FILTER_MASK))
+          json_object_set_boolean_member (entry, "hasFilterMask", TRUE);
+        if (parasite_string (item, NC_FILTER_MASK_VERSION))
+          json_object_set_string_member (entry, "filterMaskVersion", parasite_string (item, NC_FILTER_MASK_VERSION));
+        if (smart)
+          json_object_set_object_member (entry, "smartObject", smart);
         if (adj)
           json_object_set_object_member (entry, "adjustment", adj);
         if (styles)
@@ -1092,6 +1203,16 @@ snapshot_layers (GimpContainer *layers)
           json_object_set_object_member (entry, "aiRecipe", ai_recipe);
       }
       json_object_set_boolean_member (entry, "hasAlpha", gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)));
+      if (mask && parasite_string (GIMP_ITEM (mask), NC_VECTOR))
+        {
+          GimpItem *path = linked_path (GIMP_ITEM (mask));
+          json_object_set_boolean_member (entry,"vectorMask",TRUE);
+          if (path) set_id (entry,"vectorPathId","path",gimp_item_get_id (path));
+          if (gimp_item_parasite_find (GIMP_ITEM (mask),NC_PARTS))
+            json_object_set_array_member (entry,"vectorParts",vector_parts (GIMP_ITEM (mask)));
+        }
+      if (parasite_string (item, NC_TYPE))
+        json_object_set_string_member (entry,"typeStyleId",parasite_string (item, NC_TYPE));
       json_object_set_boolean_member (entry, "hasMask", mask != NULL);
       json_object_set_boolean_member (entry, "maskApplied", mask && gimp_layer_get_apply_mask (layer));
       json_object_set_boolean_member (entry, "showMask", mask && gimp_layer_get_show_mask (layer));
@@ -1153,6 +1274,23 @@ snapshot_stack (JsonObject    *history,
     json_object_set_null_member (history, label);
 }
 
+static JsonArray *
+indexed_colors (GimpImage *image)
+{
+  JsonArray *colors = json_array_new ();
+  gint       count = 0;
+  g_autofree guchar *rgb = gimp_palette_get_colormap (gimp_image_get_colormap_palette (image),
+                                                       babl_format ("R'G'B' u8"), &count);
+
+  for (gint i = 0; i < count; i++)
+    {
+      gchar hex[8];
+      g_snprintf (hex, sizeof (hex), "#%02x%02x%02x", rgb[3*i], rgb[3*i+1], rgb[3*i+2]);
+      json_array_add_string_element (colors, hex);
+    }
+  return colors;
+}
+
 static JsonObject *
 snapshot_color_profile (GimpImage *image)
 {
@@ -1170,6 +1308,8 @@ snapshot_color_profile (GimpImage *image)
 
   json_object_set_string_member (result, "name", gimp_color_profile_get_label (profile));
   json_object_set_string_member (result, "baseType", base_s);
+  if (bt == GIMP_INDEXED)
+    json_object_set_array_member (result, "indexedColors", indexed_colors (image));
   json_object_set_boolean_member (result, "isRgb", bt == GIMP_RGB);
   json_object_set_boolean_member (result, "isLinear", gimp_color_profile_is_linear (profile));
   json_object_set_boolean_member (result, "isBuiltin", gimp_color_profile_is_equal (profile, builtin));
@@ -1469,6 +1609,15 @@ snapshot_selection_contours (Document    *doc,
   return contours;
 }
 
+static void read_display_rect (Request *r, const GeglRectangle *rect, gdouble scale);
+#define NC_PLATE "nc-print-plate-v1"
+#include "gimp_next_channels.inc"
+
+static gboolean snapshot (Request *r);
+#include "gimp_next_layer_comps.inc"
+static JsonArray *snapshot_slices (GimpImage *image);
+#include "gimp_next_history_sources.inc"
+
 static gboolean
 snapshot (Request *r)
 {
@@ -1502,6 +1651,7 @@ snapshot (Request *r)
   if (! empty)
     gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h);
   json_object_set_boolean_member (selection, "empty", empty);
+  json_object_set_boolean_member (selection, "canReselect", doc->last_selection != NULL);
   set_rect (selection, x, y, w, h);
   if (! empty && w > 0 && h > 0)
     {
@@ -1515,6 +1665,11 @@ snapshot (Request *r)
         json_object_set_boolean_member (selection, "contoursTruncated", TRUE);
     }
   json_object_set_object_member (state, "selection", selection);
+  json_object_set_array_member (state, "alphaChannels", snapshot_channels (image));
+  json_object_set_array_member (state, "typeStyles", snapshot_styles (image));
+  json_object_set_array_member (state, "webSlices", snapshot_slices (image));
+  json_object_set_array_member (state, "layerComps", snapshot_comps (image));
+  json_object_set_array_member (state, "historySnapshots", history_source_list (doc));
   json_object_set_string_member (state, "name", doc->name);
   json_object_set_int_member (state, "width", gimp_image_get_width (image));
   json_object_set_int_member (state, "height", gimp_image_get_height (image));
@@ -1565,7 +1720,8 @@ snapshot_query (Request *r)
   g_autoptr (GBytes)  exif = NULL;
   g_autofree gchar   *xmp = NULL;
   gsize               icc_len = 0, exif_len = 0, xmp_len = 0;
-  gboolean            export_metadata = FALSE;
+  gboolean            export_metadata = FALSE, linear = FALSE;
+  g_autoptr (GimpColorProfile) linear_profile = NULL;
 
   if (json_object_has_member (r->args, "psdMetadata") &&
       ! get_bool (r->args, "psdMetadata", &export_metadata))
@@ -1577,6 +1733,21 @@ snapshot_query (Request *r)
     return fail (r, "BUSY_INTERACTION", "Finish the active interaction first", r->doc->id);
 
   profile = psd_color_profile (image);
+  if (json_object_has_member (r->args, "psdProof"))
+    {
+      gboolean proof;
+      GimpColorProfile *sim = gimp_image_get_simulation_profile (image);
+      if (! get_bool (r->args, "psdProof", &proof)) return invalid (r, "psdProof");
+      if (proof && sim && gimp_color_profile_is_cmyk (sim)) profile = sim;
+    }
+  if (json_object_has_member (r->args,"psdLinear") && ! get_bool (r->args,"psdLinear",&linear))
+    return invalid (r,"psdLinear");
+  if (linear && ! gimp_color_profile_is_linear (profile))
+    {
+      linear_profile = gimp_color_profile_new_linear_from_color_profile (profile);
+      if (! linear_profile) return fail (r,"FAILED","Cannot create a linear RGB profile","psdMetadata");
+      profile = linear_profile;
+    }
   icc = profile ? gimp_color_profile_get_icc_profile (profile, &icc_len) : NULL;
   if (! icc || ! icc_len)
     return fail (r, "FAILED", "Cannot encode the document color profile", "psdMetadata");
@@ -1775,6 +1946,7 @@ psd_rgba_format (GimpImage *image,
   const Babl *space = gimp_image_get_base_type (image) == GIMP_GRAY
                       ? NULL : gimp_image_get_layer_space (image);
 
+  if (depth == 32) return babl_format_with_space ("RGBA float",space);
   if (linear)
     return babl_format_with_space (depth == 16 ? "RGBA u16" : "RGBA u8", space);
   return babl_format_with_space (depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8", space);
@@ -1856,7 +2028,7 @@ read_rect (Request *r)
       (! get_number (r->args, "scale", &scale) || scale <= 0.05 || scale > 1.0))
     return invalid (r, "scale");
   if (json_object_has_member (r->args, "bitDepth") &&
-      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16)))
+      (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16 && !(psd && bit_depth == 32))))
     return invalid (r, "bitDepth");
 
   /* Clip both endpoints in output space, using 64-bit sums before narrowing.
@@ -1868,16 +2040,24 @@ read_rect (Request *r)
   rect.y = CLAMP (y, 0, bottom);
   rect.width = CLAMP (x + width, 0, right) - rect.x;
   rect.height = CLAMP (y + height, 0, bottom) - rect.y;
-  bpp = (bit_depth == 16) ? 8u : 4u;
+  bpp = bit_depth / 2;
   length = (guint64) rect.width * rect.height * bpp;
   if (length > MAX_BINARY)
     return fail (r, "FRAME_TOO_LARGE", "RGBA projection data exceeds 32 MiB", "rect");
 
   if (length)
     {
+      JsonNode *view = json_object_get_member (r->args, "maskView");
+
       r->pixels = g_malloc (length);
-      r->length = length;
-      if (psd || bit_depth == 16)
+      if (view && ! JSON_NODE_HOLDS_NULL (view))
+        {
+          if (psd)
+            return invalid (r, "maskView");
+          if (! render_mask_view (r, view, &rect, scale, bit_depth))
+            return FALSE;
+        }
+      else if (psd || bit_depth == 16)
         {
           const Babl *format = psd ? psd_rgba_format (image, bit_depth) :
                                      babl_format ("R'G'B'A u16");
@@ -1886,12 +2066,13 @@ read_rect (Request *r)
         }
       else
         read_display_rect (r, &rect, scale);
+      r->length = length;
     }
 
   set_rect (r->data, rect.x, rect.y, rect.width, rect.height);
   json_object_set_int_member (r->data, "stride", rect.width * (gint) bpp);
   json_object_set_double_member (r->data, "scale", scale);
-  json_object_set_string_member (r->data, "format", (bit_depth == 16) ? "RGBA16" : "RGBA8");
+  json_object_set_string_member (r->data, "format", bit_depth == 32 ? "RGBA32F" : (bit_depth == 16) ? "RGBA16" : "RGBA8");
   json_object_set_int_member (r->data, "revision", r->doc->revision);
   return TRUE;
 }
@@ -2040,6 +2221,7 @@ cancel_interaction (Document *doc)
   g_clear_pointer (&doc->paint, gimp_next_paint_cancel);
   doc->paint_drawable = NULL;
   g_clear_pointer (&doc->paint_color, g_free);
+  g_clear_pointer (&doc->paint_extra.mask, g_bytes_unref);
   if (doc->preview)
     {
       gimp_next_filter_preview_abort (doc->preview);
@@ -2066,6 +2248,8 @@ free_document (gpointer data)
   clear_mode_preview_baselines (doc, FALSE);
   g_clear_pointer (&doc->mode_preview_baselines, g_hash_table_unref);
   cancel_interaction (doc);
+  g_clear_object (&doc->last_selection);
+  g_clear_pointer (&doc->history_sources, g_ptr_array_unref);
   g_signal_handler_disconnect (doc->image, doc->mask_changed_handler);
   g_clear_pointer (&doc->sel_contours, json_array_unref);
   /* gimp->images is weak. The last unref also disconnects the image there. */
@@ -2116,6 +2300,8 @@ register_document (Request     *r,
 
   doc = g_new0 (Document, 1);
   doc->image = image;
+  doc->metadata_dirty = str_eq (r->command, "document.duplicate") ||
+                        (str_eq (r->command, "document.open") && ! has_file_path);
   doc->mask_changed_handler = g_signal_connect (image, "mask-changed",
                                                 G_CALLBACK (invalidate_selection_contours), doc);
   g_signal_connect (image, "undo-event", G_CALLBACK (invalidate_transformed_canvas), NULL);
@@ -2157,7 +2343,11 @@ open_document (Request *r)
   GError          *error = NULL;
   GimpImage       *image;
   gboolean         compact = FALSE;
+  gboolean         as_copy = FALSE;
 
+  if (json_object_has_member (r->args, "asCopy") &&
+      (! str_eq (r->command, "document.open") || ! get_bool (r->args, "asCopy", &as_copy)))
+    return invalid (r, "asCopy");
   if (json_object_has_member (r->args, "compact") &&
       ! get_bool (r->args, "compact", &compact))
     return invalid (r, "compact");
@@ -2172,7 +2362,13 @@ open_document (Request *r)
     image = gimp_next_open_xcf (session, path, &error);
   if (! image)
     return native_error (r, error, "path");
-  return register_document (r, image, path, str_eq (r->command, "document.open"), compact);
+  if (as_copy)
+    {
+      gimp_image_set_file (image, NULL);
+      gimp_image_set_imported_file (image, NULL);
+      gimp_image_set_exported_file (image, NULL);
+    }
+  return register_document (r, image, path, ! as_copy && str_eq (r->command, "document.open"), compact);
 }
 
 static gboolean
@@ -2464,6 +2660,8 @@ output_result (JsonObject     *object,
   json_object_set_int_member (object, "bytes", out->bytes);
 }
 
+static gboolean export_png8 (Request *r, gboolean estimate);
+
 static gboolean
 export_estimate_size (Request *r)
 {
@@ -2475,6 +2673,8 @@ export_estimate_size (Request *r)
   GError         *error = NULL;
   gboolean        ok;
 
+  if (str_eq (format, "png8"))
+    return export_png8 (r, TRUE);
   if (! format || (! str_eq (format, "png") && ! str_eq (format, "jpeg") &&
                    ! str_eq (format, "webp") && ! str_eq (format, "tiff") &&
                    ! str_eq (format, "hdr")))
@@ -2676,6 +2876,8 @@ export_image (Request *r)
   gdouble         x, y;
   GError         *error = NULL;
 
+  if (str_eq (get_string (r->args, "format"), "png8"))
+    return export_png8 (r, FALSE);
   if (! parse_output (r, r->args, NULL, &out))
     return FALSE;
   if (json_object_has_member (r->args, "allowOverwriteSource") &&
@@ -3191,8 +3393,15 @@ add_layer (Request   *r,
 
       if (group)
         {
+          JsonNode *frame = json_object_get_member (r->args,"artboard");
+          if (frame && (! JSON_NODE_HOLDS_OBJECT (frame) || parent)) return invalid (r,"artboard");
           layer = gimp_group_layer_new (image);
           gimp_object_set_name (GIMP_OBJECT (layer), name);
+          if (frame)
+            {
+              g_autoptr (JsonObject) board = json_object_new ();
+              attach_parasite_json (GIMP_ITEM (layer),NC_BOARD,board,FALSE);
+            }
         }
       else
         layer = gimp_next_new_layer (image, name, fill);
@@ -3359,6 +3568,19 @@ set_transform (Request   *r,
   return TRUE;
 }
 
+/* A Smart Object protects its preview pixels, not its position in the
+ * composition. Locks inherited from a parent group still apply. */
+static gboolean
+layer_structure_locked (GimpLayer *layer)
+{
+  GimpItem *item = GIMP_ITEM (layer);
+  GimpLayer *parent = gimp_layer_get_parent (layer);
+
+  if (gimp_item_parasite_find (item, SMART_META) || gimp_item_parasite_find (item, NC_FILL_META))
+    return parent && gimp_item_is_content_locked (GIMP_ITEM (parent), NULL);
+  return gimp_item_is_content_locked (item, NULL);
+}
+
 static gboolean
 change_layer (Request   *r,
               GimpLayer *layer)
@@ -3378,7 +3600,7 @@ change_layer (Request   *r,
       for (i = 0; i < targets->len; i++)
         {
           GimpLayer *l = g_ptr_array_index (targets, i);
-          if (gimp_item_is_content_locked (GIMP_ITEM (l), NULL))
+          if (layer_structure_locked (l))
             {
               g_ptr_array_unref (targets);
               return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
@@ -3656,7 +3878,7 @@ change_layer (Request   *r,
       for (i = 0; i < targets->len; i++)
         {
           GimpItem *it = GIMP_ITEM (g_ptr_array_index (targets, i));
-          if (gimp_item_is_content_locked (it, NULL) || gimp_item_is_position_locked (it, NULL))
+          if (layer_structure_locked (GIMP_LAYER (it)) || gimp_item_is_position_locked (it, NULL))
             {
               g_ptr_array_unref (targets);
               return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
@@ -3689,6 +3911,14 @@ change_layer (Request   *r,
         return FALSE;
       if (! get_bool (r->args, "locked", &value))
         return invalid (r, "locked");
+      if (! value && gimp_item_parasite_find (target, NC_PATH_TYPE))
+        return fail (r,"TARGET_LOCKED","Rasterize path type before painting","layerId");
+      if (! value && GIMP_IS_LAYER_MASK (target) && parasite_string (target, NC_VECTOR))
+        return fail (r,"TARGET_LOCKED","Unlink the vector mask before painting","layerId");
+      if (! value && gimp_item_parasite_find (target, NC_FILL_META))
+        return fail (r, "TARGET_LOCKED", "Edit the fill or rasterize the fill layer first", "layerId");
+      if (! value && gimp_item_parasite_find (target, SMART_META))
+        return fail (r, "TARGET_LOCKED", "Edit contents or rasterize this Smart Object first", "layerId");
       if (gimp_item_get_lock_content (target) == value)
         return TRUE;
       gimp_item_set_lock_content (target, value, FALSE);
@@ -3710,8 +3940,7 @@ change_mask (Request   *r,
     {
       if (mask && gimp_item_get_lock_content (GIMP_ITEM (mask)))
         return fail (r, "TARGET_LOCKED", "Mask content is locked", "layerId");
-      if (! str_eq (r->command, "mask.invert") &&
-          gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+      if (gimp_next_mask_locked (layer))
         return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
     }
 
@@ -3786,6 +4015,8 @@ change_mask (Request   *r,
         return invalid (r, "apply");
       if (value && GIMP_IS_GROUP_LAYER (layer))
         return invalid (r, "apply");
+      if (value && gimp_item_parasite_find (GIMP_ITEM (layer), NC_FILL_META))
+        return fail (r, "TARGET_LOCKED", "Rasterize the fill before applying its mask", "layerId");
       gimp_layer_apply_mask (layer, value ? GIMP_MASK_APPLY : GIMP_MASK_DISCARD, TRUE);
     }
   else if (str_eq (r->command, "mask.setShow"))
@@ -4143,20 +4374,116 @@ parse_coords (JsonNode   *node,
 }
 
 static gboolean
+parse_paint_preset (Request *r, GimpNextPaintExtra *extra)
+{
+  JsonNode    *node = json_object_get_member (r->args, "brushPreset");
+  JsonObject  *preset;
+  gboolean     sampled;
+  struct { const gchar *key; gdouble *value; gdouble min, max; } fields[] = {
+    { "spacing", &extra->spacing, 0.02, 4.0 },
+    { "angle", &extra->angle, -360, 360 },
+    { "roundness", &extra->roundness, 5, 100 },
+    { "scatter", &extra->scatter, 0, 1000 },
+    { "sizeJitter", &extra->size_jitter, 0, 100 },
+    { "opacityJitter", &extra->opacity_jitter, 0, 100 }
+  };
+
+  if (! node) return TRUE;
+  if (! JSON_NODE_HOLDS_OBJECT (node)) return invalid (r, "brushPreset");
+  preset = json_node_get_object (node);
+  if (! get_bool (preset, "sampled", &sampled) || ! get_bool (preset, "pressureSize", &extra->pressure_size))
+    return invalid (r, "brushPreset");
+  for (guint i = 0; i < G_N_ELEMENTS (fields); i++)
+    if (! get_number (preset, fields[i].key, fields[i].value) ||
+        *fields[i].value < fields[i].min || *fields[i].value > fields[i].max)
+      return invalid (r, fields[i].key);
+
+  extra->size_mid = extra->opacity_mid = 50;
+  if (json_object_has_member (preset, "transfer"))
+    {
+      JsonNode *transfer = json_object_get_member (preset, "transfer");
+      JsonObject *o;
+      const gchar *keys[] = {"sizeMin","sizeMid","opacityMin","opacityMid"};
+      gdouble *values[] = {&extra->size_min,&extra->size_mid,&extra->opacity_min,&extra->opacity_mid};
+      if (! JSON_NODE_HOLDS_OBJECT (transfer)) return invalid (r,"transfer");
+      o = json_node_get_object (transfer);
+      for (guint k=0;k<G_N_ELEMENTS (keys);k++)
+        if (json_object_has_member (o,keys[k]) &&
+            (! get_number (o,keys[k],values[k]) || *values[k]<0 || *values[k]>100))
+          return invalid (r,keys[k]);
+      if ((json_object_has_member (o,"tiltSize") && ! get_bool (o,"tiltSize",&extra->tilt_size)) ||
+          (json_object_has_member (o,"tiltAngle") && ! get_bool (o,"tiltAngle",&extra->tilt_angle)))
+        return invalid (r,"transfer");
+    }
+  if (sampled)
+    {
+      gint64 width, height;
+      const gchar *mask = get_string (preset, "mask");
+      gsize length;
+      g_autofree guchar *data = NULL;
+
+      if (! get_int (preset, "width", &width) || width < 1 || width > 1024 ||
+          ! get_int (preset, "height", &height) || height < 1 || height > 1024 ||
+          ! mask || strlen (mask) != (gsize) ((width * height + 2) / 3) * 4)
+        return invalid (r, "mask");
+      data = g_base64_decode (mask, &length);
+      if (! data || length != (gsize) width * height) return invalid (r, "mask");
+      extra->width = width;
+      extra->height = height;
+      if (json_object_has_member (preset,"texture") && str_eq (r->command,"paint.begin"))
+        {
+          JsonNode *tn = json_object_get_member (preset,"texture");
+          JsonObject *t = JSON_NODE_HOLDS_OBJECT (tn) ? json_node_get_object (tn) : NULL;
+          const gchar *encoded = t ? get_string (t,"mask") : NULL;
+          gint64 tw, th;
+          gsize size;
+          g_autofree guchar *texture = NULL;
+          if (! encoded || ! get_int (t,"width",&tw) || tw < 1 || tw > 1024 ||
+              ! get_int (t,"height",&th) || th < 1 || th > 1024 ||
+              strlen (encoded) != (gsize) ((tw * th + 2) / 3) * 4 ||
+              ! get_bool (t,"fixed",&extra->texture_fixed) ||
+              ! get_number (t,"repeat",&extra->texture_repeat) || extra->texture_repeat < 1 || extra->texture_repeat > 32 ||
+              ! get_number (t,"depth",&extra->texture_depth) || extra->texture_depth < 0 || extra->texture_depth > 1 ||
+              ! get_number (t,"motion",&extra->texture_motion) || extra->texture_motion < 0 || extra->texture_motion > 1)
+            return invalid (r,"texture");
+          texture = g_base64_decode (encoded,&size);
+          if (! texture || size != (gsize) tw * th) return invalid (r,"texture");
+          extra->texture_width = tw;
+          extra->texture_height = th;
+          data = g_realloc (data,length + size);
+          memcpy (data + length,texture,size);
+          length += size;
+        }
+      extra->mask = g_bytes_new_take (g_steal_pointer (&data), length);
+    }
+  return TRUE;
+}
+
+static gboolean
 paint_begin (Request   *r,
              GimpLayer *layer)
 {
   const gchar         *name = optional_string (r->args, "tool", "brush");
   GimpNextPaintTool    tool = GIMP_NEXT_BRUSH;
   GimpNextPaintSource  source = { NULL, 0, 0, TRUE, FALSE };
-  GimpItem            *target = component (r, layer);
+  GimpItem            *target;
   GimpCoords           coords;
   gdouble              size, hardness;
   gboolean             pressure;
   const gchar         *color = "#ff00ff";
-  GimpNextPaintExtra   extra = { 1.0, FALSE, 1, 50.0, 50.0 };
+  GimpNextPaintExtra   extra = { .opacity = 1.0, .dodge_range = 1, .exposure = 50.0, .rate = 50.0 };
   GError              *error = NULL;
 
+  if (json_object_has_member (r->args, "maskTarget"))
+    {
+      target = GIMP_ITEM (find_alpha_channel (r->doc->image, get_string (r->args, "maskTarget"), TRUE));
+      if (! target || gimp_item_is_content_locked (target, NULL))
+        return fail (r, "INVALID_TARGET", "Mask is missing or locked", "maskTarget");
+      if (! str_eq (name, "brush") && ! str_eq (name, "pencil") && ! str_eq (name, "eraser"))
+        return invalid (r, "tool");
+    }
+  else
+    target = component (r, layer);
   if (! target)
     return FALSE;
   if (gimp_viewable_get_children (GIMP_VIEWABLE (target)))
@@ -4247,12 +4574,39 @@ paint_begin (Request   *r,
       extra.rate = rate_v;
     }
 
+  if (json_object_has_member (r->args,"flow") &&
+      (! get_number (r->args,"flow",&extra.flow) || extra.flow < 0 || extra.flow > 100))
+    return invalid (r,"flow");
+  if (json_object_has_member (r->args,"loadLength") &&
+      (! get_number (r->args,"loadLength",&extra.load_length) ||
+       extra.load_length < 0 || extra.load_length > 32767))
+    return invalid (r,"loadLength");
+  if (json_object_has_member (r->args, "rgbChannel"))
+    {
+      const gchar *channel = get_string (r->args, "rgbChannel");
+
+      if (target != GIMP_ITEM (layer) || ! gimp_drawable_is_rgb (GIMP_DRAWABLE (target)) ||
+          (tool != GIMP_NEXT_BRUSH && tool != GIMP_NEXT_PENCIL))
+        return invalid (r, "rgbChannel");
+      if (str_eq (channel, "red"))
+        extra.rgb_component_mask = GIMP_COMPONENT_MASK_RED;
+      else if (str_eq (channel, "green"))
+        extra.rgb_component_mask = GIMP_COMPONENT_MASK_GREEN;
+      else if (str_eq (channel, "blue"))
+        extra.rgb_component_mask = GIMP_COMPONENT_MASK_BLUE;
+      else
+        return invalid (r, "rgbChannel");
+    }
+  if (! parse_paint_preset (r, &extra)) return FALSE;
   r->doc->paint = gimp_next_paint_begin_ex (r->worker->session, r->doc->image,
                                             GIMP_DRAWABLE (target), tool, &source,
                                             size, hardness, pressure, color, &coords,
                                             &extra, &error);
   if (! r->doc->paint)
-    return native_error (r, error, "component");
+    {
+      g_clear_pointer (&extra.mask, g_bytes_unref);
+      return native_error (r, error, "component");
+    }
   r->doc->paint_drawable = GIMP_DRAWABLE (target);
   r->doc->paint_tool = tool;
   r->doc->paint_source = source;
@@ -4369,6 +4723,7 @@ paint_command (Request *r)
         }
       doc->paint_drawable = NULL;
       g_clear_pointer (&doc->paint_color, g_free);
+      g_clear_pointer (&doc->paint_extra.mask, g_bytes_unref);
       g_clear_pointer (&doc->interaction, g_free);
       doc->revision++;
       json_object_set_boolean_member (r->data, "committed", TRUE);
@@ -4422,38 +4777,110 @@ filter_values (Request          *r,
   return TRUE;
 }
 
+/* Levels uses GIMP's serializable config. The original gegl:levels operation
+ * remains available for older XCFs, which use a different transfer curve. */
+static GimpLevelsConfig *
+new_levels (void)
+{
+  return g_object_new (GIMP_TYPE_LEVELS_CONFIG,
+                       "trc",          GIMP_TRC_NON_LINEAR,
+                       "clamp-input",  TRUE,
+                       "clamp-output", TRUE,
+                       NULL);
+}
+
+static gboolean
+parse_level_row (JsonObject       *row,
+                 GimpLevelsConfig *config,
+                 guint             index)
+{
+  const gchar *keys[] = { "inLow", "inHigh", "gamma", "outLow", "outHigh" };
+  gdouble     *values[] = { config->low_input, config->high_input, config->gamma,
+                             config->low_output, config->high_output };
+  guint        count = index == 0 && json_object_has_member (row, "levelChannels");
+
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    if (json_object_has_member (row, keys[i]))
+      {
+        gdouble value;
+        if (! get_number (row, keys[i], &value) ||
+            (i == 2 ? value < 0.1 || value > 10.0 : value < 0.0 || value > 1.0))
+          return FALSE;
+        values[i][index] = value;
+        count++;
+      }
+
+  return count == json_object_get_size (row) &&
+         config->low_input[index] < config->high_input[index];
+}
+
 static GObject *
-parse_curves (Request  *r,
+parse_levels (Request  *r,
               GeglNode *node)
 {
   JsonNode         *member = json_object_get_member (r->args, "properties");
-  JsonObject       *props = r->args;
-  const gchar      *name;
+  GimpLevelsConfig *config = NULL;
+  JsonObject       *props;
+  JsonObject       *channels;
+  guint             count = 0;
+
+  if (node)
+    {
+      GimpLevelsConfig *previous = NULL;
+      gegl_node_get (node, "config", &previous, NULL);
+      if (previous)
+        {
+          config = GIMP_LEVELS_CONFIG (gimp_config_duplicate (GIMP_CONFIG (previous)));
+          g_object_unref (previous);
+        }
+    }
+  if (! config) config = new_levels ();
+  if (! member && ! node) return G_OBJECT (config);
+  if (! member || ! JSON_NODE_HOLDS_OBJECT (member)) goto bad;
+  props = json_node_get_object (member);
+  if (! parse_level_row (props, config, 0)) goto bad;
+
+  /* A master-only change keeps RGB settings. Supplying levelChannels replaces
+   * the complete RGB map so reset and Hold Compare can send an empty object. */
+  member = json_object_get_member (props, "levelChannels");
+  if (! member) return G_OBJECT (config);
+  if (! JSON_NODE_HOLDS_OBJECT (member)) goto bad;
+  channels = json_node_get_object (member);
+  for (guint i = 1; i <= 3; i++)
+    {
+      JsonNode *entry = json_object_get_member (channels, curve_channels[i]);
+
+      config->low_input[i] = config->low_output[i] = 0.0;
+      config->high_input[i] = config->high_output[i] = config->gamma[i] = 1.0;
+      if (! entry) continue;
+      if (! JSON_NODE_HOLDS_OBJECT (entry) ||
+          ! parse_level_row (json_node_get_object (entry), config, i)) goto bad;
+      count++;
+    }
+  if (count == json_object_get_size (channels)) return G_OBJECT (config);
+
+bad:
+  g_object_unref (config);
+  invalid (r, "properties");
+  return NULL;
+}
+
+static gboolean
+set_curve_points (GimpCurvesConfig *config,
+                  gint              channel,
+                  JsonNode         *member)
+{
   JsonArray        *points;
   gdouble           xy[34];
-  gint              channel;
   guint             i, count;
-  GimpCurvesConfig *config;
+  GimpCurvesConfig *spline;
 
-  if (member)
-    {
-      if (! JSON_NODE_HOLDS_OBJECT (member))
-        goto bad;
-      props = json_node_get_object (member);
-      if (json_object_get_size (props) != 1 + json_object_has_member (props, "channel"))
-        goto bad;
-    }
-  name = optional_string (props, "channel", "value");
-  for (channel = 0; curve_channels[channel]; channel++)
-    if (g_strcmp0 (name, curve_channels[channel]) == 0)
-      break;
-  member = json_object_get_member (props, "points");
-  if (! curve_channels[channel] || ! member || ! JSON_NODE_HOLDS_ARRAY (member))
-    goto bad;
+  if (! member || ! JSON_NODE_HOLDS_ARRAY (member))
+    return FALSE;
   points = json_node_get_array (member);
   count = json_array_get_length (points);
   if (count < 2 || count > 17)
-    goto bad;
+    return FALSE;
   for (i = 0; i < count; i++)
     {
       JsonNode  *point = json_array_get_element (points, i);
@@ -4461,37 +4888,79 @@ parse_curves (Request  *r,
       gdouble   *p = xy + 2 * i;
 
       if (! JSON_NODE_HOLDS_ARRAY (point))
-        goto bad;
+        return FALSE;
       pair = json_node_get_array (point);
       if (json_array_get_length (pair) != 2 ||
           ! node_number (json_array_get_element (pair, 0), &p[0]) ||
           ! node_number (json_array_get_element (pair, 1), &p[1]) ||
           p[0] < 0 || p[0] > 1 || p[1] < 0 || p[1] > 1 ||
           (i && p[0] <= xy[2 * (i - 1)]))
-        goto bad;
+        return FALSE;
     }
 
-  config = GIMP_CURVES_CONFIG (gimp_curves_config_new_spline (channel, xy, count));
-  if (node)
+  spline = GIMP_CURVES_CONFIG (gimp_curves_config_new_spline (channel, xy, count));
+  g_object_set (config, "channel", channel, "curve", spline->curve[channel], NULL);
+  g_object_unref (spline);
+  return TRUE;
+}
+
+static GObject *
+parse_curves (Request  *r,
+              GeglNode *node)
+{
+  JsonNode         *member = json_object_get_member (r->args, "properties");
+  JsonObject       *props = r->args;
+  const gchar      *name;
+  gint              channel;
+  GimpCurvesConfig *config = NULL;
+
+  if (member)
+    {
+      if (! JSON_NODE_HOLDS_OBJECT (member)) goto bad;
+      props = json_node_get_object (member);
+      if (json_object_get_size (props) != 1 + json_object_has_member (props, "channel") +
+          json_object_has_member (props, "channels"))
+        goto bad;
+    }
+  name = optional_string (props, "channel", "value");
+  for (channel = 0; curve_channels[channel]; channel++)
+    if (g_strcmp0 (name, curve_channels[channel]) == 0) break;
+  if (! curve_channels[channel]) goto bad;
+  member = json_object_get_member (props, "channels");
+  if (node && ! member)
     {
       GimpCurvesConfig *previous = NULL;
 
-      /* Never edit the old config in place. Native filter undo retains it. */
+      /* Single-channel edits keep the other splines. Never mutate undo data. */
       gegl_node_get (node, "config", &previous, NULL);
       if (previous)
         {
-          GimpCurvesConfig *copy = GIMP_CURVES_CONFIG (gimp_config_duplicate (GIMP_CONFIG (previous)));
-
-          g_object_set (copy, "channel", channel, "curve", config->curve[channel], NULL);
+          config = GIMP_CURVES_CONFIG (gimp_config_duplicate (GIMP_CONFIG (previous)));
           g_object_unref (previous);
-          g_object_unref (config);
-          config = copy;
         }
     }
-  g_object_set (config, "channel", channel, NULL);
+  if (! config) config = g_object_new (GIMP_TYPE_CURVES_CONFIG, NULL);
+  if (member)
+    {
+      JsonObject *channels;
+      guint count = 0;
+
+      if (! JSON_NODE_HOLDS_OBJECT (member)) goto bad;
+      channels = json_node_get_object (member);
+      for (gint i = 0; curve_channels[i]; i++)
+        {
+          JsonNode *points = json_object_get_member (channels, curve_channels[i]);
+          if (! points) continue;
+          if (! set_curve_points (config, i, points)) goto bad;
+          count++;
+        }
+      if (count != json_object_get_size (channels)) goto bad;
+    }
+  if (! set_curve_points (config, channel, json_object_get_member (props, "points"))) goto bad;
   return G_OBJECT (config);
 
 bad:
+  g_clear_object (&config);
   invalid (r, "properties");
   return NULL;
 }
@@ -4639,12 +5108,12 @@ update_filter (Request            *r,
   gboolean          ok;
 
   if (spec && (str_eq (spec->operation, "gimp:curves") ||
+               str_eq (spec->operation, "gimp:levels") ||
                str_eq (spec->operation, "gimp:color-balance")))
     {
-      gboolean is_curves = str_eq (spec->operation, "gimp:curves");
-      g_autoptr (GObject) config = is_curves
-                                   ? parse_curves (r, node)
-                                   : parse_color_balance (r, node);
+      g_autoptr (GObject) config = str_eq (spec->operation, "gimp:curves") ? parse_curves (r, node) :
+                                   str_eq (spec->operation, "gimp:levels") ? parse_levels (r, node) :
+                                   parse_color_balance (r, node);
       GimpDrawable       *drawable = gimp_drawable_filter_get_drawable (filter);
 
       if (! config)
@@ -4653,7 +5122,7 @@ update_filter (Request            *r,
           ! gimp_image_undo_push_filter_modified (r->doc->image, gimp_object_get_name (filter),
                                                  drawable, filter))
         return fail (r, "FAILED",
-                     is_curves ? "Cannot record Curves revision" : "Cannot record Color Balance revision",
+                     "Cannot record filter configuration revision",
                      "filterId");
       gegl_node_set (node, "config", config, NULL);
       gimp_drawable_filter_apply (filter, NULL);
@@ -4672,8 +5141,7 @@ update_filter (Request            *r,
 }
 
 static gboolean
-preview_begin (Request      *r,
-               GimpDrawable *drawable)
+prepare_live_filter (Request *r, GimpDrawable *drawable, GimpDrawableFilter **out)
 {
   const FilterSpec *spec = filter_spec (get_string (r->args, "operation"));
   const gchar      *name;
@@ -4681,7 +5149,12 @@ preview_begin (Request      *r,
   GError           *error = NULL;
   g_autoptr (GObject) config = NULL;
 
-  if (spec && str_eq (spec->operation, "gimp:curves"))
+  if (spec && str_eq (spec->operation, "gimp:levels"))
+    {
+      config = parse_levels (r, NULL);
+      if (! config) return FALSE;
+    }
+  else if (spec && str_eq (spec->operation, "gimp:curves"))
     {
       config = parse_curves (r, NULL);
       if (! config)
@@ -4700,15 +5173,22 @@ preview_begin (Request      *r,
     return invalid (r, "name");
 
   if (config)
-    r->doc->preview = gimp_next_filter_preview_config (r->worker->session, drawable,
+    *out = gimp_next_filter_preview_config (r->worker->session, drawable,
                                                        spec->operation, name, config, &error);
   else
-    r->doc->preview = gimp_next_filter_preview_begin (r->worker->session, drawable,
+    *out = gimp_next_filter_preview_begin (r->worker->session, drawable,
                                                       spec->operation, name, props.names,
                                                       props.values, props.count, &error);
-  if (! r->doc->preview)
+  if (! *out)
     return native_error (r, error, "operation");
 
+  return TRUE;
+}
+
+static gboolean
+preview_begin (Request *r, GimpDrawable *drawable)
+{
+  if (! prepare_live_filter (r, drawable, &r->doc->preview)) return FALSE;
   /* Keep the preview out of snapshots until commit makes it persistent. */
   gimp_drawable_filter_set_temporary (r->doc->preview, TRUE);
   start_interaction (r, "previewId", "preview");
@@ -4775,6 +5255,32 @@ change_filter (Request      *r,
        */
       gimp_filter_set_active (GIMP_FILTER (filter), visible);
       r->doc->metadata_dirty = TRUE;
+      gimp_drawable_update (drawable, 0, 0, -1, -1);
+    }
+  else if (json_object_has_member (r->args, "direction"))
+    {
+      const gchar *dir = get_string (r->args, "direction");
+      gboolean ok = str_eq (dir, "up") ? gimp_drawable_raise_filter (drawable, GIMP_FILTER (filter)) :
+                    str_eq (dir, "down") && gimp_drawable_lower_filter (drawable, GIMP_FILTER (filter));
+      if (! ok) return invalid (r, "direction");
+    }
+  else if (json_object_has_member (r->args, "blendMode") || json_object_has_member (r->args, "opacity"))
+    {
+      gint mode = gimp_drawable_filter_get_paint_mode (filter);
+      gdouble opacity = gimp_drawable_filter_get_opacity (filter);
+      if (json_object_has_member (r->args, "blendMode") &&
+          (! enum_by_nick (GIMP_TYPE_LAYER_MODE, get_string (r->args, "blendMode"), &mode) ||
+           (mode != GIMP_LAYER_MODE_REPLACE && ! (gimp_layer_mode_get_context (mode) & GIMP_LAYER_MODE_CONTEXT_FILTER))))
+        return invalid (r, "blendMode");
+      if (json_object_has_member (r->args, "opacity") &&
+          (! get_number (r->args, "opacity", &opacity) || opacity < 0 || opacity > 1))
+        return invalid (r, "opacity");
+      if (! gimp_image_undo_push_filter_modified (r->doc->image, "Filter blending options", drawable, filter))
+        return fail (r, "FAILED", "Cannot record filter options", "filterId");
+      gimp_drawable_filter_set_opacity (filter, opacity);
+      gimp_drawable_filter_set_mode (filter, mode, GIMP_LAYER_COLOR_SPACE_AUTO,
+                                      GIMP_LAYER_COLOR_SPACE_AUTO, GIMP_LAYER_COMPOSITE_AUTO);
+      gimp_drawable_filter_apply (filter, NULL);
       gimp_drawable_update (drawable, 0, 0, -1, -1);
     }
   else if (! update_filter (r, filter, FALSE))
@@ -4999,6 +5505,7 @@ change_text (Request   *r,
   gint         justify = GIMP_TEXT_JUSTIFY_LEFT;
   gint         box_mode = GIMP_TEXT_BOX_DYNAMIC;
   gboolean     clear_markup = TRUE;
+  g_autofree gchar *markup = NULL;
   gboolean     has_typo_arg = FALSE;
   gint         x = 40, y = 40;
   GimpLayer   *parent_group = NULL;
@@ -5093,6 +5600,13 @@ change_text (Request   *r,
         return invalid (r, "boxHeight");
       has_typo_arg = TRUE;
     }
+  if (json_object_has_member (args, "styleRuns"))
+    {
+      JsonNode *runs=json_object_get_member (args,"styleRuns");
+      markup=inline_markup (runs,content);
+      if (! markup) return invalid (r,"styleRuns");
+      if (! json_array_get_length (json_node_get_array (runs))) g_clear_pointer (&markup,g_free);
+    }
   if (json_object_has_member (args, "clearMarkup") &&
       ! get_bool (args, "clearMarkup", &clear_markup))
     return invalid (r, "clearMarkup");
@@ -5152,11 +5666,11 @@ change_text (Request   *r,
       /* Ensure unified typography edits cleanly clear conflicting local markup
        * so changing font or color in the inspector always produces visible results.
        */
-      if (clear_markup && text->markup)
+      if (markup || (clear_markup && text->markup))
         {
           gimp_text_layer_set (GIMP_TEXT_LAYER (layer), "Edit text",
-                               "markup", NULL,
-                               "text", next_text ? next_text : "",
+                               "text", markup ? NULL : (next_text ? next_text : ""),
+                               "markup", markup,
                                "font", font,
                                "font-size", size,
                                "color", color,
@@ -5232,6 +5746,7 @@ change_text (Request   *r,
                            "box-height", box_height,
                            "box-unit", gimp_unit_pixel (),
                            NULL);
+      if (markup) g_object_set (text,"markup",markup,NULL);
       if (fabs (rotation) >= 0.01)
         {
           gdouble rad = rotation * G_PI / 180.0;
@@ -7408,6 +7923,8 @@ select_contiguous (Request        *r,
   return TRUE;
 }
 
+#include "gimp_next_selection_tools.inc"
+
 static gboolean
 change_selection (Request *r)
 {
@@ -7419,7 +7936,21 @@ change_selection (Request *r)
   if (str_eq (cmd, "select.all"))
     gimp_channel_all (selection, TRUE);
   else if (str_eq (cmd, "select.clear"))
-    gimp_channel_clear (selection, NULL, TRUE);
+    {
+      if (! gimp_channel_is_empty (selection))
+        {
+          g_clear_object (&r->doc->last_selection);
+          r->doc->last_selection = gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)));
+        }
+      gimp_channel_clear (selection, NULL, TRUE);
+    }
+  else if (str_eq (cmd, "select.reselect"))
+    {
+      if (! r->doc->last_selection)
+        return fail (r, "NO_SELECTION", "No previous selection", "selection");
+      gimp_channel_select_buffer (selection, "Reselect", r->doc->last_selection, 0, 0,
+                                  GIMP_CHANNEL_OP_REPLACE, FALSE, 0, 0);
+    }
   else if (str_eq (cmd, "select.invert"))
     gimp_channel_invert (selection, TRUE);
   else if (str_eq (cmd, "select.refine"))
@@ -7429,7 +7960,36 @@ change_selection (Request *r)
 
       if (gimp_channel_is_empty (selection))
         return fail (r, "NO_SELECTION", "No active selection to refine", "selection");
+      if (str_eq (refine_mode, "transform"))
+        {
+          gint x, y, w, h;
+          gint64 width, height, dx = 0, dy = 0;
+          gdouble angle = 0;
+          GimpMatrix3 matrix;
+          if (! get_int (args, "width", &width) || width < 1 || width > 100000) return invalid (r, "width");
+          if (! get_int (args, "height", &height) || height < 1 || height > 100000) return invalid (r, "height");
+          if (json_object_has_member (args, "angle") && (! get_number (args, "angle", &angle) || fabs (angle) > 360))
+            return invalid (r, "angle");
+          if (json_object_has_member (args, "offsetX") && (! get_int (args, "offsetX", &dx) || dx < -100000 || dx > 100000))
+            return invalid (r, "offsetX");
+          if (json_object_has_member (args, "offsetY") && (! get_int (args, "offsetY", &dy) || dy < -100000 || dy > 100000))
+            return invalid (r, "offsetY");
+          if (! gimp_item_bounds (GIMP_ITEM (selection), &x, &y, &w, &h) || ! w || ! h)
+            return invalid (r, "selection");
+          gimp_matrix3_identity (&matrix);
+          gimp_matrix3_translate (&matrix, -x - w*0.5, -y - h*0.5);
+          gimp_matrix3_scale (&matrix, (gdouble) width/w, (gdouble) height/h);
+          gimp_matrix3_rotate (&matrix, angle * G_PI / 180.0);
+          gimp_matrix3_translate (&matrix, x + w*0.5 + dx, y + h*0.5 + dy);
+          gimp_item_transform (GIMP_ITEM (selection), gimp_get_user_context (r->doc->image->gimp),
+                               &matrix, GIMP_TRANSFORM_FORWARD, GIMP_INTERPOLATION_LINEAR,
+                               GIMP_TRANSFORM_RESIZE_CLIP, NULL);
+          r->doc->revision++;
+          return TRUE;
+        }
       if (! refine_mode || (! str_eq (refine_mode, "feather") &&
+                            ! str_eq (refine_mode, "border") &&
+                            ! str_eq (refine_mode, "smooth") &&
                             ! str_eq (refine_mode, "grow") &&
                             ! str_eq (refine_mode, "shrink")))
         return invalid (r, "mode");
@@ -7437,6 +7997,18 @@ change_selection (Request *r)
         return invalid (r, "radius");
       if (str_eq (refine_mode, "feather"))
         gimp_channel_feather (selection, radius, radius, TRUE, TRUE);
+      else if (str_eq (refine_mode, "border"))
+        gimp_channel_border (selection, llround (radius), llround (radius), GIMP_CHANNEL_BORDER_STYLE_SMOOTH, FALSE, TRUE);
+      else if (str_eq (refine_mode, "smooth"))
+        {
+          gint size = llround (radius);
+          gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_MASK, "Smooth selection");
+          gimp_channel_shrink (selection, size, size, TRUE, TRUE);
+          gimp_channel_grow (selection, size, size, TRUE);
+          gimp_channel_grow (selection, size, size, TRUE);
+          gimp_channel_shrink (selection, size, size, TRUE, TRUE);
+          gimp_image_undo_group_end (r->doc->image);
+        }
       else if (str_eq (refine_mode, "grow"))
         gimp_channel_grow (selection, (gint) llround (radius), (gint) llround (radius), TRUE);
       else
@@ -7561,20 +8133,14 @@ path_coordinate (JsonObject  *point,
 }
 
 static gboolean
-create_path (Request *r)
+read_contour (Request *r, GimpStroke **stroke)
 {
-  const gchar          *name = optional_string (r->args, "name", "Path");
   JsonNode             *node = json_object_get_member (r->args, "points");
-  GimpImage            *image = r->doc->image;
   gboolean              closed = FALSE;
   JsonArray            *points;
   guint                 n, i;
   g_autofree GimpCoords *coords = NULL;
-  GimpPath             *path;
-  GimpStroke           *stroke;
 
-  if (! valid_name (name))
-    return invalid (r, "name");
   if (json_object_has_member (r->args, "closed") && ! get_bool (r->args, "closed", &closed))
     return invalid (r, "closed");
   if (! node || ! JSON_NODE_HOLDS_ARRAY (node))
@@ -7608,7 +8174,19 @@ create_path (Request *r)
            ! path_coordinate (point, "handleOutY", &p[2].y)))
         return invalid (r, "points");
     }
-  stroke = gimp_bezier_stroke_new_from_coords (coords, n * 3, closed);
+  *stroke = gimp_bezier_stroke_new_from_coords (coords, n * 3, closed);
+  return *stroke != NULL || invalid (r, "points");
+}
+
+static gboolean
+create_path (Request *r)
+{
+  GimpImage *image = r->doc->image;
+  const gchar *name = optional_string (r->args, "name", "Path");
+  GimpPath *path;
+  GimpStroke *stroke;
+  if (! valid_name (name)) return invalid (r, "name");
+  if (! read_contour (r, &stroke)) return FALSE;
   path = gimp_path_new (image, name);
   gimp_path_stroke_add (path, stroke);
   g_object_unref (stroke);
@@ -7666,7 +8244,10 @@ change_path (Request *r)
   if (! GIMP_IS_PATH (item) || gimp_item_get_image (item) != image || ! gimp_item_is_attached (item))
     return fail (r, "INVALID_TARGET", "Path not found in document", "pathId");
   if (str_eq (r->command, "path.delete"))
-    gimp_image_remove_path (image, GIMP_PATH (item), TRUE, NULL);
+    {
+      if (path_in_use (image,item)) return fail (r,"INVALID_TARGET","Unlink the layers that use this path first","pathId");
+      gimp_image_remove_path (image, GIMP_PATH (item), TRUE, NULL);
+    }
   else if (str_eq (r->command, "path.toSelection"))
     {
       gint op;
@@ -7800,6 +8381,242 @@ convert_base_type (GimpImage          *image,
   return gimp_image_convert_type (image, type, profile, NULL, error);
 }
 
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (GimpPalette, g_object_unref)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (GimpImage, g_object_unref)
+
+static gboolean
+set_preview_png (Request     *r,
+                 const gchar *key,
+                 GdkPixbuf   *pixels)
+{
+  g_autofree gchar *png = NULL;
+  g_autofree gchar *encoded = NULL;
+  gsize             size;
+  GError           *error = NULL;
+
+  if (! gdk_pixbuf_save_to_buffer (pixels, &png, &size, "png", &error, "compression", "2", NULL))
+    return native_error (r, error, "preview");
+  encoded = g_base64_encode ((const guchar *) png, size);
+  json_object_set_string_member (r->data, key, encoded);
+  return TRUE;
+}
+
+/* Preview a bounded, merged sRGB sample. Never change the source image, its
+ * colormap or its undo stack while exploring indexed conversion settings. */
+static GimpImage *
+indexed_preview_image (Request   *r,
+                       GdkPixbuf *pixels,
+                       gdouble    scale)
+{
+  gint          width = gdk_pixbuf_get_width (pixels);
+  gint          height = gdk_pixbuf_get_height (pixels);
+  gint          stride = gdk_pixbuf_get_rowstride (pixels);
+  guchar       *rgba = gdk_pixbuf_get_pixels (pixels);
+  GimpImage    *sample;
+  GimpLayer    *layer;
+
+  gimp_next_projection_read_rgba8_scaled (r->doc->image, GEGL_RECTANGLE (0, 0, width, height),
+                                          scale, rgba, stride);
+  if (! set_preview_png (r, "original", pixels))
+    return NULL;
+  sample = gimp_next_create_image (r->worker->session, width, height, GIMP_PRECISION_U8_NON_LINEAR,
+                                   72, 72, "transparent");
+  if (! sample)
+    {
+      fail (r, "FAILED", "Cannot create indexed preview", "preview");
+      return NULL;
+    }
+  gimp_image_undo_disable (sample);
+  layer = gimp_image_get_selected_layers (sample)->data;
+  gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)), NULL, 0,
+                   babl_format ("R'G'B'A u8"), rgba, stride);
+  return sample;
+}
+
+/* GIMP 3.2.8 cannot install an empty colormap. Stop at the first pixel
+ * that survives the converter's alpha threshold (the worker always uses
+ * the stock dither matrix). Editable text bypasses its index-use counters. */
+static gboolean
+indexed_has_color (GimpImage *image,
+                   gboolean   dither_alpha,
+                   gboolean   dither_text,
+                   gboolean  *remove_unused)
+{
+  g_autoptr (GList) layers = gimp_image_get_layer_list (image);
+
+  if (! dither_text && *remove_unused)
+    for (GList *l = layers; l; l = l->next)
+      if (gimp_item_is_text_layer (l->data))
+        {
+          *remove_unused = FALSE;
+          break;
+        }
+
+  for (GList *l = layers; l; l = l->next)
+    {
+      GimpDrawable       *drawable = GIMP_DRAWABLE (l->data);
+      GeglBufferIterator *iter;
+      gint                x, y, bpp;
+
+      if (! gimp_drawable_has_alpha (drawable))
+        return TRUE;
+      gimp_item_get_offset (GIMP_ITEM (drawable), &x, &y);
+      bpp = babl_format_get_bytes_per_pixel (gimp_drawable_get_format (drawable));
+      iter = gegl_buffer_iterator_new (gimp_drawable_get_buffer (drawable), NULL, 0, NULL,
+                                       GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
+      while (gegl_buffer_iterator_next (iter))
+        {
+          GeglRectangle roi = iter->items[0].roi;
+          const guchar *data = iter->items[0].data;
+
+          for (gint row = 0; row < roi.height; row++)
+            for (gint col = 0; col < roi.width; col++, data += bpp)
+              if (data[bpp - 1] >= (dither_alpha ? DM_ORIGINAL[(x + roi.x + col) & DM_WIDTHMASK]
+                                                              [(y + roi.y + row) & DM_HEIGHTMASK] : 128))
+                {
+                  gegl_buffer_iterator_stop (iter);
+                  return TRUE;
+                }
+        }
+    }
+  return FALSE;
+}
+
+static gboolean
+indexed_cmd (Request *r)
+{
+  GimpImage              *image = r->doc->image;
+  JsonObject             *args = r->args;
+  const gchar            *palette = optional_string (args, "palette", "adaptive");
+  const gchar            *dither = optional_string (args, "dither", "fs");
+  gboolean                preview = str_eq (r->command, "image.previewIndexed");
+  gboolean                requantize = ! preview && gimp_image_get_base_type (image) == GIMP_INDEXED;
+  gint64                  max_colors = 256;
+  gboolean                alpha = FALSE, text = FALSE, remove = TRUE;
+  GimpConvertPaletteType  palette_type;
+  GimpConvertDitherType   dither_type;
+  g_autoptr (GimpPalette) custom = NULL;
+  g_autoptr (GimpImage)   sample = NULL;
+  g_autoptr (GdkPixbuf)   pixels = NULL;
+  gboolean                converted;
+  GError                 *error = NULL;
+
+  if (json_object_has_member (args, "maxColors") &&
+      (! get_int (args, "maxColors", &max_colors) || max_colors < 2 || max_colors > 256))
+    return invalid (r, "maxColors");
+  if (json_object_has_member (args, "ditherAlpha") && ! get_bool (args, "ditherAlpha", &alpha))
+    return invalid (r, "ditherAlpha");
+  if (json_object_has_member (args, "ditherText") && ! get_bool (args, "ditherText", &text))
+    return invalid (r, "ditherText");
+  if (json_object_has_member (args, "removeUnused") && ! get_bool (args, "removeUnused", &remove))
+    return invalid (r, "removeUnused");
+
+  if (str_eq (dither, "none"))
+    dither_type = GIMP_CONVERT_DITHER_NONE;
+  else if (str_eq (dither, "fs"))
+    dither_type = GIMP_CONVERT_DITHER_FS;
+  else if (str_eq (dither, "fs-low-bleed"))
+    dither_type = GIMP_CONVERT_DITHER_FS_LOWBLEED;
+  else if (str_eq (dither, "pattern"))
+    dither_type = GIMP_CONVERT_DITHER_FIXED;
+  else
+    return invalid (r, "dither");
+
+  if (str_eq (palette, "adaptive"))
+    palette_type = GIMP_CONVERT_PALETTE_GENERATE;
+  else if (str_eq (palette, "web"))
+    palette_type = GIMP_CONVERT_PALETTE_WEB;
+  else if (str_eq (palette, "mono"))
+    palette_type = GIMP_CONVERT_PALETTE_MONO;
+  else if (str_eq (palette, "custom"))
+    {
+      JsonNode  *node = json_object_get_member (args, "colors");
+      JsonArray *colors = node && JSON_NODE_HOLDS_ARRAY (node) ? json_node_get_array (node) : NULL;
+      guint      count = colors ? json_array_get_length (colors) : 0;
+
+      if (count < 2 || count > 256)
+        return invalid (r, "colors");
+      palette_type = GIMP_CONVERT_PALETTE_CUSTOM;
+      custom = GIMP_PALETTE (gimp_palette_new (gimp_get_user_context (image->gimp), "Indexed colors"));
+      for (guint i = 0; i < count; i++)
+        {
+          const gchar *hex = array_string (colors, i);
+          GeglColor *color;
+
+          if (! valid_hex (hex))
+            return invalid (r, "colors");
+          color = gegl_color_new (hex);
+          gimp_palette_add_entry (custom, -1, hex, color);
+          g_object_unref (color);
+        }
+    }
+  else
+    return invalid (r, "palette");
+
+  if (! gimp_babl_is_valid (GIMP_INDEXED, gimp_image_get_precision (image)))
+    return fail (r, "INVALID_ARGUMENT", "Convert to 8-bit non-linear precision before indexing", "mode");
+  if (! gimp_item_stack_is_flat (GIMP_ITEM_STACK (gimp_image_get_layers (image))))
+    return fail (r, "INVALID_ARGUMENT", "Ungroup layers before converting to indexed color", "mode");
+  /* Legacy requests that only specify a ceiling are idempotent. Explicit
+   * palette choices must remap even when the old table fits that ceiling. */
+  if (requantize && ! json_object_has_member (args, "palette") &&
+      ! json_object_has_member (args, "dither") && ! alpha && ! text &&
+      gimp_palette_get_n_colors (gimp_image_get_colormap_palette (image)) <= max_colors)
+    return TRUE;
+
+  if (preview)
+    {
+      gint width = gimp_image_get_width (image);
+      gint height = gimp_image_get_height (image);
+      gdouble scale = MIN (1.0, 480.0 / MAX (width, height));
+
+      pixels = gdk_pixbuf_new (GDK_COLORSPACE_RGB, TRUE, 8,
+                               MAX (1, round (scale * width)), MAX (1, round (scale * height)));
+      sample = indexed_preview_image (r, pixels, scale);
+      if (! sample)
+        return FALSE;
+      image = sample;
+    }
+  if (requantize)
+    {
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_CONVERT, "Change indexed palette");
+      if (! convert_base_type (image, GIMP_RGB, &error))
+        {
+          gimp_image_undo_group_end (image);
+          return native_error (r, error, "mode");
+        }
+    }
+  if ((palette_type == GIMP_CONVERT_PALETTE_GENERATE || remove) &&
+      ! indexed_has_color (image, alpha, text, &remove))
+    {
+      if (palette_type == GIMP_CONVERT_PALETTE_GENERATE)
+        palette_type = GIMP_CONVERT_PALETTE_MONO;
+      remove = FALSE;
+    }
+  converted = gimp_image_convert_indexed (image, palette_type, (gint) max_colors, remove,
+                                           dither_type, alpha, text, custom, NULL, &error);
+  if (requantize)
+    {
+      gimp_image_undo_group_end (image);
+      if (! converted)
+        replay_history_step (image, FALSE);
+    }
+  if (! converted)
+    return native_error (r, error, "mode");
+  if (preview)
+    {
+      gimp_next_projection_read_rgba8 (image, GEGL_RECTANGLE (0, 0, gimp_image_get_width (image),
+                                                               gimp_image_get_height (image)),
+                                        gdk_pixbuf_get_pixels (pixels), gdk_pixbuf_get_rowstride (pixels));
+      json_object_set_array_member (r->data, "colors", indexed_colors (image));
+      return set_preview_png (r, "indexed", pixels);
+    }
+  r->doc->revision++;
+  return TRUE;
+}
+
+#include "gimp_next_indexed_export.inc"
+
 static gboolean
 convert_mode_cmd (Request *r)
 {
@@ -7835,48 +8652,7 @@ convert_mode_cmd (Request *r)
       return TRUE;
     }
   if (str_eq (mode, "indexed"))
-    {
-      gint64   max_colors = 256;
-      gboolean requantize = gimp_image_get_base_type (image) == GIMP_INDEXED;
-      gboolean converted;
-
-      if (json_object_has_member (r->args, "maxColors"))
-        {
-          if (! get_int (r->args, "maxColors", &max_colors) || max_colors < 2 || max_colors > 256)
-            return invalid (r, "maxColors");
-        }
-      /* Match the native indexed converter's preconditions before changing
-       * any layers. It handles grayscale directly and can retain live text. */
-      if (! gimp_babl_is_valid (GIMP_INDEXED, gimp_image_get_precision (image)))
-        return fail (r, "INVALID_ARGUMENT", "Convert to 8-bit non-linear precision before indexing", "mode");
-      if (requantize &&
-          gimp_palette_get_n_colors (gimp_image_get_colormap_palette (image)) <= max_colors)
-        return TRUE;
-      if (! gimp_item_stack_is_flat (GIMP_ITEM_STACK (gimp_image_get_layers (image))))
-        return fail (r, "INVALID_ARGUMENT", "Ungroup layers before converting to indexed color", "mode");
-      if (requantize)
-        {
-          gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_CONVERT, "Reduce palette");
-          if (! convert_base_type (image, GIMP_RGB, &error))
-            {
-              gimp_image_undo_group_end (image);
-              return native_error (r, error, "mode");
-            }
-        }
-      converted = gimp_image_convert_indexed (image, GIMP_CONVERT_PALETTE_GENERATE,
-                                               (gint) max_colors, TRUE, GIMP_CONVERT_DITHER_FS,
-                                               FALSE, FALSE, NULL, NULL, &error);
-      if (requantize)
-        {
-          gimp_image_undo_group_end (image);
-          if (! converted)
-            replay_history_step (image, FALSE);
-        }
-      if (! converted)
-        return native_error (r, error, "mode");
-      r->doc->revision++;
-      return TRUE;
-    }
+    return indexed_cmd (r);
   if (str_eq (mode, "rgb"))
     target_type = GIMP_RGB;
   else if (str_eq (mode, "grayscale"))
@@ -8112,6 +8888,7 @@ export_layer_png_cmd (Request   *r,
   const gchar *path = get_string (r->args, "path");
   gboolean     raw = FALSE;
   gboolean     want_mask = FALSE;
+  gboolean     want_selection = FALSE;
   gboolean     as_rgba = FALSE;
   gboolean     psd = FALSE;
   gboolean     preserve = FALSE;
@@ -8136,14 +8913,16 @@ export_layer_png_cmd (Request   *r,
     bit_depth = raw ? 32 : 16;
   if (json_object_has_member (r->args, "mask") && ! get_bool (r->args, "mask", &want_mask))
     return invalid (r, "mask");
+  if (json_object_has_member (r->args, "selection") &&
+      (! get_bool (r->args, "selection", &want_selection) ||
+       (want_selection && (! raw || want_mask || preserve))))
+    return invalid (r, "selection");
   if (json_object_has_member (r->args, "asRgba") && ! get_bool (r->args, "asRgba", &as_rgba))
     return invalid (r, "asRgba");
   if (json_object_has_member (r->args, "bitDepth") &&
       (! get_int (r->args, "bitDepth", &bit_depth) || (bit_depth != 8 && bit_depth != 16 && ! (raw && bit_depth == 32))))
     return invalid (r, "bitDepth");
 
-  if (psd && bit_depth == 32)
-    return invalid (r, "bitDepth");
 
   json_object_set_int_member (r->data, "revision", r->doc->revision);
   json_object_set_int_member (r->data, "bitDepth", bit_depth);
@@ -8160,7 +8939,23 @@ export_layer_png_cmd (Request   *r,
   if (w < 1 || h < 1)
     return fail (r, "FAILED", "Layer or mask has zero size", "layerId");
 
-  if (raw)
+  if (want_selection)
+    {
+      GimpChannel *selection = gimp_image_get_mask (r->doc->image);
+      if (bit_depth != 8 || as_rgba)
+        return invalid (r, "selection");
+      if (gimp_channel_is_empty (selection))
+        return fail (r, "INVALID_TARGET", "Make a selection first", "selection");
+      /* Match the layer, including negative offsets and off-canvas areas. */
+      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+      raw_format = babl_format ("Y u8");
+      converted = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h), raw_format);
+      gegl_buffer_copy (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)),
+                        GEGL_RECTANGLE (ox, oy, w, h), GEGL_ABYSS_NONE,
+                        converted, GEGL_RECTANGLE (0, 0, w, h));
+      buffer = converted;
+    }
+  else if (raw)
     {
       raw_format = (mask && ! as_rgba)
                      ? babl_format (bit_depth == 32 ? "Y float" :
@@ -8301,6 +9096,8 @@ find_internal_clip_filter (GimpLayer *layer)
   return NULL;
 }
 
+#include "gimp_next_effects.inc"
+
 static gboolean
 sync_clipping_container (GimpImage     *image,
                          GimpContainer *container)
@@ -8335,6 +9132,7 @@ sync_clipping_container (GimpImage     *image,
       if (! GIMP_IS_LAYER (obj))
         continue;
       layer = GIMP_LAYER (obj);
+      nc_sync_layer (layer);
       existing = find_internal_clip_filter (layer);
       is_clipped = (gimp_layer_get_composite_mode (layer) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
 
@@ -8611,6 +9409,12 @@ read_raw_rgba (Request      *r,
     return invalid (r, "width");
 
   *format = raw_rgba_format (depth);
+  if (json_object_has_member (r->args,"linear"))
+    {
+      gboolean linear;
+      if (depth != 32 || ! get_bool (r->args,"linear",&linear)) return invalid (r,"linear");
+      if (linear) *format = babl_format ("RGBA float");
+    }
   if (! g_file_get_contents (path, &contents, &len, &error))
     return native_error (r, error, "path");
   if (len != (guint64) w * h * babl_format_get_bytes_per_pixel (*format))
@@ -8655,7 +9459,7 @@ replace_layer_pixels_cmd (Request   *r,
     }
   else if (g_strcmp0 (comp, "layer") != 0)
     return invalid (r, "component");
-  if (gimp_item_is_content_locked (GIMP_ITEM (drawable), NULL))
+  if (gimp_next_target_locked (GIMP_ITEM (drawable)))
     return fail (r, "TARGET_LOCKED",
                  target_mask ? "Layer mask content is locked" : "Layer content is locked",
                  target_mask ? "component" : "layerId");
@@ -8855,8 +9659,7 @@ mask_from_png_cmd (Request   *r,
   const Babl   *format = babl_format ("Y u8");
 
   mask = gimp_layer_get_mask (layer);
-  if ((mask && gimp_item_get_lock_content (GIMP_ITEM (mask))) ||
-      gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+  if (gimp_next_mask_locked (layer))
     return fail (r, "TARGET_LOCKED", "Layer or mask content is locked", "layerId");
   if (json_object_has_member (r->args, "cropToLayer") &&
       ! get_bool (r->args, "cropToLayer", &crop))
@@ -9010,16 +9813,36 @@ add_adjustment_cmd (Request *r)
         return FALSE;
     }
 
-  if (str_eq (kind, "curves"))
+  if (str_eq (kind,"channel-mixer") || str_eq (kind,"selective-color"))
+    {
+      NcColorMix mix={0};
+      if (! nc_read_mix (r->args,&mix)) return invalid (r,"values");
+      op_name=mix.kind==1?"nc:channel-mixer":"nc:selective-color";
+      default_label=mix.kind==1?"Channel Mixer":"Selective Color";
+    }
+  else if (str_eq (kind, "gradient-map"))
+    {
+      if (! valid_hex (optional_string (r->args, "startColor", "#000000")) ||
+          ! valid_hex (optional_string (r->args, "endColor", "#ffffff")))
+        return invalid (r, "startColor");
+      op_name = "nc:gradient-map"; default_label = "Gradient Map";
+    }
+  else if (str_eq (kind, "posterize"))
+    {
+      op_name = "gimp:posterize"; default_label = "Posterize";
+      prop_names[0] = "levels"; prop_vals[0] = 8; n_props = 1;
+    }
+  else if (str_eq (kind, "threshold"))
+    {
+      op_name = "gimp:threshold"; default_label = "Threshold";
+      prop_names[0] = "low"; prop_vals[0] = 0.5;
+      prop_names[1] = "high"; prop_vals[1] = 1; n_props = 2;
+    }
+  else if (str_eq (kind, "curves"))
     { op_name = "gimp:curves"; default_label = "Curves Adjustment"; }
   else if (str_eq (kind, "levels"))
     {
-      op_name = "gegl:levels"; default_label = "Levels Adjustment";
-      prop_names[0] = "in-low";  prop_vals[0] = 0.0;
-      prop_names[1] = "in-high"; prop_vals[1] = 1.0;
-      prop_names[2] = "out-low"; prop_vals[2] = 0.0;
-      prop_names[3] = "out-high"; prop_vals[3] = 1.0;
-      n_props = 4;
+      op_name = "gimp:levels"; default_label = "Levels Adjustment";
     }
   else if (str_eq (kind, "hue-saturation"))
     {
@@ -9142,8 +9965,17 @@ add_adjustment_cmd (Request *r)
   if (mask)
     gimp_layer_add_mask (adj_layer, mask, FALSE, TRUE, NULL);
 
+  if (g_str_has_prefix (op_name,"nc:")) goto adjustment_metadata;
+
   /* Attach live editable GEGL/GIMP filter onto the adjustment layer. */
-  if (str_eq (op_name, "gimp:curves"))
+  if (str_eq (op_name, "gimp:levels"))
+    {
+      GimpLevelsConfig *cfg = new_levels ();
+      filter = gimp_next_filter_preview_config (r->worker->session, GIMP_DRAWABLE (adj_layer),
+                                                op_name, default_label, G_OBJECT (cfg), &error);
+      g_object_unref (cfg);
+    }
+  else if (str_eq (op_name, "gimp:curves"))
     {
       GimpCurvesConfig *cfg = g_object_new (GIMP_TYPE_CURVES_CONFIG, NULL);
       filter = gimp_next_filter_preview_config (r->worker->session,
@@ -9181,8 +10013,21 @@ add_adjustment_cmd (Request *r)
   g_object_unref (filter);
   g_clear_error (&error);
 
+adjustment_metadata:
   {
     JsonObject *meta = json_object_new ();
+    if (str_eq (kind,"channel-mixer") || str_eq (kind,"selective-color"))
+      {
+        gboolean relative=FALSE;
+        get_bool (r->args,"relative",&relative);
+        json_object_set_boolean_member (meta,"relative",relative);
+        json_object_set_member (meta,"values",json_node_copy (json_object_get_member (r->args,"values")));
+      }
+    if (str_eq (kind, "gradient-map"))
+      {
+        json_object_set_string_member (meta, "startColor", optional_string (r->args, "startColor", "#000000"));
+        json_object_set_string_member (meta, "endColor", optional_string (r->args, "endColor", "#ffffff"));
+      }
     json_object_set_string_member (meta, "kind", kind);
     json_object_set_string_member (meta, "operation", op_name);
     json_object_set_boolean_member (meta, "clipToBelow", clip_to_below);
@@ -10076,6 +10921,7 @@ apply_style_cmd (Request   *r,
   GimpImage   *image = r->doc->image;
   JsonNode    *styles_node = json_object_get_member (r->args, "styles");
   JsonObject  *styles;
+  NcBlendRanges ranges = { 0 };
   gdouble      global_angle = 135.0;
   gint         lw, lh, ox = 0, oy = 0, pad = 0, ow, oh, x, y;
   gfloat      *src_rgba;
@@ -10101,6 +10947,8 @@ apply_style_cmd (Request   *r,
     return fail (r, "UNSUPPORTED_TARGET", "Layer styles apply to raster, text, or shape layers", "layerId");
 
   styles = json_node_get_object (styles_node);
+  if (! nc_blend_ranges (styles, &ranges))
+    return invalid (r, "styles.blendIf");
   if (json_object_has_member (styles, "globalLightAngle"))
     get_number (styles, "globalLightAngle", &global_angle);
 
@@ -10842,7 +11690,7 @@ fill_layer_cmd (Request   *r,
     return FALSE;
   if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
     return fail (r, "INVALID_TARGET", "Fill requires a raster layer or layer mask", "layerId");
-  if (gimp_item_is_content_locked (target, NULL) || gimp_item_get_lock_content (target))
+  if (gimp_next_target_locked (target))
     return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
   if (! valid_hex (hex))
     return invalid (r, "colorHex");
@@ -10881,7 +11729,7 @@ bucket_fill_cmd (Request   *r,
     return FALSE;
   if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
     return fail (r, "INVALID_TARGET", "Paint Bucket requires a raster layer or layer mask", "layerId");
-  if (gimp_item_is_content_locked (target, NULL) || gimp_item_get_lock_content (target))
+  if (gimp_next_target_locked (target))
     return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
   if (! get_number (r->args, "x", &x) || ! get_number (r->args, "y", &y))
     return invalid (r, "x");
@@ -10962,7 +11810,7 @@ gradient_cmd (Request   *r,
 
   if (! to_mask && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
     return fail (r, "INVALID_TARGET", "Gradient requires a raster layer (or target='mask')", "layerId");
-  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+  if (to_mask ? gimp_next_mask_locked (layer) : gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
   if (! get_number (r->args, "startX", &sx) || ! get_number (r->args, "startY", &sy) ||
       ! get_number (r->args, "endX", &ex) || ! get_number (r->args, "endY", &ey))
@@ -11378,6 +12226,30 @@ paste_png_layer_cmd (Request *r)
   GError      *error = NULL;
   gint         x, y;
   gboolean     raw = FALSE;
+  const gchar *mask_mode = optional_string (r->args, "maskMode", "none");
+  gboolean     masked = ! str_eq (mask_mode, "none");
+  GimpChannel *selection = gimp_image_get_mask (image);
+  gint         sx, sy, sw, sh;
+
+  JsonNode *rig_node = json_object_get_member (r->args,"warpRig");
+  JsonObject *rig = rig_node && JSON_NODE_HOLDS_OBJECT (rig_node) ? json_node_get_object (rig_node) : NULL;
+  GimpLayer *rig_source = NULL;
+  if (rig)
+    {
+      JsonNode *pins = json_object_get_member (rig,"pins");
+      gdouble stiffness;
+      rig_source = find_layer (image,get_string (rig,"sourceId"));
+      if (! rig_source || ! pins || ! JSON_NODE_HOLDS_ARRAY (pins) ||
+          json_array_get_length (json_node_get_array (pins)) < 2 ||
+          json_array_get_length (json_node_get_array (pins)) > 32 ||
+          ! get_number (rig,"stiffness",&stiffness) || stiffness < 0.3 || stiffness > 3)
+        return invalid (r,"warpRig");
+    }
+  if (masked && ! str_eq (mask_mode, "inside") && ! str_eq (mask_mode, "outside"))
+    return invalid (r, "maskMode");
+  if (masked && (gimp_channel_is_empty (selection) ||
+                 ! gimp_item_bounds (GIMP_ITEM (selection), &sx, &sy, &sw, &sh)))
+    return fail (r, "NO_SELECTION", "Select an area before pasting", "selection");
 
   if (! path || ! g_path_is_absolute (path))
     return invalid (r, "path");
@@ -11455,16 +12327,47 @@ paste_png_layer_cmd (Request *r)
 
   x = (gimp_image_get_width (image) - gimp_item_get_width (GIMP_ITEM (layer))) / 2;
   y = (gimp_image_get_height (image) - gimp_item_get_height (GIMP_ITEM (layer))) / 2;
+  if (masked)
+    {
+      x = sx + (sw - gimp_item_get_width (GIMP_ITEM (layer))) / 2;
+      y = sy + (sh - gimp_item_get_height (GIMP_ITEM (layer))) / 2;
+    }
   if (! optional_offset (r->args, "x", &x) || ! optional_offset (r->args, "y", &y))
     {
       g_object_unref (layer);
       return invalid (r, "x");
     }
   gimp_item_set_offset (GIMP_ITEM (layer), x, y);
+  if (rig)
+    {
+      json_object_set_int_member (rig,"tattoo",gimp_item_get_tattoo (GIMP_ITEM (rig_source)));
+      attach_parasite_json (GIMP_ITEM (layer),"nc-warp-rig-v1",rig,FALSE);
+    }
+  if (masked)
+    {
+      GimpLayerMask *mask = gimp_layer_create_mask (layer, GIMP_ADD_MASK_SELECTION, NULL);
+      if (mask && str_eq (mask_mode, "outside"))
+        gimp_channel_invert (GIMP_CHANNEL (mask), FALSE);
+      if (! mask || ! gimp_layer_add_mask (layer, mask, FALSE, FALSE, &error))
+        {
+          g_clear_object (&mask);
+          g_object_unref (layer);
+          return native_error (r, error, "maskMode");
+        }
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Paste Special");
+    }
   if (! gimp_image_add_layer (image, layer, parent, position, TRUE))
     {
       g_object_unref (layer);
+      if (masked) gimp_image_undo_group_end (image);
       return fail (r, "FAILED", "Could not add pasted layer", "path");
+    }
+  if (masked)
+    {
+      g_clear_object (&r->doc->last_selection);
+      r->doc->last_selection = gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)));
+      gimp_channel_clear (selection, NULL, TRUE);
+      gimp_image_undo_group_end (image);
     }
 
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
@@ -11697,8 +12600,7 @@ layer_command (Request *r)
           GimpLayerMask *mask = gimp_layer_get_mask (layer);
           if (! mask)
             return fail (r, "INVALID_TARGET", "Layer has no mask", "component");
-          if (gimp_item_get_lock_content (GIMP_ITEM (mask)) ||
-              gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+          if (gimp_next_mask_locked (layer))
             return fail (r, "TARGET_LOCKED", "Mask or owning layer content is locked", "layerId");
           target_drawable = GIMP_DRAWABLE (mask);
         }
@@ -11740,6 +12642,17 @@ typedef struct
   const gchar *grants[4];
 } CommandSpec;
 
+#include "gimp_next_retouch.inc"
+#include "gimp_next_channel_blend.inc"
+#include "gimp_next_fill_layers.inc"
+#include "gimp_next_workflows.inc"
+#include "gimp_next_smart_objects.inc"
+#include "gimp_next_filter_mask.inc"
+#include "gimp_next_design.inc"
+#include "gimp_next_brush_tools.inc"
+#include "gimp_next_print.inc"
+#include "gimp_next_regions.inc"
+
 static gboolean session_commands (Request *r);
 
 /* Dispatch and discovery share this complete protocol v1 registry. */
@@ -11753,6 +12666,44 @@ static const CommandSpec commands[] =
   { "document.open",          RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.importImage",   RUN_SESSION, open_document,       0,        { "read:file" } },
   { "document.create",        RUN_SESSION, create_document,     0,        { NULL } },
+  { "document.openFilterMask", RUN_IDLE,   filter_mask_command, 0,        { "read:document" } },
+  { "filter.mask",            RUN_EDIT,    filter_mask_command, UNDOABLE, { "read:file", "edit:document" } },
+  { "filter.maskBytes",       RUN_QUERY,   filter_mask_command, 0,        { "read:document" } },
+  { "layer.gradientMap",      RUN_EDIT,    filter_mask_command, UNDOABLE, { "edit:document" } },
+  { "smart.convert",          RUN_EDIT,    smart_convert,       UNDOABLE, { "edit:document" } },
+  { "document.openSmart",     RUN_IDLE,    smart_command,       0,        { "read:document" } },
+  { "smart.apply",            RUN_EDIT,    smart_apply,         UNDOABLE, { "read:document", "edit:document" } },
+  { "smart.copy",             RUN_EDIT,    smart_command,       UNDOABLE, { "edit:document" } },
+  { "smart.rasterize",        RUN_EDIT,    smart_command,       UNDOABLE, { "edit:document" } },
+  { "smart.resize",           RUN_EDIT,    smart_command,       UNDOABLE, { "edit:document" } },
+  { "smart.attach",           RUN_EDIT,    smart_command,       UNDOABLE, { "read:file", "edit:document" } },
+  { "smart.bytes",            RUN_QUERY,   smart_command,       0,        { "read:document" } },
+  { "path.geometry", RUN_IDLE, path_design, 0, { "read:document" } },
+  { "path.edit", RUN_EDIT, path_design, UNDOABLE, { "read:document", "edit:document" } },
+  { "path.vectorMask", RUN_EDIT, path_design, UNDOABLE, { "read:document", "edit:document" } },
+  { "text.style", RUN_EDIT, type_style, UNDOABLE, { "read:document", "edit:document" } },
+  { "filter.applyStack", RUN_EDIT, apply_stack, UNDOABLE, { "read:document", "edit:document" } },
+  { "document.exportComp", RUN_IDLE, export_comp, 0, { "read:document", "write:destination" } },
+  { "paint.captureTip", RUN_IDLE, capture_tip, 0, { "read:document" } },
+  { "paint.exportAbr", RUN_IDLE, write_abr, 0, { "read:document", "write:destination" } },
+  { "text.onPath", RUN_EDIT, path_type, UNDOABLE, { "read:document", "edit:document" } },
+  { "layer.artboard", RUN_EDIT, create_board, UNDOABLE, { "read:document", "edit:document" } },
+  { "image.plates", RUN_EDIT, print_plates, UNDOABLE, { "read:document", "edit:document" } },
+  { "layer.reviseMix", RUN_EDIT, revise_mix, UNDOABLE, { "read:document", "edit:document" } },
+  { "smart.link", RUN_EDIT, smart_apply, UNDOABLE, { "read:file", "edit:document" } },
+  { "document.exportRegion", RUN_IDLE, export_region, 0, { "read:document", "write:destination" } },
+  { "document.slices", RUN_EDIT, save_slices, UNDOABLE, { "read:document", "edit:document" } },
+  { "document.layerComp",     RUN_EDIT,    layer_comp_command, UNDOABLE, { "read:document", "edit:document" } },
+  { "document.historySnapshot", RUN_IDLE,  history_source_manage, 0,       { "read:document" } },
+  { "document.duplicate",     RUN_IDLE,    duplicate_document,  0,        { "read:document" } },
+  { "layer.copyFromDocument", RUN_EDIT,    copy_layers_between_documents, UNDOABLE, { "read:document", "edit:document" } },
+  { "image.setColorTable",    RUN_EDIT,    change_color_table,  UNDOABLE, { "edit:document" } },
+  { "image.trim",             RUN_EDIT,    trim_image,          UNDOABLE, { "edit:document" } },
+  { "select.save",            RUN_EDIT,    selection_channel_command, UNDOABLE, { "read:selection", "edit:document" } },
+  { "select.load",            RUN_EDIT,    selection_channel_command, UNDOABLE, { "read:selection", "edit:document" } },
+  { "channel.fromPng",        RUN_EDIT,    selection_channel_command, UNDOABLE, { "read:file", "edit:document" } },
+  { "channel.manage",         RUN_EDIT,    selection_channel_command, UNDOABLE, { "edit:document" } },
+  { "select.reselect",        RUN_EDIT,    change_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "document.state",         RUN_QUERY,   state_query,         0,        { "read:document" } },
   { "document.snapshot",      RUN_QUERY,   snapshot_query,      0,        { "read:document" } },
   { "document.save",          RUN_IDLE,    save_document,       MUTATES,  { "write:destination" } },
@@ -11768,6 +12719,7 @@ static const CommandSpec commands[] =
   { "color.sample",           RUN_QUERY,   sample_color,        0,        { "read:document" } },
   { "image.histogram",        RUN_QUERY,   histogram,           0,        { "read:document" } },
   { "image.setResolution",    RUN_IDLE,    set_resolution,      UNDOABLE, { "edit:document" } },
+  { "image.previewIndexed",   RUN_QUERY,   indexed_cmd,         0,        { "read:document" } },
   { "image.convertMode",      RUN_EDIT,    convert_mode_cmd,    UNDOABLE, { "edit:document" } },
   { "image.convertPrecision", RUN_EDIT,    convert_precision_cmd, UNDOABLE, { "edit:document" } },
   { "image.colorProfile",     RUN_EDIT,    color_profile_cmd,   UNDOABLE, { "edit:document", "read:file" } },
@@ -11837,6 +12789,13 @@ static const CommandSpec commands[] =
   { "select.fromLayerAlpha",  RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.clearPixels",     RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "select.contiguous",      RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
+  { "layer.applyRetarget",    RUN_EDIT,    retarget_command, UNDOABLE, { "read:file", "edit:document" } },
+  { "layer.fillSource",       RUN_EDIT,    fill_source_command, UNDOABLE, { "read:selection", "edit:document" } },
+  { "layer.fillTile",         RUN_IDLE,    fill_tile_command, 0, { "read:document" } },
+  { "image.applyImage",       RUN_EDIT,    channel_blend_command, UNDOABLE, { "read:document", "read:selection", "edit:document" } },
+  { "image.calculations",     RUN_EDIT,    channel_blend_command, UNDOABLE, { "read:document", "read:selection", "edit:document" } },
+  { "layer.retouch",          RUN_EDIT,    retouch_command, UNDOABLE, { "read:document", "read:selection", "edit:document" } },
+  { "select.edge",            RUN_EDIT,    edge_selection_command, UNDOABLE, { "read:document", "read:selection", "edit:document" } },
   { "select.lasso",           RUN_EDIT,    change_selection,    UNDOABLE, { "edit:document" } },
   { "select.refine",          RUN_EDIT,    change_selection,    UNDOABLE, { "read:selection", "edit:document" } },
   { "select.moveContent",     RUN_EDIT,    move_selection_content, UNDOABLE, { "read:selection", "edit:document" } },
@@ -12022,7 +12981,7 @@ dispatch (Request    *r,
     {
       if (has_preview)
         {
-          if (spec->run == save_document || spec->run == save_copy ||
+          if (spec->run == duplicate_document || spec->run == history_source_manage || spec->run == smart_command || spec->run == save_document || spec->run == save_copy ||
               spec->run == export_image || spec->run == export_recipe ||
               spec->run == capture_patch || spec->run == layer_command)
             return fail (r, "BUSY_INTERACTION", "Finish the blend mode preview first", id);

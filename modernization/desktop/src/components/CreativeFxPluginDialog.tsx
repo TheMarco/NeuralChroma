@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useStudioEditTarget } from "./StudioEditTarget";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -539,6 +540,9 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
 
   // Modern Plugin SDK 2.0 state
   const [plugins, setPlugins] = useState<UserPluginSpec[]>([]);
+  const [pack, showPack] = useState<{items:UserPluginSpec[];mode:"install"|"export"}|null>(null);
+  const [chosen, choose] = useState<string[]>([]);
+  const [packing, setPacking] = useState(false);
   const [installedPluginId, setInstalledPluginId] = useState<string | null>(null);
   const [pluginName, setPluginName] = useState(SDK_TEMPLATES[0].name);
   const [pluginDesc, setPluginDesc] = useState(SDK_TEMPLATES[0].description);
@@ -772,6 +776,40 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
     } catch (err) {
       setPluginErr(String(err));
     }
+  };
+
+  const reviewPack = async (mode:"install"|"export") => {
+    setPacking(true); setPluginErr(null); setPluginNotice(null);
+    try {
+      let items = plugins;
+      if (mode === "install") {
+        const path=await openDialog({title:"Review a local plug-in pack",filters:[{name:"NeuralChroma pack",extensions:["json"]}]});
+        if(!path)return;
+        items=await invoke<UserPluginSpec[]>("review_plugin_pack",{path});
+      }
+      showPack({items,mode});choose([]);
+    } catch(err) { setPluginErr(String(err)); }
+    finally { setPacking(false); }
+  };
+
+  const finishPack = async () => {
+    if(!pack || packing || !chosen.length)return;
+    setPacking(true); setPluginErr(null);
+    try {
+      const items=pack.items.filter(p=>chosen.includes(p.id));
+      if(pack.mode==="install"){
+        const list=await invoke<UserPluginSpec[]>("install_plugin_pack",{plugins:items});
+        setPlugins(list);
+        setPluginNotice("Installed "+items.length+" plug-ins. Choose one below to use it.");
+      }else{
+        const destPath=await saveDialog({title:"Export a local pack",defaultPath:"Studio.ncpack.json",filters:[{name:"NeuralChroma pack",extensions:["json"]}]});
+        if(!destPath)return;
+        await invoke("export_plugin_pack",{destPath,plugins:items});
+        setPluginNotice("Exported "+items.length+" plug-ins to "+destPath);
+      }
+      showPack(null);
+    }catch(err){ setPluginErr(String(err)); }
+    finally{ setPacking(false); }
   };
 
   const handleImportPluginFile = async () => {
@@ -1014,6 +1052,28 @@ export const CreativeFxPluginDialog: React.FC<CreativeFxPluginDialogProps> = ({
                   <DownloadSimple size={12} aria-hidden="true" /> Export .ncplugin.json
                 </button>
               </div>
+
+              <div style={{display:"flex", gap:6}}>
+                <button type="button" className="btn-ghost" disabled={packing} onClick={()=>void reviewPack("install")}>Review pack…</button>
+                <button type="button" className="btn-ghost" disabled={packing||!plugins.length} onClick={()=>void reviewPack("export")}>Create pack…</button>
+              </div>
+              {pack&&<fieldset disabled={packing} style={{border:"1px solid var(--border-subtle)",minWidth:0}}>
+                <legend>{pack.mode==="install"?"Choose plug-ins to install":"Choose plug-ins to share"}</legend>
+                <div style={{maxHeight:240,overflow:"auto"}}>
+                  {pack.items.map(p=>{
+                    const exists=pack.mode==="install"&&plugins.some(q=>q.id.toLowerCase()===p.id.toLowerCase());
+                    return <label key={p.id} style={{display:"block",padding:"6px 0",overflowWrap:"anywhere"}}>
+                      <input type="checkbox" checked={chosen.includes(p.id)} disabled={exists||(chosen.length>=64&&!chosen.includes(p.id))}
+                        onChange={e=>choose(e.target.checked?[...chosen,p.id]:chosen.filter(id=>id!==p.id))}/>
+                      {p.name} · {p.version}{exists?" · Already installed":""}
+                      <div className="meta-dim">{p.author} · {p.kind} · {(p.permissions??[]).join(", ")}</div>
+                    </label>
+                  })}
+                </div>
+                <button type="button" className="btn btn-primary" disabled={!chosen.length} onClick={()=>void finishPack()}>
+                  {pack.mode==="install"?"Install selected":"Export selected"} ({chosen.length})</button>
+                <button type="button" className="btn-ghost" onClick={()=>showPack(null)}>Cancel</button>
+              </fieldset>}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontWeight: 600 }}>SDK 2.0 STARTER TEMPLATES</span>

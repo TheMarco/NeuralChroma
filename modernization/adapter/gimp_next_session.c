@@ -30,6 +30,9 @@
 #include "core/gimp-data-factories.h"
 #include "core/gimpbrush-header.h"
 #include "core/gimpbrushgenerated.h"
+#include "core/gimpbrush-private.h"
+#include "core/gimpcurve.h"
+#include "core/gimptempbuf.h"
 #include "core/gimpcontainer.h"
 #include "core/gimpcontext.h"
 #include "core/gimpdrawable-filters.h"
@@ -46,6 +49,7 @@
 #include "core/gimpimage-undo.h"
 #include "core/gimpimage-undo-push.h"
 #include "core/gimplayer.h"
+#include "core/gimpgrouplayer.h"
 #include "core/gimplayermask.h"
 #include "core/gimplayer-new.h"
 #include "core/gimplink.h"
@@ -97,9 +101,41 @@ struct _GimpNextPaint
   GimpPaintOptions *options;
   GList            *drawables;
   guint32           time;
+  GimpTempBuf      *textured;
+  GimpNextPaintExtra texture;
+  gdouble           diameter;
 };
 
 G_DEFINE_QUARK (gimp-next-error-quark, gimp_next_error)
+
+/* A fill's own content lock protects the generated pixels. Its mask
+ * remains independently editable, subject to mask and ancestor locks. */
+gboolean
+gimp_next_mask_locked (GimpLayer *layer)
+{
+  GimpLayerMask *mask = gimp_layer_get_mask (layer);
+
+  if (mask && gimp_item_get_lock_content (GIMP_ITEM (mask))) return TRUE;
+  if (GIMP_IS_GROUP_LAYER (layer) || gimp_item_parasite_find (GIMP_ITEM (layer), NC_FILL_META))
+    {
+      GimpLayer *p = GIMP_IS_GROUP_LAYER (layer) ? layer : gimp_layer_get_parent (layer);
+      for (; p; p = gimp_layer_get_parent (p))
+        if (gimp_item_get_lock_content (GIMP_ITEM (p))) return TRUE;
+      return FALSE;
+    }
+  return gimp_item_is_content_locked (GIMP_ITEM (layer), NULL);
+}
+
+gboolean
+gimp_next_target_locked (GimpItem *item)
+{
+  if (GIMP_IS_LAYER_MASK (item))
+    {
+      GimpLayer *layer = gimp_layer_mask_get_layer (GIMP_LAYER_MASK (item));
+      if (layer) return gimp_next_mask_locked (layer);
+    }
+  return gimp_item_is_content_locked (item, NULL) || gimp_item_get_lock_content (item);
+}
 
 static void
 ignore_status (const gchar *text1,
@@ -411,9 +447,9 @@ gimp_next_new_layer (GimpImage   *image,
 /* Detaching a layer during undo drops its live filters. Record their
  * additions after the layer so redo reattaches them in stack order.
  */
-static void
-push_duplicated_filters (GimpImage *image,
-                         GimpLayer *layer)
+void
+gimp_next_push_duplicated_filters (GimpImage *image,
+                                   GimpLayer *layer)
 {
   GimpDrawable  *drawable = GIMP_DRAWABLE (layer);
   GimpContainer *filters = gimp_drawable_get_filters (drawable);
@@ -429,7 +465,7 @@ push_duplicated_filters (GimpImage *image,
         gimp_image_undo_push_filter_add (image, NULL, drawable, GIMP_DRAWABLE_FILTER (object));
     }
   for (i = 0; children && i < gimp_container_get_n_children (children); i++)
-    push_duplicated_filters (image, GIMP_LAYER (gimp_container_get_child_by_index (children, i)));
+    gimp_next_push_duplicated_filters (image, GIMP_LAYER (gimp_container_get_child_by_index (children, i)));
 }
 
 GimpLayer *
@@ -448,7 +484,7 @@ gimp_next_duplicate_layer (GimpLayer *original)
                             gimp_item_get_index (item), TRUE))
     {
       gimp_drawable_enable_resize_undo (GIMP_DRAWABLE (copy));
-      push_duplicated_filters (image, copy);
+      gimp_next_push_duplicated_filters (image, copy);
     }
   else
     g_clear_object (&copy);
@@ -2287,6 +2323,7 @@ write_atomic_ex (GimpImage       *image,
                  GimpNextOutput  *options,
                  GeglBuffer      *render,
                  const Babl      *raw_format,
+                 GBytes          *encoded,
                  gboolean         replace_project,
                  gboolean         allow_overwrite_imported,
                  GError         **error)
@@ -2304,7 +2341,7 @@ write_atomic_ex (GimpImage       *image,
 
   if (! check_destination (image, file, parent, replace_project, allow_overwrite_imported, error))
     return FALSE;
-  if (! options && ! raw_format && ! has_xcf_extension (dest_path))
+  if (! options && ! raw_format && ! encoded && ! has_xcf_extension (dest_path))
     {
       g_set_error_literal (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_INVALID_ARGUMENT,
                            "Project save destination must use the .xcf extension");
@@ -2338,7 +2375,9 @@ write_atomic_ex (GimpImage       *image,
     }
   else
     {
-      success = raw_format ? write_raw_pixels (render, raw_format, output, error) :
+      success = encoded ? g_output_stream_write_all (output, g_bytes_get_data (encoded, NULL),
+                                                       g_bytes_get_size (encoded), NULL, NULL, error) :
+                raw_format ? write_raw_pixels (render, raw_format, output, error) :
                              write_xcf_copy (image->gimp, image, file, stage, output, error);
       if (success)
         success = sync_output (output, error);
@@ -2365,7 +2404,7 @@ write_atomic (GimpImage       *image,
               gboolean         replace_project,
               GError         **error)
 {
-  return write_atomic_ex (image, dest_path, options, render, NULL, replace_project, FALSE, error);
+  return write_atomic_ex (image, dest_path, options, render, NULL, NULL, replace_project, FALSE, error);
 }
 
 gboolean
@@ -2375,6 +2414,15 @@ gimp_next_save_xcf_copy (GimpNextSession  *session,
                          GError          **error)
 {
   return write_atomic (image, dest_path, NULL, NULL, FALSE, error);
+}
+
+gboolean
+gimp_next_write_png8 (GimpImage    *image,
+                      const gchar  *path,
+                      GBytes       *encoded,
+                      GError      **error)
+{
+  return write_atomic_ex (image, path, NULL, NULL, NULL, encoded, FALSE, FALSE, error);
 }
 
 gboolean
@@ -2413,7 +2461,7 @@ gimp_next_export_image_ex (GimpImage    *image,
                              gimp_image_get_width (image), gimp_image_get_height (image), 0,
                              include_metadata };
 
-  if (! write_atomic_ex (image, dest_path, &options, NULL, NULL, FALSE, allow_overwrite_source, error))
+  if (! write_atomic_ex (image, dest_path, &options, NULL, NULL, NULL, FALSE, allow_overwrite_source, error))
     return FALSE;
   if (bytes)
     *bytes = options.bytes;
@@ -2490,6 +2538,7 @@ gimp_next_opacity_commit (GimpNextOpacity *gesture)
 static void
 paint_free (GimpNextPaint *tx)
 {
+  g_clear_pointer (&tx->textured, gimp_temp_buf_unref);
   g_object_unref (tx->core);
   g_object_unref (tx->options);
   g_list_free_full (tx->drawables, g_object_unref);
@@ -2569,6 +2618,95 @@ gimp_next_paint_begin_source (GimpNextSession           *session,
                                    color_hex, first_coords, NULL, error);
 }
 
+/* The ABR samples are coverage values, independent of foreground color.
+ * Install them as a native grayscale brush so GIMP handles interpolation,
+ * subpixel position, masks, symmetry replicas and the stroke undo buffer. */
+static GimpData *
+sampled_brush (const GimpNextPaintExtra *preset)
+{
+  GimpBrush *brush = g_object_new (GIMP_TYPE_BRUSH,
+                                   "name", "Sampled tip",
+                                   "mime-type", "application/x-photoshop-abr", NULL);
+  brush->priv->mask = gimp_temp_buf_new (preset->width, preset->height, babl_format ("Y u8"));
+  memcpy (gimp_temp_buf_get_data (brush->priv->mask), g_bytes_get_data (preset->mask, NULL),
+          (gsize) preset->width * preset->height);
+  brush->priv->spacing = MAX (1, round (100.0 * preset->spacing));
+  brush->priv->x_axis.x = preset->width * 0.5;
+  brush->priv->y_axis.y = preset->height * 0.5;
+  return GIMP_DATA (brush);
+}
+
+/* Texture is sampled in canvas coordinates or in a moving second tip.
+ * Both planes share the same retained preset allocation for symmetry replay. */
+static const GimpTempBuf *
+texture_dab (const GimpTempBuf *mask, const GimpCoords *coords, gpointer data)
+{
+  GimpNextPaint *tx = data;
+  GimpNextPaintExtra *t = &tx->texture;
+  const guint8 *texture = (const guint8 *) g_bytes_get_data (t->mask, NULL) + t->width * t->height;
+  const Babl *format = gimp_temp_buf_get_format (mask);
+  gint w = gimp_temp_buf_get_width (mask), h = gimp_temp_buf_get_height (mask);
+  const guchar *src = gimp_temp_buf_get_data (mask);
+  gboolean bytes = format == babl_format ("Y u8");
+  gfloat *dst;
+  gdouble phase = tx->core->pixel_dist / MAX (1.0,tx->diameter);
+  gdouble dx = t->texture_fixed ? floor (coords->x) - (w >> 1) : w * t->texture_motion * sin (phase * 3.7);
+  gdouble dy = t->texture_fixed ? floor (coords->y) - (h >> 1) : h * t->texture_motion * sin (phase * 5.3);
+  gdouble sx = t->texture_repeat / (t->texture_fixed ? tx->diameter : w);
+  gdouble sy = t->texture_repeat / (t->texture_fixed ? tx->diameter : h);
+  if (format != babl_format ("Y u8") && format != babl_format ("Y float")) return mask;
+  if (tx->textured && (gimp_temp_buf_get_width (tx->textured) != w ||
+                       gimp_temp_buf_get_height (tx->textured) != h))
+    g_clear_pointer (&tx->textured,gimp_temp_buf_unref);
+  if (! tx->textured) tx->textured = gimp_temp_buf_new (w,h,babl_format ("Y float"));
+  dst = (gfloat *) gimp_temp_buf_get_data (tx->textured);
+  for (gint y = 0; y < h; y++)
+    {
+      gdouble v = (y + dy) * sy;
+      gint row = MIN (t->texture_height-1,(gint) ((v - floor (v)) * t->texture_height)) * t->texture_width;
+      for (gint x = 0; x < w; x++)
+        {
+          gdouble u = (x + dx) * sx;
+          gint col = MIN (t->texture_width-1,(gint) ((u - floor (u)) * t->texture_width));
+          gfloat coverage = bytes ? src[y*w+x] / 255.f : ((const gfloat *) src)[y*w+x];
+          dst[y*w+x] = coverage * (1.0 - t->texture_depth * (1.0 - texture[row+col] / 255.0));
+        }
+    }
+  return tx->textured;
+}
+
+static void
+pressure_response (GimpDynamics *dynamics, GimpDynamicsOutputType kind,
+                   gdouble minimum, gdouble midpoint)
+{
+  GimpDynamicsOutput *output = gimp_dynamics_get_output (dynamics, kind);
+  GimpCurve *curve;
+
+  if (minimum == 0 && midpoint == 50) return;
+  g_object_get (output, "pressure-curve", &curve, NULL);
+  gimp_curve_reset (curve, TRUE);
+  gimp_curve_move_point (curve, 0, minimum / 100.);
+  gimp_curve_add_point (curve, 0.5, (minimum + (100. - minimum) * midpoint / 100.) / 100.);
+  g_object_unref (curve);
+}
+
+static void
+configure_dynamics (GimpDynamics *dynamics, GimpDynamicsOutputType kind,
+                    gboolean pressure, gdouble jitter)
+{
+  GimpDynamicsOutput *output = gimp_dynamics_get_output (dynamics, kind);
+
+  if (jitter > 0)
+    {
+      GimpCurve *curve;
+      g_object_get (output, "random-curve", &curve, NULL);
+      gimp_curve_reset (curve, TRUE);
+      gimp_curve_move_point (curve, 0, 1.0 - jitter / 100.0);
+      g_object_unref (curve);
+    }
+  g_object_set (output, "use-pressure", pressure, "use-random", jitter > 0, NULL);
+}
+
 GimpNextPaint *
 gimp_next_paint_begin_ex     (GimpNextSession           *session,
                               GimpImage                 *image,
@@ -2596,6 +2734,17 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
   GimpTransferMode dodge_mode = GIMP_TRANSFER_MIDTONES;
   gdouble        dodge_exposure = 50.0;
   gdouble        smudge_rate = 50.0;
+  gboolean       preset = extra && extra->spacing > 0;
+  gdouble        aspect = 0.0;
+
+  if (preset)
+    {
+      /* Bitmap transforms compress one axis linearly. Generated tips use
+       * the major-to-minor ratio instead, mapped from 1..20 to 0..20. */
+      aspect = extra->mask ? (1.0 - extra->roundness / 100.0) * 20.0
+                           : (100.0 / extra->roundness - 1.0) * 20.0 / 19.0;
+      if (extra->mask) hardness = 1.0;
+    }
 
   if (extra)
     {
@@ -2618,8 +2767,7 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
   /* GimpLayerMask's virtual check delegates to its owner. Also honor a
    * lock set directly on the mask, before allocating any stroke state.
    */
-  if (gimp_item_is_content_locked (GIMP_ITEM (drawable), NULL) ||
-      gimp_item_get_lock_content (GIMP_ITEM (drawable)))
+  if (gimp_next_target_locked (GIMP_ITEM (drawable)))
     {
       g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_TARGET_LOCKED,
                    "Content locked: %s", gimp_object_get_name (drawable));
@@ -2694,15 +2842,38 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
   tx->drawables = g_list_prepend (NULL, g_object_ref (drawable));
   /* Use the registered core and its matching options subclass together. */
   tx->core = g_object_new (info->paint_type, "undo-desc", label, NULL);
+  if (extra && extra->rgb_component_mask)
+    tx->core->component_mask = extra->rgb_component_mask;
   tx->options = gimp_paint_options_new (info);
   context = GIMP_CONTEXT (tx->options);
 
-  brush = gimp_brush_generated_new ("M1 circle", GIMP_BRUSH_GENERATED_CIRCLE,
+  brush = preset && extra->mask ? sampled_brush (extra) :
+          gimp_brush_generated_new ("M1 circle", GIMP_BRUSH_GENERATED_CIRCLE,
                                     MIN (brush_size / 2, GIMP_BRUSH_GENERATED_MAX_RADIUS),
                                     2, hardness, 1.0, 0.0);
   dynamics = GIMP_DYNAMICS (gimp_dynamics_new (context, "M1 pressure"));
-  g_object_set (gimp_dynamics_get_output (dynamics, GIMP_DYNAMICS_OUTPUT_OPACITY),
-                "use-pressure", pressure_to_opacity, "use-random", FALSE, NULL);
+  configure_dynamics (dynamics, GIMP_DYNAMICS_OUTPUT_OPACITY, pressure_to_opacity,
+                      preset ? extra->opacity_jitter : 0.0);
+  if (preset)
+    {
+      configure_dynamics (dynamics, GIMP_DYNAMICS_OUTPUT_SIZE, extra->pressure_size, extra->size_jitter);
+      pressure_response (dynamics, GIMP_DYNAMICS_OUTPUT_SIZE, extra->size_min, extra->size_mid);
+      pressure_response (dynamics, GIMP_DYNAMICS_OUTPUT_OPACITY, extra->opacity_min, extra->opacity_mid);
+      if (extra->tilt_angle)
+        g_object_set (gimp_dynamics_get_output (dynamics, GIMP_DYNAMICS_OUTPUT_ANGLE),
+                      "use-tilt", TRUE, NULL);
+      if (extra->tilt_size)
+        g_object_set (gimp_dynamics_get_output (dynamics, GIMP_DYNAMICS_OUTPUT_SIZE),
+                      "use-tilt", TRUE, NULL);
+    }
+  if (GIMP_IS_SMUDGE (tx->core) && extra && extra->load_length > 0)
+    {
+      /* Fade the fresh pigment by actual dab travel. Pickup remains active. */
+      g_object_set (gimp_dynamics_get_output (dynamics,GIMP_DYNAMICS_OUTPUT_FLOW),
+                    "use-fade", TRUE, NULL);
+      g_object_set (tx->options, "fade-length", extra->load_length,
+                    "fade-reverse", TRUE, "fade-repeat", GIMP_REPEAT_NONE, NULL);
+    }
   if (GIMP_IS_ERASER (tx->core))
     {
       /* GimpEraser uses ERASE on RGBA, background paint on a mask. */
@@ -2721,10 +2892,13 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
   g_object_set (tx->options,
                 "brush-size",       brush_size,
                 "brush-hardness",   hardness,
-                "brush-spacing",    0.1,
+                "brush-spacing",    preset ? extra->spacing : 0.1,
+                "brush-angle",      preset ? remainder (extra->angle, 360.0) : 0.0,
+                "brush-aspect-ratio", aspect,
                 "application-mode", GIMP_PAINT_CONSTANT,
                 "dynamics-enabled", TRUE,
-                "use-jitter",       FALSE,
+                "use-jitter",       preset && extra->scatter > 0,
+                "jitter-amount",    preset ? extra->scatter / 50.0 : 0.0,
                 "use-smoothing",    FALSE,
                 "expand-use",       FALSE,
                 NULL);
@@ -2744,7 +2918,8 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
     {
       g_object_set (tx->options,
                     "rate", smudge_rate,
-                    "flow", 0.0,
+                    "flow", extra ? extra->flow : 0.0,
+                    "no-erasing", extra && extra->flow > 0,
                     NULL);
     }
   if (GIMP_IS_SOURCE_CORE (tx->core))
@@ -2762,6 +2937,13 @@ gimp_next_paint_begin_ex     (GimpNextSession           *session,
                     NULL);
       if (GIMP_IS_CLONE (tx->core))
         g_object_set (tx->options, "clone-type", GIMP_CLONE_IMAGE, NULL);
+    }
+  if (extra && extra->texture_width && GIMP_IS_BRUSH_CORE (tx->core))
+    {
+      tx->texture = *extra;
+      tx->diameter = MAX (1.0,brush_size);
+      GIMP_BRUSH_CORE (tx->core)->filter_dab = texture_dab;
+      GIMP_BRUSH_CORE (tx->core)->filter_dab_data = tx;
     }
   if (! gimp_paint_core_start (tx->core, tx->drawables, tx->options,
                                &start, error))
@@ -4177,7 +4359,7 @@ gimp_next_save_layer_pixels (GimpImage    *image,
   GimpNextOutput png = { 0 };
 
   if (raw_format)
-    return write_atomic_ex (image, path, NULL, buffer, raw_format, FALSE, FALSE, error);
+    return write_atomic_ex (image, path, NULL, buffer, raw_format, NULL, FALSE, FALSE, error);
 
   png.format = "png";
   png.bit_depth = bit_depth;

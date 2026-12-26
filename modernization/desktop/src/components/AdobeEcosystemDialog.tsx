@@ -44,7 +44,8 @@ interface AdobeEcosystemDialogProps {
   onClose: () => void;
   onAddSwatchesToPicker: (hexes: string[], label: string) => void;
   onApplyXmpInDevelop: (preset: ImportedXmpPreset) => void;
-  onAddBrushes: (tips: AbrBrushTip[]) => void;
+  onAddBrushes: (tips: AbrBrushTip[], path: string) => Promise<void>;
+  onOpenBrushLibrary: () => void;
   onApplyStyleToActiveLayer: (styles: LayerStylesConfig, label: string) => Promise<void>;
   onApplyPatternLayer: (pattern: ImportedPattern) => Promise<void>;
   onApplyGradientFill: (grad: ImportedGradient) => Promise<void>;
@@ -60,6 +61,7 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
   onAddSwatchesToPicker,
   onApplyXmpInDevelop,
   onAddBrushes,
+  onOpenBrushLibrary,
   onApplyStyleToActiveLayer,
   onApplyPatternLayer,
   onApplyGradientFill,
@@ -135,14 +137,14 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
         setStatus({ tone: "ok", text: `Imported ${list.length} Lightroom / ACR preset(s). Click "Apply in Develop Studio" to grade.` });
       } else if (ext === "abr") {
         const res = await importAbrBrushes(picked);
-        setBrushes((prev) => [...res.brushes, ...prev]);
+        await onAddBrushes(res.brushes, picked);
+        setBrushes(res.brushes.map(({ mask: _mask, ...preview }) => preview));
         setTab("brushes");
-        onAddBrushes(res.brushes);
         setStatus({
           tone: "ok",
           text: res.warning
             ? `Imported ${res.brushes.length} Photoshop brush preset(s). Note: ${res.warning}`
-            : `Imported ${res.brushes.length} Photoshop brush preset(s) with v6+ dynamics into Brush Library.`,
+            : `Imported ${res.brushes.length} Photoshop brush preset(s) into Brush Library.`,
         });
       } else if (ext === "grd") {
         const list = await importAdobeGradients(picked);
@@ -419,6 +421,7 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
               </div>
             ) : (
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))", gap: 8 }}>
+                <button type="button" className="btn btn-primary" onClick={onOpenBrushLibrary}>Open Brush Library…</button>
                 {brushes.map((b, i) => (
                   <div key={`${b.name}-${i}`} className="enhance-card" style={{ alignItems: "center", gap: 6, padding: 10 }}>
                     <img src={b.dataUrl} alt={b.name} style={{ width: 52, height: 52, objectFit: "contain", background: "#0b0e14", borderRadius: 6, padding: 4 }} />

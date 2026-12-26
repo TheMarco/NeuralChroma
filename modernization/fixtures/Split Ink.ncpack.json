@@ -1,0 +1,24 @@
+{
+  "format": "ncpack-v1",
+  "plugins": [
+    {
+      "id": "nc-split-ink",
+      "name": "Split Ink",
+      "author": "NeuralChroma",
+      "description": "Map shadows to midnight blue and highlights to warm paper. Mix with the original using Strength.",
+      "kind": "pixel-kernel",
+      "sdkVersion": 2,
+      "version": "1.0.0",
+      "category": "Stylize",
+      "paramLabel": "Strength",
+      "paramMin": 0,
+      "paramMax": 1,
+      "paramDefault": 0.75,
+      "permissions": [
+        "pixel:read",
+        "pixel:write"
+      ],
+      "kernelJs": "const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;\nreturn [mix(r, 15 + 238 * lum, p), mix(g, 34 + 197 * lum, p), mix(b, 66 + 123 * lum, p), a];"
+    }
+  ]
+}

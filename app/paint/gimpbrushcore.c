@@ -1136,26 +1136,30 @@ gimp_brush_core_get_brush_mask (GimpBrushCore            *core,
   switch (brush_hardness)
     {
     case GIMP_BRUSH_SOFT:
-      return gimp_brush_core_subsample_mask (core, mask,
+      mask = gimp_brush_core_subsample_mask (core, mask,
                                              coords->x,
                                              coords->y);
       break;
 
     case GIMP_BRUSH_HARD:
-      return gimp_brush_core_solidify_mask (core, mask,
+      mask = gimp_brush_core_solidify_mask (core, mask,
                                             coords->x,
                                             coords->y);
       break;
 
     case GIMP_BRUSH_PRESSURE:
-      return gimp_brush_core_pressurize_mask (core, mask,
+      mask = gimp_brush_core_pressurize_mask (core, mask,
                                               coords->x,
                                               coords->y,
                                               dynamic_force);
       break;
+    default:
+      g_return_val_if_reached (NULL);
     }
 
-  g_return_val_if_reached (NULL);
+  if (mask && core->filter_dab)
+    mask = core->filter_dab (mask, coords, core->filter_dab_data);
+  return mask;
 }
 
 const GimpTempBuf *

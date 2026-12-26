@@ -42,6 +42,10 @@ typedef enum
 
 GQuark gimp_next_error_quark (void);
 
+#define NC_FILL_META "nc-fill-layer-v1"
+gboolean gimp_next_mask_locked   (GimpLayer *layer);
+gboolean gimp_next_target_locked (GimpItem  *item);
+
 /* One session per worker process. Use the owning thread for every call.
  * Close images and finish transactions before shutting the session down.
  */
@@ -141,6 +145,10 @@ gboolean    gimp_next_save_layer_pixels  (GimpImage        *image,
                                           gint              bit_depth,
                                           const Babl       *raw_format,
                                           GError          **error);
+gboolean    gimp_next_write_png8         (GimpImage        *image,
+                                          const gchar      *path,
+                                          GBytes           *encoded,
+                                          GError          **error);
 gboolean    gimp_next_save_xcf_copy      (GimpNextSession  *session,
                                           GimpImage        *image,
                                           const gchar      *dest_path,
@@ -155,6 +163,7 @@ GimpLayer * gimp_next_find_layer_by_name (GimpImage        *image,
 GimpLayer * gimp_next_new_layer          (GimpImage        *image,
                                           const gchar      *name,
                                           const gchar      *fill);
+void        gimp_next_push_duplicated_filters (GimpImage *image, GimpLayer *layer);
 /* The duplicate is inserted above the original and owned by the image. */
 GimpLayer * gimp_next_duplicate_layer    (GimpLayer        *original);
 
@@ -200,7 +209,21 @@ typedef struct
   gboolean explicit_opacity;
   gint    dodge_range;  /* 0=shadows, 1=midtones, 2=highlights */
   gdouble exposure;     /* 1.0..100.0 (dodge/burn) */
+  gdouble flow;
+  gdouble load_length;
+  guint   rgb_component_mask;  /* 0 keeps all active components */
   gdouble rate;         /* 0.0..100.0 (smudge) */
+  /* Optional preset. The document retains the mask until all replicas finish. */
+  GBytes   *mask;
+  gint      texture_width, texture_height;
+  gdouble   texture_repeat, texture_depth, texture_motion;
+  gboolean  texture_fixed;
+  gint      width, height;
+  gdouble   spacing;  /* fraction of the tip diameter, 0 for a stock tool */
+  gdouble   angle, roundness, scatter, size_jitter, opacity_jitter;
+  gboolean  pressure_size;
+  gboolean  tilt_angle, tilt_size;
+  gdouble   size_min, size_mid, opacity_min, opacity_mid;
 } GimpNextPaintExtra;
 
 /* Coordinates are in image space. Cancel and commit consume the stroke. */

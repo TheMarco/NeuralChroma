@@ -25,15 +25,7 @@ pub struct CapturedDesktopResult {
     pub layers: Vec<CapturedWindowLayer>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AbrBrushTip {
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    pub spacing: f32,
-    pub data_url: String,
-}
+use crate::adobe_assets::{synth_round_brush_png, ImportedBrushPreset};
 
 pub fn find_macos_helper() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
@@ -294,7 +286,6 @@ fn blur_f32_separable(check: Check<'_>, src: &[f32], w: usize, h: usize, radius:
     }
     let mut cur = src.to_vec();
     let mut tmp = vec![0.0f32; w * h];
-    let mut out = vec![0.0f32; w * h];
     let r = ((radius as f32) * 0.58).round().max(1.0) as isize;
     let inv = 1.0 / (2 * r + 1) as f32;
 
@@ -320,15 +311,14 @@ fn blur_f32_separable(check: Check<'_>, src: &[f32], w: usize, h: usize, radius:
                 acc += tmp[y.clamp(0, h as isize - 1) as usize * w + x];
             }
             for y in 0..h {
-                out[y * w + x] = acc * inv;
+                cur[y * w + x] = acc * inv;
                 let add_y = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
                 let sub_y = (y as isize - r).clamp(0, h as isize - 1) as usize;
                 acc += tmp[add_y * w + x] - tmp[sub_y * w + x];
             }
         }
-        cur.copy_from_slice(&out);
     }
-    Ok(out)
+    Ok(cur)
 }
 
 /// Refines a 0..255 matte with Smooth, Shift Edge (-1..+1), Contrast (0..1), Feather (px),
@@ -364,7 +354,10 @@ pub fn refine_matte_and_decontaminate(
         let bias = shift_edge * 0.45;
         for i in 0..n {
             if i % 4096 == 0 { check()?; }
-            m[i] = (blurred[i] + bias).clamp(0.0, 1.0);
+            // Confine the bias to edges. Full black and full white must stay
+            // exact, or expanding a selection also veils the entire background.
+            let a = blurred[i].clamp(0.0, 1.0);
+            m[i] = (a + bias * 4.0 * a * (1.0 - a)).clamp(0.0, 1.0);
         }
     }
 
@@ -385,39 +378,24 @@ pub fn refine_matte_and_decontaminate(
     // 5. Edge color decontamination: pull semi-transparent hair/edge RGB toward nearby opaque core
     let decon = decontaminate.clamp(0.0, 1.0);
     if decon > 0.01 && src_rgba.len() >= n * 4 {
-        let mut core_r = vec![0.0f32; n];
-        let mut core_g = vec![0.0f32; n];
-        let mut core_b = vec![0.0f32; n];
-        let mut core_w = vec![0.0f32; n];
-        for i in 0..n {
-            if i % 4096 == 0 { check()?; }
-            let wt = if m[i] > 0.85 { 1.0 } else { 0.0 };
-            core_w[i] = wt;
-            core_r[i] = src_rgba[i * 4] as f32 * wt;
-            core_g[i] = src_rgba[i * 4 + 1] as f32 * wt;
-            core_b[i] = src_rgba[i * 4 + 2] as f32 * wt;
-        }
-        let rad = 8usize;
-        let br = blur_f32_separable(check, &core_r, w, h, rad)?;
-        let bg = blur_f32_separable(check, &core_g, w, h, rad)?;
-        let bb = blur_f32_separable(check, &core_b, w, h, rad)?;
-        let bw = blur_f32_separable(check, &core_w, w, h, rad)?;
-        for i in 0..n {
-            if i % 4096 == 0 { check()?; }
-            if m[i] > 0.02 && m[i] < 0.88 && bw[i] > 0.01 {
-                let edge_factor = (1.0 - m[i]) * decon;
-                let nr = br[i] / bw[i];
-                let ng = bg[i] / bw[i];
-                let nb = bb[i] / bw[i];
-                src_rgba[i * 4] = (src_rgba[i * 4] as f32 * (1.0 - edge_factor) + nr * edge_factor)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                src_rgba[i * 4 + 1] = (src_rgba[i * 4 + 1] as f32 * (1.0 - edge_factor) + ng * edge_factor)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                src_rgba[i * 4 + 2] = (src_rgba[i * 4 + 2] as f32 * (1.0 - edge_factor) + nb * edge_factor)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+        // Process one channel at a time. A large document no longer needs
+        // all four source and blurred float planes live at the same time.
+        let mut core: Vec<f32> = m.iter().map(|&v| if v > 0.85 { 1.0 } else { 0.0 }).collect();
+        let weights = blur_f32_separable(check, &core, w, h, 8)?;
+        for c in 0..3 {
+            for i in 0..n {
+                if i % 4096 == 0 { check()?; }
+                core[i] = if m[i] > 0.85 { src_rgba[i * 4 + c] as f32 } else { 0.0 };
+            }
+            let blurred = blur_f32_separable(check, &core, w, h, 8)?;
+            for i in 0..n {
+                if i % 4096 == 0 { check()?; }
+                if m[i] > 0.02 && m[i] < 0.88 && weights[i] > 0.01 {
+                    let mix = (1.0 - m[i]) * decon;
+                    let v = &mut src_rgba[i * 4 + c];
+                    *v = (*v as f32 * (1.0 - mix) + blurred[i] / weights[i] * mix)
+                        .round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -469,7 +447,7 @@ fn unpack_packbits_row(src: &[u8], expected: usize) -> Vec<u8> {
     out
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
     for chunk in input.chunks(3) {
@@ -483,6 +461,33 @@ fn encode_base64(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TABLE[(v & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+/// Keep painting independent of the small PNG used for library thumbnails.
+pub(crate) fn scale_gray_alpha_to_mask(gray: &[u8], w: u32, h: u32, max_side: u32) -> (Vec<u8>, u32, u32) {
+    debug_assert_eq!(gray.len(), w as usize * h as usize);
+    if w.max(h) <= max_side {
+        return (gray.to_vec(), w, h);
+    }
+    let scale = max_side as f64 / w.max(h) as f64;
+    let ow = ((w as f64 * scale).round() as u32).max(1);
+    let oh = ((h as f64 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (ow * oh) as usize];
+    for oy in 0..oh {
+        let rows = oy * h / oh..(oy + 1) * h / oh;
+        for ox in 0..ow {
+            let cols = ox * w / ow..(ox + 1) * w / ow;
+            let n = (rows.len() * cols.len()) as u32;
+            let mut sum = 0u32;
+            for sy in rows.clone() {
+                for sx in cols.clone() {
+                    sum += gray[(sy * w + sx) as usize] as u32;
+                }
+            }
+            out[(oy * ow + ox) as usize] = ((sum + n / 2) / n) as u8;
+        }
+    }
+    (out, ow, oh)
 }
 
 fn gray_tip_to_data_url(gray: &[u8], w: u32, h: u32) -> Result<String, String> {
@@ -526,9 +531,10 @@ fn decode_abr_image_block(
 ) -> Option<Vec<u8>> {
     let bw = w as usize;
     let bh = h as usize;
-    if bw == 0 || bh == 0 || bw > 4096 || bh > 4096 {
+    if bw == 0 || bh == 0 || bw > 4096 || bh > 4096 || !matches!(depth, 8 | 16) {
         return None;
     }
+    let data = data.get(..end)?;
     let row_bytes = if depth == 16 { bw * 2 } else { bw };
     let mut off = start;
     let mut raw = vec![0u8; bw * bh];
@@ -569,18 +575,13 @@ fn decode_abr_image_block(
     Some(raw)
 }
 
-pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("Failed reading .abr file: {e}"))?;
+pub(crate) fn parse_abr_brushes(data: &[u8], stem: &str) -> Result<Vec<ImportedBrushPreset>, String> {
     if data.len() < 4 {
         return Err("Invalid .abr file (too short)".into());
     }
     let mut off = 0usize;
-    let version = read_u16_be(&data, &mut off).ok_or("Missing ABR version")?;
-    let sub_or_count = read_u16_be(&data, &mut off).ok_or("Missing ABR header")?;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Brush");
+    let version = read_u16_be(data, &mut off).ok_or("Missing ABR version")?;
+    let sub_or_count = read_u16_be(data, &mut off).ok_or("Missing ABR header")?;
     let mut tips = Vec::new();
 
     let mut total_decoded_bytes: usize = 0;
@@ -591,22 +592,36 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
         // Legacy ABR v1/v2 format
         let count = sub_or_count as usize;
         for idx in 0..count.min(MAX_VISION_ABR_TIPS) {
-            let brush_type = match read_u16_be(&data, &mut off) {
+            let brush_type = match read_u16_be(data, &mut off) {
                 Some(v) => v,
                 None => break,
             };
-            let brush_size = match read_u32_be(&data, &mut off) {
+            let brush_size = match read_u32_be(data, &mut off) {
                 Some(v) => v as usize,
                 None => break,
             };
             let next_off = off.saturating_add(brush_size).min(data.len());
+            if brush_type == 1 && next_off - off >= 14 {
+                let mut cur = off + 4;
+                let spacing = read_u16_be(data, &mut cur).unwrap_or(25) as f32 / 100.0;
+                let diameter = read_u16_be(data, &mut cur).unwrap_or(48).clamp(1, 5000) as f32;
+                let roundness = read_u16_be(data, &mut cur).unwrap_or(100).clamp(5, 100) as f32;
+                let angle = (read_u16_be(data, &mut cur).unwrap_or(0) as i16).clamp(-360, 360) as f32;
+                let hardness = read_u16_be(data, &mut cur).unwrap_or(100).min(100) as f32;
+                tips.push(ImportedBrushPreset {
+                    name: format!("{stem} {}", idx + 1), width: 64, height: 64,
+                    diameter, spacing: spacing.clamp(0.02, 4.0), angle, roundness, hardness,
+                    data_url: synth_round_brush_png(hardness, roundness, angle)?,
+                    ..Default::default()
+                });
+            }
             if brush_type == 2 && brush_size > 24 {
                 let mut cur = off;
                 cur += 4; // misc
-                let spacing = read_u16_be(&data, &mut cur).unwrap_or(25) as f32 / 100.0;
+                let spacing = read_u16_be(data, &mut cur).unwrap_or(25) as f32 / 100.0;
                 let mut name = format!("{stem} {}", idx + 1);
                 if version == 2 {
-                    if let Some(name_len) = read_u32_be(&data, &mut cur) {
+                    if let Some(name_len) = read_u32_be(data, &mut cur) {
                         let byte_len = (name_len as usize).saturating_mul(2);
                         if cur.saturating_add(byte_len) <= next_off {
                             let utf16: Vec<u16> = data[cur..cur + byte_len]
@@ -625,11 +640,11 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                 cur += 1; // antialias
                 cur += 8; // short bounds
                 if let (Some(top), Some(left), Some(bottom), Some(right), Some(depth)) = (
-                    read_i32_be(&data, &mut cur),
-                    read_i32_be(&data, &mut cur),
-                    read_i32_be(&data, &mut cur),
-                    read_i32_be(&data, &mut cur),
-                    read_u16_be(&data, &mut cur),
+                    read_i32_be(data, &mut cur),
+                    read_i32_be(data, &mut cur),
+                    read_i32_be(data, &mut cur),
+                    read_i32_be(data, &mut cur),
+                    read_u16_be(data, &mut cur),
                 ) {
                     let compression = data.get(cur).copied().unwrap_or(0);
                     cur += 1;
@@ -642,15 +657,19 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                         if total_decoded_bytes.saturating_add(needed) > MAX_VISION_ABR_DECODED {
                             break;
                         }
-                        if let Some(gray) = decode_abr_image_block(&data, cur, next_off, w, h, depth, compression) {
-                            total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len());
+                        if let Some(gray) = decode_abr_image_block(data, cur, next_off, w, h, depth, compression) {
                             if let Ok(url) = gray_tip_to_data_url(&gray, w, h) {
-                                tips.push(AbrBrushTip {
+                                let (mask_bytes, mw, mh) = scale_gray_alpha_to_mask(&gray, w, h, 1024);
+                                total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len()).saturating_add(mask_bytes.len());
+                                tips.push(ImportedBrushPreset {
                                     name,
-                                    width: w.min(256),
-                                    height: h.min(256),
-                                    spacing: spacing.clamp(0.05, 2.0),
+                                    width: mw,
+                                    height: mh,
+                                    spacing: spacing.clamp(0.02, 4.0),
                                     data_url: url,
+                                    diameter: w.max(h) as f32, hardness: 100.0, roundness: 100.0,
+                                    sampled: true, mask: Some(encode_base64(&mask_bytes)),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -677,7 +696,7 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                 let mut scanned = 0usize;
                 while cur + 4 <= sec_end && tips.len() < MAX_VISION_ABR_TIPS && scanned < MAX_VISION_ABR_TIPS * 2 {
                     scanned += 1;
-                    let bsize = match read_u32_be(&data, &mut cur) {
+                    let bsize = match read_u32_be(data, &mut cur) {
                         Some(v) => v as usize,
                         None => break,
                     };
@@ -699,11 +718,11 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                         }
                         if p.saturating_add(19) <= bend {
                             if let (Some(top), Some(left), Some(bottom), Some(right), Some(depth)) = (
-                                read_i32_be(&data, &mut p),
-                                read_i32_be(&data, &mut p),
-                                read_i32_be(&data, &mut p),
-                                read_i32_be(&data, &mut p),
-                                read_u16_be(&data, &mut p),
+                                read_i32_be(data, &mut p),
+                                read_i32_be(data, &mut p),
+                                read_i32_be(data, &mut p),
+                                read_i32_be(data, &mut p),
+                                read_u16_be(data, &mut p),
                             ) {
                                 let compression = data.get(p).copied().unwrap_or(0);
                                 p += 1;
@@ -716,16 +735,20 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
                                     if total_decoded_bytes.saturating_add(needed) > MAX_VISION_ABR_DECODED {
                                         break;
                                     }
-                                    if let Some(gray) = decode_abr_image_block(&data, p, bend, w, h, depth, compression) {
-                                        total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len());
+                                    if let Some(gray) = decode_abr_image_block(data, p, bend, w, h, depth, compression) {
                                         idx += 1;
                                         if let Ok(url) = gray_tip_to_data_url(&gray, w, h) {
-                                            tips.push(AbrBrushTip {
+                                            let (mask_bytes, mw, mh) = scale_gray_alpha_to_mask(&gray, w, h, 1024);
+                                            total_decoded_bytes = total_decoded_bytes.saturating_add(gray.len()).saturating_add(mask_bytes.len());
+                                            tips.push(ImportedBrushPreset {
                                                 name: format!("{stem} Tip {idx}"),
-                                                width: w.min(256),
-                                                height: h.min(256),
+                                                width: mw,
+                                                height: mh,
                                                 spacing: 0.2,
                                                 data_url: url,
+                                                diameter: w.max(h) as f32, hardness: 100.0, roundness: 100.0,
+                                                sampled: true, mask: Some(encode_base64(&mask_bytes)),
+                                                ..Default::default()
                                             });
                                         }
                                     }
@@ -741,7 +764,7 @@ pub fn parse_abr_brushes(path: &Path) -> Result<Vec<AbrBrushTip>, String> {
     }
 
     if tips.is_empty() {
-        return Err("No sampled brush tips found in this .abr file".into());
+        return Err("No supported brush tips found in this .abr file".into());
     }
     Ok(tips)
 }
@@ -1664,6 +1687,17 @@ mod tests {
     }
 
     #[test]
+    fn refine_matte_shift_leaves_flat_regions_untouched() {
+        let mut m = vec![0; 128 * 8];
+        for row in m.chunks_mut(128) { row[64..].fill(255); }
+        for shift in [0.6, -0.6] {
+            let result = refine_matte_and_decontaminate(&|| Ok(()), &mut [], &m, 128, 8, 0., 0., 0., shift, 0.).unwrap();
+            assert_eq!((result[0],result[127]),(0,255));
+            if shift > 0. { assert!(result[63] > 128); } else { assert!(result[64] < 128); }
+        }
+    }
+
+    #[test]
     fn refine_matte_shifts_edge_and_decontaminates_halo() {
         let w = 24usize;
         let h = 24usize;
@@ -1694,6 +1728,14 @@ mod tests {
     }
 
     #[test]
+    fn abr_mask_downsampling_preserves_coverage_and_aspect_ratio() {
+        let row = [255, 0, 255, 0].repeat(512);
+        let (mask, w, h) = scale_gray_alpha_to_mask(&row.repeat(4), 2048, 4, 1024);
+        assert_eq!((w, h), (1024, 2));
+        assert_eq!(mask, vec![128; 2048]);
+    }
+
+    #[test]
     fn parses_synthetic_abr_v1_sampled_brush() {
         let mut abr = Vec::new();
         abr.extend_from_slice(&1u16.to_be_bytes()); // v1
@@ -1714,11 +1756,14 @@ mod tests {
         abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
         abr.extend_from_slice(&body);
 
-        let tmp = std::env::temp_dir().join("neuralchroma-test-v1.abr");
-        std::fs::write(&tmp, &abr).unwrap();
-        let tips = parse_abr_brushes(&tmp).expect("parse abr");
-        let _ = std::fs::remove_file(&tmp);
-        assert_eq!(tips.len(), 1);
+        abr[3] = 2;
+        abr.extend_from_slice(&1u16.to_be_bytes()); // computed brush
+        abr.extend_from_slice(&14u32.to_be_bytes());
+        abr.extend_from_slice(&[0, 0, 0, 0, 0, 12, 0, 60, 0, 85, 255, 226, 0, 35]);
+        let tips = parse_abr_brushes(&abr, "Ink").expect("parse abr");
+        assert_eq!(tips.len(), 2);
+        assert_eq!((tips[1].diameter, tips[1].angle, tips[1].hardness), (60.0, -30.0, 35.0));
+        assert!(!tips[1].sampled && tips[1].mask.is_none());
         assert_eq!(tips[0].width, 8);
         assert!(tips[0].data_url.starts_with("data:image/png;base64,"));
     }

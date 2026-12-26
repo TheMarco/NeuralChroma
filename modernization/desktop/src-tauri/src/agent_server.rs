@@ -3166,14 +3166,14 @@ mod tests {
             .filter_map(|c| c.get("command").and_then(Value::as_str))
             .collect();
 
-        // Every single command in worker::allowed_json_commands() + 2 binary commands MUST be documented!
+        // Every single command in worker::allowed_json_commands() and internal binary commands must be documented.
         let mut missing = Vec::new();
         for &cmd in crate::worker::allowed_json_commands() {
             if !documented.contains(cmd) {
                 missing.push(cmd);
             }
         }
-        for bin_cmd in ["projection.readRect", "layer.thumbnail"] {
+        for bin_cmd in ["projection.readRect", "layer.thumbnail", "smart.bytes", "filter.maskBytes"] {
             if !documented.contains(bin_cmd) {
                 missing.push(bin_cmd);
             }

@@ -35,6 +35,7 @@ struct _GimpPaintCore
   GimpObject      parent_instance;
 
   gint            ID;                /*  unique instance ID                  */
+  GimpComponentMask component_mask;  /*  optional stroke-local restriction   */
 
   gchar          *undo_desc;         /*  undo description                    */
 

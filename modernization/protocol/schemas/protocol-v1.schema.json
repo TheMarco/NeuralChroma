@@ -7,7 +7,7 @@
   "properties": {
     "protocolVersion": { "const": 1 },
     "frozenMilestone": { "const": "M8" },
-    "expectedCommandCount": { "const": 122 },
+    "expectedCommandCount": { "const": 168 },
     "requestEnvelope": {
       "type": "object",
       "required": ["version", "id", "command"],

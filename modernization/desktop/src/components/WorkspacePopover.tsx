@@ -23,6 +23,7 @@ export interface PanelVisibility {
 }
 
 interface WorkspacePopoverProps {
+  savedLayouts?: React.ReactNode;
   open: boolean;
   preset: WorkspacePreset;
   density: UiDensity;
@@ -104,6 +105,7 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
   onReportGpuBug,
   onTogglePanel,
   onResetWorkspace,
+  savedLayouts,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -152,6 +154,7 @@ export const WorkspacePopover: React.FC<WorkspacePopoverProps> = ({
         </button>
       </div>
 
+      {savedLayouts}
       <div className="ws-preset-grid" role="radiogroup" aria-label="Curated workspaces">
         {PRESETS.map((p) => {
           const active = preset === p.id;

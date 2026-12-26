@@ -123,6 +123,20 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
     badge: "Local AI",
     sections: [
       {
+        id: "history-and-retouch",
+        title: "Snapshots, History Brush and content-aware tools",
+        summary: "Save a layered state, restore details with a brush or repair a selection on a pixel layer.",
+        menuPath: "Edit → New History Snapshot…",
+        keywords: ["history brush", "snapshot", "patch tool", "content-aware move", "content-aware scale", "protect", "seam carving"],
+        paragraphs: [
+          "Before editing, open History next to Layers, enter a name and choose Save. Snapshots belong to this document session. To keep a layered version, use Open copy and save the new document before closing the original.",
+          "Press Y and choose a snapshot. Paint back pixels from the matching layer or turn on Merged to sample the visible image. The brush respects a selection. Restore layer replaces all pixels on the matching layer, including pixels outside the selection. Use Open copy if the layer size changed.",
+          "Choose Patch Tool or Content-Aware Move from Edit or the Healing Brush options. Trace the area if you have no selection. With Patch, drag the defect onto clean texture and release. Set Match tone to zero to sample the original colors. With Move, drag the subject to its new position. The app repairs the gap offline using the surrounding pixels.",
+          "For Content-Aware Scale, enter the new dimensions and choose a selection or saved alpha channel to protect. The tool removes or duplicates paths through less detailed areas. It scales the layer and its mask together. Large changes can distort the subject when little background remains.",
+          "Use an unlocked RGB or grayscale pixel layer. Move and Scale accept up to 32 megapixels and 32,768 pixels per side. The repair uses an 8-bit sample of the layer. Scale uses native color samples. Each edit takes one Undo step."
+        ],
+      },
+      {
         id: "content-aware-fill-offline",
         title: "Offline Content-Aware Fill (⇧⌫)",
         summary: "Erase unwanted objects, tourists, wires, or blemishes 100% offline using pure-Rust multi-scale PatchMatch inpainting.",
@@ -247,7 +261,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       },
       {
         id: "built-in-local-mcp-server",
-        title: "Built-In Local MCP Server (v1.5.3 · 29 Native Tools · 122 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance",
+        title: "Built-In Local MCP Server (v1.5.3 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance",
         summary: "Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with session-bound document isolation, 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.",
         menuPath: "Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…",
         keywords: ["local mcp", "mcp server", "agent dx", "mcp-stdio", "agent hub", "json-rpc", "claude", "claude code", "codex", "cursor", "windsurf", "antigravity", "resources", "prompts", "atomic", "svg import", "vector", "gradient", "layer style", "adjustment", "path", "macro", "skill recorder", "c2pa", "provenance", "audit", "session binding"],
@@ -255,12 +269,12 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
           "Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your CSPRNG 256-bit Bearer token is persisted securely in your OS Keychain (failing closed if Keychain is unavailable on cold start, and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.",
           "Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag (exposed cleanly via `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio` and on PATH via Homebrew) automatically discovers your active port and OS Keychain token without pasting secrets into config files. Every external MCP session stays bound to its target document and live worker session (so clicking another tab never misroutes agent edits, and agents cannot undo your own manual edits).",
           "29 High-Level Native Authoring & Power Tools + 100% Command Schema Coverage: Agents author genuine non-destructive layered PSD/XCF artwork instead of flat PNG cutouts using vector shapes (`neuralchroma_add_shape`: rect, ellipse, explicit `(x1,y1,x2,y2)` line/arrow, polygon, polyline, arbitrary SVG Bezier `path`, rotation, linear/radial `fillGradient`, CAD `fillPattern`, dashed strokes), one-shot native SVG-to-Layers import (`neuralchroma_import_svg_as_layers`: `<g>` → Layer Groups, `<path>/<rect>/<circle>` → vector shapes/gradients, `<text>` → live text), Photoshop workflows (`neuralchroma_fill_gradient` onto layers or masks, `neuralchroma_apply_layer_style`, `neuralchroma_add_adjustment_layer`, `neuralchroma_draw_path`, `neuralchroma_mask_from_selection`, `neuralchroma_group_layers`), typography & multi-document controls (`neuralchroma_add_text` with anchor/rotation/letterSpacing/boxWidth, `neuralchroma_list_fonts`, `neuralchroma_list_documents`, `neuralchroma_activate_document`), plus 4 live MCP Resources and 5 workflow Prompts.",
-          "122/122 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 122 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.",
+          "168/168 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 168 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.",
           "Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest."
         ],
         figure: {
           image: "13-agent-hub-mcp-server",
-          caption: "Agent Hub (v1.5.3) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 122 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.",
+          caption: "Agent Hub (v1.5.3) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 168 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.",
           alt: "NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools."
         },
         codeBlock: {
@@ -293,32 +307,37 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
     id: "export-batch-artboards-and-print",
     number: 13,
     title: "Export Studio, Multi-Artboards, AI Batch Folder & Print",
-    subtitle: "Clear Save vs Export workflows, layered XCF / 8- & 16-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing",
+    subtitle: "Clear Save vs Export workflows, layered XCF / 8/16/32-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing",
     badge: "Delivery",
     sections: [
       {
         id: "save-vs-export-and-pro-formats",
         title: "Save Project vs Export Image & Complete Format Support",
-        summary: "Zero adversarial close warnings, real-time byte-size estimation, layered XCF, 8/16-bit PSD & 64-bit PSB (groups, masks, clipping), genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.",
+        summary: "Zero adversarial close warnings, real-time byte-size estimation, layered XCF, 8/16/32-bit PSD & PSB (groups, masks, clipping), genuine 4-channel CMYK TIFF/JPEG, and 32-bit HDR.",
         menuPath: "File → Save Project (⌘S) · File → Export Image… (⌥⇧⌘W) · File → Print… (⌘P)",
         shortcut: "⌘S · ⌥⇧⌘W · ⌘P",
-        keywords: ["save", "export", "psd", "psb", "16-bit", "cmyk tiff", "cmyk jpeg", "hdr", "radiance", "webp", "heic", "png", "jpeg", "pdf", "print", "xcf"],
+        keywords: ["save", "export", "psd", "psb", "16-bit", "32-bit", "web slices", "video timeline", "photoshop handoff", "cmyk tiff", "cmyk jpeg", "hdr", "radiance", "webp", "heic", "png", "jpeg", "pdf", "print", "xcf"],
         paragraphs: [
           "NeuralChroma preserves the crucial distinction between an editable multi-layer project (⌘S → .xcf) and a deliverable image (⌥⇧⌘W → Export Studio) while replacing GIMP's confusing close warnings with explicit, friendly choices when you've already exported your flattened image. Opened raster files (JPEG, PNG, WebP, TIFF) also offer **Overwrite Source** right inside Export Studio (blocked on internal staging/clipboard paths so temporary files are never overwritten).",
+          "For HDR, select 32-bit float in PSD or PSB export. RGB and grayscale pixel layers can retain values above white. Check the masks, merged preview and editable effects separately.",
+          "File → Web Slices lets you draw regions, compare encoded PNG, JPEG and WebP files and export individual assets. Save your XCF to keep the slice layout.",
+          "File → Video Timeline trims local clips, adds transitions and mixes audio for MP4 export. Install FFmpeg and ffprobe locally for video processing. Keep the original media in place.",
+          "File → Photoshop Handoff saves a separate layered copy for the installed Mac version of Photoshop. Save your edits there, then open the returned copy as a new document.",
+          "Choose PSD or PSB to see compatibility notes for individual layers. Native Smart Objects export as embedded layered PSDs. Shared instances keep a common source. Save an XCF master before handing off a copy. Verify type, transforms and effects in the receiving editor.",
           "The Export Studio (⌥⇧⌘W) validates file extensions against encoders, displays live estimated file sizes, preserves **EXIF, XMP (UTF-8/16/32), DPI, and ICC color profiles** across JPEG, PNG, TIFF, WebP, PSD, and PSB, and uses safe atomic / ExFAT- & FAT32-compatible publishing for single and numbered batch/artboard exports. Supported formats: PNG (8/16-bit lossless), JPEG, WebP, HEIC, Multi-Layer Photoshop .PSD & Large Document .PSB (8-bit and 16-bit Lr16, preserving layers, nested groups, Pass Through, layer masks, clipping masks, Unicode names, DPI, EXIF, XMP, ICC, blend modes, and opacity), Genuine 4-Channel CMYK TIFF & CMYK JPEG (ColorSync ICC on macOS + pure-Rust CMYK TIFF fallback on Linux/Windows), 32-Bit Float HDR TIFF, Radiance .HDR, and Print PDF.",
           "End-to-End 16-Bit & 32-Bit Float Precision: All 8 creative studios (Develop, Liquify, Mesh Warp, Channels, Relight, Depth, Color Wheels, Creative FX) plus Cmd+J (Layer via Copy/Cut), 3D LUTs, Frequency Separation, Adjustments, and Layer Styles process and commit native 16-bit / Float32 buffers with automatic CPU Float32 fallbacks if GPU WebGL shaders or texture uploads fail — eliminating silent 8-bit banding."
         ],
         figure: {
           image: "15-export-studio",
-          caption: "Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer 8/16-bit PSD & 64-bit PSB, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.",
+          caption: "Export Studio (⌥⇧⌘W) — Export WebP, PNG, JPEG, Multi-Layer 8/16/32-bit PSD & PSB, 4-Channel CMYK TIFF/JPEG, 32-bit Float HDR TIFF, Radiance .HDR, HEIC, or PDF with live size estimation.",
           alt: "NeuralChroma Export Image dialog showing format options, quality slider, bit depth, and live size readout."
         },
         table: {
           headers: ["Format", "Channels / Depth", "Notes"],
           rows: [
             ["NeuralChroma / GIMP Project (.xcf)", "8 / 16 / 32-bit lossless layers + live GEGL", "Full native read & write — 100% round-trip verified with GNU GIMP 3.2.8"],
-            ["Photoshop (.psd)", "Multi-layer 8-bit & 16-bit (8BIMLr16)", "Read & write discrete layers, nested groups (lsct), layer masks, clipping masks, Unicode names, DPI & modes"],
-            ["Photoshop Large Doc (.psb)", "Multi-layer 8-bit & 16-bit (64-bit)", "Read & write 64-bit lengths & u32 RLE scanlines for giant canvases up to 300,000 × 300,000 px"],
+            ["Photoshop (.psd)", "8/16-bit and 32-bit float layers", "Read & write discrete layers, nested groups (lsct), layer masks, clipping masks, Unicode names, DPI & modes"],
+            ["Photoshop Large Doc (.psb)", "8/16/32-bit layers, 64-bit lengths", "Uses the large document format. Available memory and the import size limits still apply."],
             ["CMYK Press TIFF (.tif)", "4-Channel CMYK (8-bit)", "ColorSync ICC on macOS; pure-Rust CMYK TIFF on Linux/Windows"],
             ["CMYK Press JPEG (.jpg)", "4-Channel CMYK", "Ready for magazine & commercial offset workflows"],
             ["32-bit HDR TIFF / .HDR", "32-bit Float Linear", "Preserves unclamped HDR lighting for VFX & 3D IBL"],
@@ -371,7 +390,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
           headers: ["Category", "Shortcut", "Action"],
           rows: [
             ["Tools", "V · M · L · W · C · U · T", "Move · Marquee · Lasso · Magic Wand · Crop · Shape · Text"],
-            ["Paint", "B · E · S · J · O · G · P · I · Q", "Brush · Eraser · Clone · Heal · Dodge · Bucket · Pen · Eyedropper · Radial Palette"],
+            ["Paint", "B · E · S · J · O · G · P · I · Q · ⇧Q", "Brush · Eraser · Clone · Heal · Dodge · Bucket · Pen · Eyedropper · Quick Mask · Radial Palette"],
             ["Brush Size / Color", "[ / ] · X · D", "Decrease/Increase Size · Swap FG/BG · Reset Black/White"],
             ["Selection", "⌘A · ⌘D · ⇧⌘I · ⌥⌘R", "Select All · Deselect · Invert Selection · Refine Edge"],
             ["Edit & AI Inpaint", "⌘Z · ⇧⌘Z · ⇧⌫ · ⇧⌘G", "Undo · Redo · Offline Content-Aware Fill · Inline Generative Fill"],
@@ -423,7 +442,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
             ["Eraser paints background color instead of transparency", "Layer lacks an alpha channel", "Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency)"],
             ["Painting hides pixels instead of applying color", "Editing Layer Mask instead of Pixels", "Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels"],
             ["Colors look duller than expected on screen", "CMYK Print Soft-Proofing is active", "Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off)"],
-            ["Exported JPEG didn't save layers", "JPEG is a flat raster format", "Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD / .PSB (8/16-bit) to preserve layers, groups & masks"],
+            ["Exported JPEG didn't save layers", "JPEG is a flat raster format", "Use ⌘S (Save Project .xcf) or Export as Multi-Layer .PSD / .PSB (8/16/32-bit) to preserve layers, groups & masks"],
             ["External MCP server asks for authentication", "OAuth token expired or API key missing", "Open AI & MCP Studio → click Sign In (OAuth 2.1) or paste API key (enable Allow Private Network for LAN/Tailscale/Docker hosts)"],
             ["Viewport blinks black on Windows 10/11 + NVIDIA RTX", "GPU driver blur compositor conflict", "Open the Workspace popover (top bar) and enable GPU Safe Mode (Solid Panels)"],
             ["A long filter, AI job, or batch is taking too long", "Active host or worker operation in flight", "Click Cancel on the progress pill (host-only cancellations leave the engine running; Restart Engine preserves recovery checkpoints)"],

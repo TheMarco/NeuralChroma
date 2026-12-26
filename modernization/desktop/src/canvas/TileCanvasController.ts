@@ -1,8 +1,10 @@
+import { isGuidedTool, objectAt, objectHighlight, snapTrace, type GuidedTool, type SelectionGuide } from "./selectionGuide";
 import { requireWorkerSession } from "../utils/documentEdits";
 import { symmetryTransforms } from "./strokeReplicas";
 import {
   DirtyRect,
   DocumentSnapshot,
+  MaskView,
   LayerNode,
   PaintCoord,
   ShapeKind,
@@ -31,6 +33,7 @@ export type { ZoomToolMode };
 export type SelectionMode = "replace" | "add" | "subtract" | "intersect";
 
 export type ActiveTool =
+  | GuidedTool
   | "move"
   | "shape"
   | "rect-select"
@@ -173,6 +176,7 @@ export interface CanvasCallbacks {
   ) => Promise<void>;
   onRotateLayerCommit?: (layerId: string, angleDeg: number) => Promise<void>;
   onPickLayerAt?: (docX: number, docY: number) => Promise<string | null>;
+  onGuidedSelect?: (tool: GuidedTool, points: Array<{x: number; y: number}>, mode: SelectionMode) => void;
   onLassoSelect?: (
     points: Array<{ x: number; y: number }>,
     mode?: SelectionMode
@@ -548,6 +552,10 @@ export class TileCanvasController {
 
   private isLassoSelecting = false;
   private lassoPointerId: number | null = null;
+  private selectionGuide: SelectionGuide | null = null;
+  private edgeSize = 36;
+  private snapRadius = 12;
+  private highlightedObject?: { id: number; canvas: HTMLCanvasElement };
   private lassoPoints: Array<{ x: number; y: number }> = [];
   private polyLassoPoints: Array<{ x: number; y: number }> = [];
   private polyLassoCursor: { x: number; y: number } | null = null;
@@ -1153,6 +1161,18 @@ export class TileCanvasController {
     this.syncAntsTimer();
     this.scheduleDraw();
     void this.callbacks.onClearSelection?.();
+  }
+
+  public setSelectionGuide(guide: SelectionGuide | null): void {
+    this.selectionGuide = guide;
+    this.highlightedObject = undefined;
+    this.scheduleDraw();
+  }
+
+  public setSelectionBrush(size: number, snapRadius: number): void {
+    this.edgeSize = size;
+    this.snapRadius = Math.min(48, snapRadius);
+    this.scheduleDraw();
   }
 
   public setBrushSize(size: number): void {
@@ -1964,6 +1984,21 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  private maskView?: MaskView;
+
+  public setMaskView(view?: MaskView): void {
+    const previous = this.maskView;
+    if (previous?.channelId === view?.channelId && previous?.opacity === view?.opacity &&
+        previous?.grayscale === view?.grayscale) return;
+    this.maskView = view && { channelId: view.channelId, opacity: view.opacity, grayscale: view.grayscale };
+    // A tile for the same document and revision can represent a different
+    // channel. Drop in-flight reads and the split-view cache as well.
+    this.clearAllTiles();
+    this.docGeneration++;
+    if (this.doc) this.requestVisibleTiles();
+    this.scheduleDraw();
+  }
+
   public setDocument(doc: DocumentSnapshot | null, fitToView: boolean): void {
     const prevInc = this.doc?.incarnation ?? null;
     const prevDoc = this.doc?.document ?? null;
@@ -1974,6 +2009,11 @@ export class TileCanvasController {
     const changedSize =
       !changedDoc && !!doc && (doc.width !== prevW || doc.height !== prevH);
 
+    if (changedDoc) {
+      this.maskView = undefined;
+      this.setSelectionGuide(null);
+      if (this.isLassoSelecting) this.cancelActiveGesture();
+    }
     this.doc = doc;
     if (changedDoc || changedSize) {
       this.clearAllTiles();
@@ -2006,7 +2046,10 @@ export class TileCanvasController {
       this.doc.width === doc.width &&
       this.doc.height === doc.height
     ) {
+      const maskChanged = this.maskView && this.doc.revision !== doc.revision;
       this.doc = doc;
+      // A selection-only or hidden channel edit causes no projection damage.
+      if (maskChanged) this.invalidateAll();
     }
   }
 
@@ -2817,12 +2860,16 @@ export class TileCanvasController {
       return;
     }
 
-    if (this.tool === "lasso" && ev.button === 0) {
+    if ((this.tool === "lasso" || isGuidedTool(this.tool)) && ev.button === 0) {
       ev.preventDefault();
       const pt = this.cssToDoc(css.x, css.y);
+      if (isGuidedTool(this.tool) &&
+          (!this.doc || pt.x < 0 || pt.y < 0 || pt.x >= this.doc.width || pt.y >= this.doc.height)) return;
+      if ((this.tool === "patch" || this.tool === "content-move") && this.selectionRect &&
+          !this.pointInSelection(pt.x, pt.y)) return;
       const selOp = this.resolveSelectionOp(ev);
       if (
-        this.selectionRect &&
+        this.tool === "lasso" && this.selectionRect &&
         selOp === "replace" &&
         !ev.shiftKey &&
         !ev.altKey &&
@@ -3317,7 +3364,7 @@ export class TileCanvasController {
       const dy = this.brushScrubStartClientY - ev.clientY; // up = harder, down = softer
       const nextSize = Math.max(
         1,
-        Math.min(500, Math.round(this.brushScrubOriginSize * Math.exp(dx * 0.009)))
+        Math.min(1000, Math.round(this.brushScrubOriginSize * Math.exp(dx * 0.009)))
       );
       const nextHardness = Math.max(
         0,
@@ -3447,6 +3494,11 @@ export class TileCanvasController {
       const last = this.lassoPoints[this.lassoPoints.length - 1];
       const minDist = Math.max(2, 3 / Math.max(this.zoom, 0.25));
       if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minDist) {
+        if (this.tool === "object-select" || (this.selectionRect &&
+          (this.tool === "patch" || this.tool === "content-move"))) this.lassoPoints.length = 1;
+        if (this.lassoPoints.length >= 4095 && isGuidedTool(this.tool)) {
+          this.lassoPoints = this.lassoPoints.filter((_, i) => i % 2 === 0);
+        }
         this.lassoPoints.push({ x: pt.x, y: pt.y });
         this.emitViewport();
         this.scheduleDraw();
@@ -4312,6 +4364,22 @@ export class TileCanvasController {
       this.lassoPointerId = null;
       this.lassoPoints = [];
       this.releaseCaptureSafe(ev.pointerId);
+      if (isGuidedTool(this.tool) && this.doc) {
+        const css = this.clientToCss(ev.clientX, ev.clientY);
+        const end = this.cssToDoc(css.x, css.y);
+        if (this.tool === "object-select" || (this.selectionRect &&
+            (this.tool === "patch" || this.tool === "content-move"))) pts.length = 1;
+        pts.push(end);
+        const { width, height } = this.doc;
+        const points = pts.map(p => ({
+          x: Math.max(0, Math.min(width - 0.001, p.x)),
+          y: Math.max(0, Math.min(height - 0.001, p.y)),
+        }));
+        this.syncAntsTimer();
+        this.scheduleDraw();
+        this.callbacks.onGuidedSelect?.(this.tool, points, mode);
+        return;
+      }
       let minX = Infinity;
       let minY = Infinity;
       let maxX = -Infinity;
@@ -5118,6 +5186,7 @@ export class TileCanvasController {
 
     try {
       const payload = await readProjectionTile({
+        maskView: this.maskView,
         expectedSession: requireWorkerSession(doc),
         document: doc.document,
         incarnation: job.incarnation,
@@ -6175,7 +6244,33 @@ export class TileCanvasController {
       ctx.restore();
     }
 
-    // Live freehand Lasso polygon overlay with animated marching ants
+    if (this.tool === "object-select" && this.selectionGuide?.kind === "labels" &&
+        this.cursorDocX !== null && this.cursorDocY !== null && !this.isPanning) {
+      const cursor = { x: this.cursorDocX, y: this.cursorDocY };
+      const id = objectAt(this.selectionGuide, this.doc, this.lassoPoints[0] ?? cursor, cursor);
+      if (id) {
+        if (this.highlightedObject?.id !== id) {
+          this.highlightedObject = { id, canvas: objectHighlight(this.selectionGuide, id) };
+        }
+        ctx.drawImage(this.highlightedObject.canvas, this.panX, this.panY,
+          this.doc.width * this.zoom, this.doc.height * this.zoom);
+      }
+    }
+    if ((this.tool === "history-brush" || this.tool === "quick-select" || this.tool === "refine-edge") &&
+        this.cursorDocX !== null && this.cursorDocY !== null && !this.isPanning && !this.spaceHeld) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(this.panX + this.cursorDocX * this.zoom, this.panY + this.cursorDocY * this.zoom,
+        this.edgeSize * this.zoom / 2, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(0,0,0,0.65)";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.strokeStyle = "white";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
     if (this.isLassoSelecting && this.lassoPoints.length > 1) {
       const lassoTint =
         this.activeSelectionOp === "add"
@@ -6187,16 +6282,55 @@ export class TileCanvasController {
           : "rgba(94, 163, 255, 0.08)";
       ctx.save();
       ctx.beginPath();
-      this.lassoPoints.forEach((p, idx) => {
+      const path = this.tool === "magnetic-lasso"
+        ? snapTrace(this.selectionGuide, this.doc, this.lassoPoints, this.snapRadius) : this.lassoPoints;
+      path.forEach((p, idx) => {
         const px = this.panX + p.x * this.zoom;
         const py = this.panY + p.y * this.zoom;
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
-      ctx.closePath();
-      ctx.fillStyle = lassoTint;
-      ctx.fill();
-      strokeMarchingAnts();
+      if ((this.tool === "patch" || this.tool === "content-move") && this.selectionRect) {
+        const start = path[0], end = path[path.length - 1];
+        const dx = Math.round(end.x - start.x), dy = Math.round(end.y - start.y);
+        ctx.strokeStyle = "rgba(255,255,255,.8)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.translate(this.panX + dx*this.zoom, this.panY + dy*this.zoom);
+        if (this.selectionContours?.length) {
+          for (const loop of this.selectionContours) {
+            for (let i = 0; i + 1 < loop.length; i += 2) {
+              if (!i) ctx.moveTo(loop[i]*this.zoom, loop[i+1]*this.zoom);
+              else ctx.lineTo(loop[i]*this.zoom, loop[i+1]*this.zoom);
+            }
+            ctx.closePath();
+          }
+        } else {
+          const {x, y, width, height} = this.selectionRect;
+          ctx.rect(x*this.zoom, y*this.zoom, width*this.zoom, height*this.zoom);
+        }
+        ctx.fillStyle = "rgba(94,163,255,.18)";
+        ctx.fill("evenodd");
+        strokeMarchingAnts();
+      } else if (this.tool === "history-brush" || this.tool === "quick-select" || this.tool === "refine-edge") {
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = Math.max(1, this.edgeSize * this.zoom);
+        ctx.strokeStyle = this.activeSelectionOp === "subtract" ? "rgba(248,76,96,.36)" : "rgba(67,159,255,.4)";
+        ctx.stroke();
+      } else {
+        if (this.tool === "object-select") {
+          const start = path[0], end = path[path.length - 1];
+          ctx.beginPath();
+          ctx.rect(this.panX + start.x * this.zoom, this.panY + start.y * this.zoom,
+            (end.x-start.x) * this.zoom, (end.y-start.y) * this.zoom);
+        }
+        ctx.closePath();
+        ctx.fillStyle = lassoTint;
+        ctx.fill();
+        strokeMarchingAnts();
+      }
       ctx.restore();
     }
 

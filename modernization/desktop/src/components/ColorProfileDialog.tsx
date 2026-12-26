@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Palette, X } from "@phosphor-icons/react";
 import { DocumentSnapshot } from "../protocol";
+import { indexedRestriction } from "./IndexedColorDialog";
 
 export type ColorModeOption = "rgb" | "cmyk-proof" | "grayscale" | "indexed";
 export type PrecisionOption = "u8" | "u16" | "u16-linear" | "f16" | "f32" | "f32-non-linear";
@@ -66,13 +67,9 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
   const isCmykProof = doc.colorProfile?.isCmykProof ?? activeSimLabel.toLowerCase().includes("cmyk");
   const prec = doc.precision || "u8-non-linear";
   const indexed = baseType === "indexed";
-  const colorHint = indexed
-    ? "Convert to RGB or grayscale before increasing bit depth."
-    : prec !== "u8-non-linear"
-    ? "Choose 8-bit non-linear precision before converting to indexed color."
-    : doc.layers.some((layer) => layer.kind === "group")
-    ? "Ungroup layers before converting to indexed color."
-    : "";
+  const paletteSize = doc.colorProfile?.indexedColors?.length;
+  const restriction = indexedRestriction(doc);
+  const colorHint = restriction || (indexed ? "Convert to RGB or grayscale before increasing bit depth." : "");
   const currentPrec: PrecisionOption | undefined =
     prec === "u16-linear"
       ? "u16-linear"
@@ -89,7 +86,7 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
   const modeLabel = isCmykProof && baseType === "rgb"
     ? "CMYK Print (Live ICC Proof)"
     : baseType === "indexed"
-    ? "Indexed Color"
+    ? "Indexed Color" + (paletteSize ? ` · ${paletteSize} ${paletteSize === 1 ? "color" : "colors"}` : "")
     : baseType === "grayscale"
     ? "Grayscale"
     : "RGB Color";
@@ -203,9 +200,9 @@ export const ColorProfileDialog: React.FC<ColorProfileDialogProps> = ({
             <button
               type="button"
               className={indexed ? "is-active" : ""}
-              disabled={busy || Boolean(colorHint)}
+              disabled={busy || Boolean(restriction)}
               onClick={() => void onConvertMode("indexed")}
-              title="Convert to adaptive 256-color Indexed palette with Floyd-Steinberg dithering"
+              title="Choose the indexed palette, color count and dithering"
             >
               Indexed
             </button>

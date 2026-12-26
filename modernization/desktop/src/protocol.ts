@@ -7,15 +7,20 @@ export interface DirtyRect {
   height: number;
 }
 
-export interface FilterProperties {
+export interface LevelsSettings {
+  inLow?: number;
+  inHigh?: number;
+  gamma?: number;
+  outLow?: number;
+  outHigh?: number;
+}
+
+export interface FilterProperties extends LevelsSettings {
+  levelChannels?: Partial<Record<RgbChannel, LevelsSettings>>;
   stdDevX?: number;
   stdDevY?: number;
   blackLevel?: number;
   exposure?: number;
-  inLow?: number;
-  inHigh?: number;
-  outLow?: number;
-  outHigh?: number;
   stdDev?: number;
   scale?: number;
   threshold?: number;
@@ -32,7 +37,6 @@ export interface FilterProperties {
   highlights?: number;
   whitepoint?: number;
   softness?: number;
-  gamma?: number;
   proportion?: number;
   channel?: "value" | "red" | "green" | "blue" | "alpha";
   points?: Array<[number, number]>;
@@ -52,6 +56,7 @@ export type SupportedFilterOp =
   | "gegl:gaussian-blur"
   | "gegl:exposure"
   | "gegl:levels"
+  | "gimp:levels"
   | "gegl:unsharp-mask"
   | "gegl:dropshadow"
   | "gegl:hue-chroma"
@@ -80,6 +85,7 @@ export const SUPPORTED_FILTER_OPS: readonly SupportedFilterOp[] = [
   "gegl:gaussian-blur",
   "gegl:exposure",
   "gegl:levels",
+  "gimp:levels",
   "gegl:unsharp-mask",
   "gegl:dropshadow",
   "gegl:hue-chroma",
@@ -369,6 +375,8 @@ export interface DiagnosticsReport {
 }
 
 export interface FilterNode {
+  opacity?: number;
+  blendMode?: string;
   id: string;
   name: string;
   operation: string;
@@ -376,7 +384,13 @@ export interface FilterNode {
   properties: FilterProperties;
 }
 
+export type InlineStyle = {
+  bold?:boolean; italic?:boolean; underline?:boolean; strike?:boolean;
+  font?:string; fontSize?:number; colorHex?:string;
+};
+export type TypeRun = InlineStyle & {start:number;end:number};
 export interface LayerTextInfo {
+  styleRuns?:TypeRun[];
   content: string;
   font: string;
   fontSize: number;
@@ -392,12 +406,23 @@ export interface LayerTextInfo {
 }
 
 export interface LayerAdjustmentInfo {
+  values?: number[];
+  relative?: boolean;
+  startColor?: string;
+  endColor?: string;
   kind: string;
   operation: string;
   clipToBelow: boolean;
 }
 
+export type RgbChannel = "red" | "green" | "blue";
+export interface BlendRangePair {
+  thisLayer: number[];
+  underlying: number[];
+}
+
 export interface LayerStylesConfig {
+  blendIf?: BlendRangePair & { enabled: boolean; channels?: Partial<Record<RgbChannel, BlendRangePair>> };
   globalLightAngle?: number;
   dropShadow?: { enabled: boolean; blur: number; distance: number; opacity: number; color: string; angle?: number };
   outerGlow?: { enabled: boolean; radius: number; opacity: number; color: string };
@@ -409,7 +434,38 @@ export interface LayerStylesConfig {
   gradientOverlay?: { enabled: boolean; opacity: number; angle: number; startColor: string; endColor: string };
 }
 
+export interface SmartObjectInfo {
+  linkedFile?: string;
+  quad?: number[];
+  id: string;
+  version: string;
+  format: "xcf" | "psd" | "psb" | "png" | "jpg";
+  sourceWidth: number;
+  sourceHeight: number;
+}
+
+export interface LayerComp {
+  id: string;
+  name: string;
+  visibility: boolean;
+  position: boolean;
+  appearance: boolean;
+}
+
 export interface LayerNode {
+  warpRig?: import("./components/PinWarpDialog").WarpRig;
+  pathType?: import("./components/LayoutTools").PathType;
+  typePathId?: string;
+  artboard?: {x:number;y:number;width:number;height:number};
+  typeStyleId?: string;
+  vectorMask?: boolean;
+  vectorPathId?: string;
+  vectorParts?: {pathId?:string;op:"add"|"subtract"|"intersect"}[];
+  fillSource?: import("./components/FillLayerDialog").FillConfig;
+  hasFilterMask?: boolean;
+  filterMaskVersion?: string;
+  styleCompanion?: boolean;
+  smartObject?: SmartObjectInfo;
   id: string;
   name: string;
   kind: "group" | "text" | "link" | "layer";
@@ -439,6 +495,7 @@ export interface LayerNode {
 }
 
 export interface SelectionSummary {
+  canReselect?: boolean;
   empty: boolean;
   x: number;
   y: number;
@@ -462,6 +519,7 @@ export interface HistorySummary {
 export interface ColorProfileSummary {
   name: string;
   baseType?: "rgb" | "grayscale" | "indexed";
+  indexedColors?: string[];
   isRgb: boolean;
   isLinear: boolean;
   isBuiltin: boolean;
@@ -469,7 +527,26 @@ export interface ColorProfileSummary {
   isCmykProof?: boolean;
 }
 
+export interface SelectionChannel {
+  plate?: {mode:"rgb"|"cmyk"|"lab"|"spot";index?:number;setId?:string;profile?:string;colorHex?:string;solidity?:number};
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+}
+
+export interface MaskView {
+  channelId: string;
+  grayscale: boolean;
+  opacity: number;
+}
+
 export interface DocumentSnapshot {
+  typeStyles?: import("./components/TypeStylesDialog").TypeStyle[];
+  layerComps?: LayerComp[];
+  webSlices?: import("./components/WebSlicesDialog").WebSlice[];
+  historySnapshots?: { id: string; name: string; revision: number }[];
+  alphaChannels?: SelectionChannel[];
   oversizedSnapshot?: boolean;
   session?: string;
   exchangeSeq?: number;
@@ -1007,6 +1084,7 @@ const QUIET_RECORD_COMMANDS = new Set([
   "document.saveCopy",
   "document.exportImage",
   "image.histogram",
+  "image.previewIndexed",
   "color.sample",
   "layer.pickAt",
   "text.listFonts",
@@ -1212,6 +1290,7 @@ function decodePackedBinary<M>(raw: ArrayBuffer | Uint8Array): {
 }
 
 export async function readProjectionTile(params: {
+  maskView?: MaskView;
   expectedSession: string;
   document: string;
   incarnation: number;
@@ -1222,6 +1301,7 @@ export async function readProjectionTile(params: {
   scale: number;
 }): Promise<TilePayload> {
   const raw = await invoke<ArrayBuffer | Uint8Array>("projection_tile", {
+    maskView: params.maskView,
     expectedSession: params.expectedSession,
     document: params.document,
     incarnation: params.incarnation,
@@ -1673,6 +1753,14 @@ export async function clipboardTempPngPath(): Promise<string> {
   return invoke<string>("clipboard_temp_png_path");
 }
 
+export async function clipboardTextAction(cut: boolean): Promise<void> {
+  if (/Mac/.test(navigator.platform)) {
+    await invoke("clipboard_text_action", { cut });
+  } else {
+    document.execCommand(cut ? "cut" : "copy");
+  }
+}
+
 export async function clipboardWritePng(path: string): Promise<boolean> {
   return invoke<boolean>("clipboard_write_png", { path });
 }
@@ -1696,6 +1784,17 @@ export async function clipboardReleasePng(path: string): Promise<void> {
 }
 
 export interface ImportedPsdLayer {
+  artboard?:LayerNode["artboard"];
+  floatPath?: string;
+  vectorPath?: {points:import("./components/PathEditorDialog").PathAnchor[];disabled:boolean;
+    parts?:{points:import("./components/PathEditorDialog").PathAnchor[];op:"add"|"subtract"|"intersect"}[]};
+  fillSource?: Record<string,unknown>;
+  adjustment?: { kind: string; properties: FilterProperties };
+  styles?: LayerStylesConfig;
+  smartFilters?: Omit<FilterNode, "id">[];
+  filterMaskPath?: string;
+  text?: LayerTextInfo;
+  smartObject?: Omit<SmartObjectInfo, "id"> & { objectId: string; path: string };
   id: string;
   kind: "layer" | "group";
   parentId?: string | null;
@@ -1714,6 +1813,7 @@ export interface ImportedPsdLayer {
 }
 
 export interface ExternalImportResult {
+  alphaChannels?: { name: string; path: string; spotColor?:string; solidity?:number; process?:{mode:"lab"|"cmyk";index:number} }[];
   kind: "raster" | "psd-layers";
   name: string;
   width: number;
@@ -1734,6 +1834,12 @@ export async function importExternalImage(path: string): Promise<ExternalImportR
   return invoke<ExternalImportResult>("import_external_image", { path });
 }
 
+export function stageSmartSource(doc: DocumentSnapshot, layerId: string): Promise<string> {
+  return invoke<string>("stage_smart_source", {
+    session: doc.session, document: doc.document, incarnation: doc.incarnation, revision: doc.revision, layerId,
+  });
+}
+
 export async function cleanupExternalImportFiles(paths: string[]): Promise<void> {
   if (paths.length === 0) return;
   await invoke("cleanup_external_import_files", { paths }).catch(() => {});
@@ -1746,7 +1852,7 @@ export async function exportExternalFormat(params: {
   destPath: string;
   format: "psd" | "psb" | "heic" | "pdf" | "cmyk-tiff" | "cmyk-jpeg";
   quality?: number;
-  bitDepth?: 8 | 16;
+  bitDepth?: 8 | 16 | 32;
 }): Promise<{ path: string; format: string; bitDepth?: number; bytes: number; layerCount?: number; groupCount?: number; maskCount?: number }> {
   return invoke("export_external_format", {
     expectedSession: params.expectedSession,
@@ -1769,6 +1875,11 @@ export async function preparePrintPng(
 }
 
 export interface AbrBrushTip {
+  texture?:{mask:string;width:number;height:number;repeat:number;depth:number;fixed:boolean;motion:number};
+  sampled?: boolean;
+  mask?: string | null;
+  pressureSize?: boolean;
+  pressureOpacity?: boolean;
   name: string;
   width: number;
   height: number;
@@ -1888,28 +1999,27 @@ export async function localMatchColor(params: {
   });
 }
 
-export async function localRefineMask(params: {
+export interface RefineMaskParams {
   document: string;
   incarnation: number;
   expectedSession: string;
+  expectedRevision: number;
   layerId: string;
+  selection: boolean;
+  asCopy: boolean;
   smooth: number;
   feather: number;
   contrast: number;
   shiftEdge: number;
   decontaminate: number;
-}): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>> {
-  return invoke("local_refine_mask", {
-    document: params.document,
-    incarnation: params.incarnation,
-    expectedSession: params.expectedSession ?? null,
-    layerId: params.layerId,
-    smooth: params.smooth,
-    feather: params.feather,
-    contrast: params.contrast,
-    shiftEdge: params.shiftEdge,
-    decontaminate: params.decontaminate,
-  });
+}
+
+export async function localRefineMask(params: RefineMaskParams): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[] }>> {
+  return invoke("local_refine_mask", { ...params, preview: false });
+}
+
+export async function previewRefinedMask(params: RefineMaskParams): Promise<{png:string}> {
+  return invoke("local_refine_mask", { ...params, preview: true });
 }
 
 export async function layerExportPngBytes(
@@ -2000,6 +2110,7 @@ export async function layerCommitRgbaBytes(params: {
   offsetX?: number;
   offsetY?: number;
   placeAtOrigin?: boolean;
+  warpRig?: LayerNode["warpRig"];
 }): Promise<Envelope<{ snapshot?: DocumentSnapshot; dirtyRegions?: DirtyRect[]; layerId?: string }>> {
   const bitDepth: 8 | 16 | 32 =
     params.bitDepth ?? (params.rgba instanceof Float32Array ? 32 : 8);
@@ -2022,6 +2133,7 @@ export async function layerCommitRgbaBytes(params: {
       offsetX: params.offsetX,
       offsetY: params.offsetY,
       placeAtOrigin: params.placeAtOrigin,
+      warpRig: params.warpRig,
     },
     rawBytes
   );

@@ -601,7 +601,9 @@ pub fn validate_command_arguments(command: &str, arguments: &Value) -> Result<()
     }
 
     match command {
-        "document.open" | "document.importImage" | "layer.placeLinked" | "layer.repairLink" => {
+        "filter.mask" if arguments.get("action").and_then(Value::as_str) == Some("import") =>
+            validate_abs_path(arguments.get("path"), "path"),
+        "smart.attach" | "document.open" | "document.importImage" | "layer.placeLinked" | "layer.repairLink" => {
             validate_abs_path(arguments.get("path"), "path")
         }
         "document.saveCopy" | "document.exportImage" => {

@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { DocumentSnapshot, PlatformCapabilities } from "../protocol";
 import { isInternalStagingPath } from "../utils/documentEdits";
+import { PsdCompatibility } from "./PsdCompatibility";
 import { StudioSlider } from "./StudioSlider";
 
 export interface ExportRequest {
-  format: "png" | "jpeg" | "webp" | "tiff" | "cmyk-tiff" | "cmyk-jpeg" | "hdr" | "psd" | "psb" | "heic" | "pdf";
+  web?: import("./SaveForWebDialog").WebOptions;
+  format: "png8" | "png" | "jpeg" | "webp" | "tiff" | "cmyk-tiff" | "cmyk-jpeg" | "hdr" | "psd" | "psb" | "heic" | "pdf";
   quality: number;
   matteHex: string;
   bitDepth: 8 | 16 | 32;
@@ -59,7 +61,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           ? 16
           : 8
       );
-      setFormat(doc.colorProfile?.isCmykProof && supportsSips ? "cmyk-tiff" : "png");
+      setFormat(doc.colorProfile?.indexedColors?.length ? "png8" : doc.colorProfile?.isCmykProof && supportsSips ? "cmyk-tiff" : "png");
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
@@ -69,9 +71,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const effectiveBitDepth: 8 | 16 | 32 =
     format === "hdr"
       ? 32
-      : format === "tiff"
+      : format === "tiff" || format === "psd" || format === "psb"
       ? bitDepth
-      : format === "png" || format === "psd" || format === "psb"
+      : format === "png"
       ? bitDepth === 32
         ? 16
         : bitDepth
@@ -190,9 +192,10 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 setFormat(e.target.value as ExportRequest["format"]);
               }}
             >
+              <option value="png8">PNG-8 (Indexed · {doc.colorProfile?.indexedColors?.length ? "Document palette" : "Adaptive palette"})</option>
               <option value="png">PNG (Lossless · 8/16-bit Alpha)</option>
-              <option value="psd">PSD (Adobe Photoshop Layered · 8/16-bit · Groups &amp; Masks)</option>
-              <option value="psb">PSB (Photoshop Large Document · 8/16-bit · &gt;30,000px / 64-bit)</option>
+              <option value="psd">PSD (Adobe Photoshop Layered · 8/16/32-bit · Groups &amp; Masks)</option>
+              <option value="psb">PSB (Photoshop Large Document · 8/16/32-bit · &gt;30,000px / 64-bit)</option>
               <option value="cmyk-tiff" disabled={!supportsSips}>
                 CMYK TIFF (4-Channel Print Press · ColorSync ICC{!supportsSips ? " · macOS only" : ""})
               </option>
@@ -219,14 +222,14 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 <select
                   id="exp-bitdepth"
                   className="select-input"
-                  value={format !== "tiff" && bitDepth === 32 ? 16 : bitDepth}
+                  value={format === "png" && bitDepth === 32 ? 16 : bitDepth}
                   onChange={(e) =>
                     setBitDepth(parseInt(e.target.value, 10) as 8 | 16 | 32)
                   }
                 >
                   <option value={8}>8-bit RGBA</option>
                   <option value={16}>16-bit RGBA (High Precision)</option>
-                  {format === "tiff" && (
+                  {format !== "png" && (
                     <option value={32}>32-bit Float Linear (HDR / VFX)</option>
                   )}
                 </select>
@@ -272,6 +275,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             )}
           </div>
 
+          {(format === "psd" || format === "psb") && <PsdCompatibility doc={doc} bitDepth={effectiveBitDepth} />}
           <div className="resolved-note tabular">
             <div>
               <strong>Output:</strong> {doc.width.toLocaleString()} ×{" "}
@@ -281,7 +285,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             </div>
             <div>
               <strong>Color &amp; Alpha:</strong>{" "}
-              {format === "cmyk-tiff" || format === "cmyk-jpeg"
+              {format === "png8"
+                ? "Indexed sRGB · Binary transparency · No EXIF or XMP. Choose File → Save for Web for a preview and dithering controls."
+                : format === "cmyk-tiff" || format === "cmyk-jpeg"
                 ? `${doc.colorProfile?.name ?? "sRGB"} → 4-Channel CMYK (Generic CMYK ICC · Opaque)`
                 : format === "psd" || format === "psb"
                 ? `${doc.colorProfile?.baseType === "grayscale" ? "Converted to sRGB" : doc.colorProfile?.name ?? "sRGB"} · ICC and DPI included · EXIF and XMP included when present`
@@ -293,11 +299,11 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       : "Transparent alpha preserved (inspection backdrops excluded)"
                   }`}
             </div>
-            <div className="meta-dim" style={{ marginTop: 4 }}>
+            {format !== "psd" && format !== "psb" && <div className="meta-dim" style={{ marginTop: 4 }}>
               Export creates a shareable {format.toUpperCase()} file. When closing
               after exporting, you can skip saving a separate .xcf project if you
               don&apos;t need layers.
-            </div>
+            </div>}
           </div>
         </div>
 

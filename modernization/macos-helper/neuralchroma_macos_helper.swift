@@ -111,6 +111,38 @@ func generateForegroundMaskCI(for cg: CGImage) -> CIImage? {
     return nil
 }
 
+// One byte per pixel, zero for background. Keep the instance IDs intact
+// so the canvas can preview different subjects without running Vision again.
+func cmdObjectLabels(_ inPath: String, _ outPath: String) {
+    guard #available(macOS 14.0, *) else { fail("Object detection requires macOS 14") }
+    let handler = VNImageRequestHandler(cgImage: loadCGImage(at: inPath), options: [:])
+    let request = VNGenerateForegroundInstanceMaskRequest()
+    do {
+        try handler.perform([request])
+        guard let observation = request.results?.first, !observation.allInstances.isEmpty else {
+            fail("No foreground instances detected")
+        }
+        let labels = observation.instanceMask
+        let width = CVPixelBufferGetWidth(labels), height = CVPixelBufferGetHeight(labels)
+        guard CVPixelBufferGetPixelFormatType(labels) == kCVPixelFormatType_OneComponent8,
+              width > 0, height > 0, width <= 1536, height <= 1536,
+              CVPixelBufferLockBaseAddress(labels, .readOnly) == kCVReturnSuccess else {
+            fail("Unsupported foreground instance map")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(labels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(labels) else { fail("No instance pixels") }
+        let stride = CVPixelBufferGetBytesPerRow(labels)
+        var data = Data(capacity: width * height)
+        for y in 0..<height {
+            data.append(base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self), count: width)
+        }
+        try data.write(to: URL(fileURLWithPath: outPath))
+        print("{\"ok\":true,\"width\":\(width),\"height\":\(height)}")
+    } catch {
+        fail("Could not detect objects: \(error.localizedDescription)")
+    }
+}
+
 func cmdLiftSubject(_ inPath: String, _ outPath: String) {
     let cg = loadCGImage(at: inPath)
     let w = cg.width
@@ -504,6 +536,7 @@ func cmdFaceLandmarks(_ inPath: String) {
         ]
         if let le = regionBox(obs.landmarks?.leftEye, faceRect: bb) { entry["leftEyeBox"] = le }
         if let re = regionBox(obs.landmarks?.rightEye, faceRect: bb) { entry["rightEyeBox"] = re }
+        if let nose = regionBox(obs.landmarks?.nose, faceRect: bb) { entry["noseBox"] = nose }
         if let lips = regionBox(obs.landmarks?.outerLips, faceRect: bb) { entry["lipsBox"] = lips }
         faces.append(entry)
     }
@@ -519,6 +552,9 @@ if args.count < 2 {
     fail("Usage: neuralchroma-macos-helper <lift-subject|select-sky|super-res|auto-enhance|depth-map|capture-windows> ...")
 }
 switch args[1] {
+case "object-labels":
+    guard args.count == 4 else { fail("object-labels <in.png> <out.bin>") }
+    cmdObjectLabels(args[2], args[3])
 case "lift-subject":
     guard args.count >= 4 else { fail("lift-subject <in.png> <out.png>") }
     cmdLiftSubject(args[2], args[3])

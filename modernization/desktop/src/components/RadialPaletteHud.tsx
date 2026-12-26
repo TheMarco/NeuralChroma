@@ -1,7 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { FolderOpen, PaintBrush, Sparkle } from "@phosphor-icons/react";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { AbrBrushTip } from "../protocol";
+import type { LibraryBrush } from "../utils/brushLibrary";
 import { ActiveTool } from "../canvas/TileCanvasController";
 
 export type SymmetryMode =
@@ -22,7 +21,7 @@ export interface BrushPresetSlot {
   size: number;
   hardness: number;
   opacity: number;
-  abrTip?: AbrBrushTip;
+  abrTip?: LibraryBrush;
 }
 
 interface RadialPaletteHudProps {
@@ -35,7 +34,7 @@ interface RadialPaletteHudProps {
   wrapAround: boolean;
   pressureCurve: PressureCurveMode;
   activePresetId: string;
-  abrTips: AbrBrushTip[];
+  abrTips: LibraryBrush[];
   onClose: () => void;
   onChangeColor: (hex: string) => void;
   onSelectPreset: (slot: BrushPresetSlot) => void;
@@ -45,7 +44,7 @@ interface RadialPaletteHudProps {
   onChangeSymmetry: (m: SymmetryMode) => void;
   onToggleWrapAround: () => void;
   onChangePressureCurve: (c: PressureCurveMode) => void;
-  onImportAbr: (path: string) => Promise<void>;
+  onLibrary: () => void;
 }
 
 export const BUILTIN_BRUSH_SLOTS: BrushPresetSlot[] = [
@@ -85,7 +84,7 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
   onChangeSymmetry,
   onToggleWrapAround,
   onChangePressureCurve,
-  onImportAbr,
+  onLibrary,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -122,29 +121,20 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
   const left = Math.max(12, Math.min(pos.x - W * 0.5, vw - W - 12));
   const top = Math.max(12, Math.min(pos.y - H * 0.42, vh - H - 12));
 
+  const currentTip = abrTips.find((tip) => tip.id === activePresetId);
+  const quickTips = currentTip ? [currentTip, ...abrTips.filter((tip) => tip !== currentTip)] : abrTips;
   const ringSlots: BrushPresetSlot[] = [
     ...BUILTIN_BRUSH_SLOTS.slice(0, Math.max(4, 8 - Math.min(4, abrTips.length))),
-    ...abrTips.slice(0, 4).map((tip, i) => ({
-      id: `abr-${i}-${tip.name}`,
+    ...quickTips.slice(0, 4).map((tip) => ({
+      id: tip.id,
       label: tip.name.slice(0, 6),
       tool: "brush" as ActiveTool,
-      size: Math.min(120, Math.max(16, Math.round(tip.width * 0.5))),
-      hardness: 0.75,
-      opacity: 0.9,
+      size: tip.diameter,
+      hardness: tip.sampled ? 1 : tip.hardness / 100,
+      opacity: tip.opacity,
       abrTip: tip,
     })),
   ];
-
-  const handlePickAbr = async () => {
-    const picked = await openFileDialog({
-      multiple: false,
-      title: "Import Photoshop Brush Pack (.abr)",
-      filters: [{ name: "Photoshop Brushes (.abr)", extensions: ["abr"] }],
-    });
-    if (typeof picked === "string" && picked) {
-      await onImportAbr(picked);
-    }
-  };
 
   return (
     <div
@@ -211,7 +201,7 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
         <div className="radial-sliders-row">
           <label>
             <span>Size {brushSize}px</span>
-            <input type="range" min={1} max={500} value={brushSize} onChange={(e) => onChangeSize(Number(e.target.value))} />
+            <input type="range" min={1} max={1000} value={brushSize} onChange={(e) => onChangeSize(Number(e.target.value))} />
           </label>
           <label>
             <span>Flow {Math.round(brushOpacity * 100)}%</span>
@@ -266,10 +256,10 @@ export const RadialPaletteHud: React.FC<RadialPaletteHudProps> = ({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            title="Import Photoshop .abr Brush Pack"
-            onClick={() => void handlePickAbr()}
+            title="Browse and import Photoshop brushes"
+            onClick={onLibrary}
           >
-            <FolderOpen size={12} aria-hidden="true" /> .ABR
+            <FolderOpen size={12} aria-hidden="true" /> Library
           </button>
         </div>
       </div>

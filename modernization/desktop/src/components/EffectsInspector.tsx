@@ -5,6 +5,8 @@ import {
   FilterProperties,
   HistogramResult,
   LayerNode,
+  LevelsSettings,
+  RgbChannel,
   SupportedFilterOp,
 } from "../protocol";
 import { StudioSlider } from "./StudioSlider";
@@ -109,6 +111,12 @@ const OP_META: Record<
         highlights: { cyanRed: 0, magentaGreen: 0, yellowBlue: 0 },
       },
     },
+  },
+  "gimp:levels": {
+    label: "Levels",
+    shortLabel: "Levels",
+    category: "color",
+    defaults: { inLow: 0, inHigh: 1, gamma: 1, outLow: 0, outHigh: 1, levelChannels: {} },
   },
   "gegl:levels": {
     label: "Levels",
@@ -229,7 +237,7 @@ const COLOR_OPS: SupportedFilterOp[] = [
   "gegl:shadows-highlights",
   "gimp:curves",
   "gimp:color-balance",
-  "gegl:levels",
+  "gimp:levels",
   "gegl:mono-mixer",
   "gegl:invert-gamma",
 ];
@@ -336,6 +344,7 @@ function renderEffectThumb(op: SupportedFilterOp): React.ReactNode {
           <circle cx="20" cy="15" r="2.1" fill="#FFFFFF" />
         </svg>
       );
+    case "gimp:levels":
     case "gegl:levels":
       return (
         <svg viewBox="0 0 36 22" className="fx-thumb-svg" aria-hidden="true">
@@ -639,28 +648,12 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   const [props, setProps] = useState<FilterProperties>(
     OP_META["gegl:exposure"].defaults
   );
+  const [levelsChannel, setLevelsChannel] = useState<"value" | RgbChannel>("value");
+  useEffect(() => setLevelsChannel("value"), [layer?.id, selectedFilter?.id, op]);
   const [linkedBlur, setLinkedBlur] = useState(true);
   const [comparing, setComparing] = useState(false);
   const [dragPtIdx, setDragPtIdx] = useState<number | null>(null);
   const [selectedPtIdx, setSelectedPtIdx] = useState<number | null>(null);
-  const [curveChannels, setCurveChannels] = useState<
-    Record<"value" | "red" | "green" | "blue", Array<[number, number]>>
-  >({
-    value: DEFAULT_CURVE,
-    red: [
-      [0, 0],
-      [1, 1],
-    ],
-    green: [
-      [0, 0],
-      [1, 1],
-    ],
-    blue: [
-      [0, 0],
-      [1, 1],
-    ],
-  });
-
   const onRefreshHistogramRef = useRef(onRefreshHistogram);
   onRefreshHistogramRef.current = onRefreshHistogram;
   const comparingRef = useRef(false);
@@ -671,7 +664,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
   useEffect(() => {
     if (
       activePreviewId &&
-      (previewOperation === "gimp:curves" || previewOperation === "gegl:levels")
+      (previewOperation === "gimp:curves" || previewOperation === "gegl:levels" || previewOperation === "gimp:levels")
     ) {
       onRefreshHistogramRef.current();
     }
@@ -684,11 +677,9 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
       setCategory(OP_META[previewOperation].category);
       // H22: Never overwrite the user's tuned slider props with identity props while Holding Compare!
       if (previewProperties && !comparingRef.current) {
-        setProps((prev) => ({
-          ...OP_META[previewOperation].defaults,
-          ...prev,
-          ...previewProperties,
-        }));
+        // Preview properties describe the current operation. Carrying fields
+        // from a previously selected filter breaks strict native validation.
+        setProps({ ...OP_META[previewOperation].defaults, ...previewProperties });
       }
     }
   }, [activePreviewId, previewOperation, previewProperties]);
@@ -747,7 +738,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
     setOp(nextOp);
     setProps({ ...OP_META[nextOp].defaults });
     if (selectedFilter) onClearSelectedFilter();
-    if (nextOp === "gimp:curves" || nextOp === "gegl:levels") {
+    if (nextOp === "gimp:curves" || nextOp === "gegl:levels" || nextOp === "gimp:levels") {
       onRefreshHistogram();
     }
   };
@@ -758,6 +749,8 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
         return { stdDevX: 0, stdDevY: 0 };
       case "gegl:exposure":
         return { exposure: 0, blackLevel: 0 };
+      case "gimp:levels":
+        return OP_META["gimp:levels"].defaults;
       case "gegl:levels":
         return { inLow: 0, inHigh: 1, outLow: 0, outHigh: 1 };
       case "gegl:unsharp-mask":
@@ -805,6 +798,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
       case "gimp:curves":
         return {
           channel: props.channel ?? "value",
+          channels: {},
           points: [
             [0, 0],
             [1, 1],
@@ -1189,11 +1183,19 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
 
           {op === "gegl:median-blur" && (
             <div className="slider-stack">
+              <select className="select-input" aria-label="Neighborhood filter" disabled={busy}
+                value={[0, 50, 100].includes(Number(props.percentile ?? 50)) ? String(props.percentile ?? 50) : "custom"}
+                onChange={(e) => updateProp({ percentile: Number(e.target.value) })}>
+                <option value="0">Minimum</option>
+                <option value="50">Median</option>
+                <option value="100">Maximum</option>
+                <option value="custom" disabled>Custom percentile</option>
+              </select>
               <StudioSlider
                 id="med-rad"
-                label="Denoise Radius"
-                min={1}
-                max={24}
+                label="Radius"
+                min={0}
+                max={50}
                 step={1}
                 defaultValue={2}
                 unit=" px"
@@ -1238,8 +1240,8 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
               <StudioSlider
                 id="pix-size"
                 label="Cell Size"
-                min={2}
-                max={128}
+                min={1}
+                max={256}
                 step={1}
                 defaultValue={12}
                 unit=" px"
@@ -1441,15 +1443,38 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             </div>
           )}
 
-          {op === "gegl:levels" && (() => {
-            const inLow = Number(props.inLow ?? 0);
-            const inHigh = Number(props.inHigh ?? 1);
-            const histArr = histogram?.value ?? [];
+          {(op === "gimp:levels" || op === "gegl:levels") && (() => {
+            const advanced = op === "gimp:levels";
+            const channel = advanced ? levelsChannel : "value";
+            const row = channel === "value" ? props : props.levelChannels?.[channel] ?? {};
+            const inLow = Math.round((row.inLow ?? 0) * 255);
+            const inHigh = Math.round((row.inHigh ?? 1) * 255);
+            const gamma = row.gamma ?? 1;
+            const histArr = histogram?.[channel] ?? [];
+            const tint = { value: "#91bfff", red: "#ff665a", green: "#43d692", blue: "#568eff" }[channel];
+            const setRow = (patch: LevelsSettings) => {
+              if (channel === "value") updateProp({ ...patch });
+              else updateProp({ levelChannels: { ...props.levelChannels, [channel]: { ...row, ...patch } } });
+            };
             const maxBin = Math.max(1, ...histArr);
             const LW = 220;
             const LH = 48;
             return (
               <div className="slider-stack">
+                {advanced && (
+                  <div className="control-row">
+                    <label htmlFor="levels-channel" className="field-label">Channel</label>
+                    <select aria-label="Levels channel" id="levels-channel" className="select-input" value={channel}
+                      disabled={busy} onChange={(e) => setLevelsChannel(e.target.value as typeof levelsChannel)}>
+                      <option value="value">RGB</option>
+                      <option value="red">Red</option>
+                      <option value="green">Green</option>
+                      <option value="blue">Blue</option>
+                    </select>
+                    <button type="button" className="text-btn" disabled={busy} title="Reset this channel"
+                      onClick={() => setRow({ inLow: 0, inHigh: 1, gamma: 1, outLow: 0, outHigh: 1 })}>Reset</button>
+                  </div>
+                )}
                 {histArr.length > 0 && (
                   <svg
                     className="levels-hist-svg"
@@ -1466,80 +1491,46 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                           y={LH - bh}
                           width={Math.max(0.8, bw)}
                           height={bh}
-                          fill="rgba(145, 191, 255, 0.34)"
+                          fill={tint} fillOpacity={0.5}
                         />
                       );
                     })}
                     <line
-                      x1={inLow * LW}
+                      x1={inLow * LW / 255}
                       y1={0}
-                      x2={inLow * LW}
+                      x2={inLow * LW / 255}
                       y2={LH}
                       stroke="#60a5fa"
                       strokeWidth={1.5}
                     />
                     <line
-                      x1={inHigh * LW}
+                      x1={inHigh * LW / 255}
                       y1={0}
-                      x2={inHigh * LW}
+                      x2={inHigh * LW / 255}
                       y2={LH}
                       stroke="#f8fafc"
                       strokeWidth={1.5}
                     />
+                    {advanced && <line x1={(inLow + (inHigh - inLow) * (0.5 ** gamma)) * LW / 255}
+                      x2={(inLow + (inHigh - inLow) * (0.5 ** gamma)) * LW / 255}
+                      y1={0} y2={LH} stroke="currentColor" strokeDasharray="3 2" />}
                   </svg>
                 )}
-                <StudioSlider
-                  id="lvl-in-low"
-                  label="In Black"
-                  min={0}
-                  max={0.95}
-                  step={0.01}
-                  defaultValue={0}
-                  trackGradient={GRADIENT_SHADOWS}
-                  value={inLow}
-                  disabled={busy}
-                  onChange={(v) =>
-                    updateProp({ inLow: Math.min(v, Math.max(0, inHigh - 0.02)) })
-                  }
-                />
-                <StudioSlider
-                  id="lvl-in-high"
-                  label="In White"
-                  min={0.05}
-                  max={1.0}
-                  step={0.01}
-                  defaultValue={1}
-                  trackGradient={GRADIENT_HIGHLIGHTS}
-                  value={inHigh}
-                  disabled={busy}
-                  onChange={(v) =>
-                    updateProp({ inHigh: Math.max(v, Math.min(1, inLow + 0.02)) })
-                  }
-                />
-                <StudioSlider
-                  id="lvl-out-low"
-                  label="Out Black"
-                  min={0}
-                  max={1.0}
-                  step={0.01}
-                  defaultValue={0}
-                  compact
-                  value={Number(props.outLow ?? 0)}
-                  disabled={busy}
-                  onChange={(v) => updateProp({ outLow: v })}
-                />
-                <StudioSlider
-                  id="lvl-out-high"
-                  label="Out White"
-                  min={0}
-                  max={1.0}
-                  step={0.01}
-                  defaultValue={1}
-                  compact
-                  value={Number(props.outHigh ?? 1)}
-                  disabled={busy}
-                  onChange={(v) => updateProp({ outHigh: v })}
-                />
+                <StudioSlider id="lvl-in-low" label="In Black" min={0} max={254} step={1}
+                  defaultValue={0} trackGradient={GRADIENT_SHADOWS} value={inLow} disabled={busy}
+                  onChange={(v) => setRow({ inLow: Math.min(v, inHigh - 1) / 255 })} />
+                {advanced && <StudioSlider id="lvl-gamma" label="Gamma" min={0.1} max={10} step={0.01}
+                  defaultValue={1} value={gamma} formatValue={(v) => v.toFixed(2)} disabled={busy}
+                  onChange={(v) => setRow({ gamma: v })} />}
+                <StudioSlider id="lvl-in-high" label="In White" min={1} max={255} step={1}
+                  defaultValue={255} trackGradient={GRADIENT_HIGHLIGHTS} value={inHigh} disabled={busy}
+                  onChange={(v) => setRow({ inHigh: Math.max(v, inLow + 1) / 255 })} />
+                <StudioSlider id="lvl-out-low" label="Out Black" min={0} max={255} step={1}
+                  defaultValue={0} compact value={Math.round((row.outLow ?? 0) * 255)} disabled={busy}
+                  onChange={(v) => setRow({ outLow: v / 255 })} />
+                <StudioSlider id="lvl-out-high" label="Out White" min={0} max={255} step={1}
+                  defaultValue={255} compact value={Math.round((row.outHigh ?? 1) * 255)} disabled={busy}
+                  onChange={(v) => setRow({ outHigh: v / 255 })} />
               </div>
             );
           })()}
@@ -1702,12 +1693,15 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             const W = 220;
             const H = 136;
 
+            const curveChannels = {
+              ...(props.channels as Partial<Record<"value" | RgbChannel, Array<[number, number]>>> | undefined),
+              [ch]: pts,
+            };
             const commitCurvePoints = (
               nextChannel: "value" | "red" | "green" | "blue",
               nextPts: Array<[number, number]>
             ) => {
-              setCurveChannels((prev) => ({ ...prev, [nextChannel]: nextPts }));
-              updateProp({ channel: nextChannel, points: nextPts });
+              updateProp({ channel: nextChannel, points: nextPts, channels: { ...curveChannels, [nextChannel]: nextPts } });
             };
 
             const deletePointAt = (idx: number) => {
@@ -1809,10 +1803,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                         [1, 1],
                       ];
                       setSelectedPtIdx(null);
-                      updateProp({
-                        channel: nextCh,
-                        points: savedPts,
-                      });
+                      commitCurvePoints(nextCh, savedPts);
                     }}
                   >
                     <option value="value">Value (Luma)</option>

@@ -38,9 +38,13 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         shortcut: "⌘N / ⌘O",
         keywords: ["welcome", "new document", "clipboard size", "open", "recent", "templates", "finder", "open with", "xcf", "psd", "psb", "heic", "hdr"],
         paragraphs: [
+          "Press `⌘C` to copy selected pixels from the active layer or `⇧⌘C` to copy the visible layers together. With no selection, Copy uses the entire active layer and Copy Merged uses the whole canvas. Paste the image into another app using its Paste command.",
+          "Edit → Paste Special puts an image back at its original coordinates with Paste in Place. Copies from other apps start at the top left. Paste Into Selection and Paste Outside Selection create an editable layer mask.",
+          "Image → Duplicate opens a separate, unsaved copy with layers. Image → Trim cuts away transparent edges or edges that match a corner. File → Revert to Saved reloads the file on disk after confirmation and clears this tab’s undo history.",
           "Copy an image or screenshot and press `⌘N` to start a blank document at its exact pixel size. Choose Clipboard to restore those dimensions after editing them, or Last size to use your previous dimensions. To open the copied pixels directly, press `⌥⌘V`.",
           "When no document is open, NeuralChroma greets you with the Welcome Studio: one-click recent projects, curated canvas templates (HD 1920×1080, 4K UHD, Square Social, Print 300 PPI, Wide-Gamut Display P3, and 32-bit Float HDR), and quick access to AI & MCP Studio, Agent Hub, and this Manual.",
           "NeuralChroma registers native OS file associations (CFBundleDocumentTypes on macOS) for .xcf, .psd, .psb, .hdr, .png, .jpg, .jpeg, .webp, .heic, .heif, .tif, .tiff, .svg, and .pdf. Double-clicking any associated file in Finder or passing a file path on the command line launches NeuralChroma and opens the document automatically.",
+          "When opening a PSD or PSB, review import notes for layers that use saved previews. Basic horizontal text can stay editable. Check font substitutions and spacing. Embedded PSD, PSB, JPEG and PNG sources up to 32 MiB can open in a contents tab. Check placement before editing rotated or warped artwork. External files are never fetched from a PSD.",
           "Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discrete layers, nested layer groups (including Pass Through and group masks), layer masks (including real user masks), clipping masks, extended blend modes, opacity, offsets, visibility, Unicode layer names, DPI, EXIF, XMP, ICC profiles, PackBits RLE & ZIP/ZIP-Predicted channels, 8/16/32-bit depth (including Adobe Lr16/Lr32 global layer blocks), and RGB/Grayscale/CMYK color modes — with bounded flat-composite fallback for damaged channels and honest warnings for non-pixel Photoshop features. Standard JPEG (including Motion Photos with trailing data), PNG, TIFF, and WebP files preserve EXIF, XMP (UTF-8/16/32), DPI, and ICC profiles end-to-end. Native .xcf files open with full non-destructive GEGL filter stacks, vector paths, text layers, and exact compatibility checks."
         ],
         figure: {
@@ -174,11 +178,19 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         title: "Selection Tools, Animated Marching Ants & Click-to-Deselect",
         summary: "Rectangular, Elliptical, Freehand & Polygonal Lasso, Magic Wand, animated marching ants, and Photoshop click-to-deselect.",
         menuPath: "Select → All (⌘A) · Deselect (⌘D) · Invert (⇧⌘I) · Lift to Layer",
-        shortcut: "M · L · W · ⌘D · ⇧⌘I",
-        keywords: ["selection", "marquee", "marching ants", "lasso", "polygonal lasso", "magic wand", "fuzzy select", "deselect", "feather", "grow", "shrink"],
+        shortcut: "M · L · W · ⇧W · Q · ⌘D · ⇧⌘I",
+        keywords: ["selection", "quick selection", "object selection", "magnetic lasso", "refine hair", "refine edge brush", "quick mask", "alpha channels", "save selection", "load selection", "marquee", "marching ants", "lasso", "polygonal lasso", "magic wand", "fuzzy select", "deselect", "reselect", "transform selection", "feather", "grow", "shrink", "border", "smooth"],
         paragraphs: [
           "NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with adjustable Tolerance and Sample Merged).",
           "Every active selection renders with classic dual-contrast animated Marching Ants that smoothly march along exact rectangular, elliptical, or polygonal contours. Just like Photoshop, clicking once inside or outside an active selection without dragging immediately deselects it (you can also press ⌘D or Esc).",
+          "Press W for the Magic Wand. Shift+W cycles through Quick Selection, Object Selection and the wand. Brush across visible details with Quick Selection. A higher tolerance accepts more color variation. Hold Shift to add or Option to subtract when a selection exists.",
+          "For Object Selection, hover to preview detected subjects on supported Macs. Click a subject or drag a box around it. If the Mac finds no subject, the editor looks for contrast with the background. Include a little background in the box. Both tools use the visible composite.",
+          "Choose Select → Magnetic Lasso Tool or cycle the lasso with L. Trace the boundary and release to close the loop. Width sets how far the lasso searches for contrast. Use a narrower width near closely spaced edges.",
+          "Start with a rough selection, then choose Select → Refine Edge Brush. Brush across the red boundary to recover fine detail. [ and ] change brush diameter. Radius controls the distance sampled on either side. Refine Hair uses that radius around the full selection. It works best with a distinct foreground and background. Choose Done to leave the overlay.",
+          "Press Q to enter Quick Mask. Red covers unselected areas. Starting with an empty selection makes the whole canvas red. Use a brush or pencil to paint white to select and black to hide. X switches between them. The eraser removes coverage. Adjust overlay opacity or enable Grayscale to inspect soft edges. Press Q again or choose Done to return to the artwork. Undo reverses individual strokes.",
+          "Use Select → Save Selection to store a named alpha channel. Select → Load Selection restores it, with optional inversion. Choose Replace, Add, Subtract or Intersect when loading or saving into an existing channel. XCF and layered PSD and PSB exports retain saved channels. The temporary Quick Mask display is excluded from exports.",
+          "Choose Select → Alpha Channels to create, duplicate, rename, invert or delete a mask. Edit on Canvas opens its grayscale view. An active selection limits painting on a named channel, so press ⌘D to work across the whole channel.",
+          "Press ⇧⌘D to restore the last deselected area in the current tab. Select → Modify lets you enter pixel amounts for Expand, Contract, Smooth, Feather and Border. Transform Selection scales and rotates the mask around its center, then moves it by the offsets you enter. Layer pixels stay in place.",
           "Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect."
         ],
         figure: {
@@ -210,13 +222,40 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
     badge: "Compositing",
     sections: [
       {
+        id: "layer-comps-and-fills",
+        title: "Layer Comps and editable fills",
+        summary: "Keep several arrangements and change a fill independently of its mask.",
+        menuPath: "Layer → Layer Comps · Layer → New Fill Layer",
+        keywords: ["comps", "variants", "fill layer", "gradient", "solid color", "pattern", "tile", "stops"],
+        paragraphs: [
+          "Open Comps next to Layers. Name the first comp, choose which properties to remember and click Create. Use New comp for each additional version. Apply recalls the saved properties. Choose a name and click Update to replace its settings with the current ones.",
+          "Visibility records which layers are shown. Position records layer offsets. Appearance records opacity, blend and compositing settings, clipping and whether a mask is enabled. Comps share the same pixels, masks and effect parameters. Added layers keep their current settings and deleted layers are skipped.",
+          "Choose Layer → New Fill Layer to create a solid color, linear or radial gradient, or repeating pattern. An active selection can become the layer mask. Use Customize stops for gradients with up to 32 colors. For pattern tiles choose a built-in design or a PNG or JPEG. The editor fits large images within 512 × 512 pixels.",
+          "Click Fill beside the layer name to reopen its settings. To paint directly on the pixels, choose Layer → Rasterize Fill Layer. Save as XCF to preserve editable fills and layer comps. PSD and PSB exports contain the current arrangement and rendered fill pixels."
+        ]
+      },
+      {
+        id: "channel-blending",
+        title: "Apply Image and Calculations",
+        summary: "Use color components, masks and saved alpha channels to blend artwork or build a selection.",
+        menuPath: "Image → Apply Image · Image → Calculations",
+        keywords: ["channel", "apply image", "calculations", "luminosity", "blend", "multiply"],
+        paragraphs: [
+          "Apply Image combines a source with an unlocked pixel layer, a layer mask or a saved channel. An active selection limits the edit. Choose a same-size open document, then a layer or the merged image and a channel. Preserve transparency keeps the target layer’s alpha unchanged.",
+          "Calculations combines two single-channel sources. For a luminosity mask, choose Gray for both sources and Multiply, then save the result as a new channel. Use Select → Alpha Channels to inspect it or load it as a selection. Choose Selection to use the result immediately.",
+          "Invert flips a source before blending. Add and Subtract divide the sum or difference by Scale and then add Offset, expressed on a 0–255 scale. Opacity blends that result with the base channel."
+        ]
+      },
+      {
         id: "layer-types-and-photoshop-operations",
         title: "Layer Types & Photoshop-Familiar Operations",
         summary: "Raster, Text, Vector Shape, Linked Smart Asset, Adjustment, and Group layers with full merge/copy/stamp shortcuts.",
         menuPath: "Layer → New Layer (⇧⌘N) · Merge Down (⌘E) · Merge Visible (⇧⌘E) · Stamp Visible (⌥⇧⌘E)",
         shortcut: "⇧⌘N · ⌘J · ⌘E · ⇧⌘E · ⌥⇧⌘E · ⌘G",
-        keywords: ["layers", "merge", "flatten", "stamp visible", "duplicate", "layer via copy", "layer via cut", "group", "ungroup", "rasterize", "expand to canvas"],
+        keywords: ["layers", "smart objects", "edit contents", "replace contents", "merge", "flatten", "stamp visible", "duplicate", "layer via copy", "layer via cut", "group", "ungroup", "rasterize", "expand to canvas"],
         paragraphs: [
+          "Select one layer or adjacent layers in the same group and choose Layer → Smart Objects → Convert to Smart Object. Click the SO badge or choose Edit Contents. Edit the layers in the new tab and press ⌘S to update every shared instance in the parent document. Save the parent as XCF to write those changes to disk.",
+          "Duplicate Shared Instance keeps a common source. New Smart Object via Copy makes an independent source. In Properties, use Replace Contents to embed a copy of another open document. Apply Scale sizes the instance from its native source. Imported objects use their preview until you save their contents. Rasterize turns only the selected instance into pixels.",
           "The right-hand Layers panel supports Raster Layers, Live Editable Text Layers, Editable Vector Shape Layers, Retained Linked Smart Assets, Live Adjustment Layers, and nested Layer Groups. Filter pills at the top of the panel (All, Type, FX, Mask, Lock) plus instant name search let you tame 100-layer compositions effortlessly.",
           "Every core Photoshop muscle-memory action works natively: ⌘J duplicates the active layer (or lifts the active selection as Layer via Copy), ⇧⌘J performs Layer via Cut, ⌘G groups selected layers, ⌘E merges down or merges all multi-selected layers, ⇧⌘E merges all visible layers, and ⌥⇧⌘E stamps a merged composite onto a brand-new top layer while keeping all source layers intact.",
           "To eliminate GIMP's infamous cropped-layer boundary confusion, NeuralChroma enables Automatic Layer Expansion by default and offers one-click Expand Layer to Canvas and Enable Transparency (Add Alpha Channel) right inside the Properties panel and Layer menu."
@@ -253,9 +292,15 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         title: "Adjustment Layers, Layer Styles (fx) & Non-Destructive GEGL Filters",
         summary: "Stack editable Curves, Levels, Hue/Sat, B&W, Drop Shadow, Stroke, Glow, Bevel, and live GEGL filters.",
         menuPath: "Layer → New Adjustment Layer · Layer Styles (fx)… · Filter → …",
-        keywords: ["adjustment layer", "layer styles", "fx", "drop shadow", "stroke", "glow", "bevel", "gradient overlay", "gegl", "live filter", "history"],
+        keywords: ["adjustment layer", "layer styles", "fx", "drop shadow", "stroke", "glow", "bevel", "gradient overlay", "gegl", "live filter", "history", "smart filters", "filter mask", "blend if", "RGB levels", "gamma", "minimum", "maximum", "mosaic", "gradient map", "posterize", "threshold"],
         paragraphs: [
-          "Create dedicated Adjustment Layers (Curves, Levels, Hue/Saturation, Black & White, Color Balance) with built-in masks from Layer → New Adjustment Layer or the Adjustments icon at the bottom of the Layers panel.",
+          "Choose Layer → New Adjustment Layer to change the visible artwork below. Paint the adjustment’s white mask with black to hide the correction locally. Gradient Map lets you pick shadow and highlight colors, reverse them and apply the new colors. Posterize and Threshold have editable controls in Properties.",
+          "Select a filter under its layer. In Properties, adjust its blend mode and opacity, then choose Apply. Use the arrows to move a filter up or down. Paint Filter Mask opens a separate tab for the entire stack. Paint black to hide, white to reveal or gray to soften. Press ⌘S, then save the parent project. From Selection replaces the filter mask with the current selection.",
+          "Open Levels with ⌘L or choose Layer → New Adjustment Layer → Levels. Set the black and white points from 0 to 255. Gamma changes the midtones. Choose Red, Green or Blue to adjust a single channel. Reset changes only the selected channel. Existing projects using the older Levels filter keep their original controls.",
+          "In Layer Styles, Blend If can use Gray, Red, Green and Blue together. Drag the split handles or enter values for This Layer and Underlying Layer. The inner handles bound the fully visible range. The outer handles set where the layer disappears. Reset clears the current channel. Reset all clears all four. Save Current as Preset stores the settings locally.",
+          "Use Minimum to expand dark areas, Maximum to expand light areas or Median to reduce speckling. The three share the Radius control. A custom percentile exports as Median in a layered Photoshop file.",
+          "PSD and PSB can carry Gaussian Blur, Motion Blur, Unsharp Mask, Median, High Pass, Invert, Levels, Curves, Brightness/Contrast, Mosaic, Minimum and Maximum as Smart Filters. A filtered pixel layer becomes an embedded image. White Balance stays editable in XCF. Check the export notes for other limits and keep your XCF master.",
+          "Layer → Copy Layers to Document transfers selected layers to another open tab with masks, live effects and editable text. Use Copy Layer Style and Paste Layer Style to transfer just the effects. Press ⌘F to repeat your last live filter on the active target.",
           "Open Layer Styles (fx) to stack live Stroke (Inside/Center/Outside), Drop Shadow, Inner Shadow, Outer Glow, Inner Glow, Bevel & Emboss, Color Overlay, and Gradient Overlay on any text, shape, or raster layer.",
           "Every GEGL filter applied from the Filter menu or Properties Quick-Effects grid (Exposure, Curves, Levels, Gaussian Blur, Motion Blur, Unsharp Mask, High Pass, Denoise, Film Grain, Pixelate, Drop Shadow) is stored as an editable non-destructive filter pill underneath its layer — toggle its eye icon, click to re-edit parameters anytime, or delete it cleanly. Switch to the History tab in the right inspector to jump back to any revision."
         ]
@@ -273,7 +318,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         id: "brush-retouch-and-vector-tools",
         title: "Complete Painting, Retouching & Shape Toolkit",
         summary: "Brush, Pencil, Eraser, Clone Stamp, Healing, Dodge/Burn, Smudge, Bucket, Gradient, Shapes, Eyedropper, and Pen.",
-        menuPath: "Left Tool Rail · View → Krita Radial Brush Palette (Q)",
+        menuPath: "Left Tool Rail · View → Krita Radial Brush Palette (⇧Q)",
         shortcut: "B · E · S · J · O · G · U · P · I · [ / ] · X · D",
         keywords: ["brush", "eraser", "pencil", "clone", "heal", "dodge", "burn", "smudge", "bucket", "gradient", "eyedropper", "shape", "pen", "path"],
         paragraphs: [
@@ -284,14 +329,16 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
       {
         id: "krita-engine-symmetry-and-abr",
         title: "Stroke Stabilizer, Pressure Curves, Radial Symmetry & Photoshop .ABR Brushes",
-        summary: "Silky ink smoothing, tablet pressure curves, 12-axis mandala symmetry, Q-key Radial Palette, and .abr import.",
-        menuPath: "View → Krita Radial Brush Palette (Q) · Symmetry Modes",
-        shortcut: "Q",
+        summary: "Silky ink smoothing, tablet pressure curves, 12-axis mandala symmetry, Shift+Q radial palette, and .abr import.",
+        menuPath: "View → Krita Radial Brush Palette (⇧Q) · Symmetry Modes",
+        shortcut: "⇧Q",
         keywords: ["stabilizer", "smoothing", "pressure", "symmetry", "mandala", "radial palette", "krita", "abr", "photoshop brushes", "frequency separation"],
         paragraphs: [
-          "Press Q anywhere on the canvas to summon the Krita-style Radial Brush Palette right beneath your cursor — switch brush presets, adjust diameter/opacity, pick colors, or toggle symmetry without breaking flow.",
+          "Press Shift+Q anywhere on the canvas to summon the Krita-style Radial Brush Palette right beneath your cursor — switch brush presets, adjust diameter/opacity, pick colors, or toggle symmetry without breaking flow.",
           "Dial in Stroke Stabilizer (0%–92%) for ultra-clean vector-smooth inking with a mouse or stylus, choose Soft / Linear / Firm stylus pressure curves, and enable live Symmetry Guides (Vertical Mirror, Horizontal, 4-Way Quad, or 6/8/12-Axis Radial Mandala) so every brushstroke mirrors in real time.",
-          "Import third-party Photoshop .abr brush packs directly via the Radial Palette or Brush Options (NeuralChroma includes a native pure-Rust .abr v1/v2 sampled brush tip parser). For magazine-grade portrait skin retouching, run Filter → Frequency Separation to split High-Frequency texture (Linear Light) from Low-Frequency color/tone in one click."
+          "Choose File → Import Photoshop Brushes (.abr)… or View → Brush Library. Search the full library by name, filter by pack, and select a tip. Save and use stores its settings and mask locally. It keeps Eraser active if selected, otherwise it activates Brush. Removing a preset leaves the original file untouched. The Q palette gives quick access to four tips and the library.",
+          "Spacing sets the distance between stamps as a percentage of brush size. Scatter varies placement. Size and opacity jitter vary each stamp. You can assign pressure to size, opacity or both. Sampled tips use the original edge softness. For a generated brush, adjust hardness. Choose Round brush to leave the imported preset.",
+          "For magazine-grade portrait skin retouching, run Filter → Frequency Separation to split High-Frequency texture (Linear Light) from Low-Frequency color/tone in one click."
         ]
       }
     ]
@@ -300,18 +347,23 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
     id: "color-modes-cmyk-and-hdr",
     number: 6,
     title: "Color Modes, Wide-Gamut ICC, CMYK Print & 32-Bit HDR",
-    subtitle: "RGB, live ICC CMYK Soft-Proofing, Grayscale, Indexed 256-Color, 16/32-bit Linear HDR, EV scrubber, and GPU gamut warnings",
+    subtitle: "RGB, live ICC CMYK Soft-Proofing, Grayscale, Indexed Color, 16/32-bit Linear HDR, EV scrubber, and GPU gamut warnings",
     badge: "Color Science",
     sections: [
       {
         id: "color-modes-bit-depths-and-profiles",
         title: "Color Modes, Bit Depths & Studio ICC Profiles",
-        summary: "Work in RGB, live CMYK Soft-Proofing, Grayscale, or Indexed 256-Color up to 32-bit Float Linear HDR.",
+        summary: "Choose a color mode, reduce an image to a palette, or change per-channel precision.",
         menuPath: "Image → Color Mode, HDR & CMYK Profiles…",
-        keywords: ["color mode", "rgb", "cmyk", "soft proof", "grayscale", "indexed", "16 bit", "32 bit", "hdr", "float", "icc", "display p3", "adobe rgb", "acescg", "prophoto", "rec2020"],
+        keywords: ["color mode", "rgb", "cmyk", "soft proof", "grayscale", "indexed", "palette", "dithering", "8 bit", "16 bit", "32 bit", "hdr", "float", "icc", "display p3", "adobe rgb", "acescg", "prophoto", "rec2020"],
         paragraphs: [
           "Open Image → Color Mode, HDR & CMYK Profiles… (or click the bit-depth badge in the bottom status strip) to control your document's complete color pipeline.",
-          "Color Modes include RGB Color (full color editing), CMYK Print (Live ICC Soft-Proofing powered by libgimpcolor's LittleCMS2 gimp_color_transform_new_proofing so your screen accurately previews Coated FOGRA39 / US Web Coated SWOP v2 press ink response while preserving full filter compatibility), Grayscale, and Indexed 256-Color.",
+          "Color Modes include RGB Color (full color editing), CMYK Print (Live ICC Soft-Proofing powered by libgimpcolor's LittleCMS2 gimp_color_transform_new_proofing so your screen accurately previews Coated FOGRA39 / US Web Coated SWOP v2 press ink response while preserving full filter compatibility), Grayscale, and Indexed Color.",
+          "Choose Indexed Color… from the Image menu to preview a limited palette on the visible image. Choose Adaptive for a maximum of 2–256 colors, a grayscale ramp, black and white, web-safe colors, or a set of swatches. Load an ACO, ASE or GPL file, or choose Custom and paste hex colors. Use as custom copies the preview swatches into an editable table.",
+          "Choose None for crisp pixel art, Floyd–Steinberg for smooth gradients, reduced bleed to limit color fringes, or Pattern for a regular texture. Transparency dithering simulates partial coverage. Dithering text rasterizes it. Convert applies the settings to all layers in one undo step.",
+          "Indexed Color requires 8-bit non-linear precision and ungrouped layers. Choosing 8-bit per channel alone keeps the current color mode. You can reopen Indexed Color to change the palette, but a larger palette cannot recover discarded colors.",
+          "Image → Color Table updates every pixel that uses the chosen palette entry. Export Image defaults to PNG-8 for indexed documents. File → Save for Web compares an 8-bit RGBA PNG with an indexed PNG and reports encoded sizes. Transparency uses one slot and can be dithered. Choose Adaptive to rebuild the palette. PNG-8 supports up to 64 megapixels and omits EXIF and XMP.",
+          "Quick Export reuses this session’s last successful export settings and asks where to save. Without a previous export it uses PNG-8 for indexed documents and PNG for other images.",
           "Bit Depths span 8-bit/ch (web & lightweight graphics), 16-bit Integer/ch (banding-free photography & print), 16-bit Half-Float Linear (HDR / EXR), and 32-bit Float Linear (unclamped VFX & cinema HDR). Assign or convert across 9 studio ICC profiles: sRGB, Display P3, DCI-P3 Cinema, Adobe RGB (1998), ProPhoto RGB, Rec.2020 HDR, ACEScg Linear, Coated FOGRA39 CMYK, and US Web Coated SWOP v2 CMYK."
         ],
         figure: {

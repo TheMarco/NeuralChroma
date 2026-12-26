@@ -140,7 +140,8 @@ describe("v1.4.2 Photoshop/GIMP UX Parity & Windows GPU Blink Regressions", () =
     ]) {
       expect(nicks.has(required)).toBe(true);
     }
-    expect(SUPPORTED_FILTER_OP_SET.size).toBe(26);
+    expect(SUPPORTED_FILTER_OP_SET.size).toBe(27);
+    expect(SUPPORTED_FILTER_OP_SET.has("gimp:levels")).toBe(true);
     expect(SUPPORTED_FILTER_OP_SET.has("gegl:bloom")).toBe(true);
     expect(SUPPORTED_FILTER_OP_SET.has("gegl:focus-blur")).toBe(true);
     expect(SUPPORTED_FILTER_OP_SET.has("gimp:curves")).toBe(true);

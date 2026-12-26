@@ -14,8 +14,19 @@ import {
   float32ToRgba8,
   processDevelopFloat32,
 } from "../utils/studioPixelPipeline";
+import {
+  LOCAL_MASK_LIMITS,
+  LocalMask,
+  LocalMaskPreset,
+  MAX_LOCAL_MASKS,
+  applyLocalMasksFloat32,
+  createLocalMask,
+  deleteLocalMaskPreset,
+  loadLocalMaskPresets,
+  saveLocalMaskPreset,
+} from "../utils/developMasks";
 
-type DevelopTab = "basic" | "hsl" | "gradmap" | "hdr";
+type DevelopTab = "basic" | "hsl" | "gradmap" | "hdr" | "local";
 type HslBand = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
 
 const HSL_BANDS: Array<{ id: HslBand; label: string; centerHue: number; swatch: string }> = [
@@ -240,6 +251,38 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
   const [hdrGain, setHdrGain] = useState(1.25);
   const [hdrComp, setHdrComp] = useState(0.45);
 
+  // Local masks: adjustable stack of up to 8 radial / graduated-linear masks.
+  const [localMasks, setLocalMasks] = useState<LocalMask[]>([]);
+  const [activeLocalId, setActiveLocalId] = useState<string | null>(null);
+  const [localPresets, setLocalPresets] = useState<LocalMaskPreset[]>(() => loadLocalMaskPresets());
+  const [localPresetName, setLocalPresetName] = useState("");
+  const [localStatus, setLocalStatus] = useState<string | null>(null);
+  const activeLocal: LocalMask | undefined =
+    localMasks.find((m) => m.id === activeLocalId) ?? localMasks[0];
+
+  const updateLocalMask = (id: string, patch: Partial<LocalMask>) => {
+    setLocalMasks((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  };
+  const addLocalMask = (kind: LocalMask["kind"]) => {
+    setLocalMasks((prev) => {
+      if (prev.length >= MAX_LOCAL_MASKS) {
+        setLocalStatus(`At most ${MAX_LOCAL_MASKS} local masks are supported`);
+        return prev;
+      }
+      const next = createLocalMask(kind, prev.length);
+      setActiveLocalId(next.id);
+      setLocalStatus(null);
+      return [...prev, next];
+    });
+  };
+  const removeLocalMask = (id: string) => {
+    setLocalMasks((prev) => {
+      const next = prev.filter((m) => m.id !== id);
+      if (activeLocalId === id) setActiveLocalId(next[0]?.id ?? null);
+      return next;
+    });
+  };
+
   const resetAll = () => {
     setExposure(0);
     setContrast(0);
@@ -263,6 +306,9 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       purple: { h: 0, s: 0, l: 0 },
       magenta: { h: 0, s: 0, l: 0 },
     });
+    setLocalMasks([]);
+    setActiveLocalId(null);
+    setLocalStatus(null);
   };
 
   useEffect(() => {
@@ -332,7 +378,9 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       hdrGain,
       hdrComp,
     });
-    return float32ToRgba8(graded);
+    // Local masks use the same normalized parameters for preview and commit.
+    const locallyGraded = applyLocalMasksFloat32(graded, w, h, localMasks, true, true);
+    return float32ToRgba8(locallyGraded);
   };
 
   React.useLayoutEffect(() => {
@@ -369,6 +417,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
     toneMode,
     hdrGain,
     hdrComp,
+    localMasks,
   ]);
 
   if (!open) return null;
@@ -381,28 +430,34 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
       component: src.component,
     };
     if (src.rgbaF32) {
-      const finalF32 = processDevelopFloat32(src.rgbaF32, src.w, src.h, {
-        exposure,
-        contrast,
-        dehaze,
-        clarity,
-        vibrance,
-        temp,
-        tint,
-        hslBands: HSL_BANDS,
-        hslAdj,
-        splitShadowHex,
-        splitHighHex,
-        splitStrength,
-        gradMapEnabled,
-        gradShadowHex,
-        gradMidHex,
-        gradHighHex,
-        gradMix,
-        toneMode,
-        hdrGain,
-        hdrComp,
-      });
+      const finalF32 = applyLocalMasksFloat32(
+        processDevelopFloat32(src.rgbaF32, src.w, src.h, {
+          exposure,
+          contrast,
+          dehaze,
+          clarity,
+          vibrance,
+          temp,
+          tint,
+          hslBands: HSL_BANDS,
+          hslAdj,
+          splitShadowHex,
+          splitHighHex,
+          splitStrength,
+          gradMapEnabled,
+          gradShadowHex,
+          gradMidHex,
+          gradHighHex,
+          gradMix,
+          toneMode,
+          hdrGain,
+          hdrComp,
+        }),
+        src.w,
+        src.h,
+        localMasks,
+        true, true
+      );
       await onCommit(finalF32, src.w, src.h, asNewLayer ? "Develop Grade" : undefined, commitMeta);
       close();
       return;
@@ -526,6 +581,7 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
               { id: "hsl", label: "8-Ch HSL" },
               { id: "gradmap", label: "Split / Grad" },
               { id: "hdr", label: "HDR Tone" },
+              { id: "local", label: `Local (${localMasks.length})` },
             ].map((t) => (
               <button
                 key={t.id}
@@ -706,6 +762,186 @@ export const DevelopStudioDialog: React.FC<DevelopStudioDialogProps> = ({
                 <span>Highlight Compression: {Math.round(hdrComp * 100)}%</span>
                 <input type="range" min={0.1} max={1.0} step={0.02} value={hdrComp} onChange={(e) => setHdrComp(Number(e.target.value))} />
               </label>
+            </div>
+          )}
+
+          {tab === "local" && (
+            <div className="enhance-card" style={{ gap: 8 }}>
+              <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-secondary)", textTransform: "uppercase" }}>
+                Local Masks · {localMasks.length}/{MAX_LOCAL_MASKS}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                Radial and graduated-linear masks with exposure, saturation and temperature.
+                Float32 linear arithmetic, alpha preserved.
+              </div>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={localMasks.length >= MAX_LOCAL_MASKS}
+                  onClick={() => addLocalMask("radial")}
+                >
+                  + Radial
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={localMasks.length >= MAX_LOCAL_MASKS}
+                  onClick={() => addLocalMask("linear")}
+                >
+                  + Graduated
+                </button>
+              </div>
+              {localMasks.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 132, overflowY: "auto" }}>
+                  {localMasks.map((m, idx) => (
+                    <div
+                      key={m.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "4px 6px",
+                        borderRadius: 6,
+                        background: activeLocal?.id === m.id ? "rgba(59,130,246,0.12)" : "rgba(255,255,255,0.03)",
+                        border: "1px solid var(--border-subtle)",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={m.enabled}
+                        aria-label={`Toggle mask ${idx + 1}`}
+                        onChange={(e) => updateLocalMask(m.id, { enabled: e.target.checked })}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        style={{ flex: 1, textAlign: "left" }}
+                        onClick={() => setActiveLocalId(m.id)}
+                      >
+                        {idx + 1}. {m.kind === "radial" ? "Radial" : "Graduated"}
+                        {m.invert ? " · inv" : ""} · {m.exposure > 0 ? "+" : ""}{m.exposure.toFixed(1)} EV
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        aria-label={`Remove mask ${idx + 1}`}
+                        onClick={() => removeLocalMask(m.id)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {activeLocal && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
+                  {(
+                    [
+                    { label: "Center X", key: "x", min: LOCAL_MASK_LIMITS.x.min, max: LOCAL_MASK_LIMITS.x.max, step: 0.01, fmt: (v: number) => v.toFixed(2) },
+                    { label: "Center Y", key: "y", min: LOCAL_MASK_LIMITS.y.min, max: LOCAL_MASK_LIMITS.y.max, step: 0.01, fmt: (v: number) => v.toFixed(2) },
+                    { label: activeLocal.kind === "radial" ? "Width" : "Transition Width", key: "width", min: LOCAL_MASK_LIMITS.width.min, max: LOCAL_MASK_LIMITS.width.max, step: 0.02, fmt: (v: number) => v.toFixed(2) },
+                    ...(activeLocal.kind === "radial"
+                      ? [{ label: "Height", key: "height" as const, min: LOCAL_MASK_LIMITS.height.min, max: LOCAL_MASK_LIMITS.height.max, step: 0.02, fmt: (v: number) => v.toFixed(2) }]
+                      : []),
+                    { label: "Rotation (°)", key: "rotation", min: LOCAL_MASK_LIMITS.rotation.min, max: LOCAL_MASK_LIMITS.rotation.max, step: 1, fmt: (v: number) => `${Math.round(v)}°` },
+                    { label: "Feather", key: "feather", min: 0, max: 1, step: 0.02, fmt: (v: number) => `${Math.round(v * 100)}%` },
+                    { label: "Exposure (EV)", key: "exposure", min: LOCAL_MASK_LIMITS.exposure.min, max: LOCAL_MASK_LIMITS.exposure.max, step: 0.1, fmt: (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1)}` },
+                    { label: "Saturation", key: "saturation", min: -1, max: 1, step: 0.02, fmt: (v: number) => `${Math.round(v * 100)}%` },
+                    { label: "Temperature", key: "temperature", min: -1, max: 1, step: 0.02, fmt: (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}` },
+                    ] as Array<{ label: string; key: "x" | "y" | "width" | "height" | "rotation" | "feather" | "exposure" | "saturation" | "temperature"; min: number; max: number; step: number; fmt: (v: number) => string }>
+                  ).map((row) => (
+                    <label key={row.key} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between" }}>
+                        <span>{row.label}</span>
+                        <strong className="tabular">{row.fmt(activeLocal[row.key] as number)}</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={row.min}
+                        max={row.max}
+                        step={row.step}
+                        value={activeLocal[row.key] as number}
+                        onChange={(e) => updateLocalMask(activeLocal.id, { [row.key]: Number(e.target.value) } as Partial<LocalMask>)}
+                      />
+                    </label>
+                  ))}
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={activeLocal.invert}
+                      onChange={(e) => updateLocalMask(activeLocal.id, { invert: e.target.checked })}
+                    />
+                    Invert mask
+                  </label>
+                </div>
+              )}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
+                <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-secondary)", textTransform: "uppercase" }}>
+                  Named Presets (this browser)
+                </div>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <input
+                    type="text"
+                    value={localPresetName}
+                    maxLength={64}
+                    placeholder="Preset name…"
+                    aria-label="Local mask preset name"
+                    onChange={(e) => setLocalPresetName(e.target.value)}
+                    style={{ flex: 1, fontSize: 11.5, padding: "4px 8px", borderRadius: 6 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={localMasks.length === 0}
+                    onClick={() => {
+                      const res = saveLocalMaskPreset(localPresetName, localMasks);
+                      if (res.ok) {
+                        setLocalPresets(res.presets);
+                        setLocalPresetName("");
+                        setLocalStatus(`Saved preset "${localPresetName.trim()}"`);
+                      } else {
+                        setLocalStatus(res.error ?? "Could not save preset");
+                      }
+                    }}
+                  >
+                    Save
+                  </button>
+                </div>
+                {localPresets.length > 0 && (
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    {localPresets.map((p) => (
+                      <span
+                        key={p.name}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
+                      >
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          title={`${p.masks.length} mask(s)`}
+                          onClick={() => {
+                            setLocalMasks(p.masks.map((m) => ({ ...m })));
+                            setActiveLocalId(p.masks[0]?.id ?? null);
+                            setLocalStatus(`Applied preset "${p.name}"`);
+                          }}
+                        >
+                          {p.name}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-secondary"
+                          aria-label={`Delete preset ${p.name}`}
+                          onClick={() => setLocalPresets(deleteLocalMaskPreset(p.name))}
+                        >
+                          <X size={10} aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {localStatus && <div style={{ fontSize: 10.5, color: "var(--accent-blue)" }}>{localStatus}</div>}
             </div>
           )}
         </div>

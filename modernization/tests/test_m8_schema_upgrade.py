@@ -98,6 +98,8 @@ def check_live_worker_schema_and_host_parity(worker_bin: Path, root: Path, proto
                 "session.shutdown",
                 "projection.readRect",
                 "layer.thumbnail",
+                "smart.bytes",
+                "filter.maskBytes",
             }
             missing_in_rust = live_ids - rust_cmds - host_special
             assert not missing_in_rust, f"Commands missing from Rust allowlist: {sorted(missing_in_rust)}"

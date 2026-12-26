@@ -17,6 +17,7 @@ export default defineConfig({
           if (id.includes("/src/data/")) return "reference";
           if (/\/src\/(canvas|utils)\//.test(id) || id.endsWith("/src/protocol.ts")) return "editor";
           if (/\/src\/components\/(Mcp|Ai|InlineAi|Scenario|Agent)/.test(id)) return "assistant";
+          if (/\/src\/components\/(?:PinWarpDialog|PathEditorDialog|TypeStylesDialog|DesignTools|TransformTools|BrushBuilder|LayoutTools|PrintTools|SmartPlacement)\.tsx$/.test(id)) return "studio";
           if (/\/src\/components\/.*Dialog\.tsx$/.test(id)) return "dialogs";
           if (id.includes("/src/components/")) return "controls";
         },

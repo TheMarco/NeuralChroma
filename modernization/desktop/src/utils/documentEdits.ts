@@ -664,6 +664,9 @@ export function psdPasteArguments(
 }
 
 export interface PlacementResult {
+  pathId?: string;
+  filterId?: string;
+  previewId?: string;
   layerId?: string;
   snapshot?: DocumentSnapshot;
   gestureId?: string;
@@ -705,6 +708,20 @@ export function placementAttributes(
     }
     if (!layer.visible) await step("visibility", "layer.setVisibility", { layerId, visible: false });
     if (layer.clipped) await step("clipping", "layer.setClipping", { layerId, clipped: true });
+    const applyVector=async()=>{
+      const v=layer.vectorPath;
+      if(!v)return;
+      const path = await step("vector contour","path.create",{name:name+" mask",closed:true,points:v.points});
+      if(!path?.pathId)return;
+      const mask=await step("vector mask","path.vectorMask",{action:layer.maskPngPath?"wrap":"link",layerId,pathId:path.pathId});
+      if(!mask)return;
+      const target=mask.layerId??layerId;
+      for(const [i,part] of (v.parts??[]).entries()){
+        const contour=await step("mask contour","path.create",{name:name+" mask "+(i+2),closed:true,points:part.points});
+        if(contour?.pathId)await step("combine contours","path.vectorMask",{action:"combine",operation:part.op,layerId:target,pathId:contour.pathId});
+      }
+      if(v.disabled)await step("disable vector mask","mask.setDisabled",{layerId:target,disabled:true});
+    };
     if (layer.maskPngPath) {
       const group = layer.kind === "group";
       const mask = async () => {
@@ -718,6 +735,10 @@ export function placementAttributes(
       if (group) deferredMasks.push(mask);
       else await mask();
     }
+    if(layer.vectorPath){
+      if(layer.kind==="group") deferredMasks.push(applyVector);
+      else await applyVector();
+    }
   }
   return { apply, async finish() { for (const mask of deferredMasks) await mask(); } };
 }
@@ -725,13 +746,24 @@ export function placementAttributes(
 export function stagedImportFiles(result: ExternalImportResult, source: string): string[] {
   return [
     result.rasterPath, result.iccPath, result.exifPath, result.xmpPath,
-    ...result.layers.flatMap((layer) => [layer.pngPath, layer.maskPngPath]),
+    ...(result.alphaChannels ?? []).map(channel => channel.path),
+    ...result.layers.flatMap((layer) => [layer.pngPath, layer.floatPath, layer.maskPngPath, layer.filterMaskPath, layer.smartObject?.path]),
   ].filter((p): p is string => !!p && p !== source);
 }
 
 export async function finalizeExternalImport(
   run: PlacementCommand, sourcePath: string, result: ExternalImportResult, warnings: string[]
 ) {
+  // The worker inserts channels at the top. Preserve the PSD plane order
+  // and restore them before finalizeImport marks the document clean.
+  let latest: DocumentSnapshot | undefined;
+  const plateSet = result.alphaChannels?.some(c => c.process) ? crypto.randomUUID() : undefined;
+  for (const { name, path,spotColor,solidity, process } of [...(result.alphaChannels ?? [])].reverse()) {
+    const { ok, data, error } = await run("channel.fromPng", { name, path,...(spotColor?{spotColor,solidity}:{} ),
+      ...(process ? { plateSet, processMode: process.mode, plateIndex: process.index } : {}) });
+    if (ok && data?.snapshot) latest = data.snapshot;
+    else warnings.push(name + " could not be restored. " + (error?.message ?? ""));
+  }
   const args: Record<string, string> = { sourcePath };
   if (result.exifPath) args.exifPath = result.exifPath;
   if (result.xmpPath) args.xmpPath = result.xmpPath;
@@ -747,7 +779,7 @@ export async function finalizeExternalImport(
       continue;
     }
     warnings.push(error?.message || "Could not finalize the imported document.");
-    return;
+    return latest;
   }
 }
 
@@ -766,8 +798,10 @@ export function nextBannerOnTabSwitch<T extends RecoveryBanner, U extends Recove
   return nextTabWarning;
 }
 
-async function assignImportedProfile(run: PlacementCommand, iccPath: string, warnings: string[]) {
-  const profile = await run("image.colorProfile", { action: "assign", iccPath });
+async function assignImportedProfile(run: PlacementCommand, iccPath: string, warnings: string[], result: ExternalImportResult) {
+  const mode = result.alphaChannels?.find(c => c.process)?.process?.mode;
+  if (mode === "lab") return;
+  const profile = await run("image.colorProfile", { action: mode === "cmyk" ? "softProof" : "assign", iccPath });
   if (profile.ok && profile.data?.snapshot) return profile.data.snapshot;
   warnings.push(profile.error?.message || "Could not assign the embedded color profile.");
 }
@@ -783,7 +817,7 @@ export async function finishRasterImport(
     const resolution = await run("image.setResolution", { resolutionX: dpiX, resolutionY: dpiY });
     if (resolution.ok && resolution.data?.snapshot) snapshot = resolution.data.snapshot;
   }
-  if (iccPath) snapshot = await assignImportedProfile(run, iccPath, warnings) ?? snapshot;
+  if (iccPath) snapshot = await assignImportedProfile(run, iccPath, warnings, result) ?? snapshot;
   snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
   return { snapshot, importWarning: rasterImportWarning(snapshot, warnings, result.formatLabel) };
 }
@@ -823,6 +857,110 @@ export async function openMultiplePaths(
   };
 }
 
+// Both File > Open and dropping a PSD into another document use this path.
+// Effect commands can return a different selection. Keep the original layer ID
+// for later mask assignment, group membership, clipping and opacity.
+export async function placePsdLayer(
+  run: PlacementCommand, layer: ImportedPsdLayer, warnings: string[], parentId?: string, iccPath?: string
+) {
+  const created = await placePsdSource(run, layer, warnings, parentId, iccPath);
+  const layerId = created.data?.layerId;
+  if (!created.ok || !created.data || !layerId) return created;
+  let snapshot = created.data.snapshot;
+  const step = async (cmd: string, args: Record<string, unknown>) => {
+    const env = await run(cmd, args);
+    if (env.data?.snapshot) snapshot = env.data.snapshot;
+    if (!env.ok) {
+      warnings.push(layer.name + " — " + cmd + " failed. " + (env.error?.message ?? ""));
+      return undefined;
+    }
+    return env.data;
+  };
+  if (layer.adjustment && created.data.filterId) {
+    const { kind, properties } = layer.adjustment;
+    const channels = properties.channels;
+    const updates = kind === "curves" && channels && typeof channels === "object"
+      ? Object.entries(channels).map(([channel, points]) => ({ channel, points })) : [properties];
+    for (const props of updates) {
+      if (Object.keys(props).length) {
+        await step("filter.revise", { layerId, filterId: created.data.filterId, properties: props });
+      }
+    }
+  }
+  // Native commits insert at the top of the filter stack.
+  for (const fx of [...(layer.smartFilters ?? [])].reverse()) {
+    const { operation, name, properties, blendMode, opacity } = fx;
+    const preview = await step("filter.previewBegin", { layerId, operation, name, properties });
+    if (!preview?.previewId) continue;
+    const { previewId } = preview;
+    const committed = await step("filter.commitLive", { previewId });
+    if (!committed?.filterId) {
+      await step("filter.previewAbort", { previewId });
+      continue;
+    }
+    const { filterId } = committed;
+    if (blendMode || opacity !== undefined) {
+      await step("filter.revise", { layerId, filterId, blendMode, opacity });
+    }
+    if (!fx.visible) await step("filter.setVisible", { layerId, filterId, visible: false });
+  }
+  if (layer.filterMaskPath && layer.smartFilters?.length) {
+    await step("filter.mask", { layerId, action: "import", path: layer.filterMaskPath });
+  }
+  if (layer.styles) await step("layer.applyStyle", { layerId, styles: layer.styles });
+  return { ...created, data: { ...created.data, snapshot, layerId } };
+}
+
+async function placePsdSource(
+  run: PlacementCommand, layer: ImportedPsdLayer, warnings: string[], parentId?: string, iccPath?: string
+) {
+  const group = layer.kind === "group";
+  const name = layer.name || (group ? "Group" : "Layer");
+  const location = { name, position: 0, ...(parentId ? { parentId } : {}) };
+  if(group && layer.artboard && !parentId && layer.maskPngPath) return run("layer.create",{...location,kind:"group",artboard:layer.artboard});
+  if (group && layer.artboard && !parentId) {
+    const created=await run("layer.artboard",{name,...layer.artboard});
+    if(created.ok)return created;
+    warnings.push(name+" opened as a group because the artboard extends outside the document.");
+  }
+  if (group) return run("layer.create", { ...location, kind: "group" });
+  if (layer.fillSource) {
+    const created=await run("layer.fillSource",{...location,action:"create",config:layer.fillSource});
+    if(created.ok || !layer.pngPath)return created;
+    warnings.push(name+" uses saved pixels because the fill could not be created.");
+  }
+  if (layer.adjustment) {
+    const { kind, properties } = layer.adjustment;
+    const created = await run("layer.addAdjustment", {
+      ...location, kind, clipToBelow: layer.clipped,
+      ...(kind === "selective-color" || kind === "channel-mixer" ? {values:properties.values, relative:properties.relative} : {}),
+      ...(kind === "gradient-map" ? { startColor: properties.startColor, endColor: properties.endColor } : {}),
+    });
+    if (created.ok || !layer.pngPath) return created;
+    warnings.push(name + " uses its saved pixels because the adjustment could not be created. " + (created.error?.message ?? ""));
+  }
+  if (layer.text) {
+    const created = await run("text.create", {
+      ...location, ...layer.text, x: layer.x, y: layer.y,
+      ...(layer.text.boxMode === "fixed" ? { boxWidth: layer.width, boxHeight: layer.height } : {}),
+    });
+    if (created.ok) return created;
+    warnings.push(name + " uses its saved pixels because editable type could not be created. " + (created.error?.message ?? ""));
+  }
+  const pasted = await run("layer.pastePng", {
+    ...location, x: layer.x, y: layer.y,
+    ...(layer.floatPath?{path:layer.floatPath,raw:true,linear:true,bitDepth:32,width:layer.width,height:layer.height}
+      :{path:layer.pngPath,...(iccPath?{iccPath}:{})}),
+  });
+  if (layer.smartObject && pasted.ok && pasted.data?.layerId) {
+    const layerId = pasted.data.layerId;
+    const attached = await run("smart.attach", { ...layer.smartObject, layerId });
+    if (attached.ok && attached.data?.snapshot) return { ...attached, data: { ...attached.data, layerId } };
+    warnings.push(name + " uses its saved pixels because the embedded source could not be attached. " + (attached.error?.message ?? ""));
+  }
+  return pasted;
+}
+
 export async function openPsdLayers(
   run: PlacementCommand, created: DocumentSnapshot, source: string, result: ExternalImportResult
 ) {
@@ -835,10 +973,7 @@ export async function openPsdLayers(
     const parentId = layer.parentId ? ids.get(layer.parentId) : undefined;
     const group = layer.kind === "group";
     const name = layer.name || (group ? "Group" : "Layer");
-    const { ok, data, error } = await run(group ? "layer.create" : "layer.pastePng", {
-      name, position: 0, ...(parentId ? { parentId } : {}),
-      ...(group ? { kind: "group" } : { path: layer.pngPath, x: layer.x, y: layer.y }),
-    });
+    const { ok, data, error } = await placePsdLayer(run, layer, warnings, parentId);
     if (!ok || !data?.snapshot || !data.layerId) {
       warnings.push(name + " could not be imported. " + (error?.message ?? ""));
       continue;
@@ -853,7 +988,7 @@ export async function openPsdLayers(
     if (del.ok && del.data?.snapshot) snapshot = del.data.snapshot;
     else warnings.push(del.error?.message || "Could not remove the initial background.");
   }
-  if (result.iccPath) snapshot = await assignImportedProfile(run, result.iccPath, warnings) ?? snapshot;
+  if (result.iccPath) snapshot = await assignImportedProfile(run, result.iccPath, warnings, result) ?? snapshot;
   snapshot = await finalizeExternalImport(run, source, result, warnings) ?? snapshot;
   warnings.push(...(result.warnings ?? []));
   const title = "Imported " + result.formatLabel + " (" + result.layers.length + " layers)";

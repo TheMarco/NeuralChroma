@@ -59,6 +59,41 @@ export const TOOL_GUIDES: Record<ActiveTool, ToolGuideMeta> = {
     hint: "Double-click, click start node, or Enter to close · ⌫ removes point",
     groupAccent: "select",
   },
+  "magnetic-lasso": {
+    name: "Magnetic Lasso", shortcut: "⇧L",
+    summary: "Drag around an object to snap the selection to nearby edges.",
+    hint: "Adjust the search width in the tool options", groupAccent: "select",
+  },
+  patch: {
+    name: "Patch Tool", shortcut: "",
+    summary: "Drag a selected defect over clean texture to repair it.",
+    hint: "Trace an area first if nothing is selected", groupAccent: "paint",
+  },
+  "content-move": {
+    name: "Content-Aware Move", shortcut: "",
+    summary: "Move the selected subject and repair the hole.",
+    hint: "Keep the subject inside the layer", groupAccent: "paint",
+  },
+  "history-brush": {
+    name: "History Brush", shortcut: "Y",
+    summary: "Paint from a named snapshot onto the active layer.",
+    hint: "[ ] Brush size · Choose a source in History", groupAccent: "paint",
+  },
+  "quick-select": {
+    name: "Quick Selection", shortcut: "⇧W",
+    summary: "Brush over a region to grow a selection along its edges.",
+    hint: "⇧ Add · ⌥ Subtract · [ ] Brush size", groupAccent: "select",
+  },
+  "object-select": {
+    name: "Object Selection", shortcut: "⇧W",
+    summary: "Click a detected object or drag a box around a subject.",
+    hint: "⇧ Add · ⌥ Subtract · Drag for a tighter search", groupAccent: "select",
+  },
+  "refine-edge": {
+    name: "Refine Edge Brush", shortcut: "",
+    summary: "Brush across a selection edge to recover fine details.",
+    hint: "[ ] Brush size · Adjust the sampling radius in tool options", groupAccent: "select",
+  },
   wand: {
     name: "Magic Wand",
     shortcut: "W",
@@ -221,6 +256,7 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
           <circle cx="44" cy="19" r="2" fill="#5EA3FF" />
         </svg>
       );
+    case "magnetic-lasso":
     case "lasso":
       return (
         <svg viewBox="0 0 88 38" className="tool-tip-svg" aria-hidden="true">
@@ -243,6 +279,9 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
           ))}
         </svg>
       );
+    case "quick-select":
+    case "object-select":
+    case "refine-edge":
     case "wand":
       return (
         <svg viewBox="0 0 88 38" className="tool-tip-svg" aria-hidden="true">
@@ -292,6 +331,8 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
         </svg>
       );
     case "clone":
+    case "patch":
+    case "content-move":
     case "heal":
       return (
         <svg viewBox="0 0 88 38" className="tool-tip-svg" aria-hidden="true">
@@ -337,6 +378,7 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
           <path d="M40 13.5v7M36.5 17h7" stroke="#5EA3FF" strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       );
+    case "history-brush":
     case "brush":
     case "pencil":
     case "eraser":

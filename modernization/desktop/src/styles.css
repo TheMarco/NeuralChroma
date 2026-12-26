@@ -11461,3 +11461,150 @@ html[data-reduced-glass="1"] .inline-ai-bar {
   padding: 0 9px;
   font-size: 11.5px;
 }
+
+/* Mask controls stay in canvas space, between the dock and the inspector. */
+.mask-editor-anchor {
+  position: absolute;
+  top: 68px;
+  z-index: 39;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.mask-editor-bar {
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px 6px 12px;
+  font-size: 12px;
+  border-radius: 14px;
+}
+.mask-editor-bar strong {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mask-editor-bar .mask-ink {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  margin-right: 4px;
+  vertical-align: middle;
+}
+.mask-tint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.mask-tint input[type="range"] { width: 76px; accent-color: #e2424f; }
+.mask-editor-bar .pill-toggle[aria-pressed="true"] { background: var(--surface-raised); font-weight: 600; }
+
+/* Layer variants share the lower inspector with Layers and History. */
+.comp-panel, .comp-panel form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.comp-panel form, .comp-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+}
+.comp-options, .comp-panel .btn-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.comp-options label { display: flex; align-items: center; gap: 3px; }
+.comp-row { display: flex; align-items: center; padding: 0 6px; }
+.comp-row[data-selected="true"] { border-color: var(--accent-focus); }
+.comp-row > button:first-child {
+  flex: 1; display: grid; gap: 2px; padding: 8px 4px; text-align: left;
+  color: inherit; font: inherit; background: none; border: none; cursor: pointer; min-width: 0;
+}
+.comp-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layers-header:has(.comp-tab) { flex-wrap: wrap; gap: 4px; }
+.layers-header .segmented-mini:has(.comp-tab) { flex-wrap: wrap; }
+
+/* Keep long preset names, precision controls and path actions usable at narrow widths. */
+.production-tools .dialog-body {
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 74vh;
+}
+.production-tools .dialog-body > p { margin: 0; line-height: 1.5; }
+.production-tools .dialog-body > label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.production-tools label > :is(.text-input, input[type="range"]) { flex: 1; min-width: 0; }
+.production-tools fieldset {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+}
+.production-tools .btn { margin: 3px; }
+.production-tools :is(output, li) { overflow-wrap: anywhere; }
+.production-tools [role="alert"] { color: light-dark(#a92519, #ffb49b); }
+.path-row { flex-wrap: wrap; }
+.path-row .btn-group, .comp-panel .btn-group { flex-wrap: wrap; }
+.native-dialog[aria-label^="Edit path"] .form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+.native-dialog[aria-label^="Edit path"] .form-grid .text-input { max-width: 100%; }
+.native-dialog[aria-label^="Edit path"] .dialog-footer { flex-wrap: wrap; }
+
+.nc-project-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.nc-project-row > :first-child { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.nc-file-path { overflow-wrap: anywhere; user-select: text; }
+.workspace-popover { max-height: min(82vh, calc(100vh - 85px)); overflow-y: auto; }
+.nc-save-layout { display: grid; gap: 8px; margin-top: 8px; }
+.nc-save-layout summary { cursor: pointer; font-weight: 550; }
+.nc-save-layout .nc-project-row { margin-top: 6px; }
+.nc-save-layout .nc-project-row > :first-child { flex-basis: 110px; }
+
+.native-dialog.nc-keyboard {
+  width: min(850px, calc(100vw - 40px));
+  max-height: 88vh;
+  font-size: 13px;
+}
+.nc-keyboard[open] { display: flex; flex-direction: column; }
+.nc-keyboard .dialog-body { overflow-y: auto; min-height: 0; }
+.nc-keyboard-nav { display: flex; gap: 6px; padding: 12px 20px 0; flex-wrap: wrap; }
+.nc-keyboard-nav button { font-size: 13px; padding: 6px 12px; }
+.nc-keyboard-nav [aria-pressed=true] { background: var(--ink-primary); color: var(--surface-panel); }
+.nc-keyboard .help-grid { grid-template-columns: repeat(auto-fit,minmax(min(340px,100%),1fr)); gap: 22px; }
+.nc-keyboard .shortcut-table td { line-height: 1.45; }
+.nc-keyboard .shortcut-table td:first-child { width: 44%; }
+.nc-keyboard .shortcut-table kbd { white-space: normal; }
+.quick-keys-section { min-width: 0; }
+.quick-keys-section .quick-keys-hint, .quick-keys-notice { color: var(--ink-secondary); line-height: 1.5; font-size: 12px; margin: 4px 0; }
+.quick-keys-slots { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 6px; margin: 12px 0 16px; }
+.quick-keys-slot {
+  display: grid; gap: 4px; min-width: 0; padding: 10px 4px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  color: inherit; background: transparent; cursor: pointer; font-size: 13px;
+}
+.quick-keys-slot[aria-pressed=true] { outline: 2px solid var(--accent, #529cef); outline-offset: -2px; background: color-mix(in srgb, var(--accent, #529cef) 12%, transparent); }
+.quick-keys-slot .slot-state { display: block; font-size: 11px; color: var(--ink-secondary); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-keys-row { display: flex; align-items: center; gap: 12px; }
+.quick-keys-search { flex: 1; min-width: 0; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface-window); color: inherit; padding: 8px; }
+.quick-keys-list, .quick-keys-assignments { list-style: none; margin: 10px 0; padding: 0; }
+.quick-keys-list { overflow-y: auto; max-height: min(30vh, 240px); }
+.quick-keys-list li, .quick-keys-assignments li { display: flex; gap: 10px; align-items: center; padding: 5px; border-bottom: 1px solid var(--border-subtle); }
+.quick-keys-section .cmd-label, .quick-keys-section .assigned-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-keys-section .cmd-cat { font-size: 11px; color: var(--ink-secondary); margin-left: 8px; }
+@media (max-width: 590px) { .quick-keys-slots { grid-template-columns: repeat(3,minmax(0,1fr)); } }

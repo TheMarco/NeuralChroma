@@ -43,6 +43,17 @@ fn cmd_entry(
 }
 
 pub fn all_protocol_command_schemas() -> Vec<Value> {
+    let indexed_options = json!({
+        "palette": "'adaptive' (default) | 'web' | 'mono' | 'custom'",
+        "maxColors": "int? (2..256, adaptive only, default 256)",
+        "colors": "array of 2..256 #RRGGBB strings, required for custom",
+        "dither": "'none' | 'fs' (default) | 'fs-low-bleed' | 'pattern'",
+        "ditherAlpha": "bool? (default false)",
+        "ditherText": "bool? (default false, may rasterize text)",
+        "removeUnused": "bool? (web and custom only, default true)"
+    });
+    let mut mode_options = indexed_options.clone();
+    mode_options["mode"] = json!("'rgb'|'grayscale'|'indexed'|'cmyk-proof' (required)");
     vec![
         // ================= SESSION (4) =================
         cmd_entry(
@@ -74,7 +85,254 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({}),
         ),
 
+        cmd_entry(
+            "document.openFilterMask", "filter", false, false, true,
+            "Open the Smart Filter stack mask as a paintable document.",
+            json!({"layerId":"string"}), "{ document, incarnation, snapshot }", json!({"layerId":"layer-1"}),
+        ),
+        cmd_entry(
+            "filter.mask", "filter", true, true, false,
+            "Change stack coverage independently of the layer mask.",
+            json!({"layerId":"string","action":"selection|contents|invert|remove|import","version":"string?",
+                "sourceDocument":"string?","sourceIncarnation":"int?","sourceRevision":"int?","path":"string?"}),
+            "{ version, snapshot, dirtyRegions }", json!({"layerId":"layer-1","action":"selection"}),
+        ),
+        cmd_entry(
+            "filter.maskBytes", "filter", false, false, false,
+            "Read the layer-local stack mask as a binary coverage plane.",
+            json!({"layerId":"string"}), "{ x,y,width,height } plus Y8", json!({"layerId":"layer-1"}),
+        ),
+        cmd_entry(
+            "layer.gradientMap", "layer", true, true, true,
+            "Change the shadow and highlight colors of a Gradient Map adjustment.",
+            json!({"layerId":"string","startColor":"#rrggbb","endColor":"#rrggbb"}),
+            "{ snapshot, dirtyRegions }", json!({"layerId":"layer-1","startColor":"#102030","endColor":"#ffffee"}),
+        ),
+        cmd_entry(
+            "smart.convert", "layer", true, true, true,
+            "Convert adjacent selected layers to an editable embedded document.",
+            json!({"layerIds": "string[]"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"layerIds": ["layer-1"]}),
+        ),
+        cmd_entry(
+            "document.openSmart", "layer", false, false, true,
+            "Open native Smart Object contents in a separate document.",
+            json!({"layerId": "string"}),
+            "{ document, incarnation, snapshot }", json!({"layerId": "layer-1"}),
+        ),
+        cmd_entry(
+            "smart.apply", "layer", true, true, true,
+            "Refresh all instances of a versioned Smart Object from its open source document.",
+            json!({"sourceDocument": "string", "sourceIncarnation": "int", "sourceRevision": "int", "objectId": "UUID", "version": "UUID", "replace": "bool? (embed a copy and keep the source dirty)"}),
+            "{ instances, version, snapshot, dirtyRegions }", json!({"sourceDocument": "doc-2", "sourceIncarnation": 2, "sourceRevision": 1, "objectId": "<id>", "version": "<version>"}),
+        ),
+        cmd_entry(
+            "smart.copy", "layer", true, true, true,
+            "Duplicate a Smart Object with an independent source.",
+            json!({"layerId": "string"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"layerId": "layer-1"}),
+        ),
+        cmd_entry(
+            "smart.rasterize", "layer", true, true, true,
+            "Release the editable embedded source, retaining the current pixels.",
+            json!({"layerId": "string"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"layerId": "layer-1"}),
+        ),
+        cmd_entry(
+            "smart.resize", "layer", true, true, true,
+            "Resize or project an embedded instance while retaining its source.",
+            json!({"layerId": "string", "width": "int", "height": "int", "offsetX": "int?", "offsetY": "int?", "quad":"optional 8 normalized clockwise corner coordinates"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"layerId": "layer-1", "width": 200, "height": 100}),
+        ),
+        cmd_entry(
+            "smart.attach", "layer", true, true, false,
+            "Attach a staged PSD, PSB, JPEG or PNG source to its imported preview.",
+            json!({"layerId": "string", "path": "absolute path", "format": "string", "objectId": "UUID", "version": "UUID", "sourceWidth": "int", "sourceHeight": "int"}),
+            "{ snapshot, dirtyRegions }", json!({"layerId": "layer-1", "path": "/tmp/source.psd", "format": "psd", "sourceWidth": 50, "sourceHeight": 50, "objectId": "<id>", "version": "<version>"}),
+        ),
+        cmd_entry(
+            "smart.bytes", "layer", false, false, false,
+            "Read the original placed file for export or editing.",
+            json!({"layerId": "string"}),
+            "{ format } + binary", json!({"layerId": "layer-1"}),
+        ),
         // ================= DOCUMENT (8) =================
+        cmd_entry(
+            "document.duplicate", "document", false, false, true,
+            "Duplicate the current image or a named snapshot in a new unsaved document.",
+            json!({"snapshotId":"optional string"}), "{ document, incarnation, revision, snapshot }", json!({}),
+        ),
+        cmd_entry(
+            "path.geometry", "path", false, false, true,
+            "Read Bezier anchors and control handles.",
+            json!({"pathId": "string"}), "{ result }", json!({}),
+        ),
+        cmd_entry(
+            "path.edit", "path", true, true, true,
+            "Edit one contour and redraw linked vector masks.",
+            json!({"pathId": "string", "points": "array of anchors", "closed": "boolean"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "path.vectorMask", "path", true, true, true,
+            "Link a closed contour or keep its pixels and detach.",
+            json!({"action": "link|unlink|combine|wrap", "operation":"add|subtract|intersect for combine", "pathId": "string except for unlink", "layerId": "string"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "text.style", "text", true, true, true,
+            "Manage linked whole-layer typography.",
+            json!({"action": "create|apply|rename|delete|update|detach", "kind": "character|paragraph", "layerId": "string?", "styleId": "string?", "name": "string?"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "filter.applyStack", "filter", true, true, true,
+            "Add a stack of editable filters in one undo group.",
+            json!({"layerId": "string", "filters": "1 to 32 filter objects, top first", "maskFromLayer":"optional source layer ID to copy coverage"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "document.exportComp", "document", false, false, false,
+            "Export an isolated Layer Comp to a new file.",
+            json!({"compId": "string", "destPath": "absolute path", "format": "png|jpeg|webp|tiff"}), "{ result }", json!({}),
+        ),
+        cmd_entry(
+            "paint.captureTip", "paint", false, false, true,
+            "Sample visible darkness and selection coverage for a brush tip.",
+            json!({}), "{ result }", json!({}),
+        ),
+        cmd_entry(
+            "paint.exportAbr", "paint", false, false, false,
+            "Write a new ABR v2 sampled tip.",
+            json!({"destPath": "unused .abr path", "name": "string", "brushPreset": "sampled tip"}), "{ result }", json!({}),
+        ),
+        cmd_entry(
+            "text.onPath", "text", true, true, true,
+            "Add, edit or rasterize linked path typography.",
+            json!({"pathId": "string", "layerId": "string?", "config": "type recipe", "action": "rasterize?"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "layer.artboard", "layer", true, true, true,
+            "Create a clipped layer group with fixed frame bounds.",
+            json!({"name": "string", "x": "int", "y": "int", "width": "int", "height": "int", "layerId": "optional artwork"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "image.plates", "image", true, true, true,
+            "Separate into paintable channels, recompose a set or add a spot ink.",
+            json!({"mode": "cmyk|lab|rgb|spot", "setId": "string to recompose", "inkLimit":"100..400% CMYK warning overlay?", "overprint":"bool? preview spot inks", "colorHex": "spot ink", "solidity":"0..100?", "name": "spot name"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "layer.reviseMix", "layer", true, true, true,
+            "Edit Channel Mixer or Selective Color adjustment settings.",
+            json!({"kind": "channel-mixer|selective-color", "layerId": "string", "values": "12 or 36 percentages", "relative": "boolean"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "smart.link", "layer", true, true, false,
+            "Update shared Smart Object instances from an explicitly selected file.",
+            json!({"objectId": "UUID", "version": "UUID", "path": "absolute source path unless embedding", "embed": "bool? use cached contents without file access"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "document.exportRegion", "document", false, false, false,
+            "Export a rectangular slice or isolated group.",
+            json!({"x": "int", "y": "int", "width": "int", "height": "int", "quality": "int", "format": "string", "destPath": "string", "layerId": "string?"}), "{ result }", json!({}),
+        ),
+        cmd_entry(
+            "document.slices", "document", true, true, true,
+            "Store web slices with the XCF document.",
+            json!({"slices": "array"}), "{ snapshot, dirtyRegions }", json!({}),
+        ),
+        cmd_entry(
+            "document.layerComp", "document", true, true, true,
+            "Capture, update, rename, delete or apply a persistent layer comp.",
+            json!({"action":"create|apply|update|rename|delete","compId":"string except create","name":"string for create or rename",
+                "visibility":"optional boolean","appearance":"optional boolean","position":"optional boolean"}),
+            "{ compId?, missingLayers?, snapshot, dirtyRegions }", json!({"action":"create","name":"Alternative"}),
+        ),
+        cmd_entry(
+            "image.applyImage", "image", true, true, true,
+            "Blend a channel or RGB source into a pixel layer, mask or saved alpha channel through the active selection.",
+            json!({"source":"{document?,incarnation?,revision?,layerId?,channel,invert?}","target":"layer|mask|channel ID",
+                "layerId":"string","blend":"mode","scale":"1..2","offset":"-255..255","opacity":"0..1","preserveTransparency":"boolean"}),
+            "{ snapshot, dirtyRegions }", json!({"layerId":"layer-1","source":{"channel":"red"},"target":"mask","blend":"normal"}),
+        ),
+        cmd_entry(
+            "image.calculations", "image", true, true, true,
+            "Combine two grayscale channel sources in a new alpha channel or the selection.",
+            json!({"source":"{document?,incarnation?,revision?,layerId?,channel,invert?}","second":"same source fields",
+                "target":"new|selection","name":"new channel name","blend":"mode","scale":"1..2","offset":"-255..255","opacity":"0..1"}),
+            "{ channelId?, snapshot, dirtyRegions }", json!({"source":{"channel":"red"},"second":{"channel":"green"},"target":"selection","blend":"multiply"}),
+        ),
+        cmd_entry(
+            "layer.fillSource", "layer", true, true, true,
+            "Create, edit or rasterize a solid, gradient or repeating pattern layer without replacing its mask.",
+            json!({"action":"create|edit|rasterize","layerId":"anchor or edit target","parentId":"group?","position":"int?","name":"optional string","useSelection":"boolean on create",
+                "config":"{kind,color,color2,style,angle,scale,pattern,stops?,tile?}"}),
+            "{ layerId, snapshot, dirtyRegions }", json!({"action":"create","config":{"kind":"solid","color":"#ff0000","color2":"#ffffff",
+                "style":"linear","angle":0,"scale":100,"pattern":"checker"}}),
+        ),
+        cmd_entry(
+            "layer.fillTile", "layer", false, false, true,
+            "Read an embedded fill tile as base64 RGBA8.", json!({"layerId":"string"}), "{ rgba }", json!({"layerId":"layer-1"}),
+        ),
+        cmd_entry(
+            "document.historySnapshot", "document", false, false, true,
+            "Create, rename or delete a named layered snapshot for this document session.",
+            json!({"action":"create|rename|delete","name":"string for create or rename","snapshotId":"string for rename or delete"}),
+            "{ snapshotId?, snapshot }", json!({"action":"create","name":"Before repair"}),
+        ),
+        cmd_entry(
+            "layer.retouch", "layer", true, true, true,
+            "Drag a selected patch to sample a source, brush from a snapshot or restore a whole layer.",
+            json!({"kind":"patch|history|restore","layerId":"string","snapshotId":"history/restore source",
+                "source":"layer|merged","points":"array of {x,y}","size":"1..1000","opacity":"0..1",
+                "hardness":"0..1","adaptation":"0..1","dx":"int","dy":"int"}),
+            "{ dirtyRegions, snapshot }", json!({"kind":"patch","layerId":"layer-1","dx":10,"dy":0}),
+        ),
+        cmd_entry(
+            "layer.applyRetarget", "layer", true, true, false,
+            "Apply a local repair or little-endian source-index map to a pixel layer.",
+            json!({"layerId":"string","kind":"move|scale","path":"absolute file path","width":"int","height":"int",
+                "dx":"int","dy":"int","resizeCanvas":"boolean"}),
+            "{ dirtyRegions, snapshot }", json!({"kind":"scale","layerId":"layer-1","width":400,"height":300,"path":"/tmp/map.bin"}),
+        ),
+        cmd_entry(
+            "layer.copyFromDocument", "layer", true, true, true,
+            "Copy layers from another open document at a specific revision into this document.",
+            json!({"sourceDocument":"string", "sourceIncarnation":"int", "sourceRevision":"int", "layerIds":"string[]"}),
+            "{ layerId, dirtyRegions, snapshot }",
+            json!({"sourceDocument":"doc-1", "sourceIncarnation":1, "sourceRevision":3, "layerIds":["layer-2"]}),
+        ),
+        cmd_entry(
+            "image.setColorTable", "image", true, true, true,
+            "Replace the RGB entries of an indexed image in place, keeping all pixel indices.",
+            json!({"colors":"#rrggbb[] (same length as current palette)"}), "{ dirtyRegions, snapshot }",
+            json!({"colors":["#ff0000","#000000"]}),
+        ),
+        cmd_entry(
+            "image.trim", "image", true, true, true,
+            "Trim transparent edges or edges matching a corner of the visible image.",
+            json!({"mode":"'transparent'|'top-left'|'bottom-right'"}), "{ dirtyRegions, snapshot }",
+            json!({"mode":"transparent"}),
+        ),
+        cmd_entry(
+            "select.save", "selection", true, true, true,
+            "Save selection coverage in a new hidden alpha channel or combine it with an existing channel.",
+            json!({"name":"string for new channel","channelId":"existing channel instead of name","operation":"replace|add|subtract|intersect"}),
+            "{ channelId, dirtyRegions, snapshot }", json!({"name":"Sky"}),
+        ),
+        cmd_entry(
+            "select.load", "selection", true, true, true,
+            "Combine a named alpha channel with the selection, optionally inverting the source first.",
+            json!({"channelId":"string","operation":"replace|add|subtract|intersect","invert":"boolean?"}),
+            "{ channelId, dirtyRegions, snapshot }", json!({"channelId":"channel-3","operation":"replace"}),
+        ),
+        cmd_entry(
+            "channel.manage", "selection", true, true, true,
+            "Create, rename, duplicate, invert or delete a saved alpha channel.",
+            json!({"action":"create|rename|duplicate|invert|delete","channelId":"required except for create","name":"required for create or rename"}),
+            "{ channelId?, dirtyRegions, snapshot }", json!({"action":"create","name":"Alpha 1"}),
+        ),
+        cmd_entry(
+            "select.reselect", "selection", true, true, true,
+            "Restore the most recently deselected mask in this document.",
+            json!({}), "{ dirtyRegions, snapshot }", json!({}),
+        ),
         cmd_entry(
             "document.create", "document", false, false, true,
             "Create a new empty canvas document with optional background color/transparency and bit-depth precision.",
@@ -92,8 +350,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "document.open", "document", false, false, false,
-            "Open an XCF file from disk (interactive desktop only).",
-            json!({ "path": "string (absolute file path)", "compact": "boolean?" }),
+            "Open an XCF file from disk. Open asCopy to detach the working copy from the original.",
+            json!({ "path": "string (absolute file path)", "compact": "boolean?", "asCopy": "boolean?" }),
             "{ document, incarnation, revision, snapshot } or { compact, state, warnings }",
             json!({ "path": "/path/to/artwork.xcf" }),
         ),
@@ -137,7 +395,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Export the flattened image to disk. External agents can use neuralchroma_export_preview.",
             json!({
                 "destPath": "string (absolute path)",
-                "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (required)",
+                "format": "'png'|'png8'|'jpeg'|'webp'|'tiff'|'hdr' (required)",
+                "palette": "'document'|'adaptive'? (PNG-8)", "maxColors":"int? (2..256)",
+                "dither":"'none'|'fs'|'fs-low-bleed'|'pattern'?", "transparent":"bool?", "ditherAlpha":"bool?",
                 "quality": "int? (1..100)",
                 "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
                 "matteHex": "'#rrggbb'?",
@@ -202,12 +462,15 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "export.estimateSize", "export", false, false, true,
             "Estimate export size by encoding a temporary file at the requested format and quality.",
             json!({
-                "format": "'png'|'jpeg'|'webp'|'tiff'|'hdr' (default 'jpeg')",
+                "format": "'png'|'png8'|'jpeg'|'webp'|'tiff'|'hdr' (default 'jpeg')",
+                "palette": "'document'|'adaptive'? (PNG-8)", "maxColors":"int? (2..256)",
+                "dither":"'none'|'fs'|'fs-low-bleed'|'pattern'?", "transparent":"bool?", "ditherAlpha":"bool?",
+                "preview":"bool? (include original and optimized PNG-8 previews)",
                 "quality": "int? (1..100, default 90)",
                 "bitDepth": "int? (default 8, 16 for PNG/TIFF, 32 for TIFF/HDR)",
                 "matteHex": "'#rrggbb'?"
             }),
-            "{ format, bytes, width, height }",
+            "{ format, bytes, width, height, colors?, original?, indexed? }",
             json!({ "format": "jpeg", "quality": 85 }),
         ),
         cmd_entry(
@@ -246,8 +509,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "projection.readRect", "query", false, false, false,
             "Read a clipped rectangle in scaled output coordinates. Binary payload is limited to 32 MiB.",
-            json!({ "x": "int", "y": "int", "width": "positive int", "height": "positive int", "scale": "number? (>0.05 and <=1, default 1)", "bitDepth": "int? (8|16)" }),
-            "{ x, y, width, height, stride, scale, format, revision } + binary RGBA8 or RGBA16",
+            json!({ "x": "int", "y": "int", "width": "positive int", "height": "positive int", "scale": "number? (>0.05 and <=1, default 1)", "bitDepth": "int? (8|16|32 with psd)", "psd":"bool?" }),
+            "{ x, y, width, height, stride, scale, format, revision } + binary RGBA8, RGBA16 or linear RGBA32F",
             json!({ "x": 0, "y": 0, "width": 512, "height": 512, "scale": 1.0 }),
         ),
         cmd_entry(
@@ -286,9 +549,16 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "image.convertMode", "image", true, true, true,
             "Convert to RGB, grayscale or indexed mode, or enable CMYK soft proofing. Indexed color requires 8-bit non-linear precision and no layer groups.",
-            json!({ "mode": "'rgb'|'grayscale'|'indexed'|'cmyk-proof' (required)", "maxColors": "int? (2..256 for indexed)" }),
+            mode_options,
             "{ dirtyRegions, snapshot }",
-            json!({ "mode": "rgb" }),
+            json!({ "mode": "indexed", "palette": "adaptive", "maxColors": 32, "dither": "none" }),
+        ),
+        cmd_entry(
+            "image.previewIndexed", "query", false, false, true,
+            "Preview indexed conversion on a merged sRGB sample, up to 480 pixels per side.",
+            indexed_options,
+            "{ original, indexed, colors } (base64 PNGs and preview palette in #RRGGBB)",
+            json!({ "palette": "mono", "dither": "pattern" }),
         ),
         cmd_entry(
             "image.convertPrecision", "image", true, true, true,
@@ -388,6 +658,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Create a new empty raster layer or layer group at an optional parent group and stack position.",
             json!({
                 "kind": "'layer'|'group' (default 'layer')",
+                "artboard":"optional frame for top-level group with mask",
                 "name": "string? (1..256 UTF-8 bytes)",
                 "fill": "'transparent'|'white'|'black' (default 'transparent', raster layers only)",
                 "parentId": "string|null? (parent group layer ID or name)",
@@ -615,14 +886,17 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "layer.addAdjustment", "filter", true, true, true,
             "Create a non-destructive Adjustment Layer with built-in white mask and live GEGL/GIMP filter (clippable to layer below).",
             json!({
-                "kind": "'curves'|'levels'|'hue-saturation'|'color-balance'|'brightness-contrast'|'exposure'|'bw-mono'|'vibrance'|'invert'|'color-temperature' (required)",
+                "kind": "'curves'|'levels'|'hue-saturation'|'color-balance'|'brightness-contrast'|'exposure'|'bw-mono'|'vibrance'|'invert'|'color-temperature'|'gradient-map'|'posterize'|'threshold'|'channel-mixer'|'selective-color' (required)",
+                "values":"Mixer matrix of 12 or selective color table of 36 percentages", "relative":"boolean for selective color",
+                "startColor": "string? (#RRGGBB, Gradient Map shadows)",
+                "endColor": "string? (#RRGGBB, Gradient Map highlights)",
                 "name": "string?",
                 "clipToBelow": "bool? (default false)",
                 "afterLayerId": "string? (insert directly above this layer)",
                 "parentId": "string? (optional parent group ID or name)",
                 "position": "int? (stack position inside parent)"
             }),
-            "{ filterId, layerId, dirtyRegions, snapshot }",
+            "{ filterId?, layerId, dirtyRegions, snapshot }",
             json!({ "kind": "exposure", "name": "Highlight Lift", "clipToBelow": true, "afterLayerId": "$activeLayer" }),
         ),
         cmd_entry(
@@ -677,6 +951,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "layer.pastePng", "layer", true, true, false,
             "Import a PNG or raw RGBA file from disk as a new layer (desktop only; external agents use neuralchroma_add_image_layer).",
             json!({ "path": "string (absolute path)", "name": "string?", "x": "int?", "y": "int?", "parentId": "string?", "position": "int?",
+                "linear":"bool? (32-bit raw linear RGBA)",
+                "warpRig": "optional original layer ID, pins and stiffness",
+                "maskMode": "'none'|'inside'|'outside'?",
                 "iccPath": "string? (absolute source ICC profile path)",
                 "raw": "bool?", "bitDepth": "8 | 16 | 32 (float), default 8",
                 "width": "int (1..32768, required for raw)", "height": "int (1..32768, required for raw)" }),
@@ -685,8 +962,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.exportPng", "layer", false, false, false,
-            "Write a layer or mask to PNG or raw pixels. With preserveDepth, deep images export as 32-bit floats for raw or 16-bit samples for PNG.",
-            json!({ "layerId": "string", "path": "string", "mask": "bool?", "asRgba": "bool?", "raw": "bool?", "preserveDepth": "bool?", "bitDepth": "8 | 16 | 32 (float, raw only), default 8" }),
+            "Write a layer or mask to PNG or raw pixels. With selection and raw, return layer-aligned 8-bit selection coverage. With preserveDepth, deep images export as 32-bit floats for raw or 16-bit samples for PNG.",
+            json!({ "layerId": "string", "path": "string", "mask": "bool?", "selection": "bool?", "asRgba": "bool?", "raw": "bool?", "preserveDepth": "bool?", "bitDepth": "8 | 16 | 32 (float, raw only), default 8" }),
             "{ x, y, width, height, path, revision, disabled?, bitDepth? }",
             json!({ "layerId": "$activeLayer", "path": "/tmp/layer.png" }),
         ),
@@ -845,6 +1122,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "text.create", "text", true, true, true,
             "Create a live editable GIMP text layer with full typography controls (font, size, letterSpacing, lineSpacing, boxWidth wrapping, anchor alignment, rotation, and parent group).",
             json!({
+                 "styleRuns":"up to 256 ordered ranges, Unicode scalar start..end, optional font, fontSize, colorHex, bold, italic, underline, strike",
                 "content": "string (1..8192 UTF-8 bytes)",
                 "name": "string?",
                 "font": "string? (use text.listFonts to discover exact installed family names)",
@@ -877,6 +1155,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             "Edit text content, font, size, color, tracking, leading, alignment, or box size of an existing live text layer.",
             json!({
                 "layerId": "string (required)",
+                 "styleRuns":"up to 256 ordered ranges, Unicode scalar start..end, optional font, fontSize, colorHex, bold, italic, underline, strike",
                 "content": "string? (1..8192 UTF-8 bytes)", "font": "string?", "fontSize": "number? (4..1000)", "colorHex": "'#rrggbb'?",
                 "justify": "'left'|'center'|'right'|'fill'?", "letterSpacing": "number? (-200..500 px)", "lineSpacing": "number? (-500..500 px)",
                 "boxMode": "'dynamic'|'fixed'?", "boxWidth": "number?", "boxHeight": "number?", "clearMarkup": "bool? (default true)"
@@ -928,6 +1207,14 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "x": 200, "y": 150, "width": 400, "height": 400, "mode": "replace" }),
+        ),
+        cmd_entry(
+            "select.edge", "selection", true, true, true,
+            "Grow a brush stroke, pick an object by click or box, refine edges locally, or refine hair around the selection.",
+            json!({"kind":"quick|object|refine|hair","points":"array of {x,y}, omit for hair, one or two points for object",
+                "mode":"replace|add|subtract|intersect (quick/object)","size":"int 1..1000","tolerance":"int 0..120",
+                "radius":"int 1..96","instance":"optional base64 coverage for object","mapWidth":"int 1..1536","mapHeight":"int 1..1536"}),
+            "{ dirtyRegions, snapshot }", json!({"kind":"quick","size":32,"points":[{"x":4,"y":7}]}),
         ),
         cmd_entry(
             "select.lasso", "selection", true, true, true,
@@ -982,10 +1269,12 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "select.refine", "selection", true, true, true,
-            "Grow, shrink, or feather the active selection boundary.",
+            "Modify the selection mask without editing layer pixels.",
             json!({
-                "mode": "'feather'|'grow'|'shrink' (required)",
-                "radius": "number (1..200 px, required)"
+                "mode": "'feather'|'grow'|'shrink'|'border'|'smooth'|'transform'",
+                "radius": "number (1..200 px except transform)",
+                "width":"int (transform)", "height":"int (transform)", "angle":"number? (degrees clockwise)",
+                "offsetX":"int?", "offsetY":"int?"
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "mode": "feather", "radius": 8 }),
@@ -1067,6 +1356,12 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({ "layerId": "string" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
+        ),
+        cmd_entry(
+            "channel.fromPng", "selection", true, true, false,
+            "Import a full-size grayscale PNG as a hidden named alpha channel.",
+            json!({"name":"string","path":"absolute path to PNG","spotColor":"#rrggbb?","solidity":"0..100?", "processMode":"cmyk|lab?", "plateSet":"UUID?", "plateIndex":"0..4?"}),
+            "{ channelId, dirtyRegions, snapshot }", json!({"name":"Sky","path":"/tmp/sky.png"}),
         ),
         cmd_entry(
             "mask.fromPng", "mask", true, true, false,
@@ -1164,12 +1459,15 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "hardness": "number (0..1, required)",
                 "opacity": "number? (0.0..1.0, default 1.0)",
                 "pressureToOpacity": "bool (required)",
+                "brushPreset": "optional {sampled:bool, width?:1..1024, height?:1..1024, mask?:base64 Y8 coverage, texture?:{width,height,mask,fixed,repeat,depth,motion}, spacing:0.02..4, angle:-360..360, roundness:5..100, scatter:0..1000, sizeJitter:0..100, opacityJitter:0..100, pressureSize:bool, transfer?:{sizeMin,sizeMid,opacityMin,opacityMid:0..100,tiltAngle,tiltSize:bool}}",
                 "sourceX": "number? (required for clone/heal)", "sourceY": "number? (required for clone/heal)",
                 "sourceLayerId": "string?", "aligned": "bool?", "sampleMerged": "bool?",
                 "coords": "{ x: number, y: number, pressure: 0..1, xtilt?: -1..1, ytilt?: -1..1 }",
                 "dodgeRange": "'shadows'|'midtones'|'highlights'?",
                 "exposure": "number? (1..100)",
-                "rate": "number? (0..100)"
+                "rate": "number? (0..100)", "flow": "number? (0..100 foreground mixing for smudge)",
+                "loadLength":"number? (0..32767 px, 0 for continuous pigment)",
+                "rgbChannel":"'red'|'green'|'blue'? (brush or pencil on RGB pixels, leaves alpha unchanged)"
             }),
             "{ strokeId, dirtyRegions }",
             json!({
@@ -1210,9 +1508,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "layerId": "string (required)",
                 "component": "'layer'|'mask'? (default 'layer')",
-                "operation": "string (required, see session.inventory.liveFilters for availability, e.g. gegl:gaussian-blur, gegl:exposure, gegl:levels, gegl:shadows-highlights, gimp:curves, gimp:color-balance)",
+                "operation": "string (required, see session.inventory.liveFilters for availability, e.g. gegl:gaussian-blur, gegl:exposure, gimp:levels, gegl:shadows-highlights, gimp:curves, gimp:color-balance)",
                 "name": "string?",
-                "properties": "operation-specific parameters using protocol names such as stdDevX and stdDevY"
+                "properties": "operation-specific parameters. gimp:levels accepts inLow, inHigh, outLow, outHigh (0..1), gamma (0.1..10) and levelChannels with optional red, green and blue settings"
             }),
             "{ previewId, dirtyRegions }",
             json!({ "layerId": "$activeLayer", "operation": "gegl:gaussian-blur", "properties": { "stdDevX": 8.0, "stdDevY": 8.0 } }),
@@ -1248,7 +1546,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "filter.revise", "filter", true, true, true,
             "Edit parameters of an already-attached non-destructive live filter on a layer (including Adjustment Layers).",
-            json!({ "layerId": "string (required)", "filterId": "string (required, e.g. 'filter-3')", "properties": "object (required)" }),
+            json!({ "layerId": "string (required)", "filterId": "string (required, e.g. 'filter-3')", "properties": "object?", "opacity":"number? (0..1)", "blendMode":"string?", "direction":"up|down?" }),
             "{ filterId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "filterId": "filter-1", "properties": { "exposure": 0.7 } }),
         ),

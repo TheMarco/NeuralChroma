@@ -25,11 +25,15 @@ const harness = vi.hoisted(() => ({
   refs: [] as Array<{ current: unknown }>, invoke: vi.fn(),
   events: new Map<string, (event: { payload: unknown }) => void>(),
   subscribe: undefined as undefined | (() => void),
+  menu: undefined as undefined | (() => void),
   checkpoint: undefined as undefined | ((tab: TestTab) => void),
   save: undefined as undefined | ((id: string) => Promise<{ ok: boolean }>),
   failure: undefined as undefined | ((command: string, env: Partial<Envelope<unknown>>) => void),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: async () => "/projects/out.xcf", open: vi.fn() }));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
     harness.events.set(name, listener);
@@ -66,6 +70,7 @@ vi.mock("react", async (load) => {
     },
     useEffect(effect: () => void, deps?: unknown[]) {
       if (effect.toString().includes("agent-doc-updated")) harness.subscribe = effect;
+      if (effect.toString().includes("menu-action")) harness.menu = effect;
       react.useEffect(effect, deps);
     },
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
@@ -100,6 +105,7 @@ afterEach(() => {
   harness.events.clear();
   harness.handlers.clear();
   harness.subscribe = undefined;
+  harness.menu = undefined;
   harness.checkpoint = harness.save = undefined;
   harness.failure = undefined;
   harness.invoke.mockReset();
@@ -728,6 +734,7 @@ function clipboardApp(write: boolean, read: string | null) {
       return true;
     }
     if (cmd === "clipboard_read_png") return read;
+    if (cmd === "clipboard_image_size") return null;
     if (cmd === "clipboard_release_png") return;
     if (args.command === "edit.copyToPng") {
       return { ok: true, data: { path: "/clip.png", x: 240, y: 120, width: 32, height: 27 } };
@@ -738,6 +745,54 @@ function clipboardApp(write: boolean, read: string | null) {
   return { copy: harness.handlers.get("copyPixels")!, paste: harness.handlers.get("pastePixels")!,
     readSize: harness.handlers.get("clipboardSize")!, pastes };
 }
+
+it("routes native Copy through the image clipboard and keeps text fields on native text editing", async () => {
+  const { readSize } = clipboardApp(true, null);
+  const editor = { activeElement: { tagName: "CANVAS" }, querySelector: () => null };
+  vi.stubGlobal("document", editor);
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
+  harness.menu!();
+  const action = harness.events.get("menu-action")!;
+  action({ payload: "edit.copy" });
+  await readSize(); // Wait for the clipboard queue.
+  expect(harness.invoke).toHaveBeenCalledWith("doc_command", expect.objectContaining({
+    command: "edit.copyToPng", arguments: expect.objectContaining({ layerId: "original", merged: false, cut: false }),
+  }));
+  expect(harness.invoke).toHaveBeenCalledWith("clipboard_write_png", { path: "/clip.png" });
+  harness.invoke.mockClear();
+  editor.activeElement = { tagName: "TEXTAREA" };
+  action({ payload: "edit.copy" });
+  expect(harness.invoke).toHaveBeenCalledExactlyOnceWith("clipboard_text_action", { cut: false });
+});
+
+it("routes Paste Special from the Mac menu and sends the right coordinates or mask", async () => {
+  const { copy, readSize, pastes } = clipboardApp(true, "/clip.png");
+  harness.seed!.selection = { x: 2, y: 3, width: 16, height: 16, empty: false };
+  vi.stubGlobal("document", { activeElement: { tagName: "CANVAS" }, querySelector: () => null });
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
+  harness.menu!();
+  const action = harness.events.get("menu-action")!;
+  await copy(false, false);
+  action({ payload: "edit.pasteInPlace" });
+  await readSize();
+  expect(pastes[0]).toMatchObject({ x: 240, y: 120 });
+  const paste = harness.handlers.get("pastePixels")!;
+  await paste("inside");
+  await paste("outside");
+  expect(pastes.slice(1).map(({ maskMode, x, y }) => [maskMode, x, y])).toEqual([
+    ["inside", undefined, undefined], ["outside", undefined, undefined],
+  ]);
+});
+
+it("forwards the chosen PNG-8 settings to the worker with the current document identity", async () => {
+  clipboardApp(true, null);
+  harness.invoke.mockResolvedValue({ ok: true, data: { format: "png8", bytes: 42, destPath: "/out.png" } });
+  const web = { maxColors: 14, dither: "fs", transparent: true, palette: "adaptive", ditherAlpha: false, matteHex: "#ffffff" };
+  await harness.handlers.get("export")!({ format: "png8", bitDepth: 8, web });
+  expect(harness.invoke).toHaveBeenCalledWith("doc_command", expect.objectContaining({
+    command: "document.exportImage", document: "A", expectedSession: "W1", arguments: expect.objectContaining({ format: "png8", ...web }),
+  }));
+});
 
 it("checks the current system clipboard size after a successful copy", async () => {
   const { copy, readSize } = clipboardApp(true, null);

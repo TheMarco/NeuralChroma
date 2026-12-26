@@ -202,7 +202,9 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
                   type="button"
                   className="icon-btn"
                   aria-label={`Remove artboard ${ab.name}`}
-                  onClick={() => void onChangeArtboards(artboards.filter((x) => x.id !== ab.id))}
+                  disabled={ab.id.startsWith("group-")}
+                  title={ab.id.startsWith("group-")?"Manage this group in Layers":"Remove frame"}
+                  onClick={() => !ab.id.startsWith("group-") && void onChangeArtboards(artboards.filter((x) => x.id !== ab.id))}
                 >
                   <Trash size={14} aria-hidden="true" />
                 </button>

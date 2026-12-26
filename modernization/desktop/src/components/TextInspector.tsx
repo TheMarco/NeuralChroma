@@ -9,10 +9,24 @@ import {
   TextAlignRight,
   TextT,
 } from "@phosphor-icons/react";
-import { LayerNode } from "../protocol";
+import { LayerNode, type InlineStyle, type TypeRun } from "../protocol";
+import { changeInline, reflowType } from "../utils/inlineType";
+import {
+  TYPE_PRESETS,
+  describeTypePresetChange,
+  findMissingFonts,
+  isFontListReliable,
+  loadFavoriteFonts,
+  persistFavoriteFonts,
+  resolveTypePreset,
+  substituteFontFace,
+  summarizeTypePreset,
+  toggleFavoriteFont,
+} from "../utils/typePresets";
 import { StudioSlider } from "./StudioSlider";
 
 export interface TextUpdatePayload {
+  styleRuns?:TypeRun[];
   layerId: string;
   content?: string;
   font?: string;
@@ -54,6 +68,10 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
 }) => {
   const t = layer.text;
   const [content, setContent] = useState(t?.content ?? "");
+  const [[start,end], setRange] = useState([0,0]);
+  const [inlineError, setInlineError] = useState("");
+  const runs = reflowType(t?.content??"",content,t?.styleRuns??[]);
+  const selected = runs.find(r=>start>=r.start&&start<r.end);
   const [font, setFont] = useState(t?.font ?? "");
   const [fontQuery, setFontQuery] = useState("");
   const [fontListOpen, setFontListOpen] = useState(false);
@@ -131,6 +149,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
 
   useEffect(() => {
     setContent(t?.content ?? "");
+    setRange([0,0]);
     setFont(t?.font ?? "");
     setFontSize(t?.fontSize ?? 48);
     setLineSpacing(t?.lineSpacing ?? 0);
@@ -144,6 +163,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
       t?.boxHeight && t.boxHeight > 0 ? Math.round(t.boxHeight) : Math.max(80, layer.height)
     );
     setColorHex(t?.colorHex ?? "#ffffff");
+    setSubstituteFace("");
   }, [
     layer.id,
     layer.width,
@@ -166,6 +186,25 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
     const list = q ? base.filter((f) => f.toLowerCase().includes(q)) : base;
     return list.slice(0, 48);
   }, [availableFonts, fontQuery]);
+
+  const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteFonts());
+  const [substituteFace, setSubstituteFace] = useState("");
+
+  const fontListReliable = isFontListReliable(availableFonts);
+  const missingFonts = useMemo(
+    () => findMissingFonts(t?.font ?? "", t?.styleRuns ?? [], availableFonts),
+    [t?.font, t?.styleRuns, availableFonts]
+  );
+
+  const toggleFavorite = (face: string) => {
+    setFavorites((prev) => {
+      const next = toggleFavoriteFont(prev, face);
+      persistFavoriteFonts(next);
+      return next;
+    });
+  };
+
+  const currentTypeValues = { lineSpacing, letterSpacing, justify };
 
   const dirty =
     content !== (t?.content ?? "") ||
@@ -205,6 +244,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
     onUpdateText({
       layerId: layer.id,
       content: nextContent,
+      ...(override?.styleRuns !== undefined ? {styleRuns:override.styleRuns} : {}),
       font: (override?.font ?? font) || undefined,
       fontSize: Math.max(4, Math.min(1000, override?.fontSize ?? fontSize)),
       colorHex: override?.colorHex ?? colorHex,
@@ -217,6 +257,12 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
     });
   };
   applyAllRef.current = applyAll;
+  function formatRange(patch:InlineStyle|null) {
+    const styleRuns=changeInline(content,runs,start,end,patch);
+    if(styleRuns.length>256){setInlineError("This layer has reached the limit of 256 text ranges.");return;}
+    setInlineError("");
+    applyAll({styleRuns});
+  }
 
   const flushColorHex = (hex: string) => {
     cancelPendingColorDebounce();
@@ -248,7 +294,7 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
         <span className="typo-badge">Editable Type</span>
       </div>
 
-      {t?.hasMarkup && (
+      {t?.hasMarkup && !t.styleRuns && (
         <p className="field-hint typo-mixed-hint">
           Mixed inline formatting detected — applying typography unifies the layer cleanly.
         </p>
@@ -265,6 +311,10 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
         value={content}
         disabled={busy}
         placeholder="Type your headline or copy…"
+        onSelect={e=>{
+          const el=e.currentTarget;
+          setRange([Array.from(el.value.slice(0,el.selectionStart)).length, Array.from(el.value.slice(0,el.selectionEnd)).length]);
+        }}
         onChange={(e) => setContent(e.target.value)}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -274,6 +324,29 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
         }}
       />
 
+      <p className="meta-dim" style={{margin:"4px 0"}}>Select text above to format individual words.</p>
+      <fieldset disabled={busy||start>=end} style={{display:"flex",gap:4,flexWrap:"wrap",padding:0,border:0,margin:"0 0 8px"}}>
+        {(["bold","italic","underline","strike"] as const).map((key,i)=>
+          <button type="button" key={key} title={key} aria-label={key} aria-pressed={!!selected?.[key]}
+            className="pill-toggle" onMouseDown={e=>e.preventDefault()} onClick={()=>formatRange({[key]:!selected?.[key]})}
+            style={{fontWeight:i===0?800:400,fontStyle:i===1?"italic":"normal",textDecoration:i===2?"underline":i===3?"line-through":"none"}}>
+            {["B","I","U","S"][i]}</button>)}
+        <input type="color" aria-label="Selection color" value={selected?.colorHex??colorHex}
+          style={{width:30,height:26}} onChange={e=>formatRange({colorHex:e.target.value})}/>
+        <button type="button" className="btn btn-secondary" onClick={()=>formatRange(null)}>Clear</button>
+        <select aria-label="Selection font" className="text-input" style={{flex:"1 1 110px",minWidth:0}}
+          value={selected?.font??""} onChange={e=>formatRange({font:e.target.value||undefined})}>
+          <option value="">Layer font</option>
+          {(availableFonts.length?availableFonts:FALLBACK_FONTS).map(f=><option key={f} value={f}>{f}</option>)}
+        </select>
+        <input key={layer.id+"-"+start+"-"+end+"-"+selected?.fontSize} type="number" aria-label="Selection size" min={4} max={1000}
+          className="text-input" style={{width:60}} defaultValue={selected?.fontSize??fontSize}
+          onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur()}} onBlur={e=>{
+            const size=Number(e.target.value);
+            if(size>=4&&size<=1000&&size!==(selected?.fontSize??fontSize))formatRange({fontSize:size});
+          }}/>
+      </fieldset>
+      {inlineError&&<output role="alert">{inlineError}</output>}
       {/* Searchable Font Picker with live preview */}
       <div className="typo-font-picker">
         <button
@@ -311,34 +384,153 @@ export const TextInspector: React.FC<TextInspectorProps> = ({
                   onChange={(e) => setFontQuery(e.target.value)}
                 />
               </div>
+              {favorites.length > 0 && (
+                <div className="typo-font-favorites">
+                  <p className="meta-dim" style={{ margin: "0 0 4px" }}>Favorites</p>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+                    {favorites.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        className={`pill-toggle ${name === font ? "is-active" : ""}`}
+                        title={`Use ${name}`}
+                        aria-label={`Use favorite font ${name}`}
+                        aria-pressed={name === font}
+                        disabled={busy}
+                        style={{ fontFamily: `"${name}", sans-serif` }}
+                        onClick={() => {
+                          setFont(name);
+                          setFontListOpen(false);
+                          setFontQuery("");
+                          applyAll({ font: name });
+                        }}
+                      >
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="typo-font-list scroller" role="listbox" aria-label="Fonts">
                 {fontPool.length === 0 ? (
                   <div className="empty-hint">No matching fonts</div>
                 ) : (
-                  fontPool.map((name) => (
-                    <button
-                      key={name}
-                      type="button"
-                      role="option"
-                      aria-selected={name === font}
-                      className={`typo-font-option ${name === font ? "is-active" : ""}`}
-                      style={{ fontFamily: `"${name}", sans-serif` }}
-                      onClick={() => {
-                        setFont(name);
-                        setFontListOpen(false);
-                        setFontQuery("");
-                        applyAll({ font: name });
-                      }}
-                    >
-                      <span>{name}</span>
-                      <span className="typo-font-sample">Aa</span>
-                    </button>
-                  ))
+                  fontPool.map((name) => {
+                    const isFav = favorites.some((f) => f.toLowerCase() === name.toLowerCase());
+                    return (
+                      <div key={name} style={{ display: "flex", gap: 2, alignItems: "stretch" }}>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={name === font}
+                          className={`typo-font-option ${name === font ? "is-active" : ""}`}
+                          style={{ fontFamily: `"${name}", sans-serif`, flex: "1 1 auto", minWidth: 0 }}
+                          onClick={() => {
+                            setFont(name);
+                            setFontListOpen(false);
+                            setFontQuery("");
+                            applyAll({ font: name });
+                          }}
+                        >
+                          <span>{name}</span>
+                          <span className="typo-font-sample">Aa</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-toggle"
+                          title={isFav ? `Remove ${name} from favorites` : `Save ${name} as a favorite`}
+                          aria-label={isFav ? `Remove ${name} from favorites` : `Save ${name} as a favorite`}
+                          aria-pressed={isFav}
+                          onClick={() => toggleFavorite(name)}
+                        >
+                          {isFav ? "\u2605" : "\u2606"}
+                        </button>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>,
             document.body
           )}
+      </div>
+
+      {fontListReliable && missingFonts.faces.length > 0 && (
+        <div className="field-hint typo-mixed-hint" role="alert" style={{ marginTop: 8 }}>
+          <span>
+            {missingFonts.faces.length === 1 ? "This face" : "These faces"} {" "}
+            {missingFonts.faces.map((face) => `"${face}"`).join(", ")} {" "}
+            {missingFonts.faces.length === 1 ? "is" : "are"} not installed here. Nothing was
+            replaced automatically — pick a substitute for an explicit swap.
+          </span>
+          {missingFonts.faces.map((face) => (
+            <div key={face} style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6 }}>
+              <span
+                className="tabular"
+                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 140 }}
+                title={face}
+              >
+                {face} →
+              </span>
+              <select
+                aria-label={`Substitute face for ${face}`}
+                className="text-input"
+                style={{ flex: "1 1 auto", minWidth: 0 }}
+                value={substituteFace}
+                disabled={busy}
+                onChange={(e) => setSubstituteFace(e.target.value)}
+              >
+                <option value="">Choose substitute…</option>
+                {availableFonts.map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy || !substituteFace}
+                onClick={() => {
+                  const nextSub = substituteFontFace(font || t?.font || "", runs, face, substituteFace);
+                  setFont(nextSub.font);
+                  applyAll({ font: nextSub.font || undefined, styleRuns: nextSub.styleRuns });
+                }}
+              >
+                Substitute
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Compact typesetting presets (relative leading/tracking + alignment) */}
+      <div className="typo-row-controls" role="group" aria-label="Typesetting presets" style={{ flexWrap: "wrap" }}>
+        {TYPE_PRESETS.map((preset) => {
+          const resolved = resolveTypePreset(preset, fontSize);
+          const change = describeTypePresetChange(currentTypeValues, resolved);
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              className="pill-toggle"
+              disabled={busy}
+              title={`${preset.blurb}. Applies ${change}.`}
+              aria-label={`Apply ${preset.label} preset (${change})`}
+              onClick={() => {
+                setLineSpacing(resolved.lineSpacing);
+                setLetterSpacing(resolved.letterSpacing);
+                setJustify(resolved.justify);
+                applyAll({
+                  lineSpacing: resolved.lineSpacing,
+                  letterSpacing: resolved.letterSpacing,
+                  justify: resolved.justify,
+                });
+              }}
+            >
+              {preset.label}
+              <span className="meta-dim"> · {summarizeTypePreset(resolved)}</span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Size, Line Height, Tracking (all click-to-type AND drag-to-scrub!) */}

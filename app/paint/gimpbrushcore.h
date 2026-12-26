@@ -71,6 +71,13 @@ struct _GimpBrushCore
   gdouble            jitter_lut_y[BRUSH_CORE_JITTER_LUTSIZE];
 
   GRand             *rand;
+
+  /* Optional per-dab processing after pressure and subsampling. The callback
+   * owns its scratch buffer and must leave the cached brush mask untouched. */
+  const GimpTempBuf *(*filter_dab) (const GimpTempBuf *mask,
+                                    const GimpCoords  *coords,
+                                    gpointer           data);
+  gpointer            filter_dab_data;
 };
 
 struct _GimpBrushCoreClass

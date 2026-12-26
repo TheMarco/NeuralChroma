@@ -113,6 +113,49 @@ commands! {
 
     "batch.resizeExport" => Denied, Allowed, None, json_allowed, external_file_blocked;
 
+    "document.openFilterMask" => Denied, Denied, None, json_allowed;
+    "filter.mask" => Denied, Denied, None, json_allowed, external_file_blocked;
+    "filter.maskBytes" => Denied, Denied, None;
+    "layer.gradientMap" => Denied, Denied, None, json_allowed;
+    "smart.convert" => Denied, Denied, SetsLastLayer, json_allowed;
+    "document.openSmart" => Denied, Denied, None, json_allowed;
+    "smart.apply" => Denied, Denied, None, json_allowed;
+    "smart.copy" => Denied, Denied, SetsLastLayer, json_allowed;
+    "smart.rasterize" => Denied, Denied, None, json_allowed;
+    "smart.resize" => Denied, Denied, None, json_allowed;
+    "smart.attach" => Denied, Denied, None, json_allowed, external_file_blocked;
+    "smart.bytes" => Denied, Denied, None;
+    "path.geometry" => Denied, Denied, None, json_allowed;
+    "path.edit" => LayerWrite, Allowed, None, json_allowed;
+    "path.vectorMask" => LayerWrite, Allowed, None, json_allowed;
+    "text.style" => LayerWrite, Allowed, None, json_allowed;
+    "filter.applyStack" => LayerWrite, Allowed, None, json_allowed;
+    "document.exportComp" => Denied, Allowed, None, json_allowed, external_file_blocked;
+    "paint.captureTip" => Denied, Denied, None, json_allowed;
+    "paint.exportAbr" => Denied, Allowed, None, json_allowed, external_file_blocked;
+    "text.onPath" => LayerWrite, Allowed, None, json_allowed;
+    "layer.artboard" => LayerWrite, Allowed, None, json_allowed;
+    "image.plates" => LayerWrite, Allowed, None, json_allowed;
+    "layer.reviseMix" => LayerWrite, Allowed, None, json_allowed;
+    "smart.link" => Denied, Denied, None, json_allowed, external_file_blocked;
+    "document.exportRegion" => Denied, Allowed, None, json_allowed, external_file_blocked;
+    "document.slices" => LayerWrite, Allowed, None, json_allowed;
+    "document.layerComp" => DocumentWrite, Allowed, None, json_allowed;
+    "image.applyImage" => Denied, Denied, None, json_allowed;
+    "image.calculations" => Denied, Denied, None, json_allowed;
+    "layer.fillSource" => LayerWrite, Allowed, SetsLastLayer, json_allowed;
+    "layer.fillTile" => Denied, Denied, None, json_allowed;
+    "document.historySnapshot" => Denied, Denied, None, json_allowed;
+    "layer.retouch" => LayerWrite, Allowed, None, json_allowed;
+    "layer.applyRetarget" => Denied, Allowed, None, json_allowed, external_file_blocked;
+    "document.duplicate" => Denied, Denied, None, json_allowed;
+    "layer.copyFromDocument" => Denied, Denied, SetsLastLayer, json_allowed;
+    "image.setColorTable" => DocumentWrite, Allowed, None, json_allowed;
+    "image.trim" => DocumentWrite, Allowed, None, json_allowed;
+    "select.save" => LayerWrite, Allowed, None, json_allowed;
+    "select.load" => LayerWrite, Allowed, None, json_allowed;
+    "channel.manage" => LayerWrite, Allowed, None, json_allowed;
+    "select.reselect" => LayerWrite, Allowed, None, json_allowed;
     "document.create" => Denied, Denied, None, json_allowed;
     "document.open" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "document.importImage" => Denied, Allowed, None, json_allowed, external_file_blocked;
@@ -135,6 +178,7 @@ commands! {
     "image.flatten" => DocumentWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "image.crop" => DocumentWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "image.histogram" => ReadOnly, Allowed, None, json_allowed;
+    "image.previewIndexed" => ReadOnly, Allowed, None, json_allowed;
 
     "edit.copyToPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
 
@@ -169,6 +213,7 @@ commands! {
 
     "select.byRange" => LayerWrite, Allowed, None, json_allowed;
 
+    "channel.fromPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "mask.fromPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
 
     "layer.rename" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
@@ -208,6 +253,7 @@ commands! {
     "select.fromLayerAlpha" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "select.clearPixels" => LayerWrite, Allowed, None, json_allowed;
     "select.contiguous" => LayerWrite, Allowed, None, json_allowed;
+    "select.edge" => LayerWrite, Allowed, None, json_allowed;
     "select.lasso" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "select.refine" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "select.all" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
