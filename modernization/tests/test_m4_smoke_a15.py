@@ -61,6 +61,11 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
         env = os.environ.copy()
         env["HOME"] = str(clean_home)
         env["XDG_CONFIG_HOME"] = str(clean_cfg)
+        shared = root / "shared"
+        shared.mkdir()
+        (shared / "workspace-prefs.json").write_text("stable profile sentinel")
+        env["GIMP_NEXT_CONFIG_DIR"] = str(shared)
+        env["GIMP_NEXT_CHANNEL"] = "stable"
         env["XDG_CACHE_HOME"] = str(root / "clean-cache")
         env["GIMP3_DIRECTORY"] = str(root / "isolated-gimp-next-profile")
         # Ensure zero implicit network access via proxy vars
@@ -151,6 +156,10 @@ def run_a15_w1_smoke(worker_bin: Path, desktop_bin: Path | None) -> None:
             _, err = app.communicate(timeout=5)
             assert err == b"", f"Desktop binary stderr under clean profile: {err!r}"
             assert tree_digest(stock_gimp_dir) == stock_before, "Desktop binary touched stock GIMP profile"
+            if env.get("NC_VERIFY_WORKDAY") == "1":
+                assert {p.name for p in shared.iterdir()} == {"workspace-prefs.json", "channel-workday"}
+                assert (shared / "workspace-prefs.json").read_text() == "stable profile sentinel"
+                assert any((shared / "channel-workday").iterdir()), "Workday profile was not initialized"
 
     print("A15_W1_W3_OFFLINE_CLEAN_PROFILE_SMOKE_PASS")
 

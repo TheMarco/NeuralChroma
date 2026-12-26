@@ -9,11 +9,27 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
+export MACOSX_DEPLOYMENT_TARGET=15.0
 VERSION="1.5.3"
+DISPLAY_NAME=NeuralChroma
+BUNDLE_ID=org.neuralchroma.studio
+XCF_RANK=Owner
+WORKDAY_RUNTIME="${2:-}"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
-APP_DIR="${OUT_DIR}/NeuralChroma.app"
+if [[ -n "$WORKDAY_RUNTIME" ]]; then
+  [[ -f "$WORKDAY_RUNTIME" && "$ARCH" == arm64 ]] || { echo "Expected a macOS arm64 Workday runtime archive" >&2; exit 1; }
+  REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || { echo "Workday requires a clean checkout" >&2; exit 1; }
+  VERSION=1.5.4
+  DISPLAY_NAME="NeuralChroma Workday"
+  BUNDLE_ID=org.neuralchroma.studio.workday
+  XCF_RANK=Alternate
+  mkdir -p "$BUILD_DIR/release"
+  OUT_DIR="$(mktemp -d "$BUILD_DIR/release/workday-${REVISION:0:10}.XXXXXX")"
+fi
+APP_DIR="${OUT_DIR}/${DISPLAY_NAME}.app"
 DESKTOP_DIR="${REPO_ROOT}/modernization/desktop"
 
 echo "==> [1/6] Building zero-GTK gimp-next-worker in ${BUILD_DIR}"
@@ -27,15 +43,20 @@ fi
 echo "    Verified zero GTK/GDK3 linkage in ${WORKER_SRC}"
 
 echo "==> [2/6] Building optimized release Tauri 2 desktop binary"
-(cd "${DESKTOP_DIR}" && pnpm tauri build --no-bundle)
-DESKTOP_SRC="${DESKTOP_DIR}/src-tauri/target/release/gimp-next-desktop"
+if [[ -n "$WORKDAY_RUNTIME" ]]; then
+  (cd "$DESKTOP_DIR" && pnpm build && cd src-tauri && cargo build --locked --profile workday --features tauri/custom-protocol,workday --bin gimp-next-desktop)
+  DESKTOP_SRC="$DESKTOP_DIR/src-tauri/target/workday/gimp-next-desktop"
+else
+  (cd "${DESKTOP_DIR}" && pnpm tauri build --no-bundle)
+  DESKTOP_SRC="${DESKTOP_DIR}/src-tauri/target/release/gimp-next-desktop"
+fi
 if [[ ! -f "${DESKTOP_SRC}" ]]; then
   echo "ERROR: Release binary missing at ${DESKTOP_SRC}" >&2
   exit 1
 fi
 
 echo "==> [3/6] Assembling self-contained ${APP_DIR}"
-rm -rf "${OUT_DIR}"
+if [[ -z "$WORKDAY_RUNTIME" ]]; then rm -rf "${OUT_DIR}"; fi
 mkdir -p \
   "${APP_DIR}/Contents/MacOS" \
   "${APP_DIR}/Contents/Frameworks" \
@@ -48,7 +69,7 @@ chmod 755 "${APP_DIR}/Contents/MacOS/gimp-next-desktop" "${APP_DIR}/Contents/Mac
 
 if [[ -f "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" ]]; then
   echo "==> Compiling native Apple Vision / Metal helper (neuralchroma-macos-helper)"
-  swiftc -O -framework Vision -framework CoreImage -framework CoreGraphics -framework ImageIO -framework AppKit \
+  swiftc -target "$ARCH-apple-macosx15.0" -O -framework Vision -framework CoreImage -framework CoreGraphics -framework ImageIO -framework AppKit \
     "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" \
     -o "${BUILD_DIR}/modernization/neuralchroma-macos-helper"
   cp "${BUILD_DIR}/modernization/neuralchroma-macos-helper" "${APP_DIR}/Contents/MacOS/neuralchroma-macos-helper"
@@ -71,6 +92,9 @@ for rel in "${GIMP_LIBS[@]}"; do
   chmod 755 "${APP_DIR}/Contents/Frameworks/${base}"
 done
 
+if [[ -n "$WORKDAY_RUNTIME" ]]; then
+  python3 "$REPO_ROOT/modernization/packaging/workday.py" runtime "$WORKDAY_RUNTIME" "$APP_DIR"
+else
 # Copy GEGL and Babl plugin modules into Contents/Resources/{gegl,babl}-modules
 # (no dots in folder names so Apple codesign never mistakes them for nested bundles)
 GEGL_MOD_DIR="$(pkg-config --variable=pluginsdir gegl-0.4 2>/dev/null || true)"
@@ -89,9 +113,11 @@ if [[ -d "${BABL_PREFIX}/babl-0.1" ]]; then
   cp -R "${BABL_PREFIX}/babl-0.1/"*.dylib "${APP_DIR}/Contents/Resources/babl-modules/" 2>/dev/null || true
 fi
 
+fi
+
 # Recursively bundle all non-system (Homebrew / build-tree) dylibs into Contents/Frameworks
 # so NeuralChroma.app runs on clean macOS machines with zero Homebrew dependencies installed.
-python3 - "${APP_DIR}" "${BUILD_DIR}" <<'PY'
+python3 - "${APP_DIR}" "${BUILD_DIR}" "$WORKDAY_RUNTIME" <<'PY'
 import os, shutil, subprocess, sys
 from pathlib import Path
 
@@ -121,6 +147,8 @@ def list_deps(macho: Path):
     return deps
 
 def resolve_dep(dep: str, parent: Path):
+    if sys.argv[3]:
+        raise SystemExit(f"Dependency missing from the pinned Workday runtime: {dep} for {parent.name}")
     if os.path.isfile(dep):
         return Path(os.path.realpath(dep))
     if dep.startswith("@rpath/"):
@@ -225,36 +253,8 @@ cp "${REPO_ROOT}/modernization/packaging/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Con
 cp "${REPO_ROOT}/modernization/packaging/RECOVERY_AND_COMPATIBILITY_GUIDE.md" "${APP_DIR}/Contents/Resources/RECOVERY_AND_COMPATIBILITY_GUIDE.md"
 cp "${REPO_ROOT}/modernization/packaging/PLATFORM_LIMITATIONS.md" "${APP_DIR}/Contents/Resources/PLATFORM_LIMITATIONS.md"
 
-# Compute actual minimum macOS version required across desktop, worker, helper, and bundled dylibs
-ACTUAL_MIN_MACOS="$(python3 - "${APP_DIR}" <<'PY'
-import re, subprocess, sys
-from pathlib import Path
-
-app_dir = Path(sys.argv[1])
-targets = [
-    app_dir / "Contents/MacOS/gimp-next-desktop",
-    app_dir / "Contents/MacOS/gimp-next-worker",
-]
-helper = app_dir / "Contents/MacOS/neuralchroma-macos-helper"
-if helper.is_file():
-    targets.append(helper)
-fw = app_dir / "Contents/Frameworks"
-if fw.is_dir():
-    targets.extend(sorted(fw.glob("*.dylib")))
-
-best = (13, 0)
-for t in targets:
-    if not t.is_file():
-        continue
-    out = subprocess.check_output(["otool", "-l", str(t)], text=True, stderr=subprocess.DEVNULL)
-    for m in re.finditer(r"minos\s+(\d+)\.(\d+)", out):
-        v = (int(m.group(1)), int(m.group(2)))
-        if v > best:
-            best = v
-print(f"{best[0]}.{best[1]}")
-PY
-)"
-echo "    Detected actual minimum macOS requirement across bundle: macOS ${ACTUAL_MIN_MACOS}"
+ACTUAL_MIN_MACOS="$(python3 "$REPO_ROOT/modernization/packaging/check_macos.py" "$APP_DIR")"
+echo "    Checked the deployment target across executables, frameworks and plug-ins"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -264,17 +264,17 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>NeuralChroma</string>
+  <string>${DISPLAY_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>gimp-next-desktop</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>org.neuralchroma.studio</string>
+  <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>NeuralChroma</string>
+  <string>${DISPLAY_NAME}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -293,7 +293,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
       <key>CFBundleTypeRole</key>
       <string>Editor</string>
       <key>LSHandlerRank</key>
-      <string>Owner</string>
+      <string>${XCF_RANK}</string>
       <key>CFBundleTypeExtensions</key>
       <array>
         <string>xcf</string>
@@ -343,6 +343,12 @@ SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 ENTITLEMENTS="${REPO_ROOT}/modernization/packaging/entitlements.plist"
 NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
 
+if [[ -n "$WORKDAY_RUNTIME" ]]; then
+  SIGNING_IDENTITY=-
+  NOTARY_PROFILE=""
+  export NC_VERIFY_WORKDAY=1
+fi
+
 submit_for_notarization() {
   if [[ -n "${APPLE_NOTARY_KEYCHAIN:-}" ]]; then
     set -- "$@" --keychain "${APPLE_NOTARY_KEYCHAIN}"
@@ -388,6 +394,14 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
   python3 "${REPO_ROOT}/modernization/tests/test_m4_smoke_a15.py" \
   "${APP_DIR}/Contents/MacOS/gimp-next-worker" \
   "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
+
+if [[ -n "$WORKDAY_RUNTIME" ]]; then
+  codesign --verify --deep --strict "$APP_DIR"
+  [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" && "$(git -C "$REPO_ROOT" rev-parse HEAD)" == "$REVISION" ]] || { echo "Source changed during build" >&2; exit 1; }
+  python3 "$REPO_ROOT/modernization/packaging/workday.py" tour "$APP_DIR" "$REVISION"
+  echo "Workday ready at $OUT_DIR"
+  exit 0
+fi
 
 echo "==> [6/6] Archiving tarball, drag-to-Applications .dmg, SHA256SUMS.txt, and RELEASE_BOM.json"
 if [[ -n "${NOTARY_PROFILE}" && "${SIGNING_IDENTITY}" != "-" ]]; then

@@ -1,12 +1,19 @@
 # Photoshop workflows in NeuralChroma
 
-**Mac desktop • 1.5.3 local Workday build · 37 workflows**
+**Mac desktop • 1.5.4-workday.1 · 37 workflows**
 
 The most consequential gap is **what stays editable after a PSD comes back from a collaborator**. A design can look right when opened and still have lost its type, adjustments or source artwork. For a job that needs an editable Photoshop handoff, keep the original PSD, save your NeuralChroma master as XCF, and inspect an exported copy before delivery.
 
 This guide covers the NeuralChroma desktop editor. **Available** means the named workflow can be completed here, subject to the limits in the row. **Partial** identifies a specific missing step or transfer limitation. **External** requires another application. **Out of scope** identifies Adobe-hosted services excluded from the standalone editor. Adobe links describe the corresponding Photoshop tools.
 
 ## Workday update
+
+This build has a separate application identity and profile, including plug-ins, preferences, recovery and Local Versions. It skips the public updater. Use a new Workday build to update it.
+
+Project packages preserve source names with numbered prefixes. The manifest records the source ID and referencing layers, including group names. Use the supplied map to relink same-named files. After a canvas change, partially visible slices are clipped and wholly off-canvas slices are left out of the current layout. Undo the change to recover the previous layout.
+
+Movie previews and MP4 exports show progress and can be canceled. Media inspection times out after 30 seconds per file. Rendering has a three-minute limit for previews and one hour for exports. Export keeps existing files intact.
+
 
 ### Protect the document
 
@@ -71,7 +78,7 @@ Other returned PSDs retained a gradient in an artboard, a solid fill with a vect
 | --- | --- | --- |
 | Layered PSD and PSB | Partial | Exchange groups, masks, clipping, common blend data, horizontal type with supported inline formats, embedded Smart Objects, solid and gradient fills, compound vector contours and supported artboards. Complex type, other shapes and unknown effects may use cached pixels or be omitted. Some files open as a composite. [File formats](https://helpx.adobe.com/photoshop/desktop/save-and-export/export-files-to-different-formats/image-file-formats-supported-in-photoshop.html) |
 | High-bit-depth interchange | Partial | Read and write layered 8-, 16- and 32-bit files. Floating-point RGB and grayscale pixel layers can keep negative and above-white samples. Masks and previews have lower precision. Confirm the document profile and check HDR effects separately. [Photoshop color modes](https://helpx.adobe.com/photoshop/desktop/adjust-color/choose-colors/color-modes-in-photoshop.html) |
-| Embedded and shared Smart Objects | Partial | Convert layers, make shared or independent copies, replace contents and manually refresh a linked XCF, PNG, JPEG, WebP or TIFF. Embed cached contents converts every shared instance even when the linked file is offline. Native instances support rotation and four-corner perspective within their bounds. PSD/PSB supports embedded PSD, PSB, PNG and JPEG up to 32 MiB per source. Arbitrary meshes and external Photoshop file links do not round-trip. [Smart Objects](https://helpx.adobe.com/photoshop/desktop/create-manage-layers/smart-objects/smart-objects-overview-and-benefits.html) |
+| Embedded and shared Smart Objects | Partial | Convert layers, make shared or independent copies, replace contents and manually refresh a linked XCF, PNG, JPEG, WebP or TIFF. Native Smart Objects can store up to 128 MiB per cached XCF source, including linked files. Embed cached contents converts every shared instance even when the linked file is offline. Native instances support rotation and four-corner perspective within their bounds. PSD/PSB supports embedded PSD, PSB, PNG and JPEG up to 32 MiB per source. Arbitrary meshes and external Photoshop file links do not round-trip. [Smart Objects](https://helpx.adobe.com/photoshop/desktop/create-manage-layers/smart-objects/smart-objects-overview-and-benefits.html) |
 | Smart Filters | Partial | Save local stacks of up to 32 filters and add them in one undo step. Copy a stack from another layer and optionally scale its filter mask to the destination. Mask, reorder, blend or hide filters. PSD/PSB support includes Gaussian Blur, Motion Blur, Unsharp Mask, Median, High Pass, Invert, Minimum, Maximum, Mosaic, Levels, Curves, Brightness/Contrast, Posterize and single-cutoff Threshold. Custom percentiles become Median. Mosaic cells become square. [Smart Filters](https://helpx.adobe.com/photoshop/desktop/effects-filters/smart-filters/apply-and-manage-smart-filters.html) |
 | Adjustment layers | Partial | Fifteen types use the live composite below and a mask. Channel Mixer has three output rows and constants. Selective Color has nine ranges and relative or absolute corrections. Both read and write PSD adjustment blocks. Their rendering can differ from Photoshop. White Balance is XCF-only. Gradient Map uses two colors. [Adjustment options](https://helpx.adobe.com/photoshop/desktop/create-manage-layers/color-adjustment-fill-layers/adjustment-layers-options.html) |
 | Fill layers | Available | Layer → New Fill Layer provides editable solid colors, linear and radial gradients, and patterns. XCF saves the recipe. PSD/PSB can preserve solid and supported gradient fills. Pattern fills use rendered pixels. [Fill layers](https://helpx.adobe.com/photoshop/desktop/create-manage-layers/color-adjustment-fill-layers/create-fill-layers.html) |
@@ -129,7 +136,7 @@ Other returned PSDs retained a gradient in an artboard, a solid fill with a vect
 
 ## What is already covered
 
-The current Mac build includes configurable indexed color and dithering, an editable palette, PNG-8 previews, image data on the system clipboard, Paste Special, Duplicate, Trim, Revert, cross-document layer copying, style copy and paste, Repeat Live Filter, Quick Export, Reselect and Transform Selection. These are existing capabilities. The gaps above concern the specific additional behaviors described in each row.
+The current Mac build includes configurable indexed color and dithering, an editable palette, PNG-8 previews, image data on the system clipboard, Paste Special, Duplicate, Trim, Revert, cross-document layer copying, style copy and paste, Repeat Last Filter, Quick Export, Reselect and Transform Selection. These are existing capabilities. The gaps above concern the specific additional behaviors described in each row.
 
 ## Brush compatibility and test scope
 
@@ -146,6 +153,8 @@ The PSD additions use the [Adobe file format specification](https://www.adobe.co
 - [Native regression cases](tests/test_v121_regressions.py) · [Transform and brush tests](desktop/src/__tests__/productionTools.test.tsx)
 - [Path and style links](adapter/gimp_next_design.inc) · [Editable lettering and boards](adapter/gimp_next_layout.inc) · [Plate editing](adapter/gimp_next_print.inc) · [Color adjustments](adapter/gimp_next_color_mix.inc)
 - [PSD adjustments](desktop/src-tauri/src/psd_adjust.rs) · [Placed files](desktop/src-tauri/src/psd_placed.rs) · [Smart Filters](desktop/src-tauri/src/psd_effects.rs)
+
+The [Photoshop return fixtures](fixtures/photoshop-returned/README.md) document how to repeat the saved-file checks. They run during the native integration tests without the Photoshop application.
 
 ## Evidence in this checkout
 

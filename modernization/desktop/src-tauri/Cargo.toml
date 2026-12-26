@@ -10,6 +10,8 @@ workday = []
 
 [profile.workday]
 inherits = "release"
+# Avoid malformed stripped host proc-macro dylibs on newer Apple linkers.
+strip = "none"
 
 [lib]
 name = "gimp_next_desktop_lib"

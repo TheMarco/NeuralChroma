@@ -1,6 +1,6 @@
 # NeuralChroma 1.5.3 — Platform Support, Feature Matrix & Published Limitations
 
-**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, zero upstream GIMP C/C++ source files modified; narrow Meson build hooks only) · **Desktop shell:** Tauri 2 (`1.5.3`, `org.neuralchroma.studio`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
+**Engine baseline:** GIMP 3.2.8 (`upstream/gimp-3.2.8`, four patched source and header files in `app/paint` plus Meson build hooks) · **Desktop shell:** Tauri 2 (stable `org.neuralchroma.studio` and Workday `org.neuralchroma.studio.workday`) + React/TypeScript/WebGL2 + thin Rust host + zero-GTK C worker (`gimp-next-worker`, Protocol v1).
 
 ## 1. Platform & WebView Support Matrix
 
@@ -24,7 +24,7 @@
 ## 3. Frozen Persisted Schemas & Upgrade / Downgrade Policy (M8)
 
 All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` (JSON Schema Draft 2020-12):
-1. `protocol-v1.schema.json` (120 commands, verified live against `session.commands`, Rust allowlist, and 100% `neuralchroma_describe_command` schema coverage)
+1. `protocol-v1.schema.json` (171 commands, verified live against `session.commands`, Rust allowlist, and 100% `neuralchroma_describe_command` schema coverage)
 2. `workspace-prefs-v1.schema.json` (`schemaVersion: 1`, theme, locale `system|en|es|de`, dock layout, recents)
 3. `export-recipe-v1.schema.json` (W3/A06 recipes with explicit native ID binding & portable JSON export)
 4. `recovery-manifest-v1.schema.json` (W5 SHA-256 verified generation checkpoints & external-save detection)

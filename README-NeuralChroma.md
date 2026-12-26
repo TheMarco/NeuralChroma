@@ -1,6 +1,6 @@
-# NeuralChroma — The AI-Age Image Studio (v1.5.3)
+# NeuralChroma — The AI-Age Image Studio (stable 1.5.3 and Workday 1.5.4-workday.1)
 
-**NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, **zero upstream GIMP C/C++ source files modified**).
+**NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, with changes in `app/paint/gimpbrushcore.{c,h}` and `app/paint/gimppaintcore.{c,h}`).
 
 ## License — GNU GPLv3+ (`GPL-3.0-or-later`)
 
@@ -12,7 +12,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 ## Highlights
 
 - **Universal AI & MCP Studio (`stdio` + Streamable HTTP / SSE)** — Connect **Hedra**, **Magnific / Freepik**, **Higgsfield**, **Scenario**, **Fal.ai**, **Replicate**, local **ComfyUI**, or any custom MCP server via quick-add templates or pasting standard `mcpServers` JSON. Automatically discovers `tools/list` schemas into dynamic studio forms with 1-click **Canvas Source Binders** (*Full Canvas*, *Active Layer*, *Selection Crop*, *Selection Mask*, *Disk File*), registers every discovered tool inside the **`⌘K` Command Palette**, and returns generated images non-destructively as a **New Layer**, **Masked Layer at Selection**, or **New Document**.
-- **Zero-GTK Persistent GIMP 3.2.8 C Worker** (`120` atomic Protocol v1 commands with 100% MCP schema coverage, `100%` native `.xcf` roundtrip up to 32-bit float with embedded ICC profiles, plus 8/16-bit layered `.psd`/`.psb` read & write).
+- **Zero-GTK Persistent GIMP 3.2.8 C Worker** supports 171 Protocol v1 commands, XCF up to 32-bit float, and layered PSD/PSB interchange at 8, 16 and 32 bits. See [Photoshop workflow coverage](modernization/photoshop-workflow-coverage.md) for editable features and limits.
 - **60 FPS WebGL2 Studio Viewport** with interactive bounding-box resize & corner rotation handles, pixel-alpha hit-testing, direct on-canvas live typography editing, Freehand Lasso (`L`), and WebGL2 `SCISSOR_TEST` Before/After Split-Screen Wipe (`\`).
 - **Pro Color Studio** with continuous 360° Hue Wheel + live harmony pins, 2D Spectrum Box, multi-space tonal gradient sliders (`OKLCH`, `HSB`, `RGB`, `HSL`, `CMYK`), split before/after comparison, WCAG contrast badge, and Cinema / Studio / Portrait / UI Pro / Saved swatch libraries.
 - **10 Live Non-Destructive GEGL Effects** (`Exposure`, `White Balance`, `Hue & Chroma`, `Shadows & Highlights`, `Tone Curve`, `Levels`, `Gaussian Blur`, `Drop Shadow`, `Sharpen`, `Lens Vignette`) with Lightroom color-graded sliders.
@@ -21,12 +21,19 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 ## Build & Verify (macOS Apple Silicon)
 
 ```bash
-# 1. Run full Meson modernization test suite (13 suites)
+# 1. Run full Meson modernization test suite
 meson test -C _build-ref --suite modernization
 
-# 2. Run Rust Tauri host & MCP integration test suite (87 tests)
-cargo test --manifest-path modernization/desktop/src-tauri/Cargo.toml
+# 2. Run Rust Tauri host & MCP integration test suite
+cargo test --locked --manifest-path modernization/desktop/src-tauri/Cargo.toml
 
-# 3. Build, sign & verify standalone NeuralChroma.app + SHA256SUMS + BOM
+# 3. Run frontend checks
+(cd modernization/desktop && pnpm install --frozen-lockfile && pnpm test && pnpm build)
+
+# 4. Build, sign & verify standalone NeuralChroma.app + SHA256SUMS + BOM
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
+
+## Workday on an Apple silicon Mac
+
+Follow the [clean build instructions](modernization/packaging/WORKDAY.md). The local build is separately identified and does not use the stable updater. Its [guided tour](modernization/fixtures/workday/Start-Here.md), sample documents and [Photoshop examples](modernization/fixtures/photoshop-returned/README.md) are versioned with the code.
