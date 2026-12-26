@@ -24,7 +24,7 @@
 ## 3. Frozen Persisted Schemas & Upgrade / Downgrade Policy (M8)
 
 All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` (JSON Schema Draft 2020-12):
-1. `protocol-v1.schema.json` (171 commands, verified live against `session.commands`, Rust allowlist, and 100% `neuralchroma_describe_command` schema coverage)
+1. `protocol-v1.schema.json` (168 native commands verified against `session.commands` and the Rust allowlist. Four additional Vision commands run in the desktop host)
 2. `workspace-prefs-v1.schema.json` (`schemaVersion: 1`, theme, locale `system|en|es|de`, dock layout, recents)
 3. `export-recipe-v1.schema.json` (W3/A06 recipes with explicit native ID binding & portable JSON export)
 4. `recovery-manifest-v1.schema.json` (W5 SHA-256 verified generation checkpoints & external-save detection)

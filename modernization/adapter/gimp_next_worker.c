@@ -1870,6 +1870,9 @@ read_display_rect (Request             *r,
                    const GeglRectangle *rect,
                    gdouble              scale)
 {
+  /* read_rect publishes the reply length only after a successful read.
+   * Display tiles are always tightly packed RGBA8, even on a cache hit. */
+  const gsize bytes = (gsize) rect->width * rect->height * 4;
   GQueue    *tiles = &r->worker->fit_tiles;
   GimpImage *image = r->doc->image;
   gboolean   cache = scale <= 0.5 && rect->width <= 256 && rect->height <= 256;
@@ -1881,7 +1884,7 @@ read_display_rect (Request             *r,
 
         if (tile->image == image && tile->scale == scale && gegl_rectangle_equal (&tile->rect, rect))
           {
-            memcpy (r->pixels, tile->pixels, r->length);
+            memcpy (r->pixels, tile->pixels, bytes);
             g_queue_unlink (tiles, it);
             g_queue_push_head_link (tiles, it);
             return;
@@ -1895,11 +1898,11 @@ read_display_rect (Request             *r,
 
       if (tiles->length >= 60)
         g_free (g_queue_pop_tail (tiles));
-      tile = g_malloc (sizeof (*tile) + r->length);
+      tile = g_malloc (sizeof (*tile) + bytes);
       tile->image = image;
       tile->rect = *rect;
       tile->scale = scale;
-      memcpy (tile->pixels, r->pixels, r->length);
+      memcpy (tile->pixels, r->pixels, bytes);
       g_queue_push_head (tiles, tile);
     }
 }
