@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::movie_process::{Job, Registration};
 use serde::Deserialize;
+use std::time::Duration;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -37,28 +39,30 @@ struct Media {
     duration: f64,
     audio: bool,
 }
-fn inspect(path: &str, kind: &str) -> Result<Media, String> {
+fn inspect(job: &Job, path: &str, kind: &str) -> Result<Media, String> {
     let file = Path::new(path);
     if !file.is_absolute() || !file.is_file() || !matches!(kind, "video" | "audio") {
         return Err("Choose a local video or audio file.".into());
     }
-    let output = binary("ffprobe")?
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-format_whitelist",
-            "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,flac,ogg,mp3,aiff,aac",
-            "-show_entries",
-            "format=duration:stream=codec_type",
-            "-of",
-            "json",
-            "-i",
-        ])
-        .arg(file)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = job.run(
+        binary("ffprobe")?
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-format_whitelist",
+                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,flac,ogg,mp3,aiff,aac",
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(file),
+        Duration::from_secs(30),
+        None,
+    )?;
     if !output.status.success() {
         return Err(format!(
             "Could not inspect {}. Check the format and file location.",
@@ -88,12 +92,21 @@ fn inspect(path: &str, kind: &str) -> Result<Media, String> {
 
 #[tauri::command]
 pub(crate) async fn movie_probe(path: String, kind: String) -> Result<f64, String> {
-    tauri::async_runtime::spawn_blocking(move || inspect(&path, &kind).map(|m| m.duration))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect(&Job::default(), &path, &kind).map(|m| m.duration)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn render(p: Project, dest: Option<String>) -> Result<String, String> {
+fn render(
+    p: Project,
+    dest: Option<String>,
+    job: &Job,
+    progress: &dyn Fn(u8),
+) -> Result<String, String> {
+    let op = job.operation()?;
+    progress(0);
     let even = |n: u32| (32..=4096).contains(&n) && n % 2 == 0;
     if !even(p.width)
         || !even(p.height)
@@ -103,7 +116,7 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
     {
         return Err("Add video and choose a supported frame size and rate.".into());
     }
-    let tmp = if let Some(ref path) = dest {
+    let stage = if let Some(ref path) = dest {
         let path = Path::new(path);
         if !path.is_absolute()
             || path.exists()
@@ -113,12 +126,11 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
         {
             return Err("Choose a new MP4 filename. Existing movies are kept intact.".into());
         }
-        tempfile::tempdir_in(path.parent().ok_or("Choose a movie folder")?)
+        super::ExportStage::new(path.parent().ok_or("Choose a movie folder")?, "mp4")?
     } else {
-        tempfile::tempdir()
-    }
-    .map_err(|e| e.to_string())?;
-    let file = tmp.path().join("sequence.mp4");
+        super::ExportStage::create(&std::env::temp_dir(), "mp4")?
+    };
+    let file = &stage.path;
     let ratio = if dest.is_some() {
         1.0
     } else {
@@ -142,7 +154,7 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
     let mut n = 0;
     let mut music = 0;
     for (i, c) in p.clips.iter().enumerate() {
-        let media = inspect(&c.path, &c.kind)?;
+        let media = inspect(job, &c.path, &c.kind)?;
         let len = c.end - c.start;
         if !(0.039..=600.).contains(&len)
             || !(0.0..=media.duration).contains(&c.start)
@@ -226,8 +238,11 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
     } else {
         total.min(30.)
     };
-    let result = ff
-        .args([
+    let result = job.run(
+        ff.args([
+            "-nostats",
+            "-progress",
+            "pipe:1",
             "-filter_complex",
             &filters.join(";"),
             "-map",
@@ -251,9 +266,10 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
             "-movflags",
             "+faststart",
         ])
-        .arg(&file)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .arg(file),
+        Duration::from_secs(if dest.is_some() { 3600 } else { 180 }),
+        Some((limit, progress)),
+    )?;
     if !result.status.success() {
         return Err(format!(
             "Video render failed. {}",
@@ -264,7 +280,10 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
         ));
     }
     if let Some(path) = dest {
-        std::fs::hard_link(file, &path).map_err(|e| format!("Could not save MP4. {e}"))?;
+        if !op.publish_new(&stage, Path::new(&path))? {
+            return Err("Another file appeared at the destination. Choose a new MP4 name.".into());
+        }
+        progress(100);
         Ok(path)
     } else {
         if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
@@ -272,10 +291,12 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
                 "This preview exceeds 16 MB. Shorten the clips or export the movie.".into(),
             );
         }
-        Ok(format!(
-            "data:video/mp4;base64,{}",
-            super::vision::encode_base64(&std::fs::read(file).map_err(|e| e.to_string())?)
-        ))
+        let preview = super::vision::encode_base64(
+            &std::fs::read(stage.verified_path()?).map_err(|e| e.to_string())?,
+        );
+        op.check_active()?;
+        progress(100);
+        Ok(format!("data:video/mp4;base64,{preview}"))
     }
 }
 
@@ -283,10 +304,24 @@ fn render(p: Project, dest: Option<String>) -> Result<String, String> {
 pub(crate) async fn movie_render(
     project: Project,
     dest_path: Option<String>,
+    job_id: String,
+    progress: tauri::ipc::Channel<u8>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || render(project, dest_path))
-        .await
-        .map_err(|e| e.to_string())?
+    let reg = Registration::start(job_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = render(project, dest_path, &reg.0, &|pct| {
+            let _ = progress.send(pct);
+        });
+        drop(reg);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn movie_cancel(job_id: String) {
+    super::movie_process::cancel(Some(&job_id));
 }
 
 #[cfg(test)]
@@ -329,15 +364,24 @@ mod tests {
             .unwrap()
         };
         let path = dir.path().join("out.mp4").to_string_lossy().into_owned();
-        render(project(), Some(path.clone())).unwrap();
-        let output = inspect(&path, "video").unwrap();
+        let job = Job::default();
+        let updates = std::cell::RefCell::new(Vec::new());
+        render(project(), Some(path.clone()), &job, &|v| {
+            updates.borrow_mut().push(v)
+        })
+        .unwrap();
+        let updates = updates.into_inner();
+        assert_eq!(updates.first(), Some(&0));
+        assert!(updates.iter().any(|pct| (1..100).contains(pct)));
+        assert_eq!(updates.last(), Some(&100));
+        let output = inspect(&job, &path, "video").unwrap();
         assert!(
             output.audio && (output.duration - 3.).abs() < 0.1,
             "duration {}",
             output.duration
         );
-        assert!(render(project(), Some(path)).is_err());
-        assert!(render(project(), None)
+        assert!(render(project(), Some(path), &job, &|_| {}).is_err());
+        assert!(render(project(), None, &job, &|_| {})
             .unwrap()
             .starts_with("data:video/mp4;base64,"));
     }

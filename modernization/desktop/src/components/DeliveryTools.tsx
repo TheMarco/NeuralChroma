@@ -1,6 +1,6 @@
 import {useEffect,useState} from "react";
 import {open,save} from "@tauri-apps/plugin-dialog";
-import {invoke} from "@tauri-apps/api/core";
+import {Channel,invoke} from "@tauri-apps/api/core";
 import {readProjectionTile,type DocumentSnapshot} from "../protocol";
 import {ToolDialog} from "./DesignTools";
 import {PsdCompatibility} from "./PsdCompatibility";
@@ -92,9 +92,12 @@ export function Movie({doc,close}:Props){
       }
       return clips;
     }}
-    onRender={async (project,preview)=>{
+    onRender={async (project,preview,report)=>{
       const destPath=preview?null:await save({defaultPath:"Sequence.mp4",filters:[{name:"MPEG-4",extensions:["mp4"]}]});
       if(!preview&&!destPath)return "";
-      return invoke("movie_render",{project,destPath});
+      const jobId = crypto.randomUUID();
+      const progress = new Channel<number>();
+      progress.onmessage = pct => report(pct, () => invoke<void>("movie_cancel", {jobId}));
+      return invoke<string>("movie_render", {project, destPath, jobId, progress});
     }}/>;
 }

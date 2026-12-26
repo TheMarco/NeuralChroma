@@ -3,7 +3,7 @@ import { effectiveDuration, effectiveFade, insertAfter, replaceWithPair, splitAu
 
 export interface MovieClip { id: string; path: string; name: string; kind: "video" | "audio"; duration: number; start: number; end: number; offset: number; volume: number; fade: number; }
 export interface MovieProject { clips: MovieClip[]; width: number; height: number; fps: number; }
-interface MovieTimelineDialogProps { initial: MovieProject; onChoose: (kind: "video" | "audio") => Promise<MovieClip[]>; onRender: (project: MovieProject, preview: boolean) => Promise<string>; onSave: (project: MovieProject) => Promise<void>; onClose: () => void; }
+interface MovieTimelineDialogProps { initial: MovieProject; onChoose: (kind: "video" | "audio") => Promise<MovieClip[]>; onRender: (project: MovieProject, preview: boolean, report: (percent: number, cancel: () => Promise<void>) => void) => Promise<string>; onSave: (project: MovieProject) => Promise<void>; onClose: () => void; }
 
 const PX = 24;
 const MAX_CLIPS = 24;
@@ -33,6 +33,8 @@ export const MovieTimelineDialog: React.FC<MovieTimelineDialogProps> = ({ initia
   const [future, setFuture] = useState<MovieClip[][]>([]);
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const scrubRef = useRef(false);
+  const [renderProgress, setRenderProgress] = useState<{percent: number; cancel: () => Promise<void>} | null>(null);
+  const [canceling, setCanceling] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState("Timeline ready");
   const [error, setError] = useState("");
@@ -163,13 +165,29 @@ export const MovieTimelineDialog: React.FC<MovieTimelineDialogProps> = ({ initia
     if (selectedId === id) setSelectedId(null);
   }
 
+  async function runRender(preview: boolean): Promise<string> {
+    let active = true;
+    try {
+      return await onRender(project, preview, (percent, cancel) => {
+        if (active) setRenderProgress({percent, cancel});
+      });
+    } catch (err) {
+      if (String(err).includes("Movie canceled")) return "";
+      throw err;
+    } finally {
+      active = false;
+      setRenderProgress(null);
+      setCanceling(false);
+    }
+  }
+
   async function handlePreview(): Promise<void> {
     if (working) return;
     if (!sizeOk) { setError("Width and height must be even numbers from 32 to 4096"); return; }
     setBusy("preview");
     setError("");
     try {
-      const url = await onRender(project, true);
+      const url = await runRender(true);
       if (!url) { setStatus("Preview canceled"); return; }
       setPreviewUrl(url);
       setStatus("Preview ready");
@@ -184,7 +202,7 @@ export const MovieTimelineDialog: React.FC<MovieTimelineDialogProps> = ({ initia
     setBusy("output");
     setError("");
     try {
-      const path=await onRender(project,false);
+      const path=await runRender(false);
       if(path)setOutputPath(path);
       setStatus(path?"Output saved":"Export canceled");
     } catch (e) { fail(e, "Render failed"); } finally { setBusy(null); }
@@ -323,9 +341,16 @@ export const MovieTimelineDialog: React.FC<MovieTimelineDialogProps> = ({ initia
         {previewUrl && <video src={previewUrl} controls style={{ width: "100%", borderRadius: 8, marginBottom: 8 }} />}
         {outputPath && <input className="text-input" aria-label="Saved output path" readOnly value={outputPath} style={{ width: "100%", marginBottom: 8 }} />}
         {error && <div role="alert" style={{ marginBottom: 8 }}>{error}</div>}
-        <div role="status" className="meta-dim">{working ? `${busy} running` : status}</div>
+        <div role="status" className="meta-dim">
+          {canceling ? "Canceling…" : renderProgress ? `${busy === "preview" ? "Preview" : "Export"} · ${renderProgress.percent}%` : working ? `${busy} running` : status}
+        </div>
+        {renderProgress && <progress aria-label="Movie progress" max={100} value={renderProgress.percent} />}
       </div>
       <div className="dialog-footer">
+        {renderProgress && <button type="button" className="btn btn-secondary" disabled={canceling || renderProgress.percent === 100} onClick={() => {
+          setCanceling(true);
+          void renderProgress.cancel().catch(err => { setCanceling(false); fail(err, "Cancel failed"); });
+        }}>Cancel render</button>}
         <button type="button" className="btn btn-secondary" disabled={working} onClick={() => void handlePreview()}>Preview</button>
         <button type="button" className="btn btn-secondary" disabled={working} onClick={() => void handleOutput()}>Export MP4…</button>
         <button type="button" className="btn btn-primary" disabled={working} onClick={() => void handleSave()}>Save and close</button>

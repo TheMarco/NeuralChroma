@@ -13,6 +13,7 @@ mod delivery;
 mod press;
 mod plugin_pack;
 mod movie;
+mod movie_process;
 mod psd_effects;
 mod psd_adjust;
 mod psd_placed;
@@ -6447,7 +6448,7 @@ impl ExportStage {
                 if path.file_stem().is_none_or(|stem| stem != "output")
                     || !matches!(path.extension().and_then(|ext| ext.to_str()),
                         Some("png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "psd" | "psb"
-                            | "pdf" | "gif" | "heic" | "avif" | "xcf"))
+                            | "pdf" | "gif" | "heic" | "avif" | "xcf" | "mp4"))
                 {
                     return false;
                 }
@@ -10933,6 +10934,7 @@ pub fn run() {
             capture_macos_layered_windows,
             movie::movie_probe,
             movie::movie_render,
+            movie::movie_cancel,
             delivery::web_regions,
             press::process_psd,
             delivery::photoshop_handoff,
@@ -10991,6 +10993,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         // ExitRequested may still be vetoed by the document guards below.
         if let tauri::RunEvent::Exit = &event {
+            movie_process::cancel(None);
             updates::install_on_exit(app_handle);
         }
         if let tauri::RunEvent::ExitRequested { api, .. } = &event {
