@@ -33,7 +33,7 @@ jobs:
 
       - name: Install macOS build dependencies
         run: |
-          brew install meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
+          brew install ffmpeg meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
       - uses: pnpm/action-setup@v4
         with:
@@ -46,6 +46,13 @@ jobs:
           cache-dependency-path: modernization/desktop/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run explicit FFmpeg movie integration check (ignored by default)
+        run: |
+          set -euo pipefail
+          cd modernization/desktop/src-tauri
+          cargo test --locked --lib -- --ignored --exact movie::tests::movie_trim_dissolve_mix_and_protect_existing 2>&1 | tee "$RUNNER_TEMP/movie-test.log"
+          grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/movie-test.log"
 
       - name: Configure & build zero-GTK gimp-next-worker
         run: |

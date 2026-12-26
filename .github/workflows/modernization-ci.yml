@@ -100,6 +100,13 @@ jobs:
         run: |
           brew install ffmpeg meson ninja pkg-config gettext glib-networking babl gegl gexiv2 gtk+3 json-glib lcms2 libmypaint mypaint-brushes poppler librsvg appstream libarchive gobject-introspection pygobject3 py3cairo shared-mime-info iso-codes
 
+      - name: Run explicit FFmpeg movie integration check (ignored by default)
+        run: |
+          set -euo pipefail
+          cd modernization/desktop/src-tauri
+          cargo test --locked --lib -- --ignored --exact movie::tests::movie_trim_dissolve_mix_and_protect_existing 2>&1 | tee "$RUNNER_TEMP/movie-test.log"
+          grep -Fq 'test result: ok. 1 passed' "$RUNNER_TEMP/movie-test.log"
+
       - name: Configure isolated Meson build with modernization harness
         run: |
           export PATH="/opt/homebrew/opt/gettext/bin:$PATH"
@@ -142,7 +149,7 @@ jobs:
       - name: Run A15 offline clean-profile W1+W3 smoke test
         run: python3 modernization/tests/test_m4_smoke_a15.py _build-ci/modernization/adapter/gimp-next-worker
 
-      - name: Check slice persistence, HDR patches and large links under ASan and UBSan
+      - name: Run protocol, acceptance, regressions and Workday checks under ASan and UBSan
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
@@ -150,6 +157,7 @@ jobs:
           meson configure _build-ci -Dmodernization-sanitize-worker=true
           ninja -C _build-ci modernization/adapter/gimp-next-worker
           otool -L _build-ci/modernization/adapter/gimp-next-worker | grep libclang_rt.asan
+          meson test -C _build-ci --no-rebuild --print-errorlogs --timeout-multiplier 3 m1-worker-protocol m4-acceptance v121-regressions
           python3 modernization/tests/test_workday_large_link.py _build-ci/modernization/adapter/gimp-next-worker
 
       - name: Verify release packaging scripts and compliance notices

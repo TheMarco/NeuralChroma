@@ -328,10 +328,12 @@ pub(crate) fn movie_cancel(job_id: String) {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires FFmpeg and ffprobe with libx264"]
     fn movie_trim_dissolve_mix_and_protect_existing() {
-        if binary("ffmpeg").is_err() {
-            return;
-        }
+        binary("ffmpeg")
+            .expect("FFmpeg integration test requires ffmpeg; install FFmpeg on this Mac first");
+        binary("ffprobe")
+            .expect("FFmpeg integration test requires ffprobe; install FFmpeg on this Mac first");
         let dir = tempfile::tempdir().unwrap();
         let mut clips = vec![];
         for (i, src) in [
