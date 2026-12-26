@@ -117,7 +117,10 @@ pub(crate) fn install_plugin_pack(
 
 #[test]
 fn review_shipped_ink_pack() {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/Split Ink.ncpack.json");
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/Split Ink.ncpack.json"
+    );
     let reviewed = review_plugin_pack(file.to_owned()).unwrap();
     assert_eq!(reviewed.len(), 1);
     assert_eq!(reviewed[0].id, "nc-split-ink");

@@ -123,7 +123,7 @@ pub(crate) fn export_blocks(
     layers: &[PsdExportLayer],
     work: &Path,
     depth: usize,
-    canvas: (u32,u32),
+    canvas: (u32, u32),
 ) -> Result<EditBlocks, String> {
     let mut edits = EditBlocks::default();
     let mut flat = Vec::new();
@@ -136,34 +136,56 @@ pub(crate) fn export_blocks(
         let Some(node) = item else { continue };
         let (x, y, w, h) = (layer.x, layer.y, layer.width, layer.height);
         let tags = edits.tags.entry(idx).or_default();
-        if let Some(id)=node["vectorPathId"].as_str() {
-            let (result,_,_)=source.read("path.geometry",json!({"pathId":id}))?;
-            if result["ok"]==true && result["data"]["closed"]==true {
-                if let Some(mut data)=super::psd_paths::encode(&result["data"]["points"],canvas,node["maskApplied"]==false){
-                    let mut complete=true;
-                    for part in node["vectorParts"].as_array().into_iter().flatten(){
-                        let Some(key)=part["pathId"].as_str() else {complete=false;break};
-                        let (shape,_,_)=source.read("path.geometry",json!({"pathId":key}))?;
-                        let Some(mut bytes)=super::psd_paths::encode(&shape["data"]["points"],canvas,false) else {complete=false;break};
-                        let code=match part["op"].as_str(){Some("add")=>1,Some("subtract")=>2,Some("intersect")=>3,_=>{complete=false;break}};
+        if let Some(id) = node["vectorPathId"].as_str() {
+            let (result, _, _) = source.read("path.geometry", json!({"pathId":id}))?;
+            if result["ok"] == true && result["data"]["closed"] == true {
+                if let Some(mut data) = super::psd_paths::encode(
+                    &result["data"]["points"],
+                    canvas,
+                    node["maskApplied"] == false,
+                ) {
+                    let mut complete = true;
+                    for part in node["vectorParts"].as_array().into_iter().flatten() {
+                        let Some(key) = part["pathId"].as_str() else {
+                            complete = false;
+                            break;
+                        };
+                        let (shape, _, _) = source.read("path.geometry", json!({"pathId":key}))?;
+                        let Some(mut bytes) =
+                            super::psd_paths::encode(&shape["data"]["points"], canvas, false)
+                        else {
+                            complete = false;
+                            break;
+                        };
+                        let code = match part["op"].as_str() {
+                            Some("add") => 1,
+                            Some("subtract") => 2,
+                            Some("intersect") => 3,
+                            _ => {
+                                complete = false;
+                                break;
+                            }
+                        };
                         // Each following closed subpath starts with its own operation record.
-                        bytes[65]=code;
+                        bytes[65] = code;
                         data.extend_from_slice(&bytes[60..]);
                     }
-                    if complete {tags.push((*b"vmsk",data));}
+                    if complete {
+                        tags.push((*b"vmsk", data));
+                    }
                 }
             }
         }
-        if node["fillSource"]["kind"]=="solid" {
-            if let Some(hex)=node["fillSource"]["color"].as_str(){
-                tags.push((*b"SoCo",psd_effects::solid_fill(hex)));
+        if node["fillSource"]["kind"] == "solid" {
+            if let Some(hex) = node["fillSource"]["color"].as_str() {
+                tags.push((*b"SoCo", psd_effects::solid_fill(hex)));
             }
         }
-        if node["fillSource"]["kind"]=="gradient" {
-            tags.push((*b"GdFl",psd_effects::gradient_fill(&node["fillSource"])));
+        if node["fillSource"]["kind"] == "gradient" {
+            tags.push((*b"GdFl", psd_effects::gradient_fill(&node["fillSource"])));
         }
-        if let Some(board)=psd_effects::artboard(&node["artboard"]){
-            tags.push((*b"artb",board));
+        if let Some(board) = psd_effects::artboard(&node["artboard"]) {
+            tags.push((*b"artb", board));
         }
         let style = &node["styles"];
         if let Some(data) = psd_effects::styles(style) {
@@ -177,7 +199,7 @@ pub(crate) fn export_blocks(
             .map(Vec::as_slice)
             .unwrap_or_default();
         if let Some(kind) = node["adjustment"]["kind"].as_str() {
-            let props = if matches!(kind, "gradient-map"|"channel-mixer"|"selective-color") {
+            let props = if matches!(kind, "gradient-map" | "channel-mixer" | "selective-color") {
                 &node["adjustment"]
             } else {
                 filters
@@ -262,18 +284,34 @@ pub(crate) fn export_blocks(
             use image::ImageEncoder;
             let id = new_id()?;
             let mut data = Vec::new();
-            let hdr=layer.rgba16.is_none()&&layer.rgba.len()==w as usize*h as usize*16;
-            if hdr{
-                let tmp=tempfile::tempdir_in(work).map_err(|e|e.to_string())?;
-                let path=tmp.path().join("source.psd");
-                let mut pixels=layer.clone();
-                pixels.x=0;pixels.y=0;pixels.opacity=1.;pixels.mode="normal".into();
-                pixels.visible=true;pixels.mask=None;pixels.clipped=false;
-                formats::write_psd_or_psb_multilayer(&path,w,h,formats::PsdWriteOptions{
-                    bit_depth:32,is_psb:false,dpi_x:72.,dpi_y:72.
-                },&[pixels],&layer.rgba,None)?;
-                data=fs::read(path).map_err(|e|e.to_string())?;
-            }else{
+            let hdr = layer.rgba16.is_none() && layer.rgba.len() == w as usize * h as usize * 16;
+            if hdr {
+                let tmp = tempfile::tempdir_in(work).map_err(|e| e.to_string())?;
+                let path = tmp.path().join("source.psd");
+                let mut pixels = layer.clone();
+                pixels.x = 0;
+                pixels.y = 0;
+                pixels.opacity = 1.;
+                pixels.mode = "normal".into();
+                pixels.visible = true;
+                pixels.mask = None;
+                pixels.clipped = false;
+                formats::write_psd_or_psb_multilayer(
+                    &path,
+                    w,
+                    h,
+                    formats::PsdWriteOptions {
+                        bit_depth: 32,
+                        is_psb: false,
+                        dpi_x: 72.,
+                        dpi_y: 72.,
+                    },
+                    &[pixels],
+                    &layer.rgba,
+                    None,
+                )?;
+                data = fs::read(path).map_err(|e| e.to_string())?;
+            } else {
                 let encoder = image::codecs::png::PngEncoder::new(&mut data);
                 if let Some(buf) = &layer.rgba16 {
                     let bytes: Vec<_> = buf.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -292,7 +330,7 @@ pub(crate) fn export_blocks(
             psd_placed::append_embedded(
                 &mut edits.links,
                 &id,
-                &format!("{}.{}",layer.name,if hdr{"psd"}else{"png"}),
+                &format!("{}.{}", layer.name, if hdr { "psd" } else { "png" }),
                 &data,
             )?;
             tags.extend(psd_placed::placement(
@@ -329,7 +367,7 @@ pub(crate) struct ImportBlocks {
     mask_bytes: usize,
     skipped: bool,
     pub objects: HashMap<usize, Value>,
-    pub corners: HashMap<usize, [f64;8]>,
+    pub corners: HashMap<usize, [f64; 8]>,
     ids: HashMap<usize, String>,
     placed: HashSet<usize>,
     type_count: usize,
@@ -366,28 +404,35 @@ impl ImportBlocks {
             self.styles.entry(idx).or_insert_with(|| json!({}))["blendIf"] = ranges;
         }
     }
-    pub fn read_layer(&mut self, idx: usize, key: &[u8], data: &[u8], psb: bool, canvas:(u32,u32)) -> bool {
-        if matches!(key,b"vmsk"|b"vsms"){
-            if let Some(path)=super::psd_paths::decode(data,canvas){
-                self.vectors.insert(idx,path);
+    pub fn read_layer(
+        &mut self,
+        idx: usize,
+        key: &[u8],
+        data: &[u8],
+        psb: bool,
+        canvas: (u32, u32),
+    ) -> bool {
+        if matches!(key, b"vmsk" | b"vsms") {
+            if let Some(path) = super::psd_paths::decode(data, canvas) {
+                self.vectors.insert(idx, path);
                 return true;
             }
         }
-        if matches!(key,b"artb"|b"artd") && data.len()<=65536 {
-            if let Some(board)=psd_effects::parse_artboard(data,canvas){
-                self.artboards.insert(idx,board);
+        if matches!(key, b"artb" | b"artd") && data.len() <= 65536 {
+            if let Some(board) = psd_effects::parse_artboard(data, canvas) {
+                self.artboards.insert(idx, board);
                 return true;
             }
         }
-        if key==b"GdFl" && data.len()<=65536{
-            if let Some(fill)=psd_effects::parse_gradient_fill(data){
-                self.fills.insert(idx,fill);
+        if key == b"GdFl" && data.len() <= 65536 {
+            if let Some(fill) = psd_effects::parse_gradient_fill(data) {
+                self.fills.insert(idx, fill);
                 return true;
             }
         }
-        if key==b"SoCo" && data.len()<=65536{
-            if let Some(fill)=psd_effects::parse_solid_fill(data){
-                self.fills.insert(idx,fill);
+        if key == b"SoCo" && data.len() <= 65536 {
+            if let Some(fill) = psd_effects::parse_solid_fill(data) {
+                self.fills.insert(idx, fill);
                 return true;
             }
         }
@@ -414,7 +459,7 @@ impl ImportBlocks {
         }
         if matches!(key, b"SoLd" | b"SoLE") {
             if let Some(points) = psd_placed::corners(data) {
-                self.corners.insert(idx,points);
+                self.corners.insert(idx, points);
             }
             if let Some(filters) = psd_effects::parse_filters(data) {
                 self.filters.insert(idx, filters);

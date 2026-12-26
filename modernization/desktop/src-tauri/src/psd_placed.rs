@@ -67,10 +67,14 @@ pub(crate) fn placement(
 ) -> Vec<([u8; 4], Vec<u8>)> {
     let (l, t, r, b) = (x as f64, y as f64, x as f64 + w as f64, y as f64 + h as f64);
     let mut corners = [l, t, r, t, r, b, l, b];
-    if let Some(values) = quad.and_then(|q|q.as_array()).filter(|q|q.len()==8) {
-        for (i,v) in values.iter().enumerate() {
-            if let Some(value)=v.as_f64().filter(|v|(0.0..=1.0).contains(v)) {
-                corners[i]=if i%2==0 {l+value*w as f64} else {t+value*h as f64};
+    if let Some(values) = quad.and_then(|q| q.as_array()).filter(|q| q.len() == 8) {
+        for (i, v) in values.iter().enumerate() {
+            if let Some(value) = v.as_f64().filter(|v| (0.0..=1.0).contains(v)) {
+                corners[i] = if i % 2 == 0 {
+                    l + value * w as f64
+                } else {
+                    t + value * h as f64
+                };
             }
         }
     }
@@ -151,13 +155,22 @@ fn pascal(input: &mut &[u8]) -> Option<String> {
     Some(std::str::from_utf8(id).ok()?.to_string())
 }
 
-pub(crate) fn corners(data:&[u8])->Option<[f64;8]> {
-    if data.len()>2*1024*1024 {return None}
-    let (desc,_) = psd_descriptor(data.get(8..)?)?;
-    let list=desc.field("nonAffineTransform").or_else(||desc.field("Trnf"))?.as_list()?;
-    if list.len()!=8 {return None}
-    let mut result=[0.;8];
-    for (point,v) in result.iter_mut().zip(list) { *point=v.as_f64()?; }
+pub(crate) fn corners(data: &[u8]) -> Option<[f64; 8]> {
+    if data.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let (desc, _) = psd_descriptor(data.get(8..)?)?;
+    let list = desc
+        .field("nonAffineTransform")
+        .or_else(|| desc.field("Trnf"))?
+        .as_list()?;
+    if list.len() != 8 {
+        return None;
+    }
+    let mut result = [0.; 8];
+    for (point, v) in result.iter_mut().zip(list) {
+        *point = v.as_f64()?;
+    }
     Some(result)
 }
 

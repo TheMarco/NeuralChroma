@@ -40,13 +40,20 @@ impl Descriptor {
         self.field("Intr", b"doub");
         self.double(4096.);
         self.field("Clrs", b"VlLs");
-        let stops=v["stops"].as_array().filter(|a|(2..=32).contains(&a.len()));
-        let count=stops.map_or(2,Vec::len);
+        let stops = v["stops"]
+            .as_array()
+            .filter(|a| (2..=32).contains(&a.len()));
+        let count = stops.map_or(2, Vec::len);
         self.u32(count as u32);
         for i in 0..count {
-            let (hex,loc)=if let Some(stops)=stops {
-                (&stops[i]["hex"],(stops[i]["position"].as_f64().unwrap_or(0.)*4096.).round() as i32)
-            }else{(&v[["startColor","endColor"][i]],i as i32*4096)};
+            let (hex, loc) = if let Some(stops) = stops {
+                (
+                    &stops[i]["hex"],
+                    (stops[i]["position"].as_f64().unwrap_or(0.) * 4096.).round() as i32,
+                )
+            } else {
+                (&v[["startColor", "endColor"][i]], i as i32 * 4096)
+            };
             self.bytes(b"Objc");
             self.begin("Clrt", 4);
             self.color("Clr ", hex.as_str().unwrap_or("#000000"));
@@ -421,7 +428,9 @@ fn filter_key(f: &Value) -> Option<(&'static str, i32)> {
         }
         "gegl:brightness-contrast" => ("BrgC", 1114793795),
         "gimp:posterize" => ("Pstr", i32::from_be_bytes(*b"Pstr")),
-        "gimp:threshold" if params["high"].as_f64().unwrap_or(1.)==1. => ("Thrs", i32::from_be_bytes(*b"Thrs")),
+        "gimp:threshold" if params["high"].as_f64().unwrap_or(1.) == 1. => {
+            ("Thrs", i32::from_be_bytes(*b"Thrs"))
+        }
         "gegl:pixelize" => ("Msc ", 1299407648),
         "gegl:median-blur" if params["percentile"].as_f64() == Some(0.) => ("Mnm ", 1299082528),
         "gegl:median-blur" if params["percentile"].as_f64() == Some(100.) => ("Mxm ", 1299737888),
@@ -479,9 +488,12 @@ pub fn filters(layers: &[Value], mask: bool) -> Option<Vec<u8>> {
                 d.flag("useLegacy", true);
             }
             "Pstr" | "Thrs" => {
-                d.object("Fltr",key,1);
-                if key=="Pstr" { d.integer("Lvls",p("levels",8.).round() as i32); }
-                else { d.integer("Lvl ",(p("low",0.5)*255.).round() as i32); }
+                d.object("Fltr", key, 1);
+                if key == "Pstr" {
+                    d.integer("Lvls", p("levels", 8.).round() as i32);
+                } else {
+                    d.integer("Lvl ", (p("low", 0.5) * 255.).round() as i32);
+                }
             }
             "Msc " => {
                 d.object("Fltr", key, 1);
@@ -547,8 +559,14 @@ fn parse_filter(f: &AdbValue, enabled: bool) -> Option<Value> {
                 "brightness":(prop("Brgh")?/100.).clamp(-1.,1.),
                 "contrast":(1.+prop("Cntr")?/100.).clamp(0.,2.)}),
         ),
-        n if n==i32::from_be_bytes(*b"Pstr") => ("gimp:posterize",json!({"levels":prop("Lvls")?.round().clamp(2.,64.)})),
-        n if n==i32::from_be_bytes(*b"Thrs") => ("gimp:threshold",json!({"low":prop("Lvl ")?.clamp(0.,255.)/255.,"high":1.})),
+        n if n == i32::from_be_bytes(*b"Pstr") => (
+            "gimp:posterize",
+            json!({"levels":prop("Lvls")?.round().clamp(2.,64.)}),
+        ),
+        n if n == i32::from_be_bytes(*b"Thrs") => (
+            "gimp:threshold",
+            json!({"low":prop("Lvl ")?.clamp(0.,255.)/255.,"high":1.}),
+        ),
         1299407648 => {
             let size = prop("ClSz")?.round().clamp(1., 256.);
             ("gegl:pixelize", json!({"sizeX":size,"sizeY":size}))
@@ -701,72 +719,124 @@ pub fn parse_solid_fill(bytes: &[u8]) -> Option<Value> {
     let (d, _) = psd_descriptor(bytes)?;
     let rgb = d.field("Clr ")?;
     let channel = |key: &str| Some(rgb.field(key)?.as_f64()?.round().clamp(0., 255.) as u8);
-    let color = format!("#{:02x}{:02x}{:02x}",channel("Rd  ")?,channel("Grn ")?,channel("Bl  ")?);
-    Some(json!({"kind":"solid","color":color,"color2":"#ffffff","style":"linear","angle":0,"scale":100,"pattern":"checker"}))
+    let color = format!(
+        "#{:02x}{:02x}{:02x}",
+        channel("Rd  ")?,
+        channel("Grn ")?,
+        channel("Bl  ")?
+    );
+    Some(
+        json!({"kind":"solid","color":color,"color2":"#ffffff","style":"linear","angle":0,"scale":100,"pattern":"checker"}),
+    )
 }
 
-pub fn gradient_fill(fill:&Value)->Vec<u8>{
-    let mut d=Descriptor::default();
+pub fn gradient_fill(fill: &Value) -> Vec<u8> {
+    let mut d = Descriptor::default();
     d.u32(16);
-    d.begin("gradientLayer",6);
-    d.unit("Angl",b"#Ang",-fill["angle"].as_f64().unwrap_or(0.));
-    d.enumeration("Type","GrdT",if fill["style"]=="radial"{"Rdl "}else{"Lnr "});
-    d.flag("Algn",true);
-    d.flag("Rvrs",false);
-    d.unit("Scl ",b"#Prc",fill["scale"].as_f64().unwrap_or(100.));
-    d.gradient(&json!({"startColor":fill["color"],"endColor":fill["color2"],"stops":fill["stops"]}));
+    d.begin("gradientLayer", 6);
+    d.unit("Angl", b"#Ang", -fill["angle"].as_f64().unwrap_or(0.));
+    d.enumeration(
+        "Type",
+        "GrdT",
+        if fill["style"] == "radial" {
+            "Rdl "
+        } else {
+            "Lnr "
+        },
+    );
+    d.flag("Algn", true);
+    d.flag("Rvrs", false);
+    d.unit("Scl ", b"#Prc", fill["scale"].as_f64().unwrap_or(100.));
+    d.gradient(
+        &json!({"startColor":fill["color"],"endColor":fill["color2"],"stops":fill["stops"]}),
+    );
     d.finish()
 }
 
-pub fn parse_gradient_fill(bytes:&[u8])->Option<Value>{
-    let (d,_)=psd_descriptor(bytes)?;
-    let style=match d.field("Type").and_then(AdbValue::as_str).unwrap_or("Lnr "){
-        "Lnr "=>"linear","Rdl "=>"radial",_=>return None
+pub fn parse_gradient_fill(bytes: &[u8]) -> Option<Value> {
+    let (d, _) = psd_descriptor(bytes)?;
+    let style = match d.field("Type").and_then(AdbValue::as_str).unwrap_or("Lnr ") {
+        "Lnr " => "linear",
+        "Rdl " => "radial",
+        _ => return None,
     };
-    let grad=d.field("Grad")?;
-    let colors=grad.field("Clrs")?.as_list()?;
-    if !(2..=32).contains(&colors.len()){return None;}
-    if let Some(transparency)=grad.field("Trns").and_then(AdbValue::as_list){
-        if transparency.iter().any(|s|s.field("Opct").and_then(AdbValue::as_f64).is_some_and(|v|v<99.999)){return None;}
+    let grad = d.field("Grad")?;
+    let colors = grad.field("Clrs")?.as_list()?;
+    if !(2..=32).contains(&colors.len()) {
+        return None;
     }
-    let reversed=d.field("Rvrs").and_then(AdbValue::as_bool).unwrap_or(false);
-    let mut stops=Vec::new();
-    for stop in colors{
-        let rgb=stop.field("Clr ")?;
-        let channel=|key:&str|Some(rgb.field(key)?.as_f64()?.round().clamp(0.,255.) as u8);
-        let hex=format!("#{:02x}{:02x}{:02x}",channel("Rd  ")?,channel("Grn ")?,channel("Bl  ")?);
-        let t=stop.field("Lctn")?.as_f64()?/4096.;
-        if !(0.0..=1.).contains(&t){return None;}
+    if let Some(transparency) = grad.field("Trns").and_then(AdbValue::as_list) {
+        if transparency.iter().any(|s| {
+            s.field("Opct")
+                .and_then(AdbValue::as_f64)
+                .is_some_and(|v| v < 99.999)
+        }) {
+            return None;
+        }
+    }
+    let reversed = d.field("Rvrs").and_then(AdbValue::as_bool).unwrap_or(false);
+    let mut stops = Vec::new();
+    for stop in colors {
+        let rgb = stop.field("Clr ")?;
+        let channel = |key: &str| Some(rgb.field(key)?.as_f64()?.round().clamp(0., 255.) as u8);
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            channel("Rd  ")?,
+            channel("Grn ")?,
+            channel("Bl  ")?
+        );
+        let t = stop.field("Lctn")?.as_f64()? / 4096.;
+        if !(0.0..=1.).contains(&t) {
+            return None;
+        }
         stops.push(json!({"position":if reversed{1.-t}else{t},"hex":hex}));
     }
-    if reversed{stops.reverse();}
-    let angle=-d.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.);
-    let scale=d.field("Scl ").and_then(AdbValue::as_f64).unwrap_or(100.);
-    Some(json!({"kind":"gradient","color":stops[0]["hex"],"color2":stops.last()?["hex"],"pattern":"checker",
-        "style":style,"angle":(angle+180.).rem_euclid(360.)-180.,"scale":scale.clamp(1.,1000.),"stops":stops}))
+    if reversed {
+        stops.reverse();
+    }
+    let angle = -d.field("Angl").and_then(AdbValue::as_f64).unwrap_or(0.);
+    let scale = d.field("Scl ").and_then(AdbValue::as_f64).unwrap_or(100.);
+    Some(
+        json!({"kind":"gradient","color":stops[0]["hex"],"color2":stops.last()?["hex"],"pattern":"checker",
+        "style":style,"angle":(angle+180.).rem_euclid(360.)-180.,"scale":scale.clamp(1.,1000.),"stops":stops}),
+    )
 }
 
-pub fn artboard(frame:&Value)->Option<Vec<u8>>{
-    let mut d=Descriptor::default();
+pub fn artboard(frame: &Value) -> Option<Vec<u8>> {
+    let mut d = Descriptor::default();
     d.u32(16);
-    d.begin("artboard",3);
-    d.object("artboardRect","classFloatRect",4);
-    let x=frame["x"].as_f64()?;
-    let y=frame["y"].as_f64()?;
-    for (key,v) in [("Top ",y),("Left",x),("Btom",y+frame["height"].as_f64()?),("Rght",x+frame["width"].as_f64()?)]{
-        d.field(key,b"doub");d.double(v);
+    d.begin("artboard", 3);
+    d.object("artboardRect", "classFloatRect", 4);
+    let x = frame["x"].as_f64()?;
+    let y = frame["y"].as_f64()?;
+    for (key, v) in [
+        ("Top ", y),
+        ("Left", x),
+        ("Btom", y + frame["height"].as_f64()?),
+        ("Rght", x + frame["width"].as_f64()?),
+    ] {
+        d.field(key, b"doub");
+        d.double(v);
     }
-    d.field("guideIndeces",b"VlLs");
+    d.field("guideIndeces", b"VlLs");
     d.u32(0);
-    d.integer("artboardBackgroundType",3);
+    d.integer("artboardBackgroundType", 3);
     Some(d.finish())
 }
 
-pub fn parse_artboard(bytes:&[u8],canvas:(u32,u32))->Option<Value>{
-    let (d,_)=psd_descriptor(bytes)?;
-    let r=d.field("artboardRect")?;
-    let edge=|key:&str|Some(r.field(key)?.as_f64()?.round() as i32);
-    let (x,y,right,bottom)=(edge("Left")?,edge("Top ")?,edge("Rght")?,edge("Btom")?);
-    if x<0||y<0||right<=x||bottom<=y||right as u32>canvas.0||bottom as u32>canvas.1{return None;}
+pub fn parse_artboard(bytes: &[u8], canvas: (u32, u32)) -> Option<Value> {
+    let (d, _) = psd_descriptor(bytes)?;
+    let r = d.field("artboardRect")?;
+    let edge = |key: &str| Some(r.field(key)?.as_f64()?.round() as i32);
+    let (x, y, right, bottom) = (edge("Left")?, edge("Top ")?, edge("Rght")?, edge("Btom")?);
+    if x < 0
+        || y < 0
+        || right <= x
+        || bottom <= y
+        || right as u32 > canvas.0
+        || bottom as u32 > canvas.1
+    {
+        return None;
+    }
     Some(json!({"x":x,"y":y,"width":right-x,"height":bottom-y}))
 }

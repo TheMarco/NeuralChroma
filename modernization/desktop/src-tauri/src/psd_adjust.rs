@@ -223,22 +223,33 @@ pub(crate) fn encode(kind: &str, p: &Value) -> Option<([u8; 4], Vec<u8>)> {
         }
         "channel-mixer" => {
             let values = p["values"].as_array()?;
-            if values.len()!=12 { return None; }
-            words(&mut b, &[1,0]);
+            if values.len() != 12 {
+                return None;
+            }
+            words(&mut b, &[1, 0]);
             for row in values.chunks_exact(4) {
-                for (i,value) in row.iter().enumerate() {
-                    if i==3 { words(&mut b,&[0]); }
-                    words(&mut b,&[value.as_f64()?.round().clamp(-200.,200.) as i32]);
+                for (i, value) in row.iter().enumerate() {
+                    if i == 3 {
+                        words(&mut b, &[0]);
+                    }
+                    words(&mut b, &[value.as_f64()?.round().clamp(-200., 200.) as i32]);
                 }
             }
-            words(&mut b,&[0;5]);
+            words(&mut b, &[0; 5]);
             b"mixr"
         }
         "selective-color" => {
             let values = p["values"].as_array()?;
-            if values.len()!=36 { return None; }
-            words(&mut b,&[1, if p["relative"]==true {0} else {1},0,0,0,0]);
-            for v in values { words(&mut b,&[v.as_f64()?.round().clamp(-100.,100.) as i32]); }
+            if values.len() != 36 {
+                return None;
+            }
+            words(
+                &mut b,
+                &[1, if p["relative"] == true { 0 } else { 1 }, 0, 0, 0, 0],
+            );
+            for v in values {
+                words(&mut b, &[v.as_f64()?.round().clamp(-100., 100.) as i32]);
+            }
             b"selc"
         }
         "gradient-map" => return Some((*b"grdm", gradient(p)?)),
@@ -378,26 +389,36 @@ pub(crate) fn decode(key: &[u8], mut r: &[u8]) -> Option<Value> {
             }
         }
         b"mixr" => {
-            if word(&mut r)?!=1 { return None; }
-            let mono = word(&mut r)?!=0;
+            if word(&mut r)? != 1 {
+                return None;
+            }
+            let mono = word(&mut r)? != 0;
             let mut values = Vec::with_capacity(12);
-            for _ in 0..if mono {1} else {3} {
+            for _ in 0..if mono { 1 } else { 3 } {
                 for c in 0..5 {
                     let v = signed(&mut r)? as i32;
-                    if c!=3 { values.push(v.clamp(-200,200)); }
+                    if c != 3 {
+                        values.push(v.clamp(-200, 200));
+                    }
                 }
             }
-            if mono { values=values.repeat(3); }
-            p=json!({"values":values});
+            if mono {
+                values = values.repeat(3);
+            }
+            p = json!({"values":values});
             "channel-mixer"
         }
         b"selc" => {
-            if word(&mut r)?!=1 { return None; }
-            let relative=word(&mut r)?==0;
+            if word(&mut r)? != 1 {
+                return None;
+            }
+            let relative = word(&mut r)? == 0;
             read::<8>(&mut r)?;
-            let mut values=Vec::with_capacity(36);
-            for _ in 0..36 { values.push((signed(&mut r)? as i32).clamp(-100,100)); }
-            p=json!({"values":values,"relative":relative});
+            let mut values = Vec::with_capacity(36);
+            for _ in 0..36 {
+                values.push((signed(&mut r)? as i32).clamp(-100, 100));
+            }
+            p = json!({"values":values,"relative":relative});
             "selective-color"
         }
         b"grdm" => {
@@ -424,7 +445,10 @@ mod tests {
     #[test]
     fn photoshop_omits_identity_curve_channels() {
         let value = decode(b"curv", b"\0\0\x01\0\0\0\0Crv \0\x04\0\0\0\0").unwrap();
-        assert_eq!(value["properties"], json!({"channel":"value","points":[[0.0,0.0],[1.0,1.0]]}));
+        assert_eq!(
+            value["properties"],
+            json!({"channel":"value","points":[[0.0,0.0],[1.0,1.0]]})
+        );
         assert!(decode(b"curv", b"\0\0\x01\0\0\0\x10").is_none());
     }
 
@@ -443,8 +467,14 @@ mod tests {
                 "gradient-map",
                 json!({"startColor":"#223344","endColor":"#FEA729"}),
             ),
-            ("channel-mixer",json!({"values":[123,5,-44,6,0,99,1,0,5,4,100,-2]})),
-            ("selective-color",json!({"relative":false,"values":(-18..18).collect::<Vec<_>>()})),
+            (
+                "channel-mixer",
+                json!({"values":[123,5,-44,6,0,99,1,0,5,4,100,-2]}),
+            ),
+            (
+                "selective-color",
+                json!({"relative":false,"values":(-18..18).collect::<Vec<_>>()}),
+            ),
             ("bw-mono", json!({"red":0.29,"green":0.61,"blue":0.1})),
             ("vibrance", json!({"scale":1.2})),
             (
