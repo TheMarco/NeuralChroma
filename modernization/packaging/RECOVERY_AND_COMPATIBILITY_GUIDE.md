@@ -1,4 +1,4 @@
-# GIMP-next 1.0.0 — Recovery, Safe Mode & Compatibility Guide
+# NeuralChroma recovery, Safe Mode and compatibility
 
 ## 1. Crash Recovery & External-Save Protection (W5)
 
@@ -34,13 +34,13 @@ In Safe Mode:
 
 ## 4. Channel Isolation & Side-by-Side Coexistence with Stock GIMP 3.2.8 (A15)
 
-- GIMP-next stores its configuration, export recipes, and recovery files strictly inside its own application config directory (`org.gimpnext.desktop`) and **never reads or writes stock GIMP's `~/.config/GIMP/3.0` profile**.
-- To test pre-release or isolated profiles without touching your stable settings, set `GIMP_NEXT_CHANNEL=dev` (or `beta` / `rc`) or specify `GIMP_NEXT_CONFIG_DIR=/custom/path`.
+- Stable builds store preferences, plug-ins, Local Versions and recovery data under `org.neuralchroma.studio`. Workday uses `org.neuralchroma.studio.workday/channel-workday` under the system application configuration directory. Neither channel imports data from the other.
+- Stable builds accept `GIMP_NEXT_CHANNEL=dev`, `beta` or `rc`, or an explicit `GIMP_NEXT_CONFIG_DIR`. Workday ignores the channel override and appends `channel-workday` even when an explicit directory is set. Earlier local Workday builds shared the stable profile. Save copies of any recovery files or Local Versions you need from that profile.
 - All `.xcf` files written by GIMP-next use GIMP 3.2.8's native XCF serializer and open directly in stock GIMP 3.2.8 (including 16-bit precision, embedded ICC profiles, live Gaussian Blur / Exposure / Levels / Unsharp Mask / Curves filters, live text layers, vector paths, and linked layers).
 
 ## 5. Rollback & Incident Response Guidance
 
-- Retain the previous known-good `GIMP-next-<version>-macos-arm64.tar.gz` archive and its `SHA256SUMS.txt` before upgrading.
+- Retain the previous known-good `NeuralChroma-<version>-macos-arm64.tar.gz` archive and its `SHA256SUMS.txt` before upgrading.
 - Verify release integrity before launching:
   ```bash
   shasum -a 256 -c SHA256SUMS.txt

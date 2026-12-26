@@ -12,3 +12,18 @@ The optional first argument is the path to a previously downloaded `NeuralChroma
 The script checks startup with a temporary profile and verifies the ad hoc signature. The output under `_build-ref/release/workday-*` includes the app, tour, examples, workflow guide and `Build.json` with source revision, tool versions and file hashes. SDK differences can affect the output bytes. This script does not publish, notarize, modify the installed application or create an automatic update.
 
 Workday uses `org.neuralchroma.studio.workday` and a `channel-workday` subdirectory even with a shared configuration override. It ignores public releases. Keep the stable build and the Workday folder separate. Existing files from earlier local builds with the stable identifier remain in that original profile. Save copies of any wanted Local Versions or recovery files before switching. Avoid launching the older shared-profile Workday binary.
+
+## Focused verification
+
+After the build, run these from the repository root. The native checks cover resaved Photoshop documents, generated PSD/ABR/ATN examples, link packaging, profile isolation and movie output. The real movie test needs local FFmpeg and ffprobe. The macOS CI job installs both.
+
+```sh
+export GIMP_NEXT_WORKER_BIN="$PWD/_build-ref/modernization/adapter/gimp-next-worker"
+export GIMP_NEXT_REQUIRE_WORKER=1
+python3 modernization/tests/test_workday_large_link.py "$GIMP_NEXT_WORKER_BIN"
+(cd modernization/desktop/src-tauri && bash check-format.sh && cargo clippy --locked --lib --features workday)
+(cd modernization/desktop/src-tauri && cargo test --locked --features workday --lib -- real_worker_tests::interchange:: generated_interchange local_versions_and_link_package project::tests:: build_profile_respects update_respects movie:: movie_process:: exfat_exclusive_create)
+(cd modernization/desktop && pnpm lint && pnpm test src/__tests__/movieProgress.test.tsx src/__tests__/softwareUpdates.test.tsx src/__tests__/workdayTools.test.tsx)
+```
+
+The macOS CI workflow also rebuilds the worker with `-Dmodernization-sanitize-worker=true` before running the crop, HDR and offline large-link regressions. Keep sanitizer builds separate from release bundles.

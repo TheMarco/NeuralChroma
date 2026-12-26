@@ -1,6 +1,6 @@
 # NeuralChroma Workday for Apple silicon
 
-Launch **NeuralChroma Workday.app** on macOS 15 or later. This local test build uses separate preferences, plug-ins, recovery files and Local Versions. It never installs public releases. Use the Workday folder for updates. Open copies of the examples if you want to keep the originals.
+Launch **NeuralChroma Workday.app** on macOS 15 or later. This local test build uses separate preferences, plug-ins, recovery files and Local Versions. It never installs public releases. To update, open a newer Workday build in its own folder. Open copies of the examples if you want to keep the originals.
 
 ## Try the four new batches
 
@@ -36,7 +36,7 @@ Choose **File → Asset Library & Project Package**. Add **Solstice - Blue.png**
 1. Open **Solstice Web.xcf**. Under **File → Web Slices**, select Hero, Square or Sun. Choose **Compare** for PNG, JPEG and WebP previews and file sizes. Drag a crop, set its quality, save the layout and save the XCF. **Export all** writes each asset to a folder you choose.
 2. Open **Interchange/Editable title and shared objects.psd**. Change the title and inspect both Smart Objects. Compare with **Title edited in Photoshop.psd**, saved by Photoshop on this Mac. The other files exercise 16-bit PSB, 32-bit HDR, vector masks, spot ink, gradients, artboards, adjustments and Smart Filters.
 3. With Photoshop installed, choose **File → Photoshop Handoff**. Choose the channel depth and a new folder, edit the copy in Photoshop and save it there. In Handoff, choose **Open saved copy** or **Choose returned file** for a Save As. Both open a separate document. Plug-ins, Libraries and review services run in Photoshop.
-4. For **File → Video Timeline**, first save your XCF. Add local video or audio, move the playhead and split or duplicate a clip. Set trims, fades and levels, then preview up to 30 seconds. Export to a new MP4. **Save and close** remembers the timeline locally for this document path. Keep the media in place. FFmpeg and ffprobe are installed separately on this Mac.
+4. For **File → Video Timeline**, first save your XCF. Add local video or audio, move the playhead and split or duplicate a clip. Set trims, fades and levels, then preview up to 30 seconds. Use **Cancel render** to stop a preview or export. Export to a new MP4. **Save and close** remembers the timeline locally for this document path. Keep the media in place. FFmpeg and ffprobe are installed separately on this Mac.
 5. Use **File → Import Photoshop Brushes** to load **NeuralChroma Inks.abr**. In **View → Define Brush & Export ABR**, try a second tip or canvas texture. Save it in the library to keep dynamic settings. The ABR export contains one sampled stamp.
 
 ## Explore the Solstice project

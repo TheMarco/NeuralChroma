@@ -167,7 +167,7 @@ The [Photoshop return fixtures](fixtures/photoshop-returned/README.md) document 
 - [Slice and board export](adapter/gimp_next_regions.inc) · [Mac handoff](desktop/src-tauri/src/delivery.rs) · [Video and audio rendering](desktop/src-tauri/src/movie.rs)
 - [Registration](desktop/src/utils/registerLayers.ts) · [Transforms](desktop/src/utils/layerTransforms.ts) · [Vector interchange](desktop/src-tauri/src/psd_paths.rs) · [Text interchange](desktop/src-tauri/src/psd_type.rs)
 
-- [Desktop menus and file writer](desktop/src-tauri/src/lib.rs) · [PSD and PSB decoder](desktop/src-tauri/src/formats.rs) · [Adobe asset import](desktop/src-tauri/src/adobe_assets.rs)
+- [Desktop menus](desktop/src-tauri/src/studio_menu.rs) · [File writer](desktop/src-tauri/src/lib.rs) · [PSD and PSB decoder](desktop/src-tauri/src/formats.rs) · [Adobe asset import](desktop/src-tauri/src/adobe_assets.rs)
 - [Editor actions](desktop/src/App.tsx) · [Worker commands](adapter/gimp_next_worker.c) · [Native paint engine](adapter/gimp_next_session.c) · [Brush Library](desktop/src/components/BrushLibraryDialog.tsx)
 - [Channel and Blend If controls](desktop/src/components/ChannelsStudioDialog.tsx) · [Select and Mask](desktop/src/components/SelectAndMaskDialog.tsx) · [Layer styles](desktop/src/components/LayerStylesDialog.tsx) · [Develop Studio](desktop/src/components/DevelopStudioDialog.tsx)
 - [Artboards](desktop/src/components/ArtboardsDialog.tsx) · [Animation](desktop/src/components/AnimationStudioDialog.tsx) · [Adobe imports and actions](desktop/src/components/AdobeEcosystemDialog.tsx) · [Editor manual index](desktop/src/data/manualIndex.ts)

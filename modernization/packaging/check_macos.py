@@ -32,11 +32,14 @@ def verify(app):
     def check(path):
         with path.open("rb") as f:
             if f.read(4) not in MAGIC:
+                if path.suffix == ".dylib" or path.parent == contents / "MacOS":
+                    return f"{path.name} is not a Mach-O binary"
                 return
         text = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
         floor = max(versions(text), default=None)
         if not floor or floor > TARGET:
-            return f"{path.relative_to(contents)} requires {floor or 'unknown macOS'}"
+            version = ".".join(map(str, floor)) if floor else "unknown"
+            return f"{path.relative_to(contents)} requires macOS {version}"
         for dep in re.findall(r"^\s*name (.+?) \(offset \d+\)", text, re.M):
             if dep.startswith(("/opt/", "/usr/local/", "/private/", "/Users/")):
                 return f"{path.name} depends on {dep}"

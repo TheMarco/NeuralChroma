@@ -22,7 +22,7 @@ def runtime(archive, app):
     with tarfile.open(archive, "r:gz") as package:
         for member in package:
             path = Path(member.name)
-            if not member.isfile() or path.suffix != ".dylib":
+            if not member.isfile() or path.name.startswith(".") or path.suffix != ".dylib":
                 continue
             rel = path.relative_to("NeuralChroma.app/Contents")
             if str(rel.parent) not in ("Frameworks", "Resources/gegl-modules", "Resources/babl-modules"):
