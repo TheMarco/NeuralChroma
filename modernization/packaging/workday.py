@@ -12,6 +12,8 @@ import tarfile
 from pathlib import Path
 from urllib.parse import unquote
 
+from workday_runtime import verify_runtime
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = "d9c282e386ab3bf0cc0e6a4a14b7b1321e311d6f395ea33de64d6fd70a4ac8c1"
 
@@ -37,7 +39,7 @@ def runtime(archive, app):
             target.chmod(0o755)
 
 
-def tour(app, revision):
+def tour(app, revision, build):
     directory = app.parent
     config = json.loads((ROOT / "desktop/src-tauri/tauri.workday.conf.json").read_text())
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -68,6 +70,7 @@ def tour(app, revision):
         "identifier": config["identifier"],
         "minimumMacOS": info["LSMinimumSystemVersion"],
         "runtimeArchiveSHA256": RUNTIME,
+        "dependencies": verify_runtime(app, build),
         "tools": {tool: subprocess.check_output([tool, "--version"], text=True, cwd=ROOT / "desktop").strip()
                   for tool in ("rustc", "node", "pnpm", "meson")},
         "sdk": subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip(),
@@ -81,6 +84,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "runtime":
         runtime(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1] == "tour":
-        tour(Path(sys.argv[2]), sys.argv[3])
+        tour(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
     else:
         raise SystemExit("Use runtime or tour")

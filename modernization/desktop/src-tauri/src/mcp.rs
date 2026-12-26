@@ -5140,7 +5140,7 @@ impl StdioSession {
             session.send_json(json!({
                 "jsonrpc":"2.0", "id":1, "method":"initialize",
                 "params":{"protocolVersion":"2025-03-26", "capabilities":{},
-                    "clientInfo":{"name":"NeuralChroma","version":env!("CARGO_PKG_VERSION")}}
+                    "clientInfo":{"name":"NeuralChroma","version":env!("NC_APP_VERSION")}}
             }), deadline)?;
             let init = read_jsonrpc_response(&session.stdout_rx, 1, deadline)?;
             session.send_json(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}), deadline)?;
@@ -5415,7 +5415,7 @@ fn http_exchange_until(
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "NeuralChroma", "version": env!("NC_APP_VERSION") }
         }
     });
 
@@ -5644,7 +5644,7 @@ fn run_legacy_sse_exchange(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "NeuralChroma", "version": env!("NC_APP_VERSION") }
         }
     });
     let init_val = match send_and_read(&init_req, 1) {

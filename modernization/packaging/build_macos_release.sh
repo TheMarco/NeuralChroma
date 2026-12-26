@@ -22,7 +22,7 @@ if [[ -n "$WORKDAY_RUNTIME" ]]; then
   [[ -f "$WORKDAY_RUNTIME" && "$ARCH" == arm64 ]] || { echo "Expected a macOS arm64 Workday runtime archive" >&2; exit 1; }
   REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
   [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || { echo "Workday requires a clean checkout" >&2; exit 1; }
-  VERSION=1.5.4
+  VERSION=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"].split("-")[0])' "$REPO_ROOT/modernization/desktop/src-tauri/tauri.workday.conf.json")
   DISPLAY_NAME="NeuralChroma Workday"
   BUNDLE_ID=org.neuralchroma.studio.workday
   XCF_RANK=Alternate
@@ -398,7 +398,7 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
 if [[ -n "$WORKDAY_RUNTIME" ]]; then
   codesign --verify --deep --strict "$APP_DIR"
   [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" && "$(git -C "$REPO_ROOT" rev-parse HEAD)" == "$REVISION" ]] || { echo "Source changed during build" >&2; exit 1; }
-  python3 "$REPO_ROOT/modernization/packaging/workday.py" tour "$APP_DIR" "$REVISION"
+  python3 "$REPO_ROOT/modernization/packaging/workday.py" tour "$APP_DIR" "$REVISION" "$BUILD_DIR"
   echo "Workday ready at $OUT_DIR"
   exit 0
 fi

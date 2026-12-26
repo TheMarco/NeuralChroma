@@ -449,7 +449,7 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> 
         return Err("Workday is updated manually and does not check public releases.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let current = env!("CARGO_PKG_VERSION").to_string();
+        let current = env!("NC_APP_VERSION").to_string();
         let os = std::env::consts::OS.to_string();
         let url = "https://api.github.com/repos/TheMarco/NeuralChroma/releases/latest";
         let agent = ureq::AgentBuilder::new()
@@ -8218,7 +8218,7 @@ fn handle_neuralchroma_mcp_rpc(
             json!({
                 "ok": true,
                 "server": "neuralchroma-mcp",
-                "version": "1.5.3",
+                "version": env!("NC_APP_VERSION"),
                 "skillCount": agent.list_skills().len()
             })
             .to_string(),
@@ -8334,7 +8334,7 @@ fn handle_neuralchroma_mcp_rpc(
             "id": id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": { "name": "neuralchroma-local-mcp", "version": "1.5.3" },
+                "serverInfo": { "name": "neuralchroma-local-mcp", "version": env!("NC_APP_VERSION") },
                 "instructions": agent_server::mcp_server_instructions(),
                 "capabilities": {
                     "tools": { "listChanged": true },
@@ -9829,7 +9829,7 @@ fn agent_export_provenance(
     let entries = state.agent.list_provenance(&worker_session, document_id.as_deref().zip(incarnation));
     let manifest = json!({
         "schema": "org.neuralchroma.c2pa-provenance/v1",
-        "generator": "NeuralChroma 1.5.3 (GNU GIMP 3.2.8 Engine)",
+        "generator": concat!("NeuralChroma ", env!("NC_APP_VERSION"), " (GNU GIMP 3.2.8 Engine)"),
         "exportedAtMs": now_millis(),
         "documentId": document_id,
         "summary": {

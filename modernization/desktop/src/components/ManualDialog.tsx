@@ -1,3 +1,4 @@
+import { releaseVersion } from "../appVersion";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -23,6 +24,7 @@ import {
 } from "../data/manualTypes";
 
 interface ManualDialogProps {
+  appVersion?: string;
   open: boolean;
   initialSectionId?: string | null;
   onClose: () => void;
@@ -87,6 +89,7 @@ function highlightMatch(text: string, query: string): React.ReactNode {
 
 export const ManualDialog: React.FC<ManualDialogProps> = ({
   open,
+  appVersion = releaseVersion,
   initialSectionId,
   onClose,
 }) => {
@@ -271,7 +274,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
               NeuralChroma Complete Manual
             </h2>
             <div className="manual-subtitle">
-              v1.5.3 · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
+              v{appVersion} · {MANUAL_CHAPTERS.length} Chapters · {Object.keys(MANUAL_IMAGES).length} Live Screenshots · {MANUAL_INDEX.length} A–Z Index Entries
             </div>
           </div>
         </div>

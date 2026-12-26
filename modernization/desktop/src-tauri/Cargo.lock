@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "gimp-next-desktop"
-version = "1.5.3"
+version = "1.5.4-workday.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",

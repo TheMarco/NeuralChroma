@@ -23,7 +23,7 @@ use std::{
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tempfile::TempDir;
 
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const CURRENT: &str = env!("NC_APP_VERSION");
 const PUBLIC_KEY: &str = include_str!("../update-key.pub");
 const RELEASES: &str = "https://github.com/TheMarco/NeuralChroma/releases/download";
 const FAILED: &str = "update-incomplete";

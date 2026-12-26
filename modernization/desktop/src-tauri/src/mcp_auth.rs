@@ -403,7 +403,7 @@ where
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "NeuralChroma", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "NeuralChroma", "version": env!("NC_APP_VERSION") }
             }
         });
         http_post_for_server_ex(&server.url, Some(&server.url), &empty_hdrs, None, &init_probe.to_string(), 8, allow_priv)

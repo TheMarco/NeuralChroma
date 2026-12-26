@@ -353,6 +353,7 @@ import { SavedLayouts, layoutPrefs } from "./components/SavedLayouts";
 import { DescribeEdit } from "./components/DescribeEdit";
 import { LocalVersions, AssetLibrary } from "./components/ProjectTools";
 import { KeyboardHelpDialog } from "./components/KeyboardHelpDialog";
+import { releaseVersion, workdayVersion } from "./appVersion";
 import { ManualDialog } from "./components/ManualDialog";
 import { SelectionToolOptions } from "./components/SelectionToolOptions";
 import { StudioSlider } from "./components/StudioSlider";
@@ -923,7 +924,7 @@ export const App: React.FC = () => {
   const [manualOpen, setManualOpen] = useState(false);
   const [safeMode, setSafeMode] = useState<SafeModeStatus | null>(null);
   const workday = safeMode?.channel === "workday";
-  const appVersion = workday ? "1.5.4-workday.1" : "1.5.3";
+  const appVersion = workday ? workdayVersion : releaseVersion;
   const {
     updateDialogOpen, setUpdateDialogOpen, updateChecking, updateResult, updateError,
     install: updateInstall, handleCheckForUpdates, cancelPending, installOnQuit,
@@ -19494,6 +19495,7 @@ export const App: React.FC = () => {
       />
 
       <ManualDialog
+        appVersion={appVersion}
         open={manualOpen}
         onClose={() => setManualOpen(false)}
       />

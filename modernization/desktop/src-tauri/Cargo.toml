@@ -1,8 +1,8 @@
 [package]
 name = "gimp-next-desktop"
-version = "1.5.3"
+version = "1.5.4-workday.1"
 license = "GPL-3.0-or-later"
-description = "NeuralChroma 1.5.3 Tauri 2 desktop studio powered by zero-GTK GNU GIMP 3.2.8 C worker"
+description = "NeuralChroma Tauri 2 desktop studio powered by zero-GTK GNU GIMP 3.2.8 C worker"
 edition = "2021"
 
 [features]
@@ -18,6 +18,7 @@ name = "gimp_next_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

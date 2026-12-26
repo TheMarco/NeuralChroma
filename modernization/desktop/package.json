@@ -3,7 +3,7 @@
   "description": "NeuralChroma desktop studio — GPL-3.0-or-later fork of GNU GIMP 3.2.8",
   "license": "GPL-3.0-or-later",
   "private": true,
-  "version": "1.5.3",
+  "version": "1.5.4-workday.1",
   "type": "module",
   "scripts": {
     "dev": "vite",

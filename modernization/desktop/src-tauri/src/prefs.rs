@@ -432,6 +432,20 @@ mod tests {
 
     #[test]
     fn build_profile_respects_release_boundary() {
+        let workday = cfg!(feature = "workday");
+        let manifest = if workday {
+            include_str!("../tauri.workday.conf.json")
+        } else {
+            include_str!("../tauri.conf.json")
+        };
+        let config: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(config["version"], env!("NC_APP_VERSION"));
+        if workday {
+            let desktop: serde_json::Value =
+                serde_json::from_str(include_str!("../../package.json")).unwrap();
+            assert_eq!(config["version"], desktop["version"]);
+            assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
+        }
         let base = PathBuf::from("default");
         let (dir, channel) = build_config_dir(base, Some("stable"), Some("shared"));
         let mut prefs = WorkspacePrefs::default();

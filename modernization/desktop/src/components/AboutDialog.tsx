@@ -1,3 +1,4 @@
+import { releaseVersion } from "../appVersion";
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowSquareOut,
@@ -44,7 +45,7 @@ function launchExternal(url: string): void {
 export const AboutDialog: React.FC<AboutDialogProps> = ({
   open,
   gimpVersion = "3.2.8",
-  appVersion = "1.5.3",
+  appVersion = releaseVersion,
   onClose,
   onOpenDiagnostics,
   onOpenShortcuts,
