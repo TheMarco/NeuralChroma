@@ -147,7 +147,7 @@ NeuralChroma provides prebuilt binaries for **macOS Apple Silicon (`arm64`, macO
 └───────────────────────────┴──────────────────────────────────┘
 ```
 
-Upstream GNU GIMP 3.2.8 core C/H files are left untouched; `gimp-next-worker` has **zero GTK / GDK3 linkage** (verified in CI and release packaging).
+NeuralChroma changes four files in the GIMP 3.2.8 paint engine, `app/paint/gimpbrushcore.{c,h}` and `app/paint/gimppaintcore.{c,h}`. CI and release packaging verify that `gimp-next-worker` has **zero GTK / GDK3 linkage**.
 
 ---
 

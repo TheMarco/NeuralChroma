@@ -1,6 +1,6 @@
 cask "neuralchroma" do
-  version "1.6.0"
-  sha256 "998e10d7f49fc81656ef43ee51a25bd0c492fbf53ba980bb064d1211bb1b2f6d"
+  version "1.6.1"
+  sha256 "612afcbf12dd38e1eff87bb25569d4c8a222eea6d32d64e2f7167a1b6e827788"
 
   url "https://github.com/TheMarco/NeuralChroma/releases/download/v#{version}/NeuralChroma-#{version}-macos-arm64.dmg"
   name "NeuralChroma"
