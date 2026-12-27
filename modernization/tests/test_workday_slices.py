@@ -67,6 +67,31 @@ def check_workday_slices(client: Client, td: Path) -> None:
     ]
     call("history.undo")
     assert client.state["webSlices"] == slices
+    # Shrinking subpixel slices must not hide the last pixel, or move a
+    # cropped-away slice from just outside the top left back onto the canvas.
+    first = dict(hero, x=0, y=0, width=1, height=1)
+    last = dict(edge, x=49, y=41, width=1, height=1)
+    crossing = dict(hero, id="crossing", x=0, y=0, width=2, height=2)
+    clipped = dict(edge, id="clip", x=43, y=35, width=7, height=7)
+    call("document.slices", slices=[first, last, crossing, clipped])
+    call("image.crop", x=1, y=1, width=43, height=35)
+    corner = dict(crossing, width=1, height=1)
+    before_scale = [corner, dict(clipped, x=42, y=34, width=1, height=1)]
+    assert client.state["webSlices"] == before_scale
+    call("image.scale", width=5, height=4)
+    scaled = [corner, dict(clipped, x=4, y=3, width=1, height=1)]
+    assert client.state["webSlices"] == scaled, client.state["webSlices"]
+    call("history.undo")
+    assert client.state["webSlices"] == before_scale
+    call("history.redo")
+    assert client.state["webSlices"] == scaled
+    call("image.resizeCanvas", width=7, height=6, offsetX=1, offsetY=1)
+    assert client.state["webSlices"] == [
+        first, dict(last, x=6, y=5), crossing, dict(clipped, x=5, y=4, width=2, height=2)
+    ]
+    for _ in range(4):
+        call("history.undo")
+    assert client.state["webSlices"] == slices
     # Content-aware resize keeps x=2..47, with no uniform scaling.
     # Include the top bit of a 64-slice membership mask.
     many = [dict(hero, id=str(i)) for i in range(63)] + [edge]

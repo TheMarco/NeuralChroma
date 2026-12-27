@@ -52,14 +52,19 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [newName, setNewName] = useState("Artboard");
-  const [newW, setNewW] = useState(1080);
-  const [newH, setNewH] = useState(1080);
+  const [newW, setNewW] = useState("1080");
+  const [newH, setNewH] = useState("1080");
+  const [error, setError] = useState("");
+  const [working, setWorking] = useState(false);
+  const locked = busy || working;
+  const validSize = [Number(newW), Number(newH)].every(n => Number.isInteger(n) && n >= 64 && n <= 8192);
   const [exportFmt, setExportFmt] = useState<"png" | "jpeg" | "webp">("png");
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
     if (open) {
+      setError("");
       if (!el.open) el.showModal();
     } else if (el.open) {
       el.close();
@@ -68,52 +73,52 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
 
   if (!open) return null;
 
-  const computeRequiredCanvas = (list: ArtboardFrame[]) => {
-    let maxW = docWidth;
-    let maxH = docHeight;
-    for (const ab of list) {
-      maxW = Math.max(maxW, ab.x + ab.width + 64);
-      maxH = Math.max(maxH, ab.y + ab.height + 64);
+  const run = async (operation: () => Promise<void>) => {
+    if (locked) return;
+    setWorking(true);
+    setError("");
+    try {
+      await operation();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWorking(false);
     }
-    return maxW > docWidth || maxH > docHeight ? { width: maxW, height: maxH } : undefined;
+  };
+
+  const appendFrames = async (boards: Array<Pick<ArtboardFrame, "name" | "width" | "height">>) => {
+    const names = new Set(artboards.map(b => b.name.toLowerCase()));
+    const gap = 80;
+    let x = artboards.reduce((right, frame) => Math.max(right, frame.x + frame.width + gap), 48);
+    const additions = boards.map(board => {
+      let name = board.name;
+      let number = 2;
+      while (names.has(name.toLowerCase())) name = `${board.name} ${number++}`;
+      names.add(name.toLowerCase());
+      const frame = { ...board, id: `ab-${crypto.randomUUID()}`, name, x, y: 48 };
+      x += frame.width + gap;
+      return frame;
+    });
+    // A frame can reach the canvas limit. The optional gutter need not fit.
+    const dimension = (current: number, edge: number) => {
+      if (edge > 32768) {
+        throw new Error("This layout exceeds the 32,768 px canvas limit. Use smaller artboards or remove a frame.");
+      }
+      return edge <= current ? current : Math.min(32768, edge + 64);
+    };
+    const width = dimension(docWidth, Math.max(...additions.map(f => f.x + f.width)));
+    const height = dimension(docHeight, Math.max(...additions.map(f => f.y + f.height)));
+    const resize = width > docWidth || height > docHeight ? { width, height } : undefined;
+    await onChangeArtboards([...artboards, ...additions], resize);
   };
 
   const handleAddBoard = async () => {
-    const gap = 80;
-    const nextX =
-      artboards.length === 0
-        ? 48
-        : Math.max(...artboards.map((a) => a.x + a.width)) + gap;
-    const next: ArtboardFrame[] = [
-      ...artboards,
-      {
-        id: `ab-${Date.now()}`,
-        name: `${newName.trim() || "Artboard"} ${artboards.length + 1}`,
-        x: nextX,
-        y: 48,
-        width: Math.max(64, Math.min(8192, newW)),
-        height: Math.max(64, Math.min(8192, newH)),
-      },
-    ];
-    await onChangeArtboards(next, computeRequiredCanvas(next));
-  };
-
-  const handleApplyPreset = async (boards: Array<{ name: string; width: number; height: number }>) => {
-    const gap = 80;
-    let cursorX = 48;
-    const next: ArtboardFrame[] = boards.map((b, i) => {
-      const frame: ArtboardFrame = {
-        id: `ab-${Date.now()}-${i}`,
-        name: b.name,
-        x: cursorX,
-        y: 48,
-        width: b.width,
-        height: b.height,
-      };
-      cursorX += b.width + gap;
-      return frame;
-    });
-    await onChangeArtboards(next, computeRequiredCanvas(next));
+    if (!validSize) return;
+    const prefix = newName.trim() || "Artboard";
+    const names = new Set(artboards.map(b => b.name.toLowerCase()));
+    let number = artboards.length + 1;
+    while (names.has(`${prefix} ${number}`.toLowerCase())) number++;
+    await appendFrames([{ name: `${prefix} ${number}`, width: Number(newW), height: Number(newH) }]);
   };
 
   const handleBatchExport = async () => {
@@ -136,7 +141,7 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
       aria-labelledby="artboards-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!locked) onClose();
       }}
     >
       <div className="dialog-header">
@@ -144,20 +149,24 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
           <Layout size={17} weight="duotone" aria-hidden="true" />
           Multi-Artboards Canvas &amp; Batch Export
         </h2>
-        <button type="button" className="icon-btn" aria-label="Close Artboards dialog" onClick={onClose}>
+        <button type="button" className="icon-btn" aria-label="Close Artboards dialog" disabled={locked} onClick={onClose}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
 
       <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <p className="meta-dim" style={{ margin: 0 }}>
+          Presets add frames to the right. These frames last until you close the document.
+          Use Layer → New Artboard Group to save a frame with the project.
+        </p>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
           {ARTBOARD_PRESETS.map((p) => (
             <button
               key={p.label}
               type="button"
               className="btn btn-secondary btn-xs"
-              disabled={busy}
-              onClick={() => void handleApplyPreset(p.boards)}
+              disabled={locked}
+              onClick={() => void run(() => appendFrames(p.boards))}
             >
               {p.label}
             </button>
@@ -172,17 +181,19 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
           </label>
           <label className="field-label" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span>Width (px)</span>
-            <input type="number" className="text-input tabular" value={newW} onChange={(e) => setNewW(Number(e.target.value))} />
+            <input type="number" min={64} max={8192} className="text-input tabular" value={newW} onChange={(e) => setNewW(e.target.value)} />
           </label>
           <label className="field-label" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span>Height (px)</span>
-            <input type="number" className="text-input tabular" value={newH} onChange={(e) => setNewH(Number(e.target.value))} />
+            <input type="number" min={64} max={8192} className="text-input tabular" value={newH} onChange={(e) => setNewH(e.target.value)} />
           </label>
-          <button type="button" className="btn btn-primary btn-xs" style={{ height: 32 }} disabled={busy} onClick={() => void handleAddBoard()}>
+          <button type="button" className="btn btn-primary btn-xs" style={{ height: 32 }} disabled={locked || !validSize} onClick={() => void run(handleAddBoard)}>
             <Plus size={13} aria-hidden="true" /> Add
           </button>
         </div>
 
+        {!validSize && <p className="meta-dim">Enter whole numbers from 64 to 8,192 px.</p>}
+        {error && <p role="alert">{error}</p>}
         {/* Active Artboards List */}
         <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
           {artboards.length === 0 ? (
@@ -202,9 +213,9 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
                   type="button"
                   className="icon-btn"
                   aria-label={`Remove artboard ${ab.name}`}
-                  disabled={ab.id.startsWith("group-")}
+                  disabled={locked || ab.id.startsWith("group-")}
                   title={ab.id.startsWith("group-")?"Manage this group in Layers":"Remove frame"}
-                  onClick={() => !ab.id.startsWith("group-") && void onChangeArtboards(artboards.filter((x) => x.id !== ab.id))}
+                  onClick={() => void run(() => onChangeArtboards(artboards.filter((x) => x.id !== ab.id)))}
                 >
                   <Trash size={14} aria-hidden="true" />
                 </button>
@@ -219,6 +230,7 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
           <select
             className="select-input"
             aria-label="Artboard export format"
+            disabled={locked}
             style={{ height: 30, fontSize: 12 }}
             value={exportFmt}
             onChange={(e) => setExportFmt(e.target.value as "png" | "jpeg" | "webp")}
@@ -230,13 +242,13 @@ export const ArtboardsDialog: React.FC<ArtboardsDialogProps> = ({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || artboards.length === 0}
-            onClick={() => void handleBatchExport()}
+            disabled={locked || artboards.length === 0}
+            onClick={() => void run(handleBatchExport)}
           >
             <Export size={14} aria-hidden="true" /> Batch Export All ({artboards.length})…
           </button>
         </div>
-        <button type="button" className="btn btn-secondary" onClick={onClose}>
+        <button type="button" className="btn btn-secondary" disabled={locked} onClick={onClose}>
           Done
         </button>
       </div>

@@ -18,7 +18,7 @@ interface WebPreview {
 }
 
 interface SaveForWebDialogProps {
-  indexed: boolean;
+  documentColors: number;
   busy: boolean;
   onClose: () => void;
   onPreview: (options: WebOptions) => Promise<WebPreview>;
@@ -55,13 +55,14 @@ const previewImgStyle: React.CSSProperties = {
 };
 
 export function SaveForWebDialog({
-  indexed,
+  documentColors,
   busy,
   onClose,
   onPreview,
   onExport,
 }: SaveForWebDialogProps): React.JSX.Element {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const indexed = documentColors > 0;
   const [palette, setPalette] = useState<WebOptions["palette"]>(
     indexed ? "document" : "adaptive"
   );
@@ -92,7 +93,7 @@ export function SaveForWebDialog({
     () => ({
       palette,
       maxColors: clampColors(Number(maxColors)),
-      dither,
+      dither: palette === "document" ? "none" : dither,
       transparent,
       ditherAlpha: transparent ? ditherAlpha : false,
       matteHex,
@@ -101,6 +102,7 @@ export function SaveForWebDialog({
   );
   const validCount = palette === "document" || (Number.isInteger(Number(maxColors)) && Number(maxColors) >= 2 && Number(maxColors) <= 256);
   const optionsKey = JSON.stringify(options);
+  const table = palette === "document";
 
   const runPreview = useCallback(
     async (opts: WebOptions, key: string) => {
@@ -203,30 +205,30 @@ export function SaveForWebDialog({
             </select>
 
             <label htmlFor="sfw-colors" className="field-label">
-              Max colors
+              {table ? "Table colors" : "Max colors"}
             </label>
             <span className="inline-pair">
               <input
                 id="sfw-colors"
                 type="range"
-                min={2}
+                min={table ? 1 : 2}
                 max={256}
                 step={1}
-                value={options.maxColors}
-                disabled={palette === "document"}
+                value={table ? documentColors : options.maxColors}
+                disabled={table}
                 onChange={(e) => setMaxColors(e.target.value)}
-                aria-label="Max colors"
+                aria-label={table ? "Document palette size" : "Max colors"}
               />
               <input
                 type="number"
                 className="text-input tabular"
                 style={{ width: 64 }}
-                min={2}
+                min={table ? 1 : 2}
                 max={256}
-                value={maxColors}
-                disabled={palette === "document"}
+                value={table ? documentColors : maxColors}
+                disabled={table}
                 onChange={(e) => setMaxColors(e.target.value)}
-                aria-label="Max colors value"
+                aria-label={table ? "Document palette size value" : "Max colors value"}
               />
             </span>
 
@@ -236,8 +238,8 @@ export function SaveForWebDialog({
             <select
               id="sfw-dither"
               className="text-input"
-              value={dither}
-              disabled={palette === "document"}
+              value={options.dither}
+              disabled={table}
               onChange={(e) => setDither(e.target.value as WebOptions["dither"])}
             >
               <option value="none">None</option>

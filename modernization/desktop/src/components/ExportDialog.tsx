@@ -66,7 +66,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [doc.document, doc.precision, doc.colorProfile?.isCmykProof, open, supportsSips]);
+  }, [doc.document, doc.precision, doc.colorProfile?.indexedColors?.length, doc.colorProfile?.isCmykProof, open, supportsSips]);
 
   const effectiveBitDepth: 8 | 16 | 32 =
     format === "hdr"

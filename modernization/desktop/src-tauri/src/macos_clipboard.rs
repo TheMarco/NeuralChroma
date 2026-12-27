@@ -33,10 +33,21 @@ fn write_image(board: &NSPasteboard, bytes: &[u8]) -> Result<(), String> {
 fn read_image(board: &NSPasteboard) -> Result<Option<Vec<u8>>, String> {
     // SAFETY: Both constants are immutable AppKit pasteboard types.
     let (png_type, tiff_type) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
-    if let Some(png) = board.dataForType(png_type) {
-        return Ok(Some(png.to_vec()));
+    let png = board.dataForType(png_type);
+    if let Some(data) = &png {
+        // Some providers promise PNG but deliver an empty or invalid header.
+        // Probe the header without decoding or re-encoding deep images.
+        let bytes = data.to_vec();
+        let reader =
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+        if reader.into_dimensions().is_ok() {
+            return Ok(Some(bytes));
+        }
     }
     let Some(tiff) = board.dataForType(tiff_type) else {
+        if png.is_some() {
+            return Err("Invalid clipboard PNG".into());
+        }
         return Ok(None);
     };
     let image = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("Invalid clipboard TIFF")?;
@@ -84,6 +95,41 @@ pub(crate) fn clipboard_text_action(cut: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_png_survives_paste_and_tiff_recovers_an_empty_png_flavor() {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let mut png = std::io::Cursor::new(Vec::new());
+            let pixels = image::ImageBuffer::from_fn(7, 3, |x, _| {
+                image::Rgba([12345u16, 34567, 56789, if x > 2 { 65535 } else { 32768 }])
+            });
+            image::DynamicImage::ImageRgba16(pixels)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            write_image(&board, png.get_ref()).unwrap();
+            let reader = NSPasteboard::pasteboardWithName(&board.name());
+            assert_eq!(read_image(&reader).unwrap().unwrap(), png.into_inner());
+
+            // A pasteboard provider can advertise PNG but supply no data.
+            // AppKit's other representation is still a complete image.
+            // SAFETY: Both constants are immutable AppKit pasteboard types.
+            let (png_type, tiff_type) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+            let tiff = reader.dataForType(tiff_type).unwrap();
+            let item = NSPasteboardItem::new();
+            assert!(item.setData_forType(&NSData::with_bytes(&[]), png_type));
+            assert!(item.setData_forType(&tiff, tiff_type));
+            board.clearContents();
+            assert!(board.writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*item)])));
+            let recovered = read_image(&reader).unwrap().unwrap();
+            board.clearContents();
+            assert_eq!(read_image(&reader).unwrap(), None);
+            let decoded = image::load_from_memory(&recovered).unwrap().to_rgba16();
+            assert_eq!(decoded.dimensions(), (7, 3));
+            assert!(decoded.get_pixel(1, 1)[3].abs_diff(32768) <= 129);
+            assert_eq!(decoded.get_pixel(6, 1)[3], 65535);
+        });
+    }
 
     #[test]
     fn clipboard_publishes_one_image_with_png_and_tiff() {

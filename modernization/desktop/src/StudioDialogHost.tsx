@@ -1335,7 +1335,8 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
           }} />
       )}
       {doc && workflowAction === "web" && (
-        <SaveForWebDialog indexed={isIndexed} busy={busyCmd} onClose={closeWorkflow} onPreview={previewWeb}
+        <SaveForWebDialog key={checkpointKey(doc) + "/" + doc.revision} documentColors={paletteColors?.length ?? 0}
+          busy={busyCmd} onClose={closeWorkflow} onPreview={previewWeb}
           onExport={async (web) => {
             if (await handleExportImage({ format: "png8", quality: 90, matteHex: web.matteHex, bitDepth: 8, web })) closeWorkflow();
           }} />

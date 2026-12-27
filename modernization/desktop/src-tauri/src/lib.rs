@@ -6073,6 +6073,12 @@ async fn export_artboards_batch(
     let state = state.async_handles();
     tauri::async_runtime::spawn_blocking(move || {
         let operation = worker::Operation::begin(&state.uncertain_docs, "export_artboards_batch").map_err(host_error)?;
+    for ab in &artboards {
+        if !(1..=8192).contains(&ab.width) || !(1..=8192).contains(&ab.height)
+            || ab.x.checked_add_unsigned(ab.width).is_none() || ab.y.checked_add_unsigned(ab.height).is_none() {
+            return Err(format!("Invalid artboard bounds for {}.", ab.name));
+        }
+    }
     let work_dir = resolve_config_dir(&app).join("vision-work");
     std::fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("mkdir dest failed: {e}"))?;
@@ -6092,6 +6098,12 @@ async fn export_artboards_batch(
     }
     let (img_w, img_h, rgba) = formats::decode_image_checked(&full_png, &|| operation.check_active())?;
     drop(temps);
+    for ab in &artboards {
+        if ab.x >= img_w as i32 || ab.y >= img_h as i32
+            || ab.x + ab.width as i32 <= 0 || ab.y + ab.height as i32 <= 0 {
+            return Err(format!("Artboard {} is outside the canvas. Expand the canvas before exporting.", ab.name));
+        }
+    }
 
     let ext = match format.to_lowercase().as_str() {
         "jpeg" | "jpg" => "jpg",
@@ -6103,8 +6115,8 @@ async fn export_artboards_batch(
     let mut stage_output = ExportStage::batch(Path::new(&dest_dir));
     for (idx, ab) in artboards.iter().enumerate() {
         operation.check_active()?;
-        let aw = ab.width.max(1) as usize;
-        let ah = ab.height.max(1) as usize;
+        let aw = ab.width as usize;
+        let ah = ab.height as usize;
         let mut crop = vec![0u8; aw * ah * 4];
         for row in 0..ah {
             operation.check_active()?;
@@ -6125,7 +6137,8 @@ async fn export_artboards_batch(
         let safe: String = ab
             .name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(55)
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
         let raw_base = if safe.trim_matches('_').is_empty() {
             format!("artboard_{}", idx + 1)
@@ -6136,13 +6149,13 @@ async fn export_artboards_batch(
         let mut staged = stage_output(ext)?;
         let output = staged.create_file()?;
         if ext == "png" {
-            let bytes = formats::encode_rgba_png_checked(&|| operation.check_active(), ab.width.max(1), ab.height.max(1), &crop)?;
+            let bytes = formats::encode_rgba_png_checked(&|| operation.check_active(), ab.width, ab.height, &crop)?;
             output.write_all(&bytes).map_err(|e| format!("write artboard failed: {e}"))?;
         } else {
-            let img_buf = image::RgbaImage::from_raw(ab.width.max(1), ab.height.max(1), crop)
+            let img_buf = image::RgbaImage::from_raw(ab.width, ab.height, crop)
                 .ok_or_else(|| "Invalid artboard crop buffer".to_string())?;
             let dyn_img = if ext == "jpg" {
-                image::DynamicImage::ImageRgba8(img_buf).into_rgb8().into()
+                delivery::artboard_jpeg_image(img_buf)
             } else {
                 image::DynamicImage::ImageRgba8(img_buf)
             };

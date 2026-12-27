@@ -22,6 +22,7 @@ const harness = vi.hoisted(() => ({
   dismiss: undefined as undefined | (() => void),
   apply: undefined as undefined | ((snap: DocumentSnapshot) => void),
   seed: undefined as undefined | DocumentSnapshot,
+  maskTarget: false,
   commit: undefined as undefined | ((rgba: Uint8Array, w: number, h: number, asNew: boolean) => Promise<void>),
   refs: [] as Array<{ current: unknown }>, invoke: vi.fn(),
   events: new Map<string, (event: { payload: unknown }) => void>(),
@@ -65,7 +66,7 @@ vi.mock("react", async (load) => {
     },
     useMemo(factory: () => unknown, deps: unknown[]) {
       if (harness.seed && factory.toString().includes("tabs.find") && factory.toString().includes("activeDocId")) {
-        return { snapshot: harness.seed, selectedIds: [], target: { layerId: harness.seed.layers[0].id, component: "layer" } };
+        return { snapshot: harness.seed, selectedIds: [], target: { layerId: harness.seed.layers[0].id, component: harness.maskTarget ? "mask" : "layer" } };
       }
       return react.useMemo(factory, deps);
     },
@@ -77,6 +78,8 @@ vi.mock("react", async (load) => {
     useCallback(callback: (...args: any[]) => any, deps: unknown[]) {
       const source = callback.toString();
       if (source.includes("edit.copyToPng")) harness.handlers.set("copyPixels", callback);
+      if (source.includes("select.clearPixels")) harness.handlers.set("clearPixels", callback);
+      if (source.includes("layer.viaCopy")) harness.handlers.set("viaCopy", callback);
       if (source.includes("clipboardImageSize")) harness.handlers.set("clipboardSize", callback);
       if (source.includes("layer.pastePng") && source.includes("Pasted Layer")) harness.handlers.set("pastePixels", callback);
       for (const name of ["layer.applyLut", "filter.setVisible", "shape.update", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
@@ -100,6 +103,7 @@ vi.mock("react", async (load) => {
 });
 
 afterEach(() => {
+  harness.maskTarget = false;
   harness.semantic = false;
   harness.seed = harness.mount = harness.dismiss = harness.commit = harness.apply = undefined;
   harness.refs.length = 0;
@@ -728,7 +732,7 @@ it("resynchronizes a stale uncertain checkpoint without discarding layers or unc
 
 function clipboardApp(write: boolean, read: string | null) {
   harness.seed = { document: "A", incarnation: 1, session: "W1", revision: 10,
-    layers: [{ id: "original", name: "Layer", kind: "layer", children: [] }],
+    layers: [{ id: "original", name: "Layer", kind: "layer", children: [], hasMask: harness.maskTarget }],
     history: {}, precision: "u8-non-linear", warnings: [], width: 320, height: 270, name: "A" } as unknown as DocumentSnapshot;
   liveApp().select(harness.seed);
   const pastes: Record<string, unknown>[] = [];
@@ -750,6 +754,22 @@ function clipboardApp(write: boolean, read: string | null) {
   return { copy: harness.handlers.get("copyPixels")!, paste: harness.handlers.get("pastePixels")!,
     readSize: harness.handlers.get("clipboardSize")!, pastes };
 }
+
+it("routes cut and clear to the selected mask, and keeps Copy Merged on the composite", async () => {
+  harness.maskTarget = true;
+  const { copy } = clipboardApp(true, null);
+  await copy(false, true);
+  await harness.handlers.get("clearPixels")!();
+  await harness.handlers.get("viaCopy")!(true);
+  await copy(true, false);
+  const edits = harness.invoke.mock.calls.filter(([cmd]) => cmd === "doc_command").map(([, req]) => req);
+  expect(edits).toMatchObject([
+    { command: "edit.copyToPng", baseRevision: 10, arguments: { layerId: "original", component: "mask", cut: true } },
+    { command: "select.clearPixels", arguments: { layerId: "original", component: "mask" } },
+    { command: "edit.copyToPng", arguments: { merged: true, cut: false } },
+  ]);
+  expect(edits[2].arguments).not.toHaveProperty("component");
+});
 
 it("routes native Copy through the image clipboard and keeps text fields on native text editing", async () => {
   const { readSize } = clipboardApp(true, null);

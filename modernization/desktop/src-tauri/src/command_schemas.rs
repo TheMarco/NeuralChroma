@@ -478,8 +478,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "edit.copyToPng", "edit", true, true, false,
-            "Copy or cut selection/layer to a PNG file on disk (interactive desktop only).",
-            json!({ "path": "string (absolute path)", "layerId": "string?", "merged": "bool?", "cut": "bool? (requires an unlocked raster layer and merged=false)", "preserveDepth": "bool? (use 16-bit PNG for higher precision images, default false)" }),
+            "Copy or cut a selection, layer or mask to a PNG file on disk (interactive desktop only).",
+            json!({ "path": "string (absolute path)", "layerId": "string?", "component": "'layer'|'mask' (optional with layerId, omit for merged)", "merged": "bool?", "cut": "bool? (requires unlocked pixels or a mask and merged=false)", "preserveDepth": "bool? (use 16-bit PNG for higher precision images, default false)" }),
             "{ x, y, width, height, path, dirtyRegions, snapshot }",
             json!({ "path": "/tmp/clipboard.png", "merged": true }),
         ),
@@ -1284,8 +1284,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "select.clearPixels", "selection", true, true, true,
-            "Clear/erase pixels inside the active selection on the target raster layer (Delete key).",
-            json!({ "layerId": "string" }),
+            "Clear selected pixels on the target raster layer, or hide the selected region on its mask.",
+            json!({ "layerId": "string", "component": "'layer'|'mask' (default 'layer')" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),

@@ -105,6 +105,88 @@ path_type (Request *r)
   return TRUE;
 }
 
+static gboolean
+board_bounds (GimpLayer *layer, GeglRectangle *bounds)
+{
+  GimpLayerMask *mask = gimp_layer_get_mask (layer);
+  gint ox, oy;
+
+  if (!mask || !gimp_item_bounds (GIMP_ITEM (mask), &bounds->x, &bounds->y,
+                                  &bounds->width, &bounds->height))
+    return FALSE;
+  gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
+  bounds->x += ox;
+  bounds->y += oy;
+  return TRUE;
+}
+
+/* A new board's hard rectangular mask represents a frame. Once the user
+ * paints a hole or feathers it, the mask is artwork and must be resampled. */
+static gboolean
+board_is_rectangle (GimpLayer *layer)
+{
+  GimpLayerMask *mask = gimp_layer_get_mask (layer);
+  GeglRectangle b;
+  GeglBufferIterator *iter;
+
+  if (!mask || !gimp_item_bounds (GIMP_ITEM (mask), &b.x, &b.y, &b.width, &b.height))
+    return FALSE;
+  if (gimp_channel_is_full (GIMP_CHANNEL (mask))) return TRUE;
+  iter = gegl_buffer_iterator_new (gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)),
+                                   &b, 0, babl_format ("Y float"),
+                                   GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
+  while (gegl_buffer_iterator_next (iter))
+    {
+      const gfloat *p = iter->items[0].data;
+      for (gint i = 0; i < iter->length; i++)
+        if (p[i] != 1.0f)
+          {
+            gegl_buffer_iterator_stop (iter);
+            return FALSE;
+          }
+    }
+  return TRUE;
+}
+
+static void
+scale_with_boards (GimpImage *image, gint w, gint h, GimpInterpolationType interp)
+{
+  g_autoptr (GHashTable) frames = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                                        g_object_unref, g_free);
+  g_autoptr (GList) layers = gimp_image_get_layer_list (image);
+  GHashTableIter iter;
+  gpointer key, value;
+  gboolean grouped;
+
+  for (GList *p = layers; p; p = p->next)
+    {
+      GeglRectangle b;
+      if (!gimp_item_parasite_find (GIMP_ITEM (p->data), NC_BOARD) ||
+          !board_bounds (p->data, &b) || !board_is_rectangle (p->data))
+        continue;
+      nc_scale_rect (&b, gimp_image_get_width (image), gimp_image_get_height (image), w, h);
+      g_hash_table_insert (frames, g_object_ref (p->data), g_memdup2 (&b, sizeof b));
+    }
+  grouped = g_hash_table_size (frames) &&
+            gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_SCALE, NULL);
+  gimp_image_scale (image, w, h, interp, NULL);
+  g_hash_table_iter_init (&iter, frames);
+  while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+      GeglRectangle *b = value;
+      GimpLayerMask *mask;
+      gint ox, oy;
+      if (!gimp_item_is_attached (GIMP_ITEM (key))) continue;
+      mask = gimp_layer_get_mask (GIMP_LAYER (key));
+      if (!mask) continue;
+      gimp_item_get_offset (GIMP_ITEM (key), &ox, &oy);
+      gimp_channel_select_rectangle (GIMP_CHANNEL (mask), b->x - ox, b->y - oy,
+                                     b->width, b->height, GIMP_CHANNEL_OP_REPLACE,
+                                     FALSE, 0, 0, TRUE);
+    }
+  if (grouped) gimp_image_undo_group_end (image);
+}
+
 /* A transparent backing layer keeps the frame in place when its contents
  * shrink. A group mask clips artwork outside the frame without cropping it. */
 static gboolean

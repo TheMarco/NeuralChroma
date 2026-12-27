@@ -2,6 +2,45 @@
 use super::*;
 use std::io::Write;
 
+pub(super) fn artboard_jpeg_image(pixels: image::RgbaImage) -> image::DynamicImage {
+    // The regular JPEG exporter uses a white matte. Dropping the alpha byte
+    // instead makes transparent areas black and leaves dark halos around type.
+    let rgb = image::RgbImage::from_fn(pixels.width(), pixels.height(), |x, y| {
+        let [r, g, b, a] = pixels.get_pixel(x, y).0;
+        let alpha = u32::from(a);
+        image::Rgb(
+            [r, g, b].map(|v| ((u32::from(v) * alpha + 255 * (255 - alpha) + 127) / 255) as u8),
+        )
+    });
+    image::DynamicImage::ImageRgb8(rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artboard_jpeg_mattes_transparent_and_soft_edges_on_white() {
+        let rgba = image::RgbaImage::from_fn(48, 16, |x, _| {
+            image::Rgba([0, 0, 0, [0, 128, 255][x as usize / 16]])
+        });
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        artboard_jpeg_image(rgba)
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = image::load_from_memory(encoded.get_ref())
+            .unwrap()
+            .into_rgb8();
+        for (x, expected) in [(8, 255), (24, 127), (40, 0)] {
+            assert!(jpeg
+                .get_pixel(x, 8)
+                .0
+                .iter()
+                .all(|v| v.abs_diff(expected) <= 2));
+        }
+    }
+}
+
 #[derive(serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Region {

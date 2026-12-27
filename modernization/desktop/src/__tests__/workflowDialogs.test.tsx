@@ -6,6 +6,10 @@ import { SaveForWebDialog } from "../components/SaveForWebDialog";
 import { ColorTableDialog } from "../components/ColorTableDialog";
 import { SelectionOptionsDialog } from "../components/SelectionOptionsDialog";
 import { WorkflowDialog } from "../components/WorkflowDialog";
+import { ArtboardsDialog } from "../components/ArtboardsDialog";
+import { open } from "@tauri-apps/plugin-dialog";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -43,13 +47,82 @@ const click = (selector: string) => act(async () => container.querySelector<HTML
 const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(300); });
 const primary = () => container.querySelector<HTMLButtonElement>("button.btn-primary")!;
 
+it("adds unique artboard names after deletion and rejects invalid dimensions", async () => {
+  const boards = [1, 3].map(n => ({ id: String(n), name: "Artboard " + n, x: 100 * n, y: 0, width: 80, height: 80 }));
+  const update = vi.fn().mockResolvedValue(undefined);
+  await act(async () => root.render(<ArtboardsDialog open artboards={boards} docWidth={512} docHeight={256}
+    busy={false} onClose={close} onChangeArtboards={update} onBatchExportArtboards={apply} />));
+  await click("button.btn-primary.btn-xs");
+  const [next, size] = update.mock.calls[0];
+  expect(new Set(next.map((b: { name: string }) => b.name)).size).toBe(3);
+  expect(size).toEqual({ width: 1604, height: 1192 });
+  for (const value of ["", "64.5", "8193"]) {
+    await change('input[type="number"]', value);
+    expect(primary().disabled).toBe(true);
+  }
+});
+
+it("appends presets after groups and existing frames, even when the same preset is used twice", async () => {
+  const boards = [
+    { id: "group-1", name: "Intro", x: 32, y: 0, width: 256, height: 280 },
+    { id: "ab2", name: "Slide 1 · Cover", x: 300, y: 0, width: 256, height: 280 },
+  ];
+  const update = vi.fn().mockResolvedValue(undefined);
+  const render = async (frames: typeof boards) =>
+    act(async () => root.render(<ArtboardsDialog open artboards={frames} docWidth={8000} docHeight={1440}
+      busy={false} onClose={close} onChangeArtboards={update} onBatchExportArtboards={apply} />));
+  await render(boards);
+  await click("button.btn-secondary.btn-xs");
+  const [first, resize] = update.mock.calls[0];
+  expect(first.slice(0, 2)).toEqual(boards);
+  expect(first[2].x).toBe(636);
+  expect(resize).toBeUndefined();
+  await render(first);
+  await click("button.btn-secondary.btn-xs");
+  const [again] = update.mock.calls[1];
+  expect(again).toHaveLength(8);
+  expect(new Set(again.map((f: { id: string }) => f.id)).size).toBe(8);
+  expect(new Set(again.map((f: { name: string }) => f.name)).size).toBe(8);
+});
+
+it("allows the last frame to end at 32768 but refuses any actual overflow", async () => {
+  const frames = [{ id: "ab2", name: "Strip", x: 32560, y: 0, width: 64, height: 64 }];
+  const update = vi.fn().mockResolvedValue(undefined);
+  await act(async () => root.render(<ArtboardsDialog open artboards={frames} docWidth={32624} docHeight={1440}
+    busy={false} onClose={close} onChangeArtboards={update} onBatchExportArtboards={apply} />));
+  await change('input[type="number"]', "64");
+  await click("button.btn-primary.btn-xs");
+  expect(update.mock.calls[0]?.[1]).toEqual({ width: 32768, height: 1440 });
+  await change('input[type="number"]', "65");
+  await click("button.btn-primary.btn-xs");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("32,768");
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the artboard dialog open when a resize or export fails", async () => {
+  const frame = { id: "ab1", name: "Cover", x: 0, y: 0, width: 192, height: 256 };
+  const update = vi.fn().mockRejectedValue(new Error("Canvas resize failed"));
+  const batch = vi.fn().mockRejectedValue(new Error("Disk full"));
+  await act(async () => root.render(<ArtboardsDialog open artboards={[frame]} docWidth={256} docHeight={256}
+    busy={false} onClose={close} onChangeArtboards={update} onBatchExportArtboards={batch} />));
+  await click("button.btn-primary.btn-xs");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Canvas resize failed");
+  vi.mocked(open).mockResolvedValueOnce("/output");
+  await click("button.btn-primary:not(.btn-xs)");
+  expect(batch).toHaveBeenCalledWith("/output", "png");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Disk full");
+  expect(close).not.toHaveBeenCalled();
+});
+
 it("switches a document palette to adaptive and only exports the current PNG-8 preview", async () => {
   const result = { original: "before", indexed: "after", bytes: 800, originalBytes: 5120, colors: 7 };
   const preview = vi.fn().mockResolvedValue(result);
-  await act(async () => root.render(<SaveForWebDialog indexed busy={false} onClose={close} onPreview={preview} onExport={apply} />));
+  await act(async () => root.render(<SaveForWebDialog documentColors={16} busy={false} onClose={close} onPreview={preview} onExport={apply} />));
   await tick();
   expect(preview.mock.calls[0][0].palette).toBe("document");
   expect(container.querySelector<HTMLInputElement>("#sfw-colors")?.disabled).toBe(true);
+  expect(container.querySelector<HTMLInputElement>("#sfw-colors")?.value).toBe("16");
+  expect(container.querySelector<HTMLInputElement>('[type="number"]')?.value).toBe("16");
   expect(container.querySelectorAll("img")).toHaveLength(2);
   await change("#sfw-palette", "adaptive");
   await change('[type="number"]', "1");
@@ -65,6 +138,12 @@ it("switches a document palette to adaptive and only exports the current PNG-8 p
   expect(apply).toHaveBeenCalledWith({ palette: "adaptive", dither: "pattern", maxColors: 7,
     transparent: true, ditherAlpha: false, matteHex: "#ffffff" });
   expect(preview).toHaveBeenLastCalledWith(apply.mock.calls[0][0]);
+  await change("#sfw-palette", "document");
+  expect(container.querySelector<HTMLInputElement>('[type="number"]')?.value).toBe("16");
+  expect(container.querySelector<HTMLSelectElement>("#sfw-dither")?.value).toBe("none");
+  await change("#sfw-palette", "adaptive");
+  expect(container.querySelector<HTMLInputElement>('[type="number"]')?.value).toBe("7");
+  expect(container.querySelector<HTMLSelectElement>("#sfw-dither")?.value).toBe("pattern");
 });
 
 it("changes just the selected color table slot and keeps the original array intact", async () => {

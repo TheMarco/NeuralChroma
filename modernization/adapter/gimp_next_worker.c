@@ -634,6 +634,8 @@ snapshot_link (GimpLinkLayer *layer)
 }
 
 #define NC_BOARD "nc-artboard-v1"
+static gboolean board_bounds (GimpLayer *layer, GeglRectangle *bounds);
+static void scale_with_boards (GimpImage *image, gint w, gint h, GimpInterpolationType interp);
 #define NC_PATH_TYPE "nc-path-type-v1"
 #define NC_VECTOR "nc-vector-path-v1"
 #define NC_PARTS "nc-vector-parts-v1"
@@ -713,17 +715,13 @@ snapshot_layers (GimpContainer *layers)
         JsonObject *type = snapshot_parasite_json (item, NC_PATH_TYPE);
         JsonObject *fill = snapshot_parasite_json (item, NC_FILL_META);
         JsonObject *board = snapshot_parasite_json (item, NC_BOARD);
-        if (board && mask)
+        GeglRectangle frame;
+        if (board && board_bounds (layer, &frame))
           {
-            gint bx,by,bw,bh,ox,oy;
-            gimp_item_get_offset (item,&ox,&oy);
-            if (gimp_item_bounds (GIMP_ITEM (mask),&bx,&by,&bw,&bh))
-              {
-                json_object_set_int_member (board,"x",ox+bx);
-                json_object_set_int_member (board,"y",oy+by);
-                json_object_set_int_member (board,"width",bw);
-                json_object_set_int_member (board,"height",bh);
-              }
+            json_object_set_int_member (board, "x", frame.x);
+            json_object_set_int_member (board, "y", frame.y);
+            json_object_set_int_member (board, "width", frame.width);
+            json_object_set_int_member (board, "height", frame.height);
             json_object_set_object_member (entry,"artboard",board);
           }
         else if (board) json_object_unref (board);
@@ -1186,7 +1184,8 @@ begin_slice_edit (GimpImage *image, GimpUndoType group, double xx, double xy,
   g_autoptr (JsonArray) next = NULL;
   gboolean started;
   if (! json_array_get_length (old)) return FALSE;
-  next = nc_web_transform (old, xx, xy, yx, yy, tx, ty);
+  next = nc_web_transform (old, gimp_image_get_width (image), gimp_image_get_height (image),
+                           xx, xy, yx, yy, tx, ty);
   if (json_array_equal (old, next)) return FALSE;
   started = gimp_image_undo_group_start (image, group, NULL);
   document_store (image, NC_SLICES, next, TRUE);
@@ -7674,7 +7673,7 @@ scale_image (Request *r)
     gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_SCALE,
                                          (double) w / gimp_image_get_width (image), 0,
                                          0, (double) h / gimp_image_get_height (image), 0, 0);
-    gimp_image_scale (image, (gint) w, (gint) h, interp, NULL);
+    scale_with_boards (image, (gint) w, (gint) h, interp);
     if (grouped) gimp_image_undo_group_end (image);
   }
   r->doc->revision++;
@@ -8005,13 +8004,40 @@ rotate90_layer_cmd (Request   *r,
   return TRUE;
 }
 
+/* Clearing a layer mask hides the selected part of the layer. Erasing the
+ * layer itself instead would destroy pixels even if the mask were removed. */
+static void
+clear_mask_pixels (GimpImage *image, GimpItem *target, const gchar *label)
+{
+  GimpFillOptions *options = gimp_fill_options_new (image->gimp, NULL, FALSE);
+  GeglColor *black = gegl_color_new ("black");
+
+  gimp_context_set_foreground (GIMP_CONTEXT (options), black);
+  gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
+  gimp_drawable_edit_fill (GIMP_DRAWABLE (target), options, label);
+  g_object_unref (black);
+  g_object_unref (options);
+}
+
 static gboolean
 clear_selection_pixels_cmd (Request   *r,
                             GimpLayer *layer)
 {
   GimpImage   *image = r->doc->image;
   GimpContext *context = gimp_get_user_context (image->gimp);
+  GimpItem *target = json_object_has_member (r->args, "component")
+                       ? component (r, layer) : GIMP_ITEM (layer);
 
+  if (! target)
+    return FALSE;
+  if (GIMP_IS_LAYER_MASK (target))
+    {
+      if (gimp_next_target_locked (target))
+        return fail (r, "TARGET_LOCKED", "Layer mask is locked", "component");
+      clear_mask_pixels (image, target, "Clear mask pixels");
+      r->doc->revision++;
+      return TRUE;
+    }
   if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
     return fail (r, "INVALID_TARGET", "Clearing pixels requires a raster layer", "layerId");
   if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
@@ -8364,13 +8390,13 @@ gradient_cmd (Request   *r,
 
 static GeglBuffer *
 extract_masked_rgba (GimpImage     *image,
-                     GimpLayer     *layer,
-                     gboolean       merged,
+                     GimpItem      *target,
                      GeglRectangle *out_rect,
                      const Babl    *format)
 {
   GimpChannel *selection = gimp_image_get_mask (image);
   gboolean     has_sel = ! gimp_channel_is_empty (selection);
+  gboolean     as_mask = target && GIMP_IS_LAYER_MASK (target);
   gint         x = 0, y = 0, w = gimp_image_get_width (image), h = gimp_image_get_height (image);
   GeglBuffer  *src_buf;
   gint         src_ox = 0, src_oy = 0;
@@ -8387,17 +8413,17 @@ extract_masked_rgba (GimpImage     *image,
       w = sw;
       h = sh;
     }
-  else if (! merged && layer)
+  else if (target)
     {
-      gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
-      w = gimp_item_get_width (GIMP_ITEM (layer));
-      h = gimp_item_get_height (GIMP_ITEM (layer));
+      gimp_item_get_offset (target, &x, &y);
+      w = gimp_item_get_width (target);
+      h = gimp_item_get_height (target);
     }
 
   if (w < 1 || h < 1)
     return NULL;
 
-  if (merged || ! layer)
+  if (! target)
     {
       GimpProjection *proj = gimp_image_get_projection (image);
       gimp_pickable_flush (GIMP_PICKABLE (proj));
@@ -8405,37 +8431,62 @@ extract_masked_rgba (GimpImage     *image,
     }
   else
     {
-      gimp_item_get_offset (GIMP_ITEM (layer), &src_ox, &src_oy);
-      src_buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (layer));
+      gimp_item_get_offset (target, &src_ox, &src_oy);
+      src_buf = gimp_drawable_get_buffer (GIMP_DRAWABLE (target));
+      if (has_sel && ! gegl_rectangle_intersect (NULL, GEGL_RECTANGLE (x, y, w, h),
+                                                 GEGL_RECTANGLE (src_ox, src_oy,
+                                                                 gimp_item_get_width (target),
+                                                                 gimp_item_get_height (target))))
+        return NULL;
     }
 
   *out_rect = *GEGL_RECTANGLE (x, y, w, h);
   src_r = *GEGL_RECTANGLE (x - src_ox, y - src_oy, w, h);
   pixels = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h), format);
-  if (has_sel)
+  if (has_sel || as_mask)
     {
       /* Apply fractional coverage before quantization. Keep the working
        * pixels and the selection aligned even across offset tile edges. */
       const Babl         *rgba = babl_format_with_space ("R'G'B'A float", format);
       GeglBufferIterator *iter;
-      gint                src, mask;
+      gint                src, mask = -1;
+      gboolean            covered = FALSE;
 
       iter = gegl_buffer_iterator_new (pixels, NULL, 0, rgba,
                                        GEGL_ACCESS_WRITE, GEGL_ABYSS_NONE, 3);
-      src = gegl_buffer_iterator_add (iter, src_buf, &src_r, 0, rgba,
+      src = gegl_buffer_iterator_add (iter, src_buf, &src_r, 0,
+                                      as_mask ? babl_format ("YA float") : rgba,
                                       GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
-      mask = gegl_buffer_iterator_add (iter, gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)),
-                                       out_rect, 0, babl_format ("Y float"),
-                                       GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
+      if (has_sel)
+        mask = gegl_buffer_iterator_add (iter, gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)),
+                                         out_rect, 0, babl_format ("Y float"),
+                                         GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
       while (gegl_buffer_iterator_next (iter))
         {
           gfloat       *dest = iter->items[0].data;
           const gfloat *source = iter->items[src].data;
-          const gfloat *coverage = iter->items[mask].data;
+          const gfloat *coverage = has_sel ? iter->items[mask].data : NULL;
 
-          memcpy (dest, source, iter->length * 4 * sizeof (gfloat));
+          if (! as_mask)
+            memcpy (dest, source, iter->length * 4 * sizeof (gfloat));
           for (gint i = 0; i < iter->length; i++)
-            dest[4 * i + 3] *= coverage[i];
+            {
+              if (as_mask)
+                {
+                  /* Coverage is already the intended gray sample. */
+                  dest[4*i] = dest[4*i+1] = dest[4*i+2] = source[2*i];
+                  dest[4*i+3] = source[2*i+1];
+                }
+              if (coverage) dest[4 * i + 3] *= coverage[i];
+              covered |= dest[4 * i + 3] > 0.0f;
+            }
+        }
+      /* A selection can intersect the layer's bounds and still cover only
+       * transparent pixels. Fail before writing a PNG or starting an undo. */
+      if (! covered)
+        {
+          g_object_unref (pixels);
+          return NULL;
         }
     }
   else
@@ -8470,9 +8521,9 @@ layer_via_copy_cmd (Request   *r,
   if (cut && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
 
-  pixels = extract_masked_rgba (image, layer, FALSE, &rect, gimp_image_get_layer_format (image, TRUE));
+  pixels = extract_masked_rgba (image, GIMP_ITEM (layer), &rect, gimp_image_get_layer_format (image, TRUE));
   if (! pixels)
-    return fail (r, "NO_SELECTION", "Selection area is empty", "selection");
+    return fail (r, "NO_SELECTION", "The selection contains no pixels on this layer", "selection");
 
   parent = gimp_layer_get_parent (layer);
   idx = gimp_item_get_index (GIMP_ITEM (layer));
@@ -8512,6 +8563,7 @@ copy_to_png_cmd (Request *r)
   const gchar   *path = get_string (r->args, "path");
   gboolean       merged = FALSE, cut = FALSE;
   gboolean       preserve = FALSE;
+  GimpItem      *target = NULL;
   gint           depth;
   GimpLayer     *layer = NULL;
   GeglRectangle  rect;
@@ -8532,16 +8584,22 @@ copy_to_png_cmd (Request *r)
       layer = lookup_layer (r, "layerId");
       if (! layer)
         return FALSE;
+      target = json_object_has_member (r->args, "component")
+                 ? component (r, layer) : GIMP_ITEM (layer);
+      if (! target)
+        return FALSE;
     }
-  if (cut && (! layer || merged || GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+  else if (json_object_has_member (r->args, "component"))
+    return invalid (r, "component");
+  if (cut && (! target || GIMP_IS_GROUP_LAYER (target) || GIMP_IS_RASTERIZABLE (target)))
     return fail (r, "INVALID_TARGET", "Cut requires an unlocked raster layer", "layerId");
-  if (cut && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
-    return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+  if (cut && gimp_next_target_locked (target))
+    return fail (r, "TARGET_LOCKED", "Layer or mask content is locked", "layerId");
 
   /* Match the deep PNG paste path. PNG carries at most 16 bits per
    * channel, even for floating-point or 32-bit documents. */
   depth = preserve && gimp_image_get_component_type (image) != GIMP_COMPONENT_TYPE_U8 ? 16 : 8;
-  pixels = extract_masked_rgba (image, layer, merged, &rect,
+  pixels = extract_masked_rgba (image, target, &rect,
                                 babl_format (depth == 16 ? "R'G'B'A u16" : "R'G'B'A u8"));
   if (! pixels)
     return fail (r, "FAILED", "Nothing to copy in active region", "document");
@@ -8549,7 +8607,12 @@ copy_to_png_cmd (Request *r)
   if (! gimp_next_save_layer_pixels (image, pixels, path, depth, NULL, &error))
     return native_error (r, error, "path");
 
-  if (cut)
+  if (cut && GIMP_IS_LAYER_MASK (target))
+    {
+      clear_mask_pixels (image, target, "Cut mask pixels");
+      r->doc->revision++;
+    }
+  else if (cut)
     {
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Cut pixels");
       if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))

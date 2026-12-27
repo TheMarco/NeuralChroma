@@ -7665,7 +7665,7 @@ export function useStudioWorkspace() {
         setBusyCmd(false);
       }
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure]
+    [activeLayer, activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure]
   );
 
   const handleOfflineGenerativeExpand = useCallback(async () => {
@@ -8050,7 +8050,7 @@ export function useStudioWorkspace() {
         setBusyCmd(false);
       }
     },
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure]
+    [activeLayer, activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure]
   );
 
   // Pillar 5: Multi-Artboards & Acorn-Style Layered macOS Window Screenshot Capture
@@ -8058,7 +8058,8 @@ export function useStudioWorkspace() {
     () => {
       if (!doc) return [];
       const boards = doc.layers.flatMap(l=>l.artboard?[{...l.artboard,name:l.name,id:"group-"+l.id}]:[]);
-      const frames = (artboardsByDoc[doc.document]??[]).filter(f=>!boards.some(b=>b.x===f.x&&b.y===f.y&&b.width===f.width&&b.height===f.height));
+      const frames = (artboardsByDoc[checkpointKey(doc)] ?? []).filter(f =>
+        !boards.some(b => b.x === f.x && b.y === f.y && b.width === f.width && b.height === f.height));
       return [...boards,...frames];
     },
     [artboardsByDoc, doc]
@@ -8067,7 +8068,6 @@ export function useStudioWorkspace() {
   const handleChangeArtboards = useCallback(
     async (next: ArtboardFrame[], resizeCanvasTo?: { width: number; height: number }) => {
       if (!doc) return;
-      setArtboardsByDoc((prev) => ({ ...prev, [doc.document]: next.filter(f=>!f.id.startsWith("group-")) }));
       if (resizeCanvasTo) {
         setBusyCmd(true);
         try {
@@ -8075,6 +8075,7 @@ export function useStudioWorkspace() {
             "image.resizeCanvas",
             {
               ...boundDocument(doc),
+              baseRevision: doc.revision,
               arguments: {
                 width: resizeCanvasTo.width,
                 height: resizeCanvasTo.height,
@@ -8084,13 +8085,15 @@ export function useStudioWorkspace() {
               },
             }
           );
-          if (env.ok && env.data?.snapshot) {
-            applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+          if (!env.ok || !env.data?.snapshot) {
+            throw new Error(env.error?.message || "Could not expand the canvas for these artboards.");
           }
+          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
         } finally {
           setBusyCmd(false);
         }
       }
+      setArtboardsByDoc(prev => ({ ...prev, [checkpointKey(doc)]: next.filter(f => !f.id.startsWith("group-")) }));
       announce(`Updated artboards (${next.length})`);
     },
     [announce, applySnapshot, doc]
@@ -8099,6 +8102,9 @@ export function useStudioWorkspace() {
   const handleBatchExportArtboards = useCallback(
     async (destDir: string, format: "png" | "jpeg" | "webp") => {
       if (!doc || activeArtboards.length === 0) return;
+      const offCanvas = activeArtboards.find(b =>
+        b.x >= doc.width || b.y >= doc.height || b.x + b.width <= 0 || b.y + b.height <= 0);
+      if (offCanvas) throw new Error(`Artboard ${offCanvas.name} is outside the canvas. Expand the canvas before exporting.`);
       setBusyCmd(true);
       try {
         const groups=activeArtboards.filter(board=>board.id.startsWith("group-"));
@@ -8120,8 +8126,6 @@ export function useStudioWorkspace() {
           })),
         }));
         announce(`Batch exported ${files.length} artboard${files.length === 1 ? "" : "s"} to ${destDir}`);
-      } catch (err) {
-        setBanner({ severity: "error", message: String(err) });
       } finally {
         setBusyCmd(false);
       }
@@ -9088,6 +9092,10 @@ export function useStudioWorkspace() {
   const handleLayerViaCopy = useCallback(
     async (cut: boolean) => {
       if (!doc || !activeLayer) return;
+      if (cut && (activeTarget?.component === "mask" || stateRef.current.maskEditor)) {
+        setBanner({ severity: "info", message: "Select the layer pixels before using Layer via Cut." });
+        return;
+      }
       const hasSel = Boolean(doc.selection && !doc.selection.empty);
       if (!hasSel && !cut) {
         await handleDuplicateLayer(activeLayer.id);
@@ -9116,6 +9124,7 @@ export function useStudioWorkspace() {
     },
     [
       activeLayer,
+      activeTarget?.component,
       announce,
       applySnapshot,
       doc,
@@ -9140,16 +9149,16 @@ export function useStudioWorkspace() {
     }>("select.clearPixels", {
       ...boundDocument(doc),
       baseRevision: doc.revision,
-      arguments: { layerId: activeLayer.id },
+      arguments: { layerId: activeLayer.id, component: activeTarget?.component ?? "layer" },
     });
     recordCommandTiming("select.clearPixels", env);
     if (env.ok && env.data?.snapshot) {
       applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-      announce("Cleared selected pixels");
+      announce(activeTarget?.component === "mask" ? "Cleared selected mask pixels" : "Cleared selected pixels");
     } else {
       handleProtocolFailure("select.clearPixels", env);
     }
-  }, [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
+  }, [activeLayer, activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]);
 
   const handleFillLayer = useCallback(
     async (colorHex: string) => {
@@ -9191,7 +9200,10 @@ export function useStudioWorkspace() {
       try {
         tmpPath = await clipboardTempPngPath();
         const args: Record<string, unknown> = { path: tmpPath, merged, cut, preserveDepth: true };
-        if (!merged && activeLayer) args.layerId = activeLayer.id;
+        if (!merged && activeLayer) {
+          args.layerId = activeLayer.id;
+          args.component = activeTarget?.component ?? "layer";
+        }
         const env = await docCommand<{
           x: number;
           y: number;
@@ -9202,6 +9214,7 @@ export function useStudioWorkspace() {
           dirtyRegions?: DirtyRect[];
         }>("edit.copyToPng", {
           ...boundDocument(doc),
+          baseRevision: doc.revision,
           arguments: args,
         });
         recordCommandTiming("edit.copyToPng", env);
@@ -9244,7 +9257,7 @@ export function useStudioWorkspace() {
         if (tmpPath && tmpPath !== lastClipboardRef.current?.path) void clipboardReleasePng(tmpPath);
       }
     }),
-    [activeLayer, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, runClipboardTask]
+    [activeLayer, activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, runClipboardTask]
   );
 
   const handlePastePixels = useCallback((mode: "normal" | "place" | "inside" | "outside" = "normal") => runClipboardTask(async () => {

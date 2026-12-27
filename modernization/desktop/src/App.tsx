@@ -872,7 +872,7 @@ export const App: React.FC = () => {
                   className="icon-btn header-icon-btn"
                   aria-label="Diagnostics and Engine Inventory"
                   onClick={() => setDialogs({ diagnosticsOpen: true })}
-                  title="Diagnostics, Engine Inventory & 84 Commands"
+                  title="Diagnostics, Engine Inventory & Commands"
                 >
                   <Info size={16} weight="regular" aria-hidden="true" />
                 </button>

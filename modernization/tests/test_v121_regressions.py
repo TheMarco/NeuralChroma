@@ -1837,6 +1837,31 @@ def check_nested_selection(client: Client) -> None:
 def check_clipboard_precision(client: Client, directory: Path) -> None:
     call = client.call
     src, clip, raw = (directory / p for p in ("deep-copy.png", "clip.png", "pasted.raw"))
+    # Selecting outside an offset layer (or over a transparent hole) cannot
+    # replace the previous copy, create a blank layer or consume an undo step.
+    layer = call("document.create", width=40, height=30, background="white")["snapshot"]["layers"][0]["id"]
+    call("layer.translate", layerId=layer, dx=20, dy=10)
+    call("select.rect", x=0, y=0, width=10, height=10)
+    clip.write_bytes(b"previous copy")
+    before = client.state
+    for cut in (False, True):
+        call("edit.copyToPng", path=str(clip), layerId=layer, cut=cut, error="FAILED")
+        call("layer.viaCopy", layerId=layer, cut=cut, error="NO_SELECTION")
+    assert clip.read_bytes() == b"previous copy"
+    assert call("document.snapshot")["snapshot"] == before
+    call("select.rect", x=15, y=5, width=10, height=10)
+    call("edit.copyToPng", path=str(clip), layerId=layer, cut=True)
+    cut_pixels = clip.read_bytes()
+    assert cut_pixels.startswith(b"\x89PNG")
+    call("edit.copyToPng", path=str(clip), merged=True, error="FAILED")
+    assert clip.read_bytes() == cut_pixels
+    call("history.undo")
+    call("edit.copyToPng", path=str(clip), merged=True)
+    call("document.close")
+    call("document.importImage", path=str(clip))
+    assert client.pixel(0, 0)[3] == 0 and client.pixel(5, 5)[3] == 255
+    call("document.close")
+
     src.write_bytes(deep_png())
     layer = call("document.importImage", path=str(src))["snapshot"]["layers"][0]["id"]
     call("select.rect", x=1, y=2, width=16, height=8)
@@ -1852,6 +1877,46 @@ def check_clipboard_precision(client: Client, directory: Path) -> None:
     call("history.undo")
     call("history.undo")
     assert client.projection() == original
+    call("document.close")
+
+
+def check_mask_clipboard(client: Client, directory: Path) -> None:
+    call = client.call
+    layer = call("document.create", width=40, height=32, background="white")["snapshot"]["layers"][0]["id"]
+    clip = directory / "mask-copy.png"
+    target = dict(layerId=layer, component="mask")
+    call("layer.fill", layerId=layer, colorHex="#1177ff")
+    call("layer.translate", layerId=layer, dx=4, dy=3)
+    call("mask.add", layerId=layer, init="white")
+    call("select.rect", x=10, y=8, width=12, height=10)
+    call("layer.fill", **target, colorHex="#000000", opacity=0.5)
+    original = client.projection()
+    for command, args in [("edit.copyToPng", dict(path=str(clip), cut=True)),
+                          ("select.clearPixels", {})]:
+        call("layer.setLockContent", **target, locked=True)
+        call(command, **target, **args, error="TARGET_LOCKED")
+        assert not clip.exists()
+        call("layer.setLockContent", **target, locked=False)
+        call(command, **target, **args)
+        assert client.pixel(10, 8)[3] == 0 and client.pixel(9, 8)[3] == 255
+        call("mask.delete", layerId=layer, apply=False)
+        assert client.pixel(10, 8) == bytes((17, 119, 255, 255))
+        call("history.undo")
+        call("history.undo")
+        assert client.projection() == original
+        if clip.exists():
+            state = client.state
+            call("document.importImage", path=str(clip))
+            assert (client.state["width"], client.state["height"]) == (12, 10)
+            r, g, b, a = client.pixel(0, 0)
+            assert r == g == b and 127 <= r <= 128 and a == 255, (r, g, b, a)
+            call("document.close")
+            client.state = state
+            clip.unlink()
+    call("mask.delete", layerId=layer, apply=False)
+    call("edit.copyToPng", **target, path=str(clip), cut=True, error="INVALID_TARGET")
+    call("select.clearPixels", **target, error="INVALID_TARGET")
+    assert not clip.exists()
     call("document.close")
 
 
@@ -2043,6 +2108,10 @@ def main() -> None:
                 check_rgbe_scanlines(client, tmp_dir)
                 check_mask_png_coverage(client, tmp_dir)
                 check_clipboard_precision(client, tmp_dir)
+                check_mask_clipboard(client, tmp_dir)
+                from test_project_delivery import check_board_delivery, check_solstice_delivery
+                check_solstice_delivery(client, tmp_dir)
+                check_board_delivery(client, tmp_dir)
                 check_layer_export_destinations(client, tmp_dir)
                 check_other_open_files(client, tmp_dir)
 

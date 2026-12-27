@@ -145,10 +145,45 @@ nc_web_merge (gint width, gint height, JsonArray *stored, JsonArray *submitted)
   return g_steal_pointer (&result);
 }
 
-/* Axis-aligned transforms, including quarter turns. Round edges together
- * so touching slices stay contiguous after non-integral scaling. */
+/* Round shared edges alike, but preserve both sides of a clipped slice.
+ * A span smaller than one pixel stays on the pixel containing its midpoint. */
+static void
+scale_span (gint *origin, gint *extent, gint source_size, gint target_size)
+{
+  double lo = (double) *origin * target_size / source_size;
+  double hi = ((double) *origin + *extent) * target_size / source_size;
+  double first = round (lo), end = round (hi);
+
+  if (lo < 0 && hi > 0)
+    {
+      first = MIN (first, -1);
+      end = MAX (end, 1);
+    }
+  if (lo < target_size && hi > target_size)
+    {
+      first = MIN (first, target_size - 1);
+      end = MAX (end, target_size + 1);
+    }
+  if (first == end)
+    {
+      first = floor ((lo + hi) / 2);
+      end = first + 1;
+    }
+  *origin = CLAMP (first, G_MININT, G_MAXINT);
+  *extent = CLAMP (end - first, 1, G_MAXINT);
+}
+
+void
+nc_scale_rect (GeglRectangle *bounds, gint sw, gint sh, gint w, gint h)
+{
+  scale_span (&bounds->x, &bounds->width, sw, w);
+  scale_span (&bounds->y, &bounds->height, sh, h);
+}
+
+/* Axis-aligned transforms, including quarter turns. */
 JsonArray *
-nc_web_transform (JsonArray *stored, double xx, double xy, double yx, double yy,
+nc_web_transform (JsonArray *stored, gint width, gint height,
+                  double xx, double xy, double yx, double yy,
                   double tx, double ty)
 {
   JsonArray *result = read_slices (0, 0, stored, STORED);
@@ -158,6 +193,12 @@ nc_web_transform (JsonArray *stored, double xx, double xy, double yx, double yy,
       GeglRectangle b;
       double x0, y0, x1, y1;
       read_rect (0, 0, item, &b, STORED);
+      if (xx > 0 && yy > 0 && xy == 0 && yx == 0 && tx == 0 && ty == 0)
+        {
+          nc_scale_rect (&b, width, height, round (xx * width), round (yy * height));
+          set_rect (item, b);
+          continue;
+        }
       x0 = xx * b.x + xy * b.y + tx;
       y0 = yx * b.x + yy * b.y + ty;
       x1 = x0 + xx * b.width + xy * b.height;
