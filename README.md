@@ -15,7 +15,9 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 
 ## What’s new in NeuralChroma 1.7
 
-[Explore 30 everyday editing workflows](https://themarco.github.io/NeuralChroma/manual/#everyday) in [NeuralChroma 1.7.0](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.0). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
+**In 1.7.1**, press **F1** and choose **What’s new in 1.7** to open the new task guide. The [offline manual](docs/manual/index.html) and [illustrated text version](docs/manual/MANUAL.md#everyday) include the same instructions.
+
+[Explore 30 everyday editing workflows](https://themarco.github.io/NeuralChroma/manual/#everyday) in [NeuralChroma 1.7.1](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.1). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
 
 **Save As** switches to the new XCF. **Save Copy** keeps you in the current file. Close All saves Smart Object contents before their parent projects.
 
@@ -169,7 +171,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.7.0-macos-arm64.dmg`, `NeuralChroma-1.7.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.7.1-macos-arm64.dmg`, `NeuralChroma-1.7.1-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 Under **Help → Check for Updates…**, you can turn off background installation, disable checks entirely or skip a release. By default NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. It sends no telemetry or unique identifiers. When a signed update is available, the app downloads the signature and package over HTTPS. Your OS may request permission. See [release signing and distribution](modernization/packaging/AUTOMATIC_UPDATES.md) for maintainer setup.
 
