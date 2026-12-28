@@ -3580,6 +3580,7 @@ export function useStudioWorkspace() {
   const openAnyPath = useCallback(
     async (path: string, opts?: {
       preserveBusy?: boolean;
+      fromFileOpen?: boolean;
       smartParent?: OpenTab["smartParent"];
       reopening?: boolean;
       fromClipboard?: boolean;
@@ -3606,34 +3607,14 @@ export function useStudioWorkspace() {
         return true;
       }
 
-      const lower = path.toLowerCase();
-      const isExternal =
-        lower.endsWith(".psd") ||
-        lower.endsWith(".psb") ||
-        lower.endsWith(".exr") ||
-        lower.endsWith(".heic") ||
-        lower.endsWith(".heif") ||
-        lower.endsWith(".avif") ||
-        lower.endsWith(".svg") ||
-        lower.endsWith(".pdf") ||
-        lower.endsWith(".gif") ||
-        lower.endsWith(".bmp") ||
-        lower.endsWith(".dng") ||
-        lower.endsWith(".cr2") ||
-        lower.endsWith(".cr3") ||
-        lower.endsWith(".nef") ||
-        lower.endsWith(".arw") ||
-        lower.endsWith(".orf") ||
-        lower.endsWith(".raf");
-      const isRaster =
-        isExternal ||
-        lower.endsWith(".hdr") ||
-        lower.endsWith(".png") ||
-        lower.endsWith(".jpg") ||
-        lower.endsWith(".jpeg") ||
-        lower.endsWith(".webp") ||
-        lower.endsWith(".tif") ||
-        lower.endsWith(".tiff");
+      // Finder can supply any public.image subtype. Let the existing external
+      // decoder (including macOS ImageIO) try those instead of treating them as XCF.
+      // Internal checkpoints and recovered documents retain their native open path.
+      const directRaster = /\.(hdr|png|jpe?g|webp|tiff?)$/i.test(path);
+      const isExternal = !directRaster && (opts?.fromFileOpen
+        ? !/\.xcf(?:\.(?:gz|bz2|xz))?$/i.test(path)
+        : /\.(psd|psb|exr|heic|heif|avif|svg|pdf|gif|bmp|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(path));
+      const isRaster = directRaster || isExternal;
 
       setBusyCmd(true);
       let stagedPaths: string[] = [];
@@ -3829,7 +3810,8 @@ export function useStudioWorkspace() {
 
   const openPaths = useCallback(async (paths: string[]) => {
     if (paths.length > 1) setBanner((current) => nextBannerOnTabSwitch(current, null));
-    const summary = await openMultiplePaths(paths, openAnyPath);
+    const summary = await openMultiplePaths(paths, (path, options) =>
+      openAnyPath(path, { ...options, fromFileOpen: true }));
     if (summary) {
       setBanner((current) => nextBannerOnTabSwitch(current, current?.severity === "error" ? {
         ...current,
@@ -4118,7 +4100,7 @@ export function useStudioWorkspace() {
           name: "All Supported Formats",
           extensions: [
             "xcf", "psd", "psb", "png", "jpg", "jpeg", "webp", "tif", "tiff",
-            "heic", "heif", "avif", "svg", "pdf", "gif", "bmp",
+            "heic", "heif", "avif", "svg", "pdf", "gif", "bmp", "hdr", "exr",
             "dng", "cr2", "cr3", "nef", "arw", "orf", "raf",
           ],
         },

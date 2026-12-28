@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { clipboardTextAction, findLayerById, getPlatformCapabilities, getStartupOpenPaths } from "./protocol";
@@ -1044,6 +1044,10 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     controllerRef.current?.setShowLayerBoundary(prefs.showLayerBoundary);
   }, [controllerRef, prefs.showLayerBoundary]);
 
+  // Keep one subscription even when the active document changes.
+  const openPathsRef = useRef(openPaths);
+  useEffect(() => { openPathsRef.current = openPaths; }, [openPaths]);
+
   // Detect platform capabilities & handle OS "Open With -> NeuralChroma" / startup CLI paths
   useEffect(() => {
     const isTauri =
@@ -1052,19 +1056,30 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     void getPlatformCapabilities()
       .then((c) => setPlatformCaps(c))
       .catch(() => {});
-    void getStartupOpenPaths()
-      .then(openPaths)
-      .catch(() => {});
-    let unlistenOpen: (() => void) | null = null;
-    void listen<string[]>("open-file-paths", (event) => {
-      void openPaths(event.payload ?? []);
-    }).then((fn) => {
-      unlistenOpen = fn;
-    });
+    // Rust queues every Opened event before signalling us. Subscribe first, then
+    // drain that same queue on launch and on each signal so paths are never replayed.
+    let disposed = false;
+    let unlistenOpen: (() => void) | undefined;
+    let pending = Promise.resolve();
+    const drain = () => {
+      pending = pending.then(async () => {
+        if (disposed) return;
+        const paths = await getStartupOpenPaths();
+        if (paths.length) await openPathsRef.current(paths);
+      }).catch((error) => console.error("Could not open requested files", error));
+    };
+    void listen("open-file-paths", drain).then((unlisten) => {
+      if (disposed) unlisten();
+      else {
+        unlistenOpen = unlisten;
+        drain();
+      }
+    }).catch(drain);
     return () => {
+      disposed = true;
       unlistenOpen?.();
     };
-  }, [setPlatformCaps, openPaths]);
+  }, [setPlatformCaps]);
 
   // Keep GPU Viewport Rotation & Mirror View synchronized
   useEffect(() => {

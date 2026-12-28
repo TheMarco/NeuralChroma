@@ -290,53 +290,38 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <true/>
   <key>CFBundleDocumentTypes</key>
   <array>
-    <dict>
-      <key>CFBundleTypeName</key>
-      <string>NeuralChroma / GIMP Project</string>
-      <key>CFBundleTypeRole</key>
-      <string>Editor</string>
-      <key>LSHandlerRank</key>
-      <string>${XCF_RANK}</string>
-      <key>CFBundleTypeExtensions</key>
-      <array>
-        <string>xcf</string>
-      </array>
-    </dict>
-    <dict>
-      <key>CFBundleTypeName</key>
-      <string>Photoshop Document</string>
-      <key>CFBundleTypeRole</key>
-      <string>Editor</string>
-      <key>LSHandlerRank</key>
-      <string>Alternate</string>
-      <key>CFBundleTypeExtensions</key>
-      <array>
-        <string>psd</string>
-        <string>psb</string>
-      </array>
-    </dict>
-    <dict>
-      <key>CFBundleTypeName</key>
-      <string>Raster &amp; HDR Images</string>
-      <key>CFBundleTypeRole</key>
-      <string>Editor</string>
-      <key>LSHandlerRank</key>
-      <string>Alternate</string>
-      <key>CFBundleTypeExtensions</key>
-      <array>
-        <string>png</string>
-        <string>jpg</string>
-        <string>jpeg</string>
-        <string>webp</string>
-        <string>heic</string>
-        <string>heif</string>
-        <string>tif</string>
-        <string>tiff</string>
-        <string>hdr</string>
-        <string>svg</string>
-        <string>pdf</string>
-      </array>
-    </dict>
+      <dict>
+          <key>CFBundleTypeName</key><string>NeuralChroma / GIMP Project</string>
+          <key>CFBundleTypeRole</key><string>Editor</string>
+          <key>LSHandlerRank</key><string>${XCF_RANK}</string>
+          <key>LSItemContentTypes</key>
+          <array><string>org.gimp.xcf</string></array>
+      </dict>
+      <dict>
+          <key>CFBundleTypeName</key><string>Images and PDF</string>
+          <key>CFBundleTypeRole</key><string>Editor</string>
+          <key>LSHandlerRank</key><string>Alternate</string>
+          <key>LSItemContentTypes</key>
+          <array><string>public.image</string><string>com.adobe.pdf</string><string>com.adobe.photoshop-image</string><string>com.adobe.photoshop-large-image</string></array>
+      </dict>
+      <!-- Keep extension fallbacks for images with missing or nonstandard type declarations. -->
+      <dict>
+          <key>CFBundleTypeName</key><string>Additional Image Formats</string>
+          <key>CFBundleTypeRole</key><string>Editor</string>
+          <key>LSHandlerRank</key><string>Alternate</string>
+          <key>CFBundleTypeExtensions</key>
+          <array><string>psd</string><string>psb</string><string>webp</string><string>heif</string><string>heic</string><string>avif</string><string>hdr</string><string>exr</string><string>svg</string><string>dng</string><string>cr2</string><string>cr3</string><string>nef</string><string>arw</string><string>orf</string><string>raf</string></array>
+      </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+      <dict>
+          <key>UTTypeIdentifier</key><string>org.gimp.xcf</string>
+          <key>UTTypeDescription</key><string>GIMP Image</string>
+          <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.image</string></array>
+          <key>UTTypeTagSpecification</key>
+          <dict><key>public.filename-extension</key><array><string>xcf</string></array></dict>
+      </dict>
   </array>
 </dict>
 </plist>
