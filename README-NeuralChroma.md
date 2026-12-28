@@ -1,8 +1,10 @@
-# NeuralChroma — The AI-Age Image Studio (1.6.2)
+# NeuralChroma — The AI-Age Image Studio (1.7.0)
 
 **NeuralChroma** (*The AI-Age Image Studio*) is a modern, Apple Pro / Lightroom-crafted desktop image studio built directly on the authoritative **GNU GIMP 3.2.8** image-editing engine (`upstream/gimp-3.2.8`, with changes in `app/paint/gimpbrushcore.{c,h}` and `app/paint/gimppaintcore.{c,h}`).
 
-## Using NeuralChroma 1.6
+## Using NeuralChroma 1.7
+
+The [everyday editing guide](modernization/everyday-workflows.md) covers 30 workflows including Save As, editable masks, custom shortcuts and retouching on a blank layer.
 
 Press **F1** for the built-in manual. [What’s new in 1.6](docs/manual/MANUAL.md#workday) covers the example files, shared sources, clipboard, indexed color, brushes, web slices and video. Check the [Photoshop compatibility reference](docs/manual/MANUAL.md#photoshop-compatibility) before exchanging files. Keep an editable XCF master.
 

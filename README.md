@@ -13,11 +13,15 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 > - **In-App Interactive Manual:** Press **`F1`** or open **`Help → NeuralChroma Complete Manual…`** inside NeuralChroma
 > - [Illustrated manual for this branch](docs/manual/MANUAL.md) · [Offline reader](docs/manual/index.html)
 
-## What’s new in NeuralChroma 1.6
+## What’s new in NeuralChroma 1.7
 
-On Mac, Control-click an image in Finder and choose **Open With → NeuralChroma**. Version 1.6.2 opens XCF projects, layered PSD and PSB documents, supported image formats and PDF files this way, including when the app is starting up. See [GitHub Releases](https://github.com/TheMarco/NeuralChroma/releases) for published installers. The optional [Workday test build](modernization/packaging/WORKDAY.md) keeps its own preferences and Local Versions.
+[Explore 30 everyday editing workflows](modernization/everyday-workflows.md) in [NeuralChroma 1.7.0](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.0). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
 
-Start with [What’s new in 1.6](docs/manual/MANUAL.md#workday) or press **F1** in the app. The [Solstice examples](modernization/fixtures/workday/Start-Here.md) walk through the tools.
+**Save As** switches to the new XCF. **Save Copy** keeps you in the current file. Close All saves Smart Object contents before their parent projects.
+
+On Mac, Control-click an image in Finder and choose **Open With → NeuralChroma**. NeuralChroma opens XCF projects, layered PSD and PSB documents, supported image formats and PDF files this way, including when the app is starting up. See [GitHub Releases](https://github.com/TheMarco/NeuralChroma/releases) for published installers. The optional [Workday test build](modernization/packaging/WORKDAY.md) keeps its own preferences and Local Versions.
+
+Press **F1** in the app or open the [project walkthrough](docs/manual/MANUAL.md#workday). The [Solstice examples](modernization/fixtures/workday/Start-Here.md) walk through the tools.
 
 - [Edit a shared Smart Object](docs/manual/MANUAL.md#shared-smart-objects), [package linked sources](docs/manual/MANUAL.md#package-project) and [check a Photoshop handoff](docs/manual/MANUAL.md#psd-handoff).
 - [Transfer brush tips](docs/manual/MANUAL.md#brush-exchange), [describe a live filter](docs/manual/MANUAL.md#filter-recipes) and [paste pixels into another app](docs/manual/MANUAL.md#clipboard-and-paste).
@@ -165,7 +169,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.6.2-macos-arm64.dmg`, `NeuralChroma-1.6.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.7.0-macos-arm64.dmg`, `NeuralChroma-1.7.0-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 Under **Help → Check for Updates…**, you can turn off background installation, disable checks entirely or skip a release. By default NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. It sends no telemetry or unique identifiers. When a signed update is available, the app downloads the signature and package over HTTPS. Your OS may request permission. See [release signing and distribution](modernization/packaging/AUTOMATIC_UPDATES.md) for maintainer setup.
 
