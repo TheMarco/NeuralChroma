@@ -8,7 +8,7 @@ This guide covers the NeuralChroma desktop editor. **Available** means the named
 
 ## Everyday edits in 1.7
 
-See [What’s new in 1.7](../docs/manual/MANUAL.md#everyday) for all 30 workflows. Use **Lock Transparency** to protect a silhouette, **All Matching** to select disconnected regions with the Magic Wand and **New Retouch Layer** to clone or heal from visible artwork. Copy a pixel mask between layers or change its density and feather. Keep an XCF master for editable mask settings and check the exported copy before handoff.
+Press **F1** and choose **What’s new in 1.7** for all 30 workflows. Use **Lock Transparency** to protect a silhouette, **All Matching** to select disconnected regions with the Magic Wand and **New Retouch Layer** to clone or heal from visible artwork. Copy a pixel mask between layers or change its density and feather. Keep an XCF master for editable mask settings and check the exported copy before handoff.
 
 ## Changes in 1.6
 
