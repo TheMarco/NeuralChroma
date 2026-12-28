@@ -216,6 +216,7 @@ gboolean update_shape (Request *r);
 gboolean paint_begin (Request *r, GimpLayer *layer);
 gboolean paint_command (Request *r);
 gboolean change_text (Request *r, GimpLayer *layer);
+gboolean check_text_change (Request *r, GimpLayer *layer, JsonObject *args, gboolean *would_change);
 gboolean has_text_rotation (GimpText *text);
 gboolean list_fonts (Request *r);
 gboolean add_adjustment_cmd (Request *r);

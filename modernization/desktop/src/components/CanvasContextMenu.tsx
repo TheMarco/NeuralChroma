@@ -23,10 +23,13 @@ export interface CanvasContextMenuState {
   docX: number;
   docY: number;
   hitLayerId: string | null;
+  layerIds?:string[];
+  keyboard?:boolean;
 }
 
 interface CanvasContextMenuProps {
   menu: CanvasContextMenuState | null;
+  underPointer?: {id:string;name:string;thumbnail?:React.ReactNode}[];
   hitLayer: LayerNode | null;
   activeLayer: LayerNode | null;
   docWidth: number;
@@ -54,7 +57,7 @@ interface CanvasContextMenuProps {
 
 export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   menu,
-  hitLayer,
+  underPointer, hitLayer,
   activeLayer,
   docWidth,
   docHeight,
@@ -83,6 +86,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
 
   useLayoutEffect(() => {
     if (!menu) return;
+    if(menu.keyboard)ref.current?.querySelector<HTMLElement>(".ctx-item")?.focus();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const rect = ref.current?.getBoundingClientRect();
@@ -142,6 +146,10 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
       aria-label="Canvas actions"
       style={{ left, top }}
     >
+      {underPointer && underPointer.length > 0 && <details open={menu.keyboard||undefined}>
+        <summary className="ctx-item">Layers Here ({underPointer.length})</summary>
+        {underPointer.map(row=><button type="button" className="ctx-item" key={row.id} onClick={()=>run(()=>onSelectLayer(row.id))}>{row.thumbnail}{row.name}</button>)}
+      </details>}
       {hitLayer && hitLayer.id !== activeLayer?.id && (
         <>
           <button

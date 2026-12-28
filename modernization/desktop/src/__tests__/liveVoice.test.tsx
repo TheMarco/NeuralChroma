@@ -82,7 +82,7 @@ vi.mock("react", async (load) => {
       if (source.includes("layer.viaCopy")) harness.handlers.set("viaCopy", callback);
       if (source.includes("clipboardImageSize")) harness.handlers.set("clipboardSize", callback);
       if (source.includes("layer.pastePng") && source.includes("Pasted Layer")) harness.handlers.set("pastePixels", callback);
-      for (const name of ["layer.applyLut", "filter.setVisible", "shape.update", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
+      for (const name of ["smart.apply", "layer.applyLut", "filter.setVisible", "shape.update", "settleDiscardedDocument", "document.importImage", "PENDING_UNCERTAINTY", "Print failed:", "assist.insertCandidate"]) {
         if (source.includes(name) && !harness.handlers.has(name)) harness.handlers.set(name, callback);
       }
       if (source.includes("document.exportImage") && source.includes("defaultPath")) harness.handlers.set("export", callback);
@@ -708,6 +708,30 @@ it("unmasks the latest rename when exchange 23 arrives before hover 21 and resto
   expect(latest.current.get("A")).toEqual(renamed);
 });
 
+it("returns the exact parent revision committed by a Smart Object save", async () => {
+  const { a, b, tabs } = liveApp();
+  const binding = { key: checkpointKey(a), id: "shared", version: "v1", name: "Contents" };
+  const parent = { ...a, layers: [{ ...a.layers[0], smartObject: { id: binding.id, version: binding.version } }] };
+  Object.assign(tabs.current[0], { snapshot: parent });
+  Object.assign(tabs.current[1], { snapshot: { ...b, dirty: true }, smartParent: binding });
+  const updated = { ...parent, dirty: true, revision: 11, exchangeSeq: 11 };
+  harness.invoke.mockImplementation(async (_, args) => {
+    if (args.command === "smart.apply") {
+      return { ok: true, session: a.session, data: { snapshot: updated, instances: 1, version: "v2" } };
+    }
+    if (args.command === "document.state") {
+      return { ok: true, session: b.session, exchangeSeq: 12, data: b };
+    }
+  });
+  const result = await harness.handlers.get("smart.apply")!(b.document);
+  expect(result).toMatchObject({
+    ok: true, revision: b.revision,
+    parentUpdate: { key: checkpointKey(a), baseRevision: a.revision, revision: updated.revision },
+  });
+  expect(tabs.current[0].snapshot).toMatchObject({ dirty: true, revision: 11 });
+  expect(tabs.current[1].snapshot.dirty).toBe(false);
+});
+
 it("resynchronizes a stale uncertain checkpoint without discarding layers or uncertainty", async () => {
   const { a, tabs, checkpoints } = liveApp();
   const key = checkpointKey(a);
@@ -1124,6 +1148,22 @@ it.each(["art.png", "layers.psd", "portrait.heic"])("reopening %s focuses the ed
   expect(tabs.current).toHaveLength(2);
   expect(tabs.current[1].snapshot).toBe(edited);
   expect(harness.invoke.mock.calls.map(([name]) => name)).toEqual(["agent_set_active_doc"]);
+});
+
+it.each(["file.jp2", "icon.ICO", "render.tga", "image.unknown"])("routes %s through the external decoder when reopening", async (name) => {
+  liveApp();
+  const path = "/work/" + name;
+  // Stop at decoder dispatch, before any staging files are created.
+  harness.invoke.mockRejectedValueOnce(new Error("decoder stopped"));
+  await harness.handlers.get("document.importImage")!(path);
+  expect(harness.invoke.mock.calls[0]).toEqual(["import_external_image", { path }]);
+});
+
+it.each(["art.xcf", "art.XCF.gz", "art.xcfbz2", "art.xcfxz", "art.hdr", "art.png"])("keeps %s on the native open path", async (name) => {
+  liveApp();
+  harness.invoke.mockRejectedValueOnce(new Error("worker stopped"));
+  await harness.handlers.get("document.importImage")!("/work/" + name);
+  expect(harness.invoke.mock.calls[0][0]).not.toBe("import_external_image");
 });
 
 it("opens a compact recovery document with an empty layer tree and working history", async () => {

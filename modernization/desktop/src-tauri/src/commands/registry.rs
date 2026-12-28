@@ -216,6 +216,12 @@ commands! {
     "channel.fromPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
     "mask.fromPng" => Denied, Allowed, None, json_allowed, external_file_blocked;
 
+    "layer.properties" => Denied, Denied, None, json_allowed;
+    "mask.transfer" => Denied, Denied, None, json_allowed;
+    "mask.properties" => Denied, Denied, None, json_allowed;
+    "image.guides" => Denied, Denied, None, json_allowed;
+    "image.straighten" => Denied, Denied, None, json_allowed;
+    "text.replace" => Denied, Denied, None, json_allowed;
     "layer.rename" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.reorder" => LayerWrite, Allowed, None, json_allowed, vision_llm_allowed;
     "layer.setMode" => LayerWrite, Conditional, None, json_allowed, vision_llm_allowed;

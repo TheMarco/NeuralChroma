@@ -786,6 +786,42 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({ "layerId": "$activeLayer", "colorHex": "#1e293b", "opacity": 1.0 }),
         ),
         cmd_entry(
+            "layer.properties", "layer", true, true, true,
+            "Set a color tag or independent alpha or position lock.",
+            json!({"layerId":"string","layerIds":"string[]?","property":"alpha|position|tag","tag":"0..8","locked":"boolean"}),
+            "{ dirtyRegions, snapshot }", json!({"layerId":"$activeLayer","property":"tag","tag":1}),
+        ),
+        cmd_entry(
+            "mask.transfer", "mask", true, true, true,
+            "Copy or move a mask in document coordinates.",
+            json!({"layerId":"string","sourceLayerId":"string","move":"boolean","replace":"boolean"}),
+            "{ dirtyRegions, snapshot }", json!({"sourceLayerId":"layer-1","layerId":"layer-2","move":false,"replace":false}),
+        ),
+        cmd_entry(
+            "mask.properties", "mask", true, true, true,
+            "Edit mask density and feather.",
+            json!({"layerId":"string","density":"0..100","feather":"0..250"}),
+            "{ dirtyRegions, snapshot }", json!({"layerId":"$activeLayer","density":80,"feather":2}),
+        ),
+        cmd_entry(
+            "image.guides", "image", true, true, true,
+            "Set the document guides.",
+            json!({"guides":"array of {axis: h|v, pos: integer}"}),
+            "{ dirtyRegions, snapshot }", json!({"guides":[]}),
+        ),
+        cmd_entry(
+            "image.straighten", "image", true, true, true,
+            "Straighten raster artwork around the canvas center.",
+            json!({"angle":"degrees, -45..45"}),
+            "{ dirtyRegions, snapshot }", json!({"angle":1.5}),
+        ),
+        cmd_entry(
+            "text.replace", "text", true, true, true,
+            "Apply text edits in one undo group.",
+            json!({"edits":"array of text.update arguments"}),
+            "{ dirtyRegions, snapshot }", json!({"edits":[{"layerId":"layer-1","content":"Hello"}]}),
+        ),
+        cmd_entry(
             "layer.rename", "layer", true, true, true,
             "Rename a layer or group. An exact match leaves revision and undo depth unchanged. Read the final name in the snapshot after trimming trailing whitespace and resolving duplicates.",
             json!({ "layerId": "string", "name": "string (required, 1..256 UTF-8 bytes)" }),
@@ -794,9 +830,10 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.reorder", "layer", true, true, true,
-            "Move a layer to a new stack position and/or into or out of a parent Layer Group.",
+            "Move layers in visual order into a new stack position or group.",
             json!({
                 "layerId": "string (required)",
+                "layerIds": "optional list of up to 256 selected layers including the dragged layer",
                 "parentId": "string|null? (target group ID/name, or null for root level)",
                 "position": "int (0 = top of parent stack)"
             }),
@@ -873,9 +910,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.pickAt", "query", false, false, true,
-            "Hit-test the topmost visible non-transparent layer at canvas coordinate (x, y).",
-            json!({ "x": "number (required)", "y": "number (required)" }),
-            "{ layerId: string|null }",
+            "Find visible layers under a document point, starting with the topmost hit.",
+            json!({ "x": "number (required)", "y": "number (required)", "all":"bool? (include the hit stack)" }),
+            "{ layerId: string|null, layerIds?: string[] }",
             json!({ "x": 500, "y": 300 }),
         ),
         cmd_entry(
@@ -1243,8 +1280,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "select.contiguous", "selection", true, true, true,
-            "Magic Wand contiguous region selection starting at seed pixel (x, y).",
+            "Magic Wand selection by color at the seed pixel (x, y).",
             json!({
+                "global":"bool? (match disconnected regions, default false)",
                 "x": "number (required)", "y": "number (required)",
                 "threshold": "number? (0..255, default 15)",
                 "sampleMerged": "bool? (default false)",
@@ -1445,6 +1483,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "opacity": "number? (0.0..1.0, default 1.0)",
                 "sampleMerged": "bool? (default false)",
                 "fillTransparent": "bool? (default true)",
+                "gap": "integer? (0..32, close narrow gaps in line art)",
+                "grow": "integer? (0..32, grow the fill under outlines)",
                 "component": "'layer'|'mask' (default 'layer')"
             }),
             "{ dirtyRegions, snapshot }",

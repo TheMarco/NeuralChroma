@@ -1,3 +1,5 @@
+import { CanvasViews } from "./components/CanvasViews";
+import { CropRatio, EverydayTools } from "./components/EverydayTools";
 import React, { useMemo } from "react";
 import {
   AlignBottomSimple,
@@ -89,7 +91,7 @@ import { allowGroupModes, checkpointKey } from "./utils/documentEdits";
 import { t } from "./i18n";
 import { ActiveTool } from "./canvas/TileCanvasController";
 import { resolveEffectiveSelectionOp, resolveEffectiveZoomMode } from "./canvas/cursors";
-import { LayerTree } from "./components/LayerTree";
+import { LayerTree,layerTags } from "./components/LayerTree";
 import { SmartFilterControls } from "./components/SmartFilterControls";
 import { EffectsInspector } from "./components/EffectsInspector";
 import { SmartObjectInspector } from "./components/SmartObjectInspector";
@@ -110,6 +112,7 @@ import { ColorPickerPopover } from "./components/ColorPickerPopover";
 import { WelcomeStudio } from "./components/WelcomeStudio";
 import { TelemetryStrip } from "./components/TelemetryStrip";
 import { CanvasUnstuckBanner } from "./components/CanvasUnstuckBanner";
+import { LayerThumbnailCanvas } from "./components/LayerThumbnailCanvas";
 import { CanvasContextMenu } from "./components/CanvasContextMenu";
 import { WorkspacePopover } from "./components/WorkspacePopover";
 import { ToolDockTooltip } from "./components/ToolDockTooltip";
@@ -132,7 +135,7 @@ export const App: React.FC = () => {
       pressureToOpacity, setPressureToOpacity, moveTargetMode, setMoveTargetMode, shapeConfig,
       setShapeConfig, patchAdaptation, setPatchAdaptation, historyMerged, setHistoryMerged, edgeSize,
       setEdgeSize, setSelectionMode, edgeRadius, setEdgeRadius, edgeTolerance, setEdgeTolerance,
-      wandThreshold, setWandThreshold, wandSampleMerged, setWandSampleMerged, cropAspect, setCropAspect,
+      marquee, setMarquee, sampling, setSampling, showEdges, wandThreshold, setWandThreshold, wandSampleMerged, setWandSampleMerged, cropAspect, setCropAspect,
       cropDeletePixels, setCropDeletePixels, cropRect, draftPathPoints, setDraftPathPoints, sampleScope,
       setSampleScope, sampledColor, bucketTolerance, setBucketTolerance, bucketSampleMerged,
       setBucketSampleMerged, gradientShape, setGradientShape, gradientMode, setGradientMode,
@@ -479,6 +482,12 @@ export const App: React.FC = () => {
                         role="tab"
                         aria-selected={isSelected}
                         className={`doc-tab-pill ${isSelected ? "is-active" : ""}`}
+                        onContextMenu={e=>{
+                          if(tabs.length<2 || busyCmd || blurPreview)return;
+                          e.preventDefault();
+                          commands.everyday.setKeepTab(tab.snapshot.document);
+                          commands.setUtility("closeOthers");
+                        }}
                         onClick={() => switchActiveTab(tab.snapshot.document)}
                       >
                         <span className="tab-name">{tab.snapshot.name}</span>
@@ -1429,7 +1438,7 @@ export const App: React.FC = () => {
 
             {/* Visual Demonstration Tooltip for Left Tool Dock */}
             {doc && !focusMode && panelVisibility.toolDock && !colorPickerOpen && (
-              <ToolDockTooltip
+              <ToolDockTooltip overrides={commands.shortcutEditor.overrides}
                 tool={hoveredTool?.tool ?? null}
                 topPx={hoveredTool?.topPx ?? 80}
               />
@@ -1747,6 +1756,13 @@ export const App: React.FC = () => {
                       <button type="button" onClick={() => runWorkflowCommand("tool.patch")}>Patch</button>
                       <button type="button" onClick={() => runWorkflowCommand("tool.contentMove")}>Content-Aware Move</button>
                     </div>}
+                    {(tool === "clone" || tool === "heal") && <>
+                      <select aria-label="Retouch source" value={sampling.merged?"all":"current"}
+                        onChange={e=>setSampling({...sampling,merged:e.target.value==="all"})}>
+                        <option value="current">Current Layer</option><option value="all">All Visible</option>
+                      </select>
+                      <button className="pill-toggle" disabled={busyCmd} onClick={()=>{setSampling({...sampling,merged:true}); void workspace.handleCreateLayer("layer")}}>New Retouch Layer</button>
+                    </>}
                     {(tool === "clone" || tool === "heal") && (
                       <button
                         type="button"
@@ -2138,24 +2154,15 @@ export const App: React.FC = () => {
                     >
                       Sample Merged
                     </button>
+                    <button className="pill-toggle" aria-pressed={!sampling.global} onClick={()=>setSampling({...sampling,global:!sampling.global})}>{sampling.global?"All Matching":"Contiguous"}</button>
                   </div>
                 )}
 
                 {tool === "crop" && (
                   <div className="glass-island context-pill">
                     <span className="context-tool-name">Crop</span>
-                    <div className="segmented-mini" role="group" aria-label="Crop aspect ratio">
-                      {(["free", "1:1", "4:3", "16:9"] as const).map((ar) => (
-                        <button
-                          key={ar}
-                          type="button"
-                          className={cropAspect === ar ? "is-active" : ""}
-                          onClick={() => setCropAspect(ar)}
-                        >
-                          {ar === "free" ? "Free" : ar}
-                        </button>
-                      ))}
-                    </div>
+                    <button className="pill-toggle" onClick={()=>runWorkflowCommand("image.straighten")}>Straighten…</button>
+                    <CropRatio value={cropAspect} onChange={setCropAspect} width={doc.width} height={doc.height}/>
                     <button
                       type="button"
                       className={`pill-toggle ${cropDeletePixels ? "is-warn-active" : ""}`}
@@ -2275,6 +2282,11 @@ export const App: React.FC = () => {
                         Layer
                       </button>
                     </div>
+                    <button className="pill-toggle" title="Shift-click on the image to pin a sample" onClick={()=>runWorkflowCommand("view.samples")}>Samplers</button>
+                    <select aria-label="Sample area" value={sampling.radius}
+                      onChange={e=>setSampling({...sampling,radius:+e.target.value})}>
+                      {[0,1,2,5,10].map(r=><option key={r} value={r}>{r ? (2*r+1)+" × "+(2*r+1) : "Point"}</option>)}
+                    </select>
                     {sampledColor ? (
                       <div className="sample-chip tabular">
                         <span
@@ -2294,6 +2306,11 @@ export const App: React.FC = () => {
 
                 {(tool === "rect-select" || tool === "ellipse-select") && (
                   <div className="glass-island context-pill">
+                    <select aria-label="Selection constraint" value={marquee.mode} onChange={e=>setMarquee({...marquee,mode:e.target.value as typeof marquee.mode})}>
+                      <option value="free">Free</option><option value="size">Fixed Size</option><option value="ratio">Fixed Ratio</option></select>
+                    {marquee.mode!=="free"&&(["w","h"] as const).map(key=><label className="inline-label" key={key}>{key.toUpperCase()}
+                      <input className="mini-number" type="number" min={1} max={32768} value={marquee[key]}
+                        onChange={e=>setMarquee({...marquee,[key]:Math.min(32768,Math.max(1,Math.round(+e.target.value)))})}/></label>)}
                     <span className="context-tool-name">Marquee</span>
                     <div className="segmented-mini" role="group" aria-label="Marquee shape">
                       <button
@@ -2431,6 +2448,9 @@ export const App: React.FC = () => {
                     >
                       All Layers
                     </button>
+                    {(["gap","grow"] as const).map(key=><label className="inline-label" key={key}>{key==="gap"?"Close Gap":"Grow"}
+                      <input className="mini-number" type="number" min={0} max={32} value={sampling[key]}
+                        onChange={e=>setSampling({...sampling,[key]:Math.min(32,Math.max(0,Math.round(+e.target.value)))})}/></label>)}
                     <button
                       type="button"
                       className="color-pill-trigger"
@@ -2886,6 +2906,16 @@ export const App: React.FC = () => {
                       {activeLayer && (
                         <>
                           <div className="control-row">
+                            <fieldset className="layer-control-strip" disabled={busyCmd || !!blurPreview}>
+                              <button title="Lock transparent pixels" disabled={!activeLayer.hasAlpha} aria-pressed={!!activeLayer.lockAlpha} onClick={()=>runWorkflowCommand("layer.alphaLock")}>Alpha</button>
+                              <button title="Lock position" aria-pressed={!!activeLayer.lockPosition} onClick={()=>runWorkflowCommand("layer.positionLock")}>Position</button>
+                              <select aria-label="Layer color label" value={activeLayer.colorTag??0} onChange={e=>commands.everyday.property("tag",+e.target.value)}>
+                                {layerTags.map((t,i)=><option key={t} value={i}>{i?t:"No tag"}</option>)}
+                              </select>
+                              {activeLayer.hasMask&&<button title="Density and feather" onClick={()=>runWorkflowCommand("mask.settings")}>Mask…</button>}
+                            </fieldset>
+                          </div>
+                          <div className="control-row">
                             <label htmlFor="prop-blend" className="field-label">
                               Blend
                             </label>
@@ -3278,6 +3308,7 @@ export const App: React.FC = () => {
                           selectedIds={selectedIds}
                           selectedFilterId={activeTab?.selectedFilterId ?? null}
                           disabled={busyCmd}
+                          onTransferMask={commands.everyday.transferMask}
                           onSelectTarget={handleSelectTarget}
                           onToggleVisibility={(id, vis) =>
                             void handleToggleVisibility(id, vis)
@@ -3602,6 +3633,13 @@ export const App: React.FC = () => {
       {doc && (
         <CanvasContextMenu
           menu={contextMenu}
+          underPointer={contextMenu?.layerIds?.map(id=>{
+            const path=(nodes:typeof doc.layers):string=>{for(const n of nodes){if(n.id===id)return n.name;const child=path(n.children);if(child)return n.name+" / "+child}return ""};
+            return {id,name:path(doc.layers),thumbnail:<span className="layers-here-thumb">
+              <LayerThumbnailCanvas documentId={doc.document} expectedSession={doc.session??""}
+                incarnation={doc.incarnation} revision={doc.revision} layerId={id} component="layer" fallbackGlyph="L"/>
+            </span>};
+          })}
           hitLayer={
             contextMenu?.hitLayerId
               ? findLayerById(doc.layers, contextMenu.hitLayerId)
@@ -3653,6 +3691,9 @@ export const App: React.FC = () => {
           }}
         />
       )}
+      {!showEdges && doc?.selection && !doc.selection.empty && <button className="btn btn-secondary" style={{position:"absolute",bottom:54,left:"45%",zIndex:30}} onClick={()=>workspace.toolSettings.setShowEdges(true)}>Selection active · edges hidden</button>}
+      <CanvasViews w={workspace} b={commands}/>
+      <EverydayTools workspace={workspace} commands={commands}/>
       <StudioDialogHost workspace={workspace} commands={commands} />
     </div>
   );

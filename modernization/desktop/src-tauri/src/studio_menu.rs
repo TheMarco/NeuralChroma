@@ -2,11 +2,31 @@
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::AppHandle;
 
-pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+pub(super) fn build_studio_menu(
+    app: &AppHandle,
+    overrides: &std::collections::HashMap<String, String>,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let item = |id: &str,
                 title: &str,
                 accel: Option<&str>|
      -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+        // Custom chords run in the webview so typing and modal guards apply.
+        // Remove the native accelerator to avoid a second dispatch.
+        let command = match id {
+            "select.refineEdge" => "vision.selectAndMask",
+            "effect.liquify" => "fx.liquify",
+            "effect.copilot" => "ai.copilot",
+            "effect.voiceStudio" => "ai.voiceStudio",
+            _ => id,
+        };
+        if let Some(chord) = overrides.get(command) {
+            let label = if chord.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{title}    {chord}")
+            };
+            return MenuItemBuilder::with_id(id, label).build(app);
+        }
         let mut b = MenuItemBuilder::with_id(id, title);
         if let Some(a) = accel {
             b = b.accelerator(a);
@@ -53,6 +73,7 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
             "Open Project or Image…",
             Some("CmdOrCtrl+O"),
         )?)
+        .item(&item("file.recents", "Open Recent…", None)?)
         .item(&item("file.placeLinked", "Place Linked Asset…", None)?)
         .item(&item(
             "paint.importAbr",
@@ -78,10 +99,11 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
         )?)
         .separator()
         .item(&item("file.save", "Save Project", Some("CmdOrCtrl+S"))?)
+        .item(&item("file.saveAs", "Save As…", Some("CmdOrCtrl+Shift+S"))?)
         .item(&item(
             "file.saveCopy",
             "Save Copy…",
-            Some("CmdOrCtrl+Shift+S"),
+            Some("CmdOrCtrl+Alt+Shift+S"),
         )?)
         .item(&item("file.revert", "Revert to Saved…", None)?)
         .item(&item("file.quickExport", "Quick Export…", None)?)
@@ -122,6 +144,14 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
         .separator()
         .item(&item("file.print", "Print…", Some("CmdOrCtrl+P"))?)
         .separator()
+        .item(&item("file.exportAgain", "Export Again…", None)?)
+        .item(&item(
+            "file.selectedLayers",
+            "Export Selected Layers…",
+            None,
+        )?)
+        .item(&item("file.closeOthers", "Close Other Tabs…", None)?)
+        .item(&item("file.closeAll", "Close All…", None)?)
         .item(&item("file.close", "Close Document", Some("CmdOrCtrl+W"))?)
         .build()?;
 
@@ -139,6 +169,7 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
             "Cut",
             cfg!(target_os = "macos").then_some("CmdOrCtrl+X"),
         )?)
+        .item(&item("edit.findText", "Find and Replace Text…", None)?)
         .item(&item(
             "edit.copy",
             "Copy",
@@ -219,6 +250,7 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
             "Image Size…",
             Some("CmdOrCtrl+Alt+I"),
         )?)
+        .item(&item("image.straighten", "Straighten…", None)?)
         .item(&item(
             "image.canvasSize",
             "Canvas Size…",
@@ -345,6 +377,15 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
             "Expand Layer to Canvas",
             None,
         )?)
+        .item(&item(
+            "layer.alphaLock",
+            "Lock / Unlock Transparency",
+            None,
+        )?)
+        .item(&item("layer.positionLock", "Lock / Unlock Position", None)?)
+        .item(&item("mask.copy", "Copy Layer Mask", None)?)
+        .item(&item("mask.paste", "Paste Layer Mask", None)?)
+        .item(&item("mask.settings", "Mask Density and Feather…", None)?)
         .item(&item("layer.addMask", "Add Layer Mask", None)?)
         .item(&item("layer.applyMask", "Apply Layer Mask", None)?)
         .item(&item("layer.invertMask", "Invert Layer Mask", None)?)
@@ -596,6 +637,21 @@ pub(super) fn build_studio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::M
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&item("view.navigator", "Navigator", None)?)
+        .item(&item("view.second", "Second View", None)?)
+        .item(&item("view.reference", "Reference Image", None)?)
+        .item(&item("view.samples", "Color Samplers", None)?)
+        .item(&item("view.grid", "Grid, Guides & Snapping…", None)?)
+        .item(&item("view.guideLock", "Lock / Unlock Guides", None)?)
+        .item(&item("view.guideVisibility", "Show / Hide Guides", None)?)
+        .item(&item("view.pixelGrid", "Pixel Grid", None)?)
+        .item(&item(
+            "view.zoomSelection",
+            "Zoom to Selection or Layer",
+            None,
+        )?)
+        .item(&item("view.lastZoom", "Previous Zoom", None)?)
+        .item(&item("view.edges", "Show / Hide Selection Edges", None)?)
         .item(&item("view.fit", "Zoom to Fit", Some("CmdOrCtrl+0"))?)
         .item(&item(
             "view.actual",

@@ -4,6 +4,10 @@
 #include "config.h"
 
 #include "gimp_next_request.h"
+#include "core/gimpimage-guides.h"
+#include "core/gimpguide.h"
+#include "core/gimpimage-transform.h"
+#include "core/gimppickable-contiguous-region.h"
 
 static GimpLayer *
 find_layer (GimpImage   *image,
@@ -659,6 +663,8 @@ snapshot_shape (GimpItem *item)
   return snapshot_parasite_json (item, SHAPE_PARASITE_NAME);
 }
 
+static JsonObject *current_mask_settings (GimpLayerMask *mask);
+
 static JsonArray *
 snapshot_layers (GimpContainer *layers)
 {
@@ -703,6 +709,14 @@ snapshot_layers (GimpContainer *layers)
       json_object_set_int_member (entry, "height", gimp_item_get_height (item));
       json_object_set_double_member (entry, "opacity", gimp_layer_get_opacity (layer));
       json_object_set_boolean_member (entry, "visible", gimp_item_get_visible (item));
+      if (mask)
+        {
+          JsonObject *settings = current_mask_settings (mask);
+          if (settings) json_object_set_object_member (entry, "maskSettings", settings);
+        }
+      json_object_set_boolean_member (entry, "lockAlpha", gimp_layer_get_lock_alpha (layer));
+      json_object_set_boolean_member (entry, "lockPosition", gimp_item_get_lock_position (item));
+      json_object_set_int_member (entry, "colorTag", gimp_item_get_color_tag (item));
       json_object_set_boolean_member (entry, "lockContent", gimp_item_get_lock_content (item));
       json_object_set_boolean_member (entry, "clipped",
                                       gimp_layer_get_composite_mode (layer) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
@@ -1244,6 +1258,19 @@ snapshot (Request *r)
   json_object_set_object_member (state, "selection", selection);
   json_object_set_array_member (state, "alphaChannels", snapshot_channels (image));
   json_object_set_array_member (state, "typeStyles", snapshot_styles (image));
+  {
+    JsonArray *guides = json_array_new ();
+    GList *it;
+    for (it = gimp_image_get_guides (image); it; it = it->next)
+      if (!gimp_guide_is_custom (it->data))
+        {
+          JsonObject *g = json_object_new ();
+          json_object_set_string_member (g, "axis", gimp_guide_get_orientation (it->data) == GIMP_ORIENTATION_HORIZONTAL ? "h" : "v");
+          json_object_set_int_member (g, "pos", gimp_guide_get_position (it->data));
+          json_array_add_object_element (guides, g);
+        }
+    json_object_set_array_member (state, "guides", guides);
+  }
   json_object_set_array_member (state, "webSlices", snapshot_slices (image));
   json_object_set_array_member (state, "layerComps", snapshot_comps (image));
   json_object_set_array_member (state, "historySnapshots", history_source_list (doc));
@@ -3162,6 +3189,9 @@ layer_structure_locked (GimpLayer *layer)
   return gimp_item_is_content_locked (item, NULL);
 }
 
+static gboolean ordered_layer_roots (Request *r, guint limit, GPtrArray *roots);
+#include "gimp_next_everyday.inc"
+
 static gboolean
 change_layer (Request   *r,
               GimpLayer *layer)
@@ -3272,6 +3302,8 @@ change_layer (Request   *r,
 
       if (! layer_destination (r, layer, &parent, &position))
         return FALSE;
+      if (json_object_has_member (r->args, "layerIds"))
+        return move_layer_set (r, layer, parent, position);
       if (parent == gimp_layer_get_parent (layer) && position == gimp_item_get_index (target))
         return TRUE;
       if (! gimp_image_reorder_item (r->doc->image, target, GIMP_ITEM (parent),
@@ -4896,7 +4928,7 @@ static GimpLayer *
 pick_layer_in_container (GimpContainer *layers,
                          gdouble        x,
                          gdouble        y,
-                         gdouble        parent_coverage)
+                         gdouble        parent_coverage, JsonArray *hits)
 {
   gint i;
 
@@ -4928,15 +4960,19 @@ pick_layer_in_container (GimpContainer *layers,
         continue;
       if (children)
         {
-          GimpLayer *hit = pick_layer_in_container (children, x, y, coverage);
+          GimpLayer *hit = pick_layer_in_container (children, x, y, coverage, hits);
 
-          if (hit)
-            return hit;
+          if (hit && !hits) return hit;
           continue;
         }
       if (gimp_item_is_text_layer (item) ||
           coverage * gimp_pickable_get_opacity_at (GIMP_PICKABLE (layer), lx, ly) >= 0.05)
-        return layer;
+        {
+          g_autofree gchar *id = NULL;
+          if (!hits) return layer;
+          id = g_strdup_printf ("layer-%d", gimp_item_get_id (item));
+          json_array_add_string_element (hits, id);
+        }
     }
   return NULL;
 }
@@ -4946,10 +4982,19 @@ pick_layer_at (Request *r)
 {
   gdouble    x = 0, y = 0;
   GimpLayer *hit;
+  gboolean   all = FALSE;
 
   if (! get_number (r->args, "x", &x) || ! get_number (r->args, "y", &y))
     return invalid (r, "coords");
-  hit = pick_layer_in_container (gimp_image_get_layers (r->doc->image), x, y, 1.0);
+  if (json_object_has_member (r->args, "all") && !get_bool (r->args, "all", &all))
+    return invalid (r, "all");
+  if (all)
+    {
+      JsonArray *hits = json_array_new ();
+      pick_layer_in_container (gimp_image_get_layers (r->doc->image), x, y, 1.0, hits);
+      json_object_set_array_member (r->data, "layerIds", hits);
+    }
+  hit = pick_layer_in_container (gimp_image_get_layers (r->doc->image), x, y, 1.0, NULL);
   if (hit)
     set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (hit)));
   else
@@ -5146,6 +5191,24 @@ select_contiguous (Request        *r,
       gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
     }
 
+  if (json_object_has_member (args, "global"))
+    {
+      gboolean global;
+      if (!get_bool (args, "global", &global)) return invalid (r, "global");
+      if (global)
+        {
+          GimpPickable *pick = merged ? GIMP_PICKABLE (image) : GIMP_PICKABLE (drawable);
+          GList list = { drawable, NULL, NULL };
+          GeglColor *color;
+          gimp_pickable_flush (pick);
+          color = gimp_pickable_get_color_at (pick, (gint) x - ox, (gint) y - oy);
+          if (!color) return invalid (r, "coords");
+          gimp_channel_select_by_color (selection, &list, merged, color, threshold / 255.0,
+                                        TRUE, GIMP_SELECT_CRITERION_COMPOSITE, op, antialias, FALSE, 0, 0);
+          g_object_unref (color);
+          return TRUE;
+        }
+    }
   gimp_channel_select_fuzzy (selection, drawable, merged, (gint) x - ox, (gint) y - oy,
                              threshold / 255.0, TRUE, GIMP_SELECT_CRITERION_COMPOSITE,
                              FALSE, op, antialias, FALSE, 0.0, 0.0);
@@ -8136,6 +8199,25 @@ bucket_fill_cmd (Request   *r,
   gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
   if (target != GIMP_ITEM (layer))
     sample_merged = FALSE;
+  {
+    gint64 gap = 0, grow = 0;
+    if ((json_object_has_member (r->args, "gap") && !get_int (r->args, "gap", &gap)) ||
+        (json_object_has_member (r->args, "grow") && !get_int (r->args, "grow", &grow)) ||
+        gap < 0 || gap > 32 || grow < 0 || grow > 32)
+      {
+        g_object_unref (options);
+        return invalid (r, "gap");
+      }
+    if (gap || grow)
+      {
+        gboolean ok = fill_line_art (r, GIMP_DRAWABLE (target), options,
+          sample_merged ? GIMP_PICKABLE (image) : GIMP_PICKABLE (target),
+          sample_merged ? x : x-ox, sample_merged ? y : y-oy,
+          sample_merged ? ox : 0, sample_merged ? oy : 0, fill_transparent, threshold / 255.0, gap, grow);
+        g_object_unref (options);
+        return ok;
+      }
+  }
   gimp_drawable_bucket_fill (GIMP_DRAWABLE (target), options,
                              fill_transparent, GIMP_SELECT_CRITERION_COMPOSITE,
                              threshold / 255.0, sample_merged, FALSE,
@@ -9171,6 +9253,12 @@ static const CommandSpec commands[] =
   { "layer.flip",             RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.rotate90",         RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.fill",             RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
+  { "layer.properties", RUN_EDIT, layer_properties, UNDOABLE, { "edit:document" } },
+  { "mask.transfer", RUN_EDIT, transfer_mask, UNDOABLE, { "edit:document" } },
+  { "mask.properties", RUN_EDIT, mask_properties, UNDOABLE, { "edit:document" } },
+  { "image.guides", RUN_EDIT, update_guides, UNDOABLE, { "edit:document" } },
+  { "image.straighten", RUN_EDIT, straighten_image, UNDOABLE, { "edit:document" } },
+  { "text.replace", RUN_EDIT, replace_text_set, UNDOABLE, { "edit:document" } },
   { "layer.rename",           RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.reorder",          RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },
   { "layer.setVisibility",    RUN_EDIT,    layer_command,       UNDOABLE, { "edit:document" } },

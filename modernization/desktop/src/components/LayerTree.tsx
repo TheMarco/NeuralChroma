@@ -28,6 +28,8 @@ import {
 } from "../protocol";
 import { LayerThumbnailCanvas } from "./LayerThumbnailCanvas";
 
+export const layerTags=["None","Blue","Green","Yellow","Orange","Brown","Red","Violet","Gray"];
+const tagColors=["transparent","#448de9","#34bd8b","#f5d25a","#ed8b45","#af7956","#ec6161","#b287ef","#999"];
 type LayerFilterKind = "all" | "text" | "fx" | "masked" | "locked";
 
 interface LayerTreeProps {
@@ -42,6 +44,7 @@ interface LayerTreeProps {
   selectedIds: string[];
   selectedFilterId: string | null;
   disabled: boolean;
+  onTransferMask?:(src:string,dst:string,move:boolean)=>void;
   onSelectTarget: (target: ActiveTarget, modifiers?: { shift?: boolean; toggle?: boolean }) => void;
   onToggleVisibility: (layerId: string, visible: boolean) => void;
   onRenameLayer: (layerId: string, nextName: string) => void;
@@ -84,7 +87,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   selectedIds,
   selectedFilterId,
   disabled,
-  onSelectTarget,
+  onTransferMask, onSelectTarget,
   onToggleVisibility,
   onRenameLayer,
   onReorderLayer,
@@ -113,6 +116,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [colorFilter, filterColor] = useState(-1);
   const [kindFilter, setKindFilter] = useState<LayerFilterKind>("all");
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<{
@@ -181,17 +185,17 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         (kindFilter === "text" && node.kind === "text") ||
         (kindFilter === "fx" && node.filters.length > 0) ||
         (kindFilter === "masked" && node.hasMask) ||
-        (kindFilter === "locked" && (node.lockContent || node.maskLockContent));
-      if (nameMatch && kindMatch) return true;
+        (kindFilter === "locked" && (node.lockContent || node.maskLockContent || node.lockAlpha || node.lockPosition));
+      if (nameMatch && kindMatch && (colorFilter<0 || (node.colorTag??0)===colorFilter)) return true;
       return node.children.some((ch) => matchesNode(ch));
     },
-    [kindFilter, searchQuery]
+    [kindFilter, searchQuery,colorFilter]
   );
 
   const visibleLayers = useMemo(() => {
-    if (!searchQuery.trim() && kindFilter === "all") return layers;
+    if (colorFilter<0 && !searchQuery.trim() && kindFilter === "all") return layers;
     return layers.filter((l) => matchesNode(l));
-  }, [kindFilter, layers, matchesNode, searchQuery]);
+  }, [kindFilter, layers, matchesNode, searchQuery,colorFilter]);
 
   useEffect(() => {
     if (renamingId) {
@@ -222,7 +226,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     [onRenameLayer, renameDraft]
   );
 
-  const isFiltered = Boolean(searchQuery.trim()) || kindFilter !== "all";
+  const isFiltered = colorFilter>=0 || Boolean(searchQuery.trim()) || kindFilter !== "all";
   const flat = useMemo(() => flattenLayers(layers), [layers]);
 
   const visibleFlat = useMemo(() => {
@@ -231,7 +235,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
       for (const n of nodes) {
         if (isFiltered && !matchesNode(n)) continue;
         out.push(n);
-        if (n.kind === "group" && !collapsed[n.id] && n.children.length > 0) {
+        if (n.kind === "group" && (isFiltered || !collapsed[n.id]) && n.children.length > 0) {
           walk(n.children);
         }
       }
@@ -329,7 +333,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
     const isLayerActive = isPrimary && target?.component === "layer";
     const isMaskActive = isPrimary && target?.component === "mask";
     const isGroup = node.kind === "group";
-    const isCollapsed = !!collapsed[node.id];
+    const isCollapsed = !isFiltered && !!collapsed[node.id];
     const isRenaming = renamingId === node.id;
     const isDragging = draggedId === node.id;
     const dropPos = dropHint?.targetId === node.id ? dropHint.position : null;
@@ -351,6 +355,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         aria-selected={isSelected}
         aria-expanded={isGroup ? !isCollapsed : undefined}
         className="layer-branch"
+        style={node.colorTag ? {boxShadow:"inset 3px 0 "+tagColors[node.colorTag]}:undefined}
         onContextMenu={(ev) => {
           if (!onOpenContextMenu) return;
           ev.preventDefault();
@@ -376,6 +381,9 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             ev.dataTransfer.setData("text/plain", node.id);
           }}
           onDragOver={(ev) => {
+            if(ev.dataTransfer.types.includes("application/x-nc-mask")) {
+              ev.preventDefault();ev.dataTransfer.dropEffect=ev.altKey?"copy":"move"; return;
+            }
             if (!draggedId || !onMoveLayerTo) return;
             if (draggedId === node.id || isDescendant(draggedId, node.id)) return;
             ev.preventDefault();
@@ -397,6 +405,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
             if (dropHint?.targetId === node.id) setDropHint(null);
           }}
           onDrop={(ev) => {
+            const srcMask=ev.dataTransfer.getData("application/x-nc-mask");
+            if(srcMask){ev.preventDefault();ev.stopPropagation();if(srcMask!==node.id)onTransferMask?.(srcMask,node.id,!ev.altKey);return;}
             ev.preventDefault();
             const srcId = draggedId || ev.dataTransfer.getData("text/plain");
             const pos = dropHint?.targetId === node.id ? dropHint.position : "before";
@@ -559,6 +569,8 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
           {node.hasMask && (
             <button
               type="button"
+              draggable={!disabled && !!onTransferMask}
+              onDragStart={e=>{e.stopPropagation();e.dataTransfer.effectAllowed="copyMove";e.dataTransfer.setData("application/x-nc-mask",node.id)}}
               className={`thumb-btn mask-thumb ${isMaskActive ? "is-target" : ""} ${
                 node.maskApplied === false ? "is-mask-disabled" : ""
               }`}
@@ -922,7 +934,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
         {isGroup && !isCollapsed && node.children.length > 0 && (
           <div role="group" className="layer-children">
             {node.children
-              .filter((child) => (!searchQuery.trim() && kindFilter === "all") || matchesNode(child))
+              .filter((child) => (colorFilter<0 && !searchQuery.trim() && kindFilter === "all") || matchesNode(child))
               .map((child, childIdx) => renderNode(child, depth + 1, node.id, childIdx))}
           </div>
         )}
@@ -936,7 +948,7 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
 
   return (
     <div className="layer-tree-wrap">
-      {flat.length >= 2 && (
+      {(flat.length >= 2 || isFiltered) && (
         <div className="layer-search-bar">
           <div className="layer-search-input-wrap">
             <MagnifyingGlass size={12} aria-hidden="true" />
@@ -948,12 +960,14 @@ export const LayerTree: React.FC<LayerTreeProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            {searchQuery && (
+            <select aria-label="Filter by color label" style={{maxWidth:78,fontSize:11,background:"transparent",color:"inherit",border:0}} value={colorFilter} onChange={e=>filterColor(+e.target.value)}>
+              <option value={-1}>All tags</option>{layerTags.map((t,i)=><option key={t} value={i}>{t}</option>)}</select>
+            {isFiltered && (
               <button
                 type="button"
                 className="layer-search-clear"
                 aria-label="Clear layer filter"
-                onClick={() => setSearchQuery("")}
+                onClick={() => {setSearchQuery("");filterColor(-1);setKindFilter("all")}}
               >
                 <X size={10} weight="bold" aria-hidden="true" />
               </button>

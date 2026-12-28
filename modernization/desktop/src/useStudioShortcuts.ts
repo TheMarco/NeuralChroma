@@ -5,6 +5,7 @@ import { clipboardTextAction, findLayerById, getPlatformCapabilities, getStartup
 import { classifyEscapeTarget, isEditableField, isRangeInput } from "./canvas/keyboardGuards";
 import { isGuidedTool, isRetouchTool } from "./canvas/selectionGuide";
 import { isZoomInShortcut, isZoomOutShortcut, matchLetterShortcut } from "./canvas/shortcuts";
+import { shortcutKey } from "./utils/keyBindings";
 import { quickKeySlot } from "./utils/quickKeys";
 import type { StudioWorkspace } from "./useStudioWorkspace";
 import type { StudioCommands } from "./useStudioCommands";
@@ -54,6 +55,9 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     shortcutRef, runWorkflowCommand,
   } = commands;
 
+  const held=useRef<{before:typeof tool;code:string;since:number;used:boolean} | null>(null);
+  const returnFrame=useRef(0);
+  useEffect(()=>()=>cancelAnimationFrame(returnFrame.current),[]);
   // Global keyboard shortcuts (Section 5 scopes)
   useEffect(() => {
     const hasOpenModal = () =>
@@ -67,6 +71,28 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
       mcpOpen ||
       Boolean(document.querySelector("dialog[open]"));
 
+    const startEraser=(e:KeyboardEvent)=>{
+      if(e.repeat || held.current || controllerRef.current?.isGestureActive())return;
+      cancelAnimationFrame(returnFrame.current);
+      if(tool!=="eraser")held.current={before:tool,code:e.code||e.key,since:performance.now(),used:false};
+      setTool("eraser");
+    };
+    const trackStroke=(e:PointerEvent)=>{
+      if(held.current && e.target instanceof HTMLCanvasElement)held.current.used=true;
+    };
+    const releaseEraser=(blur=false)=>{
+      const last=held.current;
+      held.current=null;
+      if(!last || (!blur && !last.used && performance.now()-last.since<180))return;
+      const restore=()=>{
+        if(controllerRef.current?.isGestureActive()){
+          returnFrame.current=requestAnimationFrame(restore);
+          return;
+        }
+        setTool(current=>current==="eraser"?last.before:current);
+      };
+      restore();
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
 
@@ -101,6 +127,25 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
         return;
       }
 
+      if(e.isComposing || e.defaultPrevented)return;
+      if((e.key==="ContextMenu" || (e.key==="F10" && e.shiftKey)) && !isEditableField(e.target) && doc){
+        e.preventDefault();
+        controllerRef.current?.showLayersHere();
+        return;
+      }
+      if (contextMenu && (e.key==="Tab" || e.key==="Enter" || e.code==="Space"))return;
+      const custom=shortcutRef.current.remapped.get(shortcutKey(e));
+      if(custom!==undefined && !isEditableField(e.target)){
+        e.preventDefault();
+        if(!custom || e.repeat || controllerRef.current?.isGestureActive())return;
+        if(!custom.enabled)announce(custom.disabledReason || "Command unavailable here");
+        else if(custom.id==="tool.eraser")startEraser(e);
+        else custom.run();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && matchLetterShortcut(e,"h") && !isEditableField(e.target)) {
+        e.preventDefault(); runWorkflowCommand("view.edges"); return;
+      }
       const slot = quickKeySlot(e);
       if (slot && !isEditableField(e.target) && !e.defaultPrevented) {
         const {quickKeys,commands} = shortcutRef.current;
@@ -338,7 +383,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
       }
       if (mod && e.shiftKey && matchLetterShortcut(e, "s")) {
         e.preventDefault();
-        void handleSaveCopy();
+        if (e.altKey) void handleSaveCopy(); else runWorkflowCommand("file.saveAs");
         return;
       }
       if (mod && e.altKey && e.shiftKey && matchLetterShortcut(e, "w")) {
@@ -749,7 +794,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
         else if (e.key === "\\" || e.code === "Backslash") handleToggleSplitCompare();
         else if (matchLetterShortcut(e, "c")) setTool("crop");
         else if (matchLetterShortcut(e, "b")) setTool("brush");
-        else if (matchLetterShortcut(e, "e")) setTool("eraser");
+        else if (matchLetterShortcut(e, "e")) startEraser(e);
         else if (matchLetterShortcut(e, "p")) setTool("pencil");
         else if (matchLetterShortcut(e, "s")) setTool("clone");
         else if (matchLetterShortcut(e, "y")) runWorkflowCommand("tool.historyBrush");
@@ -840,6 +885,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if(held.current?.code===(e.code||e.key))releaseEraser();
       if (e.code === "Space") {
         spaceHeldRef.current = false;
         tempZoomUsedRef.current = false;
@@ -872,6 +918,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     };
 
     const clearHeldModifiers = () => {
+      releaseEraser(true);
       spaceHeldRef.current = false;
       tempZoomUsedRef.current = false;
       setAltHeld(false);
@@ -886,11 +933,13 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
       if (document.hidden) clearHeldModifiers();
     };
 
+    window.addEventListener("pointerdown", trackStroke, true);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", clearHeldModifiers);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      window.removeEventListener("pointerdown", trackStroke, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", clearHeldModifiers);
@@ -1115,17 +1164,17 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
   }, [histogramOpen, doc?.document, doc?.revision, handleRefreshHistogram]);
 
   // Keep canvas controller crop aspect synchronized
+  const imageRatio=doc?doc.width/doc.height:null;
   useEffect(() => {
-    const ratio =
-      cropAspect === "1:1"
-        ? 1
-        : cropAspect === "4:3"
-        ? 4 / 3
-        : cropAspect === "16:9"
-        ? 16 / 9
-        : null;
-    controllerRef.current?.setCropAspect(ratio);
-  }, [controllerRef, cropAspect]);
+    const [x,y] = cropAspect.split(":").map(Number);
+    const ratio = cropAspect === "original" ? imageRatio :
+      x > 0 && y > 0 && Number.isFinite(x / y) ? x / y : null;
+    if (tool === "crop") controllerRef.current?.setCropAspect(ratio);
+  }, [controllerRef, cropAspect, imageRatio, doc?.document, tool]);
+
+  useEffect(() => {
+    controllerRef.current?.setShowEdges(workspace.toolSettings.showEdges);
+  }, [controllerRef, workspace.toolSettings.showEdges, doc?.document]);
 
   // Native macOS Menu Bar bridge & Finder Drag-and-Drop opener
   useEffect(() => {
@@ -1359,7 +1408,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
       else if (id === "effect.colorWheels") setColorStudioOpen("wheels");
       else if (id === "effect.visualPresets") setColorStudioOpen("presets");
       else if (id === "view.clearGuides") {
-        controllerRef.current?.clearGuides();
+        void shortcutRef.current.commands.find(c=>c.id==="view.clearGuides" && c.enabled)?.run();
         announce("Cleared all canvas guides");
       }
       else if (id === "view.resetWorkspace") handleResetWorkspace();

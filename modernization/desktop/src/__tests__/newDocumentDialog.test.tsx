@@ -175,3 +175,19 @@ it("ignores stale clipboard results after close and reopen", async () => {
   expect(heightInput().value).toBe("88");
   expect(clipboardButton()?.textContent).not.toContain("999");
 });
+
+it("restores a personal preset across dialog mounts after changing size",async()=>{
+  const props={readClipboardSize:async()=>null};
+  await renderDialog(props);
+  await setInputValue(widthInput(),"74");
+  await setInputValue(heightInput(),"81");
+  await setInputValue(container.querySelector<HTMLInputElement>('[aria-label="Preset name"]')!,"Sprite");
+  await act(async()=>preset("Save preset")!.click());
+  await act(async()=>root.render(null));
+  const create=await renderDialog(props);
+  expect(widthInput().value).toBe("800");
+  await act(async()=>preset("Sprite")!.click());
+  await submit();
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({width:74,height:81,unit:"px",resolutionX:300,background:"white"}));
+  localStorage.removeItem("nc.document.presets.v1");
+});

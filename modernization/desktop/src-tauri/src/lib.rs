@@ -8971,6 +8971,45 @@ pub fn run_mcp_stdio_bridge() {
     agent_server::run_stdio_mcp_bridge();
 }
 
+#[tauri::command]
+fn refresh_shortcut_menu(
+    app: tauri::AppHandle,
+    overrides: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    if overrides
+        .values()
+        .any(|v| v.len() > 12 || v.contains(char::is_control))
+    {
+        return Err("Invalid shortcut label".into());
+    }
+    let menu = build_studio_menu(&app, &overrides).map_err(|e| e.to_string())?;
+    app.set_menu(menu).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// Reserve a fresh directory atomically. A repeated export cannot silently replace
+// files in an existing batch, even when two windows choose the same parent.
+#[tauri::command]
+async fn create_layer_export_folder(parent: String) -> Result<String, String> {
+    let parent = std::path::Path::new(&parent);
+    if !parent.is_absolute() || !parent.is_dir() {
+        return Err("Choose an existing output folder.".into());
+    }
+    for index in 1..=10000 {
+        let folder = parent.join(if index == 1 {
+            "Layers".into()
+        } else {
+            format!("Layers {index}")
+        });
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder.to_string_lossy().into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Choose another output folder.".into())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cli_paths: Vec<String> = std::env::args()
@@ -8998,7 +9037,7 @@ pub fn run() {
             if let Ok(res_dir) = app.path().resource_dir() {
                 worker::set_resource_dir(res_dir);
             }
-            if let Ok(menu) = build_studio_menu(app.handle()) {
+            if let Ok(menu) = build_studio_menu(app.handle(), &Default::default()) {
                 let _ = app.set_menu(menu);
             }
             let state: State<'_, AppState> = app.state();
@@ -9064,6 +9103,8 @@ pub fn run() {
             _instance_lock: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
+            create_layer_export_folder,
+            refresh_shortcut_menu,
             worker_active_request,
             cancel_worker_request,
             set_dirty_docs_count,

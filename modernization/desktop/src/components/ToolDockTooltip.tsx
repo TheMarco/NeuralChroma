@@ -416,12 +416,15 @@ function renderMiniDemo(tool: ActiveTool): React.ReactNode {
 
 interface ToolDockTooltipProps {
   tool: ActiveTool | null;
+  overrides?:Record<string,string>;
   topPx: number;
 }
 
-export const ToolDockTooltip: React.FC<ToolDockTooltipProps> = ({ tool, topPx }) => {
+export const ToolDockTooltip: React.FC<ToolDockTooltipProps> = ({ tool, topPx, overrides }) => {
   if (!tool) return null;
   const meta = TOOL_GUIDES[tool];
+  const id="tool."+tool.replace(/-([a-z])/g,(_,letter:string)=>letter.toUpperCase());
+  const shortcut=overrides?.[id]??meta.shortcut;
   const vh = typeof window !== "undefined" ? window.innerHeight : 900;
   return (
     <div
@@ -431,7 +434,7 @@ export const ToolDockTooltip: React.FC<ToolDockTooltipProps> = ({ tool, topPx })
     >
       <div className="tool-tip-head">
         <span className="tool-tip-name">{meta.name}</span>
-        <kbd className="kbd-chip">{meta.shortcut}</kbd>
+        {shortcut&&<kbd className="kbd-chip">{shortcut}</kbd>}
       </div>
       <div className="tool-tip-demo">{renderMiniDemo(tool)}</div>
       <p className="tool-tip-summary">{meta.summary}</p>

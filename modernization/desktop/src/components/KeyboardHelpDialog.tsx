@@ -1,3 +1,4 @@
+import { ShortcutEditor, type ShortcutEditorProps } from "./ShortcutEditor";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { SupportedLocale, t } from "../i18n";
 import type { PaletteCommand } from "./CommandPalette";
@@ -9,6 +10,7 @@ import {
 } from "../utils/quickKeys";
 
 interface KeyboardHelpDialogProps {
+  editor?:ShortcutEditorProps;
   open: boolean;
   locale: SupportedLocale;
   onClose: () => void;
@@ -27,7 +29,7 @@ interface ShortcutRow {
 
 const CANVAS_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘N / ⌘O / ⌥⌘V", action: "New Document / Open Project or Image / New Document from Clipboard" },
-  { keys: "⌘S / ⇧⌘S / ⌥⇧⌘W", action: "Save Project / Save Copy / Export Image" },
+  { keys: "⌘S / ⇧⌘S / ⌥⇧⌘S / ⌥⇧⌘W", action: "Save Project / Save As / Save Copy / Export Image" },
   { keys: "⌘Z / ⇧⌘Z / Ctrl+Y", action: "Undo / Redo / Redo on Windows and Linux" },
   { keys: "⌘C / ⇧⌘C / ⌘X / ⌘V", action: "Copy / Copy Merged / Cut / Paste" },
   { keys: "⌥⌘I / ⌥⌘C", action: "Image Size (Resample) / Canvas Size" },
@@ -42,7 +44,7 @@ const TOOL_SHORTCUTS: ShortcutRow[] = [
   { keys: "M", action: "Rectangle or Elliptical Marquee (⇧ Add · ⌥ Sub · ⇧⌥ Intersect)" },
   { keys: "L / W / ⇧W", action: "Freehand, Polygonal or Magnetic Lasso / Magic Wand / Quick or Object Selection" },
   { keys: "G", action: "Paint Bucket or Gradient (hold ⌥ for Eyedropper)" },
-  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser / Pencil (hold ⌥ for Eyedropper) · Size and Hardness" },
+  { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser (hold for temporary) / Pencil (hold ⌥ for Eyedropper) · Size and Hardness" },
   { keys: "S / Y / J / O / R (⇧J)", action: "Clone / History Brush / Heal / Dodge-Burn Toggle / Smudge (⇧J Clipping Overlay)" },
   { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shape" },
   { keys: "H / Z / Q / ⇧Q / \\", action: "Hand / Zoom / Quick Mask / Radial Palette / Split Compare" },
@@ -62,6 +64,7 @@ const LAYER_SHORTCUTS: ShortcutRow[] = [
 ];
 
 const A11Y_SHORTCUTS: ShortcutRow[] = [
+  { keys: "Shift + F10", action: "Layers Here at the pointer or canvas center" },
   { keys: "F6 / Shift + F6", action: "Cycle focus between Topbar, Tools, Canvas, and Inspector" },
   { keys: "F2 / Tab / Ctrl+Tab", action: "Rename Active Layer / Toggle Focus Mode / Cycle Documents" },
   { keys: "Esc", action: "Close popovers first, then cancel the active edit" },
@@ -78,11 +81,11 @@ export const KeyboardHelpDialog: React.FC<KeyboardHelpDialogProps> = ({
   onClose,
   commands,
   bindings,
-  onBindingsChange,
+  onBindingsChange, editor,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [internalBindings, setInternalBindings] = useState<Record<string, string>>(() => readQuickKeys());
-  const [custom, showCustom] = useState(false);
+  const [custom, showCustom] = useState<boolean|"editor">(false);
   const [query, setQuery] = useState("");
   const [selectedSlot, setSelectedSlot] = useState<string>("1");
   const [notice, setNotice] = useState<string | null>(null);
@@ -305,10 +308,11 @@ export const KeyboardHelpDialog: React.FC<KeyboardHelpDialogProps> = ({
       </div>
       <div className="nc-keyboard-nav" role="group" aria-label="Shortcut sections">
         <button type="button" className="pill-toggle" aria-pressed={!custom} onClick={()=>showCustom(false)}>Built-in shortcuts</button>
-        <button type="button" className="pill-toggle" aria-pressed={custom} onClick={()=>showCustom(true)}>Quick Commands</button>
+        <button type="button" className="pill-toggle" aria-pressed={custom===true} onClick={()=>showCustom(true)}>Quick Commands</button>
+        {editor&&<button type="button" className="pill-toggle" aria-pressed={custom==="editor"} onClick={()=>showCustom("editor")}>Customize</button>}
       </div>
       <div className="dialog-body" key={custom?"custom":"reference"}>
-        {custom ? renderQuickKeys() : <div className="help-grid">
+        {custom==="editor"&&editor?<ShortcutEditor {...editor}/>:custom ? renderQuickKeys() : <div className="help-grid">
         {renderSection(t(locale, "help.sectionCanvas"), CANVAS_SHORTCUTS)}
         {renderSection(t(locale, "help.sectionTools"), TOOL_SHORTCUTS)}
         {renderSection(t(locale, "help.sectionLayers"), LAYER_SHORTCUTS)}

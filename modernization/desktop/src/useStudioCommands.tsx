@@ -1,4 +1,6 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useEveryday } from "./useEveryday";
+import { readKeyBindings, shortcutOverrides, keyBindingsStorage, type KeyBindings } from "./utils/keyBindings";
+import { useCallback, useMemo, useRef, useState, useEffect } from "react";
 import {
   DirtyRect,
   DocumentSnapshot,
@@ -390,7 +392,18 @@ export function useStudioCommands(workspace: StudioWorkspace) {
     if (doc) setChannelBlend({ key:checkpointKey(doc), mode });
   };
   const toolProps = doc ? { doc, layer:activeLayer??undefined, busy:busyCmd, close:closeStudio, edit:runWorkflowEdit } : null;
+  const everyday=useEveryday(workspace,runWorkflowEdit,workflowError);
+  const {utility,setUtility}=everyday;
   const workflowCommands: PaletteCommand[] = [
+    ...everyday.commands,
+    command("file.saveAs","File","Save As…",!activeTab?.smartParent && !doc?.compatibility?.protectedOpen,()=>void handleSaveProject(undefined,true),"Requires an editable project","⇧⌘S"),
+    {...command("file.recents","File","Open Recent…",true,()=>setUtility("recent")), enabled: !busyCmd && !blurPreview},
+    ...(prefs.recentEnabled ? prefs.recentFiles : []).map(f=>({
+      ...command("recent."+f.lastOpenedMs,"Recent",f.name,true,()=>void openAnyPath(f.path)),
+      hint:f.path,enabled:!busyCmd && !blurPreview,synonyms:[f.path,"open recent"]
+    })),
+    command("view.edges","View",workspace.toolSettings.showEdges?"Hide Selection Edges":"Show Selection Edges",true,
+      ()=>workspace.toolSettings.setShowEdges(v=>!v),undefined,"⇧⌘H"),
     {...command("file.versions", "File", "Local Versions…", true, () => setStudioTool("file.versions")),
       enabled: !busyCmd && !blurPreview, synonyms:["save version","restore version","version history","checkpoint"]},
     command("file.assets", "File", "Asset Library & Project Package…", !!doc, () => setStudioTool("file.assets")),
@@ -544,7 +557,7 @@ export function useStudioCommands(workspace: StudioWorkspace) {
         label: "Save a Copy…",
         category: "File",
         synonyms: ["save", "xcf", "backup"],
-        shortcut: "⇧⌘S",
+        shortcut: "⌥⇧⌘S",
         enabled: !!doc,
         disabledReason: "Open a document first",
         run: () => void handleSaveCopy(),
@@ -1862,8 +1875,7 @@ export function useStudioCommands(workspace: StudioWorkspace) {
         synonyms: ["guides", "clear guides", "remove guides"],
         enabled: !!doc,
         run: () => {
-          controllerRef.current?.clearGuides();
-          announce("Cleared all canvas guides");
+          void runWorkflowEdit("image.guides",{guides:[]}).catch(workflowError);
         },
       },
       {
@@ -2475,12 +2487,29 @@ export function useStudioCommands(workspace: StudioWorkspace) {
     ]
   );
 
-  const shortcutCommands = [...paletteCommands, ...workflowCommands];
-  const shortcutRef = useRef({commands: shortcutCommands, quickKeys});
-  shortcutRef.current = {commands: shortcutCommands, quickKeys};
+  const [overrides,assign]=useState(readKeyBindings);
+  const previousKeys=useRef<KeyBindings>({});
+  const defaults=[...paletteCommands,...workflowCommands];
+  const shortcutCommands=defaults.map(c=>c.id in overrides?{...c,shortcut:overrides[c.id]}:c);
+  const change=(next:KeyBindings)=>{
+    assign(next);
+    try{localStorage.setItem(keyBindingsStorage,JSON.stringify(next))}
+    catch{setBanner({severity:"warning",message:"Shortcut changes apply to this session only."})}
+  };
+  useEffect(()=>{
+    if(!Object.keys(overrides).length && !Object.keys(previousKeys.current).length)return;
+    previousKeys.current=overrides;
+    void invoke("refresh_shortcut_menu",{overrides}).catch(()=>setBanner({
+      severity:"warning",message:"Could not refresh native shortcuts. Restart to retry."
+    }));
+  },[overrides,setBanner]);
+  const shortcutEditor={defaults,overrides,change};
+  const remapped=shortcutOverrides(defaults,overrides);
+  const shortcutRef = useRef({commands: shortcutCommands, quickKeys, remapped});
+  shortcutRef.current = {commands: shortcutCommands, quickKeys, remapped};
 
   return {
-    shortcutRef, runWorkflowCommand, openWorkflow, hasSelection, sourceId, chooseSnapshot, snapshots,
+    everyday,utility, setUtility, shortcutEditor, shortcutRef, runWorkflowCommand, openWorkflow, hasSelection, sourceId, chooseSnapshot, snapshots,
     showSnapshots, refineHair, destinations, runWorkflowEdit, workflowError, openSmartContents,
     smartAction, startFill, canRetouch, manageSnapshot, activateGuidedTool, duplicateDocument,
     adjustmentTypes, shortcutCommands, toolProps, isIndexed, createFill, initialFill, workflowAction,

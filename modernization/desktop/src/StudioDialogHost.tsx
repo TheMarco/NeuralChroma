@@ -327,7 +327,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
       )}
 
       {doc && (
-        <LayerContextMenu
+        <LayerContextMenu onUtility={commands.everyday.forLayer} canPaste={commands.everyday.canPaste}
           menu={layerContextMenu}
           layer={
             layerContextMenu
@@ -1487,7 +1487,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
         onClose={() => setDialogs({ automationOpen: false })}
       />
 
-      <KeyboardHelpDialog
+      <KeyboardHelpDialog editor={commands.shortcutEditor}
         bindings={quickKeys} commands={shortcutCommands}
         onBindingsChange={bindings=>{
           setQuickKeys(bindings);

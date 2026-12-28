@@ -116,6 +116,7 @@ import {
   rasterImportWarning,
   nextBannerOnTabSwitch,
   type ImportWarning,
+  imageOpenRoute,
   openMultiplePaths,
   openPsdLayers,
   stagedImportFiles,
@@ -238,7 +239,7 @@ export function useStudioWorkspace() {
 
   const toolSettings = useToolSettings();
   const {
-    chosenTool, setTool, moveTargetMode, shapeConfig, garmentHex,
+    sampling, chosenTool, setTool, moveTargetMode, shapeConfig, garmentHex,
     edgeSize, edgeRadius, wandThreshold, wandSampleMerged, sampleScope, setSampledColor, cropRect,
     setCropRect, cropDeletePixels, cloneSource, setCloneSource, cloneAligned,
     dodgeRange, dodgeExposure, mixerLoad, rgbChannel, setRgbChannel, mixerFlow, smudgeRate,
@@ -1519,7 +1520,7 @@ export function useStudioWorkspace() {
           x,
           y,
           colorHex: st.brushColor,
-          threshold: st.bucketTolerance,
+          threshold: st.bucketTolerance, gap: st.sampling.gap, grow: st.sampling.grow,
           sampleMerged: guarded.component === "mask" ? false : st.bucketSampleMerged,
           fillTransparent: true,
         },
@@ -1673,7 +1674,7 @@ export function useStudioWorkspace() {
         x,
         y,
         threshold: st.wandThreshold,
-        sampleMerged: st.wandSampleMerged,
+        sampleMerged: st.wandSampleMerged, global: st.sampling.global,
         antialias: true,
         mode: mode ?? "replace",
       };
@@ -1690,7 +1691,7 @@ export function useStudioWorkspace() {
       recordCommandTiming("select.contiguous", env);
       if (env.ok && env.data?.snapshot) {
         applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-        announce("Contiguous region selected");
+        announce(st.sampling.global ? "Matching colors selected" : "Contiguous region selected");
       } else {
         handleProtocolFailure("select.contiguous", env);
       }
@@ -1747,7 +1748,7 @@ export function useStudioWorkspace() {
         x,
         y,
         scope: st.sampleScope,
-        radius: 0,
+        radius: st.sampling.radius,
       };
       if (st.sampleScope === "layer" && st.activeTarget?.layerId) {
         args.layerId = st.activeTarget.layerId;
@@ -2035,7 +2036,7 @@ export function useStudioWorkspace() {
     gradientMode,
     gradientReverse,
     wandThreshold,
-    wandSampleMerged,
+    wandSampleMerged, sampling,
     sampleScope,
     cloneSource,
     translateActiveLayer,
@@ -2105,7 +2106,7 @@ export function useStudioWorkspace() {
     gradientMode,
     gradientReverse,
     wandThreshold,
-    wandSampleMerged,
+    wandSampleMerged, sampling,
     sampleScope,
     cloneSource,
     translateActiveLayer,
@@ -2232,6 +2233,12 @@ export function useStudioWorkspace() {
       },
       onContextMenu: (info) => {
         setContextMenu(info);
+        const current = stateRef.current.doc;
+        if (current) void docCommand<{layerIds:string[]}>("layer.pickAt", {
+          ...boundDocument(current), arguments: {x:info.docX,y:info.docY,all:true}
+        }).then(env=>{
+          if (env.ok && env.data) setContextMenu(old=>old===info?{...old,layerIds:env.data!.layerIds}:old);
+        }).catch(()=>{});
       },
       onRectSelect: async (x, y, w, h, mode) => {
         await stateRef.current.handleRectSelect(x, y, w, h, mode);
@@ -2648,7 +2655,7 @@ export function useStudioWorkspace() {
           strokeArgs.sourceX = effectiveCloneSource.x;
           strokeArgs.sourceY = effectiveCloneSource.y;
           strokeArgs.aligned = effectiveCloneAligned;
-          strokeArgs.sampleMerged = false;
+          strokeArgs.sampleMerged = st.sampling.merged && !isMask;
         }
         lastStrokeArgsRef.current = strokeArgs;
         pendingInteractionCountRef.current += 1;
@@ -3580,7 +3587,6 @@ export function useStudioWorkspace() {
   const openAnyPath = useCallback(
     async (path: string, opts?: {
       preserveBusy?: boolean;
-      fromFileOpen?: boolean;
       smartParent?: OpenTab["smartParent"];
       reopening?: boolean;
       fromClipboard?: boolean;
@@ -3607,14 +3613,9 @@ export function useStudioWorkspace() {
         return true;
       }
 
-      // Finder can supply any public.image subtype. Let the existing external
-      // decoder (including macOS ImageIO) try those instead of treating them as XCF.
-      // Internal checkpoints and recovered documents retain their native open path.
-      const directRaster = /\.(hdr|png|jpe?g|webp|tiff?)$/i.test(path);
-      const isExternal = !directRaster && (opts?.fromFileOpen
-        ? !/\.xcf(?:\.(?:gz|bz2|xz))?$/i.test(path)
-        : /\.(psd|psb|exr|heic|heif|avif|svg|pdf|gif|bmp|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(path));
-      const isRaster = directRaster || isExternal;
+      const route = opts?.recovery || opts?.versionLabel ? "project" : imageOpenRoute(path);
+      const isExternal = route === "external";
+      const isRaster = route !== "project";
 
       setBusyCmd(true);
       let stagedPaths: string[] = [];
@@ -3810,8 +3811,7 @@ export function useStudioWorkspace() {
 
   const openPaths = useCallback(async (paths: string[]) => {
     if (paths.length > 1) setBanner((current) => nextBannerOnTabSwitch(current, null));
-    const summary = await openMultiplePaths(paths, (path, options) =>
-      openAnyPath(path, { ...options, fromFileOpen: true }));
+    const summary = await openMultiplePaths(paths, openAnyPath);
     if (summary) {
       setBanner((current) => nextBannerOnTabSwitch(current, current?.severity === "error" ? {
         ...current,
@@ -4140,7 +4140,7 @@ export function useStudioWorkspace() {
   }, [drainBlendModeHoverQueue]);
 
   const handleExportImage = useCallback(
-    async (req: ExportRequest): Promise<boolean> => {
+    async (req: ExportRequest, confirmedPath?: string): Promise<boolean> => {
       if (!doc) return false;
       const stem = doc.name.replace(/\.(xcf|ps[db]|png|jpe?g|webp|tiff?|heic|pdf|hdr)$/i, "");
       const ext =
@@ -4153,7 +4153,7 @@ export function useStudioWorkspace() {
         ? `${fixtures.defaultSaveDir}/${stem}${req.format.startsWith("cmyk-") ? "-CMYK" : ""}.${ext}`
         : `${stem}${req.format.startsWith("cmyk-") ? "-CMYK" : ""}.${ext}`;
 
-      const dest = await saveDialog({
+      const dest = confirmedPath ?? await saveDialog({
         title: `Export ${req.format.toUpperCase()} — ${doc.name}`,
         defaultPath: suggested,
         filters: [{ name: req.format.toUpperCase(), extensions: [ext] }],
@@ -4182,7 +4182,7 @@ export function useStudioWorkspace() {
           setExportRecords((prev) => ({
             ...prev,
             [exportRecordKey(doc)]: {
-              revision: exportRevision,
+              revision: exportRevision, request: req,
               format: out.format,
               path: out.path,
             },
@@ -4232,7 +4232,7 @@ export function useStudioWorkspace() {
         setExportRecords((prev) => ({
           ...prev,
           [exportRecordKey(doc)]: {
-            revision: exportRevision,
+            revision: exportRevision, request: req,
             format: env.data!.format,
             path: env.data!.destPath,
           },
@@ -4352,7 +4352,7 @@ export function useStudioWorkspace() {
         setExportRecords((prev) => ({
           ...prev,
           [exportRecordKey(doc)]: {
-            revision: exportRevision,
+            revision: exportRevision, request: req,
             format: env.data!.format,
             path: env.data!.destPath,
           },
@@ -4617,8 +4617,13 @@ export function useStudioWorkspace() {
 
   const handleSaveProject = useCallback(
     async (
-      targetDocId?: string
-    ): Promise<{ ok: boolean; session?: string; revision?: number }> => {
+      targetDocId?: string, saveAs = false
+    ): Promise<{
+      ok: boolean;
+      session?: string;
+      revision?: number;
+      parentUpdate?: { key: string; baseRevision: number; revision: number };
+    }> => {
       // D2 / B2 fix: save the exact requested tab and return the committed session+revision!
       const targetTab = targetDocId
         ? tabsRef.current.find((t) => t.snapshot.document === targetDocId) ?? null
@@ -4677,7 +4682,10 @@ export function useStudioWorkspace() {
               : `Updated ${count} Smart Object instance${count === 1 ? "" : "s"}. Save “${parent.name}” to keep the changes on disk.`;
             setBanner({ severity: "info", message });
             announce(message);
-            return { ok: true, session: targetDoc.session, revision: targetDoc.revision };
+            return {
+              ok: true, session: targetDoc.session, revision: targetDoc.revision,
+              parentUpdate: { key: checkpointKey(snapshot), baseRevision: parent.revision, revision: snapshot.revision },
+            };
           } catch (error) {
             setBanner({ severity: "error", message: String(error) });
             return { ok: false };
@@ -4691,7 +4699,7 @@ export function useStudioWorkspace() {
       let destPath: string | undefined;
       // D5 fix: recovered checkpoints MUST prompt Save As (defaulting to original sourcePath), never write back into recovery/!
       const mustChooseDest =
-        !!binding || !targetDoc.path ||
+        saveAs || !!binding || !targetDoc.path ||
         targetDoc.imported ||
         Boolean(targetTab?.recoveredFromCheckpoint) ||
         isInternalRecoveryPath(targetDoc.path);
@@ -4718,6 +4726,12 @@ export function useStudioWorkspace() {
             message:
               "Choose a destination outside NeuralChroma's internal recovery folder so your saved project is never removed by recovery cleanup.",
           });
+          return { ok: false };
+        }
+        const normalized = (path: string) => path.normalize("NFC").toLowerCase();
+        if (tabsRef.current.some(t => t.snapshot.document !== targetDoc.document &&
+            [t.snapshot.path, t.snapshot.importedPath].some(path => path && normalized(path) === normalized(picked)))) {
+          setBanner({ severity: "warning", message: "This file is open in another tab. Choose a different destination." });
           return { ok: false };
         }
         destPath = picked;
@@ -4783,6 +4797,7 @@ export function useStudioWorkspace() {
           severity: "info",
           message: `Saved project (rev ${env.data.savedRevision}) to ${env.data.destPath}.`,
         });
+        if (destPath) addRecentFile(destPath, saved.name);
         announce(`Saved ${saved.name}`);
         return { ok: true, session: saved.session, revision: saved.revision };
       } finally {
@@ -4790,7 +4805,7 @@ export function useStudioWorkspace() {
       }
     },
     [
-      activeDocId,
+      activeDocId, addRecentFile,
       announce,
       applySnapshot,
       cancelBlendModePreview,
@@ -6442,6 +6457,7 @@ export function useStudioWorkspace() {
         baseRevision: doc.revision,
         arguments: {
           layerId,
+          ...(selectedIds.includes(layerId) && selectedIds.length > 1 ? {layerIds:selectedIds} : {}),
           parentId,
           position: Math.max(0, position),
         },
@@ -6452,12 +6468,15 @@ export function useStudioWorkspace() {
           layerId,
           component: activeTarget?.component ?? "layer",
         });
+        if (selectedIds.length > 1 && selectedIds.includes(layerId)) {
+          setTabs(prev=>prev.map(tab=>tab.snapshot.document===doc.document ? {...tab,selectedIds} : tab));
+        }
         announce("Reordered layer");
       } else {
         handleProtocolFailure("layer.reorder", env);
       }
     },
-    [activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
+    [activeTarget?.component, announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming, selectedIds, setTabs]
   );
 
   const handleGroupSelected = useCallback(async () => {
@@ -7707,7 +7726,7 @@ export function useStudioWorkspace() {
       const currentDoc = latestDocument(active, latestSnapshotByDocRef.current);
       setBusyCmd(true);
       try {
-        const isExternal = /\.(psd|psb|exr|heic|heif|avif|gif|bmp|svg|pdf|dng|cr2|cr3|nef|arw|orf|raf)$/i.test(filePath);
+        const isExternal = imageOpenRoute(filePath) === "external";
         if (isExternal) {
           const imp = await importExternalImage(filePath);
           const stagedPaths = stagedImportFiles(imp, filePath);

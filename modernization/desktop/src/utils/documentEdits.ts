@@ -83,6 +83,14 @@ export function boundDocument(target: DocumentTarget) {
   return { expectedSession: requireWorkerSession(target), document: target.document, incarnation: target.incarnation };
 }
 
+// Finder, recents, drops and restart must agree even for formats without
+// an explicit picker entry. Native raster import preserves HDR precision.
+export function imageOpenRoute(path: string) {
+  if (/\.xcf(?:\.?(?:gz|bz2|xz))?$/i.test(path)) return "project";
+  if (/\.(hdr|png|jpe?g|webp|tiff?)$/i.test(path)) return "raster";
+  return "external";
+}
+
 export function suggestedXcfPath(path: string): string {
   if (!path || /\.xcf$/i.test(path)) return path;
   return path.replace(/(?:\.xcf\.?(?:gz|bz2|xz)|\.[a-z0-9]{1,8})?$/i, ".xcf");

@@ -37,6 +37,8 @@ interface LayerContextMenuProps {
   selectedCount: number;
   canMergeDown: boolean;
   onClose: () => void;
+  onUtility?:(id:string,layerId:string)=>void;
+  canPaste?:(layerId:string)=>boolean;
   onNewLayer: () => void;
   onDuplicateLayer: (layerId: string) => void;
   onGroupSelected: () => void;
@@ -74,7 +76,7 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
   selectedCount,
   canMergeDown,
   onClose,
-  onNewLayer,
+  onUtility, canPaste, onNewLayer,
   onDuplicateLayer,
   onGroupSelected,
   onUngroupLayer,
@@ -179,6 +181,10 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
         </span>
       </div>
 
+      {onUtility && <><button type="button" className="ctx-item" role="menuitem" onClick={()=>run(()=>onUtility("file.selectedLayers",layer.id))}>Export Selected Layers…</button>
+        <button type="button" className="ctx-item" role="menuitem" onClick={()=>run(()=>onUtility("view.zoomLayer",layer.id))}>Zoom to Layer</button>
+        {layer.hasMask&&!layer.vectorMask&&<button type="button" className="ctx-item" role="menuitem" onClick={()=>run(()=>onUtility("mask.copy",layer.id))}>Copy Mask</button>}
+        <button type="button" className="ctx-item" role="menuitem" disabled={!canPaste?.(layer.id)||!!layer.vectorMask} onClick={()=>run(()=>onUtility("mask.paste",layer.id))}>Paste Mask</button></>}
       <button type="button" className="ctx-item" role="menuitem" onClick={() => run(onNewLayer)}>
         <Plus size={14} aria-hidden="true" />
         <span>New Layer</span>

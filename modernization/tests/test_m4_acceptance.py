@@ -53,7 +53,9 @@ class Client:
                                         "mask.setShow") or (
                     command == "edit.copyToPng" and not args.get("cut")
                 ) or (
-                    command in ("image.convertMode", "image.convertPrecision") and state == self.state
+                    command in ("image.convertMode", "image.convertPrecision", "image.guides",
+                                "layer.properties", "layer.reorder", "text.replace", "mask.properties")
+                    and state == self.state
                 )
                 assert state["revision"] == self.state["revision"] + int(not unchanged), command
                 assert isinstance(data["dirtyRegions"], list)

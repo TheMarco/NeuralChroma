@@ -3,6 +3,7 @@ import { CheckCircle, Export, FloppyDisk, WarningCircle } from "@phosphor-icons/
 import { DocumentSnapshot } from "../protocol";
 
 export interface ExportRecord {
+  request?: import("./ExportDialog").ExportRequest;
   revision: number;
   format: string;
   path: string;

@@ -480,6 +480,10 @@ export interface LayerNode {
   height: number;
   opacity: number;
   visible: boolean;
+  maskSettings?: {density:number;feather:number};
+  lockAlpha?: boolean;
+  lockPosition?: boolean;
+  colorTag?: number;
   lockContent: boolean;
   hasAlpha?: boolean;
   hasMask: boolean;
@@ -542,6 +546,7 @@ export interface MaskView {
 }
 
 export interface DocumentSnapshot {
+  guides?: {axis:"h"|"v";pos:number}[];
   typeStyles?: import("./components/TypeStylesDialog").TypeStyle[];
   layerComps?: LayerComp[];
   webSlices?: import("./components/WebSlicesDialog").WebSlice[];

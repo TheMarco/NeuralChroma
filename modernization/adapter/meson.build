@@ -96,6 +96,17 @@ if meson.can_run_host_binaries()
     timeout: 120,
   )
 
+  test('everyday-workflows',
+    python,
+    args: [
+      meson.project_source_root() / 'modernization/tests/test_everyday.py',
+      m1_worker_exe,
+    ],
+    env: [ 'G_DEBUG=fatal-warnings' ],
+    suite: 'modernization',
+    timeout: 120,
+  )
+
   test('m4-smoke-a15',
     python,
     args: [

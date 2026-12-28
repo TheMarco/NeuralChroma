@@ -15,11 +15,19 @@ export function computeMarqueeBox(
   curX: number,
   curY: number,
   constrainSquare: boolean,
-  fromCenter: boolean
+  fromCenter: boolean,
+  constraint?: {mode:"free"|"ratio"|"size";w:number;h:number}
 ): MarqueeBox {
   let dx = curX - startX;
   let dy = curY - startY;
-  if (constrainSquare) {
+  if (constraint?.mode==="size") {
+    dx = constraint.w * (dx<0?-1:1) / (fromCenter?2:1);
+    dy = constraint.h * (dy<0?-1:1) / (fromCenter?2:1);
+  } else if (constraint?.mode==="ratio") {
+    const ratio=constraint.w/constraint.h;
+    if (Math.abs(dx)>=Math.abs(dy)*ratio) dy=(dy<0?-1:1)*Math.abs(dx)/ratio;
+    else dx=(dx<0?-1:1)*Math.abs(dy)*ratio;
+  } else if (constrainSquare) {
     const side = Math.max(Math.abs(dx), Math.abs(dy));
     dx = Math.sign(dx || 1) * side;
     dy = Math.sign(dy || 1) * side;

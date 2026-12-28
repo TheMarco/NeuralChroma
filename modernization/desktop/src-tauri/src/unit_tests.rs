@@ -2,6 +2,23 @@
 use super::*;
 
 #[test]
+fn layer_export_reserves_a_new_folder_without_replacing_files() {
+    let root = std::env::temp_dir().join(unique_work_stem("nc-layer-outputs"));
+    std::fs::create_dir(&root).unwrap();
+    let reserve = || {
+        let parent = root.to_str().unwrap().to_owned();
+        tauri::async_runtime::block_on(create_layer_export_folder(parent)).unwrap()
+    };
+    let first = std::path::PathBuf::from(reserve());
+    assert_eq!(first, root.join("Layers"));
+    let file = first.join("Icon.png");
+    std::fs::write(&file, b"existing image").unwrap();
+    assert_eq!(std::path::PathBuf::from(reserve()), root.join("Layers 2"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"existing image");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn smart_mask_fits_centered_features_without_stretching_or_gaps() {
     let root = std::env::temp_dir().join(unique_work_stem("nc-smart-mask"));
     std::fs::create_dir_all(&root).unwrap();
@@ -153,8 +170,8 @@ fn command_registry_is_unique_complete_and_gates_last_layer_aliases() {
         };
         assert_eq!(meta.alias_effect, expected, "{}", meta.name);
     }
-    assert_eq!(names.len(), 172);
-    assert_eq!(worker::allowed_json_commands().len(), 164);
+    assert_eq!(names.len(), 178);
+    assert_eq!(worker::allowed_json_commands().len(), 170);
     for name in creators {
         assert!(names.contains(name), "{name}");
     }

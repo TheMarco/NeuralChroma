@@ -329,11 +329,14 @@ track_title_rotation (GimpText  *text,
 }
 
 
-gboolean
-change_text (Request   *r,
-             GimpLayer *layer)
+/* Batch replacement uses the same parser as ordinary edits. A preflight
+ * stops before installing hooks, detaching a mask or starting an undo group. */
+static gboolean
+change_text_internal (Request    *r,
+                      GimpLayer  *layer,
+                      JsonObject *args,
+                      gboolean   *would_change)
 {
-  JsonObject  *args = r->args;
   GimpImage   *image = r->doc->image;
   Gimp        *gimp = image->gimp;
   const gchar *content = get_string (args, "content");
@@ -478,6 +481,29 @@ change_text (Request   *r,
     return fail (r, "FAILED", "No default font available", "font");
 
   color = text && ! hex ? g_object_ref (text->color) : gegl_color_new (hex ? hex : "#ffffff");
+  if (layer && (would_change || str_eq (r->command, "text.replace")))
+    {
+      gboolean changed = g_strcmp0 (text->markup, markup) != 0 ||
+                         (! markup && g_strcmp0 (text->text, content) != 0) ||
+                         text->font != font || text->font_size != size ||
+                         text->line_spacing != line_spacing || text->letter_spacing != letter_spacing ||
+                         text->justify != justify || text->box_mode != box_mode ||
+                         text->box_width != box_width || text->box_height != box_height;
+
+      if (! changed && hex)
+        {
+          gdouble before[4], after[4];
+          gegl_color_get_pixel (text->color, babl_format ("RGBA double"), before);
+          gegl_color_get_pixel (color, babl_format ("RGBA double"), after);
+          changed = memcmp (before, after, sizeof (before)) != 0;
+        }
+      if (would_change) *would_change = changed;
+      if (would_change || ! changed)
+        {
+          g_object_unref (color);
+          return TRUE;
+        }
+    }
   if (layer)
     {
       g_autofree gchar *fallback_plain = NULL;
@@ -658,6 +684,23 @@ change_text (Request   *r,
     return fail (r, "FAILED", "Cannot create text layer", "content");
   r->doc->revision++;
   return TRUE;
+}
+
+gboolean
+change_text (Request   *r,
+             GimpLayer *layer)
+{
+  return change_text_internal (r, layer, r->args, NULL);
+}
+
+gboolean
+check_text_change (Request    *r,
+                   GimpLayer  *layer,
+                   JsonObject *args,
+                   gboolean   *would_change)
+{
+  g_return_val_if_fail (layer && would_change, FALSE);
+  return change_text_internal (r, layer, args, would_change);
 }
 
 static GimpLayerClass            *text_class;

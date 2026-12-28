@@ -35,3 +35,20 @@ export function reflowType(before:string,after:string,runs:TypeRun[]) {
   const inherit=left+right<a.length?chars[left]:chars[left-1]??chars[left];
   return compress([...chars.slice(0,left),...Array(b.length-left-right).fill(inherit??{}),...chars.slice(a.length-right)]);
 }
+
+// Inherit the first matched character’s style, keeping unaffected runs intact.
+// Native ranges use Unicode code point offsets.
+export function replaceType(before:string,find:string,replacement:string,runs:TypeRun[]=[]){
+  if(!find)return {content:before,styleRuns:runs,count:0};
+  const parts=before.split(find);
+  const chars=expand(runs,Array.from(before).length);
+  const result:InlineStyle[]=[];
+  let offset=0;
+  for(let i=0;i<parts.length;i++){
+    const end=offset+Array.from(parts[i]).length;
+    result.push(...chars.slice(offset,end));
+    if(i+1<parts.length)result.push(...Array(Array.from(replacement).length).fill(chars[end]??{}));
+    offset=end+Array.from(find).length;
+  }
+  return {content:parts.join(replacement),styleRuns:compress(result),count:parts.length-1};
+}

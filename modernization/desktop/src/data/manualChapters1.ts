@@ -58,13 +58,15 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         id: "drag-and-drop-and-recovery",
         title: "Drag-and-Drop Workflows, Protected Open & Crash Recovery",
         summary: "Drop images as Smart Linked Layers or New Tabs, protect legacy files, and survive crashes without data loss.",
-        menuPath: "File → Place Linked Asset… · File → Save Copy… (⇧⌘S)",
-        shortcut: "⇧⌘S",
-        keywords: ["drag and drop", "place", "linked layer", "crash", "recovery", "checkpoint", "safe mode", "protected open"],
+        menuPath: "File → Place Linked Asset… · File → Save Copy… (⌥⇧⌘S)",
+        shortcut: "⌥⇧⌘S",
+        keywords: ["save as", "save copy", "open recent", "export again", "drag and drop", "place", "linked layer", "crash", "recovery", "checkpoint", "safe mode", "protected open"],
         paragraphs: [
+          "Choose File → Open Recent to return to a project. Choose Save As (⇧⌘S) to keep working in a new XCF. Save Copy (⌥⇧⌘S) writes a separate file and keeps your current document active. Export Again reuses the last successful export for this tab and asks before replacing a file.",
+          "Use My presets in New Document to save a named size, resolution, precision, color space and background. To finish a session, choose File → Close All or right-click a tab to keep it open and review the others.",
           "Dragging an image or layered project (.xcf, .psd, .psb) onto an empty NeuralChroma window opens it immediately as a new document tab. Dragging one or more images onto an already-open canvas triggers the Drop Choice Overlay, letting you pick between Place as New Layer (retaining full resolution as a smart linked layer) or Open as New Tab (preserving full layer hierarchy for .xcf, .psd, and .psb files).",
           "NeuralChroma continuously writes atomic SHA-256 recovery checkpoints in the background under a single-instance manifest lock (with live-PID and CAS ownership guards so multiple windows never clobber each other's checkpoints) without modifying your original source file on disk. Long host inference, studio, and worker operations can be canceled cleanly without restarting a healthy engine; if you ever need Restart Engine, recovery checkpoints are preserved and native quit guards protect unsaved or uncertain edits across Cmd+Q, Dock Quit, and Window Close.",
-          "If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⇧⌘S) without ever overwriting the original."
+          "If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⌥⇧⌘S) without ever overwriting the original."
         ],
         callout: {
           kind: "warning",

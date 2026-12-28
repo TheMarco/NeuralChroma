@@ -217,6 +217,7 @@ export interface CanvasCallbacks {
     docX: number;
     docY: number;
     hitLayerId: string | null;
+    keyboard?:boolean;
   }) => void;
   onRectSelect: (
     x: number,
@@ -567,6 +568,42 @@ export class TileCanvasController {
   private gradientStart: { x: number; y: number } | null = null;
   private gradientEnd: { x: number; y: number } | null = null;
   private showRulers = false;
+  private showEdges = true;
+  public marquee: Parameters<typeof computeMarqueeBox>[6];
+  public onGuidesChanged?: (lines:{axis:"h"|"v";pos:number}[])=>void;
+  public onPin?: (x:number,y:number)=>void;
+  public overlays = {visible:true,locked:false,grid:false,spacing:32,pixels:false,
+    snapGuides:true,snapGrid:false,snapLayers:true,snapCanvas:true};
+  public pins: {x:number;y:number}[]=[];
+  public syncGuides(lines:{axis:"h"|"v";pos:number}[]) {
+    if(!this.draggingGuideId) this.guides=lines.map((g,i)=>({...g,id:"saved-"+i}));
+    this.scheduleDraw();
+  }
+  public getVisibleCorners(){
+    const {left,right,top,bottom}=this.viewportInsets;
+    return [[left,top],[this.cssWidth-right,top],[this.cssWidth-right,this.cssHeight-bottom],[left,this.cssHeight-bottom]]
+      .map(([x,y])=>this.cssToDoc(x,y));
+  }
+  public focusPoint(x:number,y:number,zoom=this.zoom){
+    const {left,right,top,bottom}=this.viewportInsets;
+    const offset=this.screenDeltaToViewDelta((left-right)/2,(top-bottom)/2);
+    this.zoom=clampZoom(zoom);
+    this.panX=this.cssWidth/2-x*this.zoom+offset.dx;
+    this.panY=this.cssHeight/2-y*this.zoom+offset.dy;
+    this.emitViewport();this.requestVisibleTiles();this.scheduleDraw();
+  }
+  public fitRegion(b:{x:number;y:number;width:number;height:number}) {
+    const {left,right,top,bottom}=this.viewportInsets;
+    const theta=this.viewRotationDeg*Math.PI/180;
+    const cos=Math.abs(Math.cos(theta)),sin=Math.abs(Math.sin(theta));
+    this.focusPoint(b.x+b.width/2,b.y+b.height/2,Math.min(
+      Math.max(16,this.cssWidth-left-right-48)/Math.max(1,b.width*cos+b.height*sin),
+      Math.max(16,this.cssHeight-top-bottom-48)/Math.max(1,b.height*cos+b.width*sin)));
+  }
+  public setShowEdges(show: boolean) {
+    this.showEdges = show;
+    this.scheduleDraw();
+  }
   private showLayerBoundary = false;
   private showClippingOverlay = false;
   private hdrExposureEv = 0;
@@ -1412,17 +1449,28 @@ export class TileCanvasController {
     this.scheduleDraw();
   }
 
+  private commitGuides(): void {
+    const saved = this.doc?.guides ?? [];
+    if (saved.length === this.guides.length &&
+        saved.every(({ axis, pos }, i) => axis === this.guides[i].axis && pos === this.guides[i].pos)) {
+      return;
+    }
+    this.onGuidesChanged?.(this.guides.map(({ axis, pos }) => ({ axis, pos })));
+  }
+
   public addGuide(axis: "h" | "v", pos: number): void {
     this.guides.push({
       id: `g-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       axis,
       pos: Math.round(pos),
     });
+    this.commitGuides();
     this.scheduleDraw();
   }
 
   public clearGuides(): void {
     this.guides = [];
+    this.commitGuides();
     this.scheduleDraw();
   }
 
@@ -1667,6 +1715,7 @@ export class TileCanvasController {
       this.draggingGuideId = null;
       this.draggingGuideAxis = null;
       this.guidePointerId = null;
+      this.syncGuides(this.doc?.guides??[]);
       canceled = true;
     }
     if (this.draggingDirectHandle) {
@@ -2015,6 +2064,7 @@ export class TileCanvasController {
       if (this.isLassoSelecting) this.cancelActiveGesture();
     }
     this.doc = doc;
+    if (changedDoc) this.syncGuides(doc?.guides ?? []);
     if (changedDoc || changedSize) {
       this.clearAllTiles();
       this.docGeneration += 1;
@@ -2450,7 +2500,7 @@ export class TileCanvasController {
     }
 
     // 1. Rulers (drag out new guide) & existing guides (draggable even when rulers are hidden!)
-    if (ev.button === 0 && this.showRulers) {
+    if (ev.button === 0 && this.showRulers && !this.overlays.locked && this.overlays.visible) {
       const R = 22;
       if (css.y <= R && css.x > R) {
         ev.preventDefault();
@@ -2488,7 +2538,7 @@ export class TileCanvasController {
       }
     }
 
-    if (ev.button === 0 && this.tool === "move" && this.guides.length > 0) {
+    if (ev.button === 0 && this.tool === "move" && this.overlays.visible && !this.overlays.locked && this.guides.length > 0) {
       const pt = this.cssToDoc(css.x, css.y);
       const tolDoc = 5 / Math.max(this.zoom, 0.05);
       for (const g of this.guides) {
@@ -3041,6 +3091,10 @@ export class TileCanvasController {
       return;
     }
 
+    if (this.tool === "eyedropper" && ev.button === 0 && ev.shiftKey && this.onPin) {
+      const pt = this.cssToDoc(css.x, css.y);
+      this.onPin(Math.floor(pt.x),Math.floor(pt.y));return;
+    }
     if (this.tool === "eyedropper" && ev.button === 0) {
       ev.preventDefault();
       const pt = this.cssToDoc(css.x, css.y);
@@ -3643,12 +3697,18 @@ export class TileCanvasController {
         const b = this.activeLayerBounds;
         const candX: number[] = [0, this.doc.width * 0.5, this.doc.width];
         const candY: number[] = [0, this.doc.height * 0.5, this.doc.height];
-        for (const g of this.guides) {
+        if(!this.overlays.snapCanvas){candX.length=0;candY.length=0;}
+        if(this.overlays.snapGrid){
+          const gap=this.overlays.spacing;
+          for(const p of [b.x+dx,b.x+dx+b.width/2,b.x+dx+b.width]) candX.push(Math.round(p/gap)*gap);
+          for(const p of [b.y+dy,b.y+dy+b.height/2,b.y+dy+b.height]) candY.push(Math.round(p/gap)*gap);
+        }
+        if(this.overlays.snapGuides) for (const g of this.guides) {
           if (g.axis === "v") candX.push(g.pos);
           else candY.push(g.pos);
         }
         const visibleSiblings: CanvasLayerBox[] = [];
-        for (const other of this.layerBoxes) {
+        if(this.overlays.snapLayers) for (const other of this.layerBoxes) {
           if (!other.visible || other.id === this.activeLayerId || other.kind === "group") continue;
           visibleSiblings.push(other);
           candX.push(other.x, other.x + other.width * 0.5, other.x + other.width);
@@ -4047,7 +4107,7 @@ export class TileCanvasController {
       } else if (this.tool === "move" && !this.spaceHeld && !this.isPanning) {
         // Check existing guide hover first
         const tolDoc = 5 / Math.max(this.zoom, 0.05);
-        for (const g of this.guides) {
+        if(this.overlays.visible && !this.overlays.locked) for (const g of this.guides) {
           if (
             (g.axis === "h" && Math.abs(pt.y - g.pos) <= tolDoc) ||
             (g.axis === "v" && Math.abs(pt.x - g.pos) <= tolDoc)
@@ -4332,6 +4392,8 @@ export class TileCanvasController {
       ) {
         this.guides = this.guides.filter((g) => g.id !== gid);
       }
+      if(this.doc) this.guides=this.guides.filter(g=>g.pos>=0 && g.pos<=(g.axis==="h"?this.doc!.height:this.doc!.width));
+      this.commitGuides();
       this.updateCursorStyle();
       this.scheduleDraw();
       return;
@@ -4598,7 +4660,7 @@ export class TileCanvasController {
         this.rectCurDocX,
         this.rectCurDocY,
         this.rectConstrained,
-        this.rectFromCenter
+        this.rectFromCenter, this.marquee
       );
       this.isRectSelecting = false;
       this.isEllipseSelect = false;
@@ -4610,7 +4672,8 @@ export class TileCanvasController {
       const y = Math.round(box.y);
       const w = Math.round(box.width);
       const h = Math.round(box.height);
-      if (w >= 2 && h >= 2) {
+      const minimum=this.marquee?.mode==="size"?1:2;
+      if (w >= minimum && h >= minimum) {
         if (mode === "replace") {
           this.selectionShape = isEllipse
             ? { kind: "ellipse", x, y, width: w, height: h }
@@ -4985,6 +5048,15 @@ export class TileCanvasController {
     }
   };
 
+  public showLayersHere(): void {
+    if (!this.doc || this.isGestureActive()) return;
+    const rect = this.container.getBoundingClientRect();
+    const pos = this.cursorDocX === null || this.cursorDocY === null
+      ? { x: rect.width / 2, y: rect.height / 2 }
+      : this.docToCss(this.cursorDocX, this.cursorDocY);
+    this.openCanvasMenu(rect.left + pos.x, rect.top + pos.y, true);
+  }
+
   private onContextMenu = (ev: MouseEvent): void => {
     if (!this.doc) return;
     ev.preventDefault();
@@ -4992,13 +5064,16 @@ export class TileCanvasController {
       this.callbacks.onOpenRadialPalette(ev.clientX, ev.clientY);
       return;
     }
-    const pt = this.screenToDoc(ev.clientX, ev.clientY);
+    this.openCanvasMenu(ev.clientX,ev.clientY,false);
+  };
+
+  private openCanvasMenu(clientX:number,clientY:number,keyboard:boolean) {
+    const pt = this.screenToDoc(clientX, clientY);
     const hit = this.hitTestLayerAt(pt.x, pt.y);
     this.callbacks.onContextMenu?.({
-      clientX: ev.clientX,
-      clientY: ev.clientY,
-      docX: Math.round(pt.x),
-      docY: Math.round(pt.y),
+      clientX, clientY, keyboard,
+      docX: Math.floor(pt.x),
+      docY: Math.floor(pt.y),
       hitLayerId: hit?.id ?? null,
     });
   };
@@ -6023,7 +6098,7 @@ export class TileCanvasController {
       (this.isRectSelecting || this.isLassoSelecting) && this.activeSelectionOp === "replace";
 
     if (
-      !replacingExistingSelection &&
+      this.showEdges && !replacingExistingSelection &&
       this.selectionRect &&
       this.selectionRect.width > 0 &&
       this.selectionRect.height > 0
@@ -6092,7 +6167,7 @@ export class TileCanvasController {
         this.rectCurDocX,
         this.rectCurDocY,
         this.rectConstrained,
-        this.rectFromCenter
+        this.rectFromCenter, this.marquee
       );
       const rx = box.x;
       const ry = box.y;
@@ -6864,8 +6939,32 @@ export class TileCanvasController {
       ctx.restore();
     }
 
+    // Overlay geometry follows the view transform and never enters projection reads.
+    const drawGrid = (step:number,color:string) => {
+      if(step*this.zoom<4 || !this.doc)return;
+      const corners=[[0,0],[0,this.cssHeight],[this.cssWidth,0],[this.cssWidth,this.cssHeight]].map(([x,y])=>this.cssToDoc(x,y));
+      const xs=corners.map(p=>p.x),ys=corners.map(p=>p.y);
+      const first=(p:number[])=>Math.max(0,Math.floor(Math.min(...p)/step)*step);
+      const lastX=Math.min(this.doc.width,Math.max(...xs)),lastY=Math.min(this.doc.height,Math.max(...ys));
+      ctx.save(); ctx.beginPath();ctx.lineWidth=1;ctx.strokeStyle=color;
+      for(let i=first(xs);i<=lastX;i+=step) {
+        const x=Math.floor(this.panX+i*this.zoom)+.5; ctx.moveTo(x,this.panY);ctx.lineTo(x,this.panY+this.doc.height*this.zoom);
+      }
+      for(let i=first(ys);i<=lastY;i+=step) {
+        const y=Math.floor(this.panY+i*this.zoom)+.5; ctx.moveTo(this.panX,y);ctx.lineTo(this.panX+this.doc.width*this.zoom,y);
+      }
+      ctx.stroke();ctx.restore();
+    };
+    if(this.overlays.grid)drawGrid(this.overlays.spacing,"rgba(60,173,235,.6)");
+    if(this.overlays.pixels && this.zoom>=5)drawGrid(1,"rgba(140,140,140,.55)");
+    this.pins.forEach((pin,i)=>{
+      const x=this.panX+(pin.x+.5)*this.zoom,y=this.panY+(pin.y+.5)*this.zoom;
+      withUprightAt(x,y,()=>{ctx.save();ctx.fillStyle="#111";ctx.strokeStyle="#fff";ctx.lineWidth=1;
+        ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.fill();ctx.stroke();
+        ctx.fillStyle="white";ctx.font="bold 10px system-ui";ctx.textAlign="center";ctx.fillText(String(i+1),x,y+3);ctx.restore()});
+    });
     // User cyan alignment guides
-    if (this.guides.length > 0) {
+    if (this.overlays.visible && this.guides.length > 0) {
       ctx.save();
       for (const g of this.guides) {
         const isDrag = g.id === this.draggingGuideId;

@@ -199,10 +199,11 @@ nc_web_transform (JsonArray *stored, gint width, gint height,
           set_rect (item, b);
           continue;
         }
-      x0 = xx * b.x + xy * b.y + tx;
-      y0 = yx * b.x + yy * b.y + ty;
-      x1 = x0 + xx * b.width + xy * b.height;
-      y1 = y0 + yx * b.width + yy * b.height;
+      /* Opposite corners alone miss the extrema at arbitrary angles. */
+      x0 = xx * b.x + xy * b.y + tx + MIN (0, xx * b.width) + MIN (0, xy * b.height);
+      y0 = yx * b.x + yy * b.y + ty + MIN (0, yx * b.width) + MIN (0, yy * b.height);
+      x1 = x0 + fabs (xx * b.width) + fabs (xy * b.height);
+      y1 = y0 + fabs (yx * b.width) + fabs (yy * b.height);
       b.x = CLAMP (round (MIN (x0, x1)), G_MININT, G_MAXINT);
       b.y = CLAMP (round (MIN (y0, y1)), G_MININT, G_MAXINT);
       b.width = CLAMP (fabs (round (x1) - round (x0)), 1, G_MAXINT);

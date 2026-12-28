@@ -97,3 +97,37 @@ it("requests each tile once even when multiple copies are visible", () => {
   ctrl.setPaintingEngine({ wrapAroundMode: true });
   expect(ctrl["pendingQueue"].map(t => t.tx).sort()).toEqual([0, 1, 2, 3]);
 });
+
+it.each([[0, false], [-37, true], [90, true]] as const)(
+  "fits a partly off-canvas layer and tracks the navigator at %i degrees, mirrored %s",
+  (angle, mirrored) => {
+    const ctrl = viewport(angle, mirrored);
+    const target = { x: -38, y: 116, width: 210, height: 370 };
+    ctrl.fitRegion(target);
+    const bounds = ctrl.docToScreenRect(target);
+    const availableWidth = width - panels.left - panels.right;
+    const availableHeight = height - panels.top - panels.bottom;
+    expect(bounds.left + bounds.width / 2).toBeCloseTo(panels.left + availableWidth / 2);
+    expect(bounds.top + bounds.height / 2).toBeCloseTo(panels.top + availableHeight / 2);
+    expect(Math.max(bounds.width / (availableWidth - 48), bounds.height / (availableHeight - 48))).toBeCloseTo(1);
+    ctrl.focusPoint(198, 318);
+    const corners = ctrl.getVisibleCorners();
+    expect(corners.reduce((sum, p) => sum + p.x, 0) / 4).toBeCloseTo(198);
+    expect(corners.reduce((sum, p) => sum + p.y, 0) / 4).toBeCloseTo(318);
+  }
+);
+
+it("skips unchanged guide submissions while allowing actual changes and clearing", () => {
+  const ctrl = viewport(0, false);
+  const guides = [{axis:"v" as const, pos:42}];
+  const edits: {axis:"h"|"v";pos:number}[][] = [];
+  Object.assign(ctrl, {doc:{...artwork, guides}});
+  ctrl.syncGuides(guides);
+  ctrl.onGuidesChanged = lines => edits.push(lines);
+  ctrl["commitGuides"]();
+  expect(edits).toEqual([]);
+  ctrl.addGuide("v", 72);
+  expect(edits).toEqual([[...guides,{axis:"v",pos:72}]]);
+  ctrl.clearGuides();
+  expect(edits.at(-1)).toEqual([]);
+});

@@ -11,6 +11,22 @@ export type NewDocColorSpace =
   | "acescg"
   | "grayscale";
 
+type PersonalPreset = Required<Pick<CreateDocumentRequest,"precision"|"colorSpace"|"background"|"unit">> & {
+  label:string; widthDraft:string; heightDraft:string; resDraft:string;
+};
+const presetKey="nc.document.presets.v1";
+function readPresets():PersonalPreset[]{
+  try{
+    const presets=JSON.parse(localStorage.getItem(presetKey)??"[]");
+    return Array.isArray(presets)?presets.filter(p=>p && typeof p.label==="string" &&
+      [p.widthDraft,p.heightDraft,p.resDraft].every(x=>typeof x==="string"&&Number.isFinite(+x)&&+x>0) &&
+      ["px","in","cm","mm"].includes(p.unit)&&
+      ["transparent","white","black"].includes(p.background)&&
+      ["srgb","adobe-rgb","display-p3","rec2020","acescg","cmyk-proof","grayscale"].includes(p.colorSpace)&&
+      ["u8-non-linear","u16-non-linear","u16-linear","half-linear","float-linear"].includes(p.precision)):[];
+  }catch{return []}
+}
+
 export interface CreateDocumentRequest {
   name: string;
   width: number;
@@ -262,6 +278,23 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
   };
 
   const canCreate = !checkingSize && validDims && validRes && withinMemoryBudget;
+  const [presets,setPresets]=useState(readPresets);
+  const [presetName,setPresetName]=useState("");
+  const [presetError,setPresetError]=useState("");
+  const label=presetName.trim();
+  const existing=presets.find(p=>p.label===label);
+  function storePresets(next:PersonalPreset[]){
+    try{localStorage.setItem(presetKey,JSON.stringify(next));setPresetError("");setPresets(next)}
+    catch{setPresetError("Could not save document presets on this device.")}
+  }
+  function loadPreset(p:PersonalPreset){
+    editSize();
+    setUnit(p.unit); setResDraft(p.resDraft);
+    setWidthDraft(p.widthDraft); setHeightDraft(p.heightDraft);
+    lockedAspectRef.current=Number(p.widthDraft)/Number(p.heightDraft);
+    setPrecision(p.precision);setBackground(p.background);setColorSpace(p.colorSpace);
+    setPresetName(p.label);
+  }
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canCreate) return;
@@ -329,6 +362,24 @@ export const NewDocumentDialog: React.FC<NewDocumentDialogProps> = ({
             ))}
           </div>
 
+          <details>
+            <summary>My presets ({presets.length})</summary>
+            <div className="preset-row">
+              {presets.map(p=><button className="btn btn-secondary" key={p.label} type="button"
+                onClick={()=>loadPreset(p)}>{p.label}</button>)}
+            </div>
+            <div className="preset-row">
+              <input className="text-input" aria-label="Preset name" placeholder="Preset name"
+                value={presetName} maxLength={64} onChange={e=>setPresetName(e.target.value)}
+                onKeyDown={e=>{if(e.key==="Enter")e.preventDefault()}}/>
+              <button type="button" className="btn btn-secondary" disabled={!canCreate||!label}
+                onClick={()=>storePresets([...presets.filter(p=>p!==existing),{label,unit,resDraft,widthDraft,heightDraft,precision,background,colorSpace}])}>
+                {existing?"Update preset":"Save preset"}</button>
+              {existing&&<button type="button" className="btn btn-ghost"
+                onClick={()=>{storePresets(presets.filter(p=>p!==existing));setPresetName("")}}>Delete preset</button>}
+            </div>
+            {presetError&&<p role="alert">{presetError}</p>}
+          </details>
           <div className="form-grid">
             <label htmlFor="nd-name" className="field-label">
               Name

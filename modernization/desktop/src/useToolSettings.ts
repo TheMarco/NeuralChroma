@@ -71,7 +71,10 @@ export function useToolSettings() {
     "#f5c249",
   ]);
 
-  const [cropAspect, setCropAspect] = useState<"free" | "1:1" | "4:3" | "16:9">("free");
+  const [cropAspect, setCropAspect] = useState("free");
+  const [sampling, setSampling] = useState({ radius: 0, merged: false, global: false, gap: 0, grow: 0 });
+  const [marquee,setMarquee]=useState<{mode:"free"|"ratio"|"size";w:number;h:number}>({mode:"free",w:64,h:64});
+  const [showEdges, setShowEdges] = useState(true);
 
   const selectBrushColor = useCallback((hex: string) => {
     const clean = hex.toLowerCase();
@@ -87,7 +90,7 @@ export function useToolSettings() {
   }, [secondaryColor]);
 
   return {
-    chosenTool, setTool, moveTargetMode, setMoveTargetMode, shapeConfig, setShapeConfig, garmentHex,
+    marquee,setMarquee,sampling, setSampling, showEdges, setShowEdges, chosenTool, setTool, moveTargetMode, setMoveTargetMode, shapeConfig, setShapeConfig, garmentHex,
     setGarmentHex, patchAdaptation, setPatchAdaptation, historyMerged, setHistoryMerged, edgeSize,
     setEdgeSize, edgeRadius, setEdgeRadius, edgeTolerance, setEdgeTolerance, wandThreshold,
     setWandThreshold, wandSampleMerged, setWandSampleMerged, sampleScope, setSampleScope, sampledColor,
