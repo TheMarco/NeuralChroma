@@ -6,7 +6,7 @@
 
 The [everyday editing guide](modernization/everyday-workflows.md) covers 30 workflows including Save As, editable masks, custom shortcuts and retouching on a blank layer.
 
-Press **F1** for the built-in manual. [What’s new in 1.6](docs/manual/MANUAL.md#workday) covers the example files, shared sources, clipboard, indexed color, brushes, web slices and video. Check the [Photoshop compatibility reference](docs/manual/MANUAL.md#photoshop-compatibility) before exchanging files. Keep an editable XCF master.
+Press **F1** and choose [What’s new in 1.7](docs/manual/MANUAL.md#everyday) for step-by-step instructions. [What’s new in 1.6](docs/manual/MANUAL.md#workday) covers the example files, shared sources, clipboard, indexed color, brushes, web slices and video. Check the [Photoshop compatibility reference](docs/manual/MANUAL.md#photoshop-compatibility) before exchanging files. Keep an editable XCF master.
 
 ## License — GNU GPLv3+ (`GPL-3.0-or-later`)
 
@@ -18,7 +18,7 @@ As a fork and derivative work of GNU GIMP 3.2.8, **NeuralChroma** is free softwa
 ## Highlights
 
 - **Universal AI & MCP Studio (`stdio` + Streamable HTTP / SSE)** — Connect **Hedra**, **Magnific / Freepik**, **Higgsfield**, **Scenario**, **Fal.ai**, **Replicate**, local **ComfyUI**, or any custom MCP server via quick-add templates or pasting standard `mcpServers` JSON. Automatically discovers `tools/list` schemas into dynamic studio forms with 1-click **Canvas Source Binders** (*Full Canvas*, *Active Layer*, *Selection Crop*, *Selection Mask*, *Disk File*), registers every discovered tool inside the **`⌘K` Command Palette**, and returns generated images non-destructively as a **New Layer**, **Masked Layer at Selection**, or **New Document**.
-- **Zero-GTK Persistent GIMP 3.2.8 C Worker** exposes 168 native Protocol v1 commands plus four host-side Vision commands. It supports XCF up to 32-bit float, and layered PSD/PSB interchange at 8, 16 and 32 bits. See [Photoshop workflow coverage](modernization/photoshop-workflow-coverage.md) for editable features and limits.
+- **Zero-GTK Persistent GIMP 3.2.8 C Worker** exposes 174 native Protocol v1 commands plus four host-side Vision commands. It supports XCF up to 32-bit float, and layered PSD/PSB interchange at 8, 16 and 32 bits. See [Photoshop workflow coverage](modernization/photoshop-workflow-coverage.md) for editable features and limits.
 - **60 FPS WebGL2 Studio Viewport** with interactive bounding-box resize & corner rotation handles, pixel-alpha hit-testing, direct on-canvas live typography editing, Freehand Lasso (`L`), and WebGL2 `SCISSOR_TEST` Before/After Split-Screen Wipe (`\`).
 - **Pro Color Studio** with continuous 360° Hue Wheel + live harmony pins, 2D Spectrum Box, multi-space tonal gradient sliders (`OKLCH`, `HSB`, `RGB`, `HSL`, `CMYK`), split before/after comparison, WCAG contrast badge, and Cinema / Studio / Portrait / UI Pro / Saved swatch libraries.
 - **10 Live Non-Destructive GEGL Effects** (`Exposure`, `White Balance`, `Hue & Chroma`, `Shadows & Highlights`, `Tone Curve`, `Levels`, `Gaussian Blur`, `Drop Shadow`, `Sharpen`, `Lens Vignette`) with Lightroom color-graded sliders.

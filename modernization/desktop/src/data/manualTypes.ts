@@ -117,11 +117,17 @@ export interface ManualSection {
   keywords: string[];
   paragraphs: string[];
   steps?: string[];
+  related?: { chapterId: string; id: string; title: string }[];
   figure?: ManualFigure;
   callout?: ManualCallout;
   table?: ManualTable;
   codeBlock?: ManualCodeBlock;
 }
+
+export type EverydayTopic = ManualSection & {
+  chapterId: string;
+  group: "everyday-files" | "everyday-retouch" | "everyday-layers" | "everyday-view";
+};
 
 export interface ManualChapter {
   id: string;

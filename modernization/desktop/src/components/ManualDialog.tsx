@@ -485,6 +485,9 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
                 <div className="manual-jump-pills">
                   {activeChapterIndex === 0 && (
                     <>
+                      <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("everyday")}>
+                        What’s new in 1.7
+                      </button>
                       <button type="button" className="manual-jump-pill" onClick={() => jumpToSection("workday")}>
                         What’s new in 1.6
                       </button>
@@ -533,6 +536,17 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
                         <li key={idx}>{renderInlineCode(st)}</li>
                       ))}
                     </ol>
+                  )}
+
+                  {sec.related && (
+                    <nav className="manual-jump-pills" aria-label={sec.title}>
+                      {sec.related.map(link => (
+                        <button key={link.id} type="button" className="manual-jump-pill"
+                          onClick={() => jumpToSection(link.chapterId, link.id)}>
+                          {link.title}
+                        </button>
+                      ))}
+                    </nav>
                   )}
 
                   {sec.figure && (

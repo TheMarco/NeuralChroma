@@ -246,7 +246,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         keywords: ["download", "install", "Homebrew", "macOS", "Linux", "Windows", "Workday", "version", "upgrade"],
         paragraphs: [
           "NeuralChroma offers a disk image for Apple silicon Macs running macOS 15 or later, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. Check the release page for available versions.",
-          "Open chapter 18 for the 1.6 workflows and chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates."
+          "Open chapter 20 for the 1.7 workflows, chapter 18 for the Solstice project or chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates."
         ]
       }
     ]

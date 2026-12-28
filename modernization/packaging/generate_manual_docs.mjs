@@ -12,6 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const DATA_DIR = path.join(REPO_ROOT, "modernization/desktop/src/data");
 const OUT_DIR = path.join(REPO_ROOT, "docs/manual");
+const { version } = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "modernization/desktop/src-tauri/tauri.conf.json"), "utf8"));
 const WEBSITE_OUT_DIR = path.join(REPO_ROOT, "website/manual");
 
 function loadTsArray(fileName, exportName) {
@@ -38,8 +39,8 @@ const compatibility = {
   id: "photoshop-compatibility",
   number: 19,
   title: "Photoshop compatibility",
-  subtitle: "37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.",
-  badge: "1.6",
+  subtitle: "37 workflows in NeuralChroma 1.7. Keep an XCF master and inspect a copy before delivery.",
+  badge: "1.7",
   sections: [],
 };
 for (const group of guide.split(/^## /m)) {
@@ -56,7 +57,7 @@ for (const group of guide.split(/^## /m)) {
     id: "compatibility-" + slug, title, summary, keywords: rows.map(row => row[0]),
     paragraphs: slug === "files" ? [
       "Available means you can finish the named task within the listed limits. Partial means some steps or editable data do not transfer. External requires a separate application. Out of scope covers Adobe-hosted services.",
-      "For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file."
+      "See chapters 18 and 20 for step-by-step instructions. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file."
     ] : [],
     table: { headers: ["Workflow", "Support", "What you can do in NeuralChroma"], rows },
   });
@@ -70,6 +71,7 @@ const context = {
   MANUAL_CHAPTERS_PART_1: loadTsArray("manualChapters1.ts", "MANUAL_CHAPTERS_PART_1"),
   MANUAL_CHAPTERS_PART_2: loadTsArray("manualChapters2.ts", "MANUAL_CHAPTERS_PART_2"),
   MANUAL_CHAPTERS_PART_3: loadTsArray("manualChapters3.ts", "MANUAL_CHAPTERS_PART_3"),
+  EVERYDAY_TOPICS: loadTsArray("manualEveryday.ts", "EVERYDAY_TOPICS"),
   MANUAL_WORKDAY: loadTsArray("manualWorkday.ts", "MANUAL_WORKDAY"),
   compatibility,
 };
@@ -88,6 +90,12 @@ chapters.forEach((ch, i) => {
     if (item.figure) images.add(item.figure.image);
   }
 });
+const linkedTopics = chapters.find(ch => ch.id === "everyday").sections.flatMap(sec => sec.related);
+if (context.EVERYDAY_TOPICS.length !== 30 || new Set(linkedTopics.map(topic => topic.id)).size !== 30)
+  throw new Error("The 1.7 tour must link all 30 everyday workflows");
+for (const link of linkedTopics) {
+  if (anchors.get(link.id) !== link.chapterId) throw new Error("Broken manual topic " + link.id);
+}
 for (const entry of indexEntries) {
   if (anchors.get(entry.sectionId) !== entry.chapterId) throw new Error("Broken index entry " + entry.term);
 }
@@ -109,9 +117,9 @@ md.push("# NeuralChroma — The Complete Manual");
 md.push("");
 md.push("**The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.");
 md.push("");
-md.push(`> **${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**`);
+md.push(`> **Version ${version} · ${chapters.length} Chapters · ${screenshotCount} Real High-Resolution Screenshots · ${indexEntries.length} A–Z Master Index Entries**`);
 md.push(">");
-md.push("> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.6](#workday) and [37 Photoshop workflows](#photoshop-compatibility).");
+md.push("> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).");
 md.push("");
 md.push("## Table of Contents");
 md.push("");
@@ -148,6 +156,10 @@ for (const ch of chapters) {
     }
     if (sec.steps?.length) {
       sec.steps.forEach((st, i) => md.push(`${i + 1}. ${st}`));
+      md.push("");
+    }
+    if (sec.related?.length) {
+      for (const link of sec.related) md.push(`- [${link.title}](#${link.id})`);
       md.push("");
     }
     if (sec.figure) {
@@ -217,7 +229,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>NeuralChroma Complete Manual — NeuralChroma 1.6</title>
+<title>NeuralChroma Complete Manual — NeuralChroma ${version}</title>
 <style>
   :root {
     --bg: #0b0e15;
@@ -450,7 +462,7 @@ const html = `<!doctype html>
 <header class="topbar">
   <div class="brand">
     <h1>NeuralChroma Complete Manual</h1>
-    <small>Version 1.6 · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
+    <small>Version ${version} · ${chapters.length} Chapters · ${screenshotCount} Screenshots · ${indexEntries.length} A–Z Index Entries · Marco van Hylckama Vlieg (@AIandDesign)</small>
   </div>
   <div class="search-box">
     <span aria-hidden="true">🔍</span>
@@ -591,7 +603,7 @@ function renderReader() {
     '<select class="btn chapter-picker" aria-label="Go to chapter">' +
     DATA.chapters.map(c => '<option value="' + c.id + '"' + (c.id === ch.id ? ' selected' : '') + '>' + c.number + ' · ' + esc(c.title) + '</option>').join("") +
     '</select>' +
-    '<a class="btn" href="#workday">What’s new in 1.6</a>' +
+    '<a class="btn" href="#everyday">What’s new in 1.7</a>' +
     '<a class="btn" href="#photoshop-compatibility">37 Photoshop workflows</a></nav>';
 
   for (const sec of ch.sections) {
@@ -602,6 +614,11 @@ function renderReader() {
       sec.paragraphs.map(p => '<p class="para">' + fmt(p) + '</p>').join("");
     if (sec.steps && sec.steps.length) {
       out += '<ol style="margin:0;padding-left:20px;font-size:13.5px;line-height:1.6">' + sec.steps.map(s => '<li>' + fmt(s) + '</li>').join("") + '</ol>';
+    }
+    if (sec.related?.length) {
+      out += '<nav class="quick-links" aria-label="' + esc(sec.title) + '">' +
+        sec.related.map(link => '<a class="btn" href="#' + link.id + '">' + esc(link.title) + '</a>').join("") +
+        '</nav>';
     }
     if (sec.figure) {
       const src = "images/" + sec.figure.image + ".jpg";

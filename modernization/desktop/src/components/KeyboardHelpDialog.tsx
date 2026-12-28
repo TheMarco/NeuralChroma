@@ -36,6 +36,7 @@ const CANVAS_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘T / ⌘K / ⌘/", action: "Free Transform / Command Palette / Inline Generative Fill" },
   { keys: "⌘+ / ⌘− / ⌘0 / ⌘1", action: "Zoom In / Zoom Out / Zoom to Fit / Actual Size 100%" },
   { keys: "Space (hold) / Ctrl+Scroll or ⌘+Scroll / ⌘R", action: "Pan / Wheel Zoom / Show or Hide Rulers" },
+  { keys: "⇧⌘H", action: "Show or hide selection edges without deselecting" },
   { keys: "⌘L / ⌘M / ⌘U / ⌘I / ⇧⌘U", action: "Levels / Curves / Hue-Saturation / Invert / Desaturate" },
 ];
 
@@ -46,6 +47,7 @@ const TOOL_SHORTCUTS: ShortcutRow[] = [
   { keys: "G", action: "Paint Bucket or Gradient (hold ⌥ for Eyedropper)" },
   { keys: "B / E / P / [ ] / { }", action: "Brush / Eraser (hold for temporary) / Pencil (hold ⌥ for Eyedropper) · Size and Hardness" },
   { keys: "S / Y / J / O / R (⇧J)", action: "Clone / History Brush / Heal / Dodge-Burn Toggle / Smudge (⇧J Clipping Overlay)" },
+  { keys: "Shift-click with Eyedropper", action: "Pin a reading in View → Color Samplers" },
   { keys: "I / T / N / C / U", action: "Eyedropper / Type / Pen / Crop / Shape" },
   { keys: "H / Z / Q / ⇧Q / \\", action: "Hand / Zoom / Quick Mask / Radial Palette / Split Compare" },
   { keys: "X / D / ⇧⌫ / ⌥⌫ / ⌘⌫ / 1–9,0", action: "Swap FG-BG / Reset B&W / Content-Aware Fill / Fill FG-BG / Brush or Layer Opacity" },
@@ -57,6 +59,7 @@ const LAYER_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup Group or Inline Fill / Clipping Mask / New Layer" },
   { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer or Mask Selection / Solo Layer" },
   { keys: "⌥-Click / ⇧-Click Mask Thumb", action: "Isolate Mask View / Temporarily Disable Mask" },
+  { keys: "Drag / ⌥-Drag Mask Thumb", action: "Move / Copy a pixel mask to another layer" },
   { keys: "Right-Click Layer", action: "Full Layer Menu (Merge, Flatten, Rasterize, Masks)" },
   { keys: "⇧⌘D", action: "Reselect" },
   { keys: "⌘F", action: "Repeat Last Filter" },
@@ -69,7 +72,7 @@ const A11Y_SHORTCUTS: ShortcutRow[] = [
   { keys: "F2 / Tab / Ctrl+Tab", action: "Rename Active Layer / Toggle Focus Mode / Cycle Documents" },
   { keys: "Esc", action: "Close popovers first, then cancel the active edit" },
   { keys: "Dock Splitter + Arrows", action: "Keyboard-resize Inspector and Properties split panes" },
-  { keys: "? / F1", action: "Open this Shortcuts guide / Open the Complete Manual" },
+  { keys: "? / F1", action: "Open keyboard help and Customize / Open the Complete Manual" },
   { keys: "--safe-mode", action: "Launch in Safe Mode (pauses optional local assist, resets dock defaults)" },
 ];
 

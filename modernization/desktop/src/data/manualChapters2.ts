@@ -261,7 +261,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       },
       {
         id: "built-in-local-mcp-server",
-        title: "Built-In Local MCP Server (1.6 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance",
+        title: "Local MCP server, 174 native commands, Macro Skills and C2PA provenance",
         summary: "Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with session-bound document isolation, 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.",
         menuPath: "Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…",
         keywords: ["local mcp", "mcp server", "agent dx", "mcp-stdio", "agent hub", "json-rpc", "claude", "claude code", "codex", "cursor", "windsurf", "antigravity", "resources", "prompts", "atomic", "svg import", "vector", "gradient", "layer style", "adjustment", "path", "macro", "skill recorder", "c2pa", "provenance", "audit", "session binding"],
@@ -271,12 +271,13 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
           "Call `neuralchroma_describe_command` with a query such as shared smart object or web slices. Set `batchOnly` to true to get commands available to your session in a document batch. The same filter works on `neuralchroma_list_commands`. Check `mcp.atomic` before asking for rollback. Conditional commands depend on the provided arguments.",
           "Use `neuralchroma_scene_graph` to inspect Smart Object IDs, artboards, saved selections, layer comps, history snapshots, indexed colors and visible web slices. Use `layer.duplicate` for shared instances or `smart.copy` for independent contents. For a palette, start with `image.previewIndexed` and apply the options with `image.convertMode`.",
           "The agent cannot set the system clipboard, pick files or send host filesystem paths. Use the editor for linked files, ABR export, packaging and video. For pixels, use `neuralchroma_add_image_layer` and `neuralchroma_export_preview`.",
-          "168/168 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 168 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.",
+          "Use `neuralchroma_describe_command` to inspect the 174 native commands and four host-side Vision shortcuts. Set `batchOnly` to true to find commands available in a batch. `neuralchroma_batch_execute` returns each step’s data. Use `$lastLayer` or `$lastPath` for earlier results. An atomic batch rolls back the group on failure.",
+          "External MCP agents can edit the open document with `layer.properties`, `mask.transfer`, `mask.properties`, `image.guides`, `image.straighten` and `text.replace`. These edits support undo. File access, plug-ins, Vision and atomic batches have separate restrictions.",
           "Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest."
         ],
         figure: {
           image: "13-agent-hub-mcp-server",
-          caption: "Agent Hub (v1.5.3) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 168 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.",
+          caption: "Agent Hub in an earlier release. Use the local MCP server to connect an editor, inspect commands and review the active session.",
           alt: "NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools."
         },
         codeBlock: {
@@ -368,7 +369,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
   },
   {
     id: "reference-shortcuts-migration-and-troubleshooting",
-    number: 20,
+    number: 21,
     title: "Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide",
     subtitle: "Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source",
     badge: "Reference",
@@ -376,12 +377,12 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       {
         id: "complete-keyboard-shortcuts",
         title: "Master Keyboard Shortcuts Reference",
-        summary: "Every tool, layer, selection, view, and AI studio shortcut at a glance — press F1 or ? anytime.",
+        summary: "Press ? for keyboard help or F1 for this manual. The table lists default shortcuts.",
         menuPath: "Help → Keyboard Shortcuts & Accessibility",
-        shortcut: "F1 · ⌘K",
+        shortcut: "? · F1",
         keywords: ["shortcuts", "hotkeys", "keyboard", "cheatsheet", "accessibility", "keybindings"],
         paragraphs: [
-          "NeuralChroma aligns its primary shortcuts with universal creative-suite muscle memory so Photoshop, Affinity, Pixelmator, and Figma users feel productive in the first 60 seconds. Open Help → Keyboard Shortcuts & Accessibility anytime for the live quick card."
+          "On Windows and Linux, use Ctrl for ⌘ and Alt for ⌥. The ⇧ symbol means Shift. Press ? outside a text field and open Customize to check or change your bindings. Quick Commands assigns numbered slots separately."
         ],
         figure: {
           image: "18-keyboard-shortcuts",
@@ -391,6 +392,9 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
         table: {
           headers: ["Category", "Shortcut", "Action"],
           rows: [
+            ["Files", "⌘S · ⇧⌘S · ⌥⇧⌘S · ⌥⇧⌘W", "Save Project · Save As · Save Copy · Export Image"],
+            ["View and picking", "⇧⌘H · Shift+F10 · Shift-click with Eyedropper", "Toggle selection edges · Layers Here · Pin a color sampler"],
+            ["Eraser and masks", "Hold E · Option-drag mask thumbnail", "Erase until release · Copy a mask to another layer"],
             ["Tools", "V · M · L · W · C · U · T", "Move · Marquee · Lasso · Magic Wand · Crop · Shape · Text"],
             ["Painting", "B · E · S · Y · J · O · R · P", "Brush · Eraser · Clone · History Brush · Heal · Dodge/Burn · Smudge · Pencil"],
             ["Tools", "N · I · G · H · Z", "Pen · Eyedropper · Bucket or Gradient · Hand · Zoom"],
@@ -448,7 +452,10 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
             ["Eraser paints background color instead of transparency", "Layer lacks an alpha channel", "Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency)"],
             ["Painting hides pixels instead of applying color", "Editing Layer Mask instead of Pixels", "Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels"],
             ["Colors look duller than expected on screen", "CMYK Print Soft-Proofing is active", "Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off)"],
-            ["A menu in the manual is missing", "An older build may be open", "Check the version in F1 Help. Chapter 18 describes NeuralChroma 1.6."],
+            ["A selection still limits painting but has no outline", "Selection edges are hidden", "Use View → Show / Hide Selection Edges (⇧⌘H) or click the indicator. Deselect to remove the selection."],
+            ["Layers will not reorder", "The Layers list is filtered or a layer is locked", "Clear the filter and check the Position lock before dragging the selected rows."],
+            ["A mask adjustment reopened at 100% and zero feather", "Direct painting changed the mask", "Undo the paint to recover the earlier controls or continue from the painted result."],
+            ["A menu in the manual is missing", "An older build may be open", "Check the version in F1 Help. Chapter 20 covers the 1.7 tools. Use ⌘K to find a command by name."],
             ["A web slice disappeared after a crop", "The rectangle is outside the canvas", "Undo the crop or expand the canvas with the correct offset. Saving other slices retains hidden regions."],
             ["A Smart Object link is offline", "The source moved", "Relink from the package’s Links folder or embed the cached version for all instances."],
             ["MP4 export cannot start", "Missing local media or tools", "Check source paths, FFmpeg, ffprobe and the destination name. A previous export is never overwritten."],

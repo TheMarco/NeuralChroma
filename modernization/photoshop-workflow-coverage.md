@@ -1,10 +1,14 @@
 # Photoshop workflows in NeuralChroma
 
-**Mac desktop • NeuralChroma 1.6.0 · 37 workflows**
+**Mac desktop • NeuralChroma 1.7 · 37 workflows**
 
 The most consequential gap is **what stays editable after a PSD comes back from a collaborator**. A design can look right when opened and still have lost its type, adjustments or source artwork. For a job that needs an editable Photoshop handoff, keep the original PSD, save your NeuralChroma master as XCF, and inspect an exported copy before delivery.
 
 This guide covers the NeuralChroma desktop editor. **Available** means the named workflow can be completed here, subject to the limits in the row. **Partial** identifies a specific missing step or transfer limitation. **External** requires another application. **Out of scope** identifies Adobe-hosted services excluded from the standalone editor. Adobe links describe the corresponding Photoshop tools.
+
+## Everyday edits in 1.7
+
+See [What’s new in 1.7](../docs/manual/MANUAL.md#everyday) for all 30 workflows. Use **Lock Transparency** to protect a silhouette, **All Matching** to select disconnected regions with the Magic Wand and **New Retouch Layer** to clone or heal from visible artwork. Copy a pixel mask between layers or change its density and feather. Keep an XCF master for editable mask settings and check the exported copy before handoff.
 
 ## Changes in 1.6
 
@@ -32,7 +36,7 @@ PSD and PSB import now reads the source once for the layer and composite decoder
 
 ### Arrange the editor
 
-Open the workspace menu and expand **My workspaces** to save a layout. Up to 20 named layouts can remember the tool, panel visibility, inspector width, split, interface density and selected panel. Press **? → Quick Commands** to assign nine commands to Ctrl+Shift and the number row. A binding follows command availability and leaves text entry alone.
+Open the workspace menu and expand **My workspaces** to save a layout. Up to 20 named layouts can remember the tool, panel visibility, inspector width, split, interface density and selected panel. Press **? → Customize** to remap eligible shortcuts. Use **? → Quick Commands** to assign nine commands to Ctrl+Shift and the number row. A binding follows command availability and leaves text entry alone.
 
 ### Collect and move artwork
 

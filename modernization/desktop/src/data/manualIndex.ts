@@ -2,6 +2,7 @@ import { MANUAL_CHAPTERS_PART_1 } from "./manualChapters1";
 import { MANUAL_CHAPTERS_PART_2 } from "./manualChapters2";
 import { MANUAL_CHAPTERS_PART_3 } from "./manualChapters3";
 import { MANUAL_WORKDAY } from "./manualWorkday";
+import { EVERYDAY_TOPICS } from "./manualEveryday";
 import compatibility from "./manualCompatibility.json";
 import { ManualChapter, ManualIndexEntry } from "./manualTypes";
 
@@ -12,10 +13,67 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
   ...MANUAL_CHAPTERS_PART_3,
   ...MANUAL_WORKDAY,
   compatibility,
+  {
+    id: "everyday",
+    number: 20,
+    title: "What’s new in 1.7",
+    subtitle: "Try 30 everyday editing workflows. Choose a task below to open its instructions in this manual.",
+    badge: "NeuralChroma 1.7",
+    sections: [
+      {
+        id: "everyday-files", title: "Make a variant and deliver the right files",
+        summary: "Keep a master XCF, prepare a second version and export individual assets.",
+        keywords: ["1.7", "files", "delivery", "projects"],
+        paragraphs: [
+          "Open a recent project and use Save As to work under a new name. Select the layers you need for delivery and export them to a fresh folder. If you also exported a composite, use Export Again after the next revision.",
+          "When you finish, review all modified tabs together. Save nested Smart Object contents before closing the parent project."
+        ]
+      },
+      {
+        id: "everyday-retouch", title: "Straighten, crop and retouch a photograph",
+        summary: "Make a portrait crop and remove a small distraction without painting on the source layer.",
+        keywords: ["1.7", "photo", "repair", "painting"],
+        paragraphs: [
+          "Start on an unlocked raster copy. Trace a horizon with Straighten, then set a 4 by 5 crop. Choose Heal and create a retouch layer. Sample nearby texture and paint over the distraction. Toggle that layer to compare the repair.",
+          "Pin a color reading before adjusting the image. Switch to a reference image to sample a target color, then return to Color Samplers to check the result."
+        ]
+      },
+      {
+        id: "everyday-layers", title: "Revise a layered design",
+        summary: "Find an object under the pointer, reuse a cutout and update repeated text.",
+        keywords: ["1.7", "design", "layout", "type", "masks"],
+        paragraphs: [
+          "Use Layers Here to identify a product in a busy composition. Copy its mask to an alternate photo. Soften the edge with Feather, then lock the position of the approved artwork.",
+          "Use a color label to collect the rows you still need to review. Clear the filter before dragging the selected rows together. Check the proposed text replacements before applying them in one undo step."
+        ]
+      },
+      {
+        id: "everyday-view", title: "Work close up and check the whole image",
+        summary: "Set up guides and a second view, then inspect a selection at pixel scale.",
+        keywords: ["1.7", "selection", "canvas", "navigation", "keys"],
+        paragraphs: [
+          "Frame an area with a fixed-size marquee and zoom to the selection. Hide the selection edges while checking the boundary against the pixel grid. Restore the outline before you continue painting.",
+          "Keep Second View zoomed out while you work on details. Switch to Navigator when you need to move the main view. Press ? to customize a shortcut for a command you use often."
+        ]
+      }
+    ].map(group => ({
+      ...group,
+      related: EVERYDAY_TOPICS.filter(topic => topic.group === group.id)
+        .map(({ chapterId, id, title }) => ({ chapterId, id, title })),
+    })),
+  },
   MANUAL_CHAPTERS_PART_2[MANUAL_CHAPTERS_PART_2.length - 1],
-];
+].map(chapter => ({
+  ...chapter,
+  sections: [...chapter.sections, ...EVERYDAY_TOPICS.filter(topic => topic.chapterId === chapter.id)],
+}));
 
 export const MANUAL_INDEX: ManualIndexEntry[] = [
+  { term: "What’s new in NeuralChroma 1.7", chapterId: "everyday", sectionId: "everyday-files", description: "30 everyday workflows for projects, retouching, layers and canvas views" },
+  ...EVERYDAY_TOPICS.map(topic => ({
+    term: topic.title, chapterId: topic.chapterId, sectionId: topic.id,
+    description: topic.summary, shortcut: topic.shortcut, aliases: topic.keywords,
+  })),
   { term: "What’s new in NeuralChroma 1.6", chapterId: "workday", sectionId: "workday-start", description: "Choose a build, find sample projects and keep profiles separate" },
   { term: "Local Versions", chapterId: "workday", sectionId: "versions-and-recovery", description: "Save a named revision and open an independent copy" },
   { term: "Copy Merged", chapterId: "workday", sectionId: "clipboard-and-paste", description: "Copy the visible composite to another Mac app" },
@@ -254,7 +312,7 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Photoshop Brushes (.abr)", chapterId: "workday", sectionId: "brush-exchange", description: "Import sampled and supported computed brushes, set pressure and tilt, or export a sampled stamp" },
   { term: "Photoshop Actions (.atn)", chapterId: "plugins-creative-fx-and-ci", sectionId: "adobe-creative-assets-migration-hub", description: "Import supported steps and review omissions before running a batch" },
   { term: "Modern Sandboxed Plugin SDK 2.0 (.ncplugin.json)", chapterId: "plugins-creative-fx-and-ci", sectionId: "pro-creative-fx-and-plugin-sandbox", description: "Multi-parameter typed pixel kernels (CSP-safe AST) & declarative Action Pipelines" },
-  { term: "Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 168/168 documented commands, SVG-to-layers, Resources & Prompts" },
+  { term: "Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 174 documented native commands, SVG-to-layers, Resources & Prompts" },
   { term: "SVG-to-Layers Native Importer (MCP)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Convert SVG <g>, <path>/<rect>/<circle>, gradients & <text> into native GIMP layer groups, vector shapes & live text" },
   { term: "Persistent Keychain MCP Token & Live Rotation", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "CSPRNG 256-bit token surviving app restarts with instant Rotate Token and Auto-Start toggle" },
   { term: "Check for Updates (Automatic Installation)", chapterId: "plugins-creative-fx-and-ci", sectionId: "cross-platform-ci-and-homebrew", description: "Background downloads, installation on quit, Skip Version and manual updates" },

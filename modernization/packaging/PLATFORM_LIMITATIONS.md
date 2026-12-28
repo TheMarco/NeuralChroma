@@ -16,7 +16,7 @@
 
 - **XCF producer & round-trip compatibility:** Full read/write native GIMP 3.2.8 XCF (including 8/16/32-bit precision, embedded ICC profiles such as `Adobe RGB (1998)`, layer groups, layer masks, live text layers, native `GimpLinkLayer` retained transforms, native `GimpPath` vector paths, and live non-destructive filters). Verified bi-directionally with stock `gimp-console-3.2`.
 - **Photoshop `.psd` & Large Document `.psb` layered compatibility:** Pure-Rust layered read & write support for `.psd` and 64-bit `.psb` files preserving discrete layers, nested layer groups (`8BIMlsct`/`lsdk`), layer masks (channel `-2`), clipping masks, blend modes, opacity, visibility, UTF-16BE Unicode layer names (`8BIMluni`), DPI (`1005`), PackBits RLE & ZIP/ZIP-Predicted decompression (read), RGB/Grayscale/CMYK modes (read), and merged composite fallback.
-  - **PSD/PSB limits** — NeuralChroma 1.6 reads and writes supported layered RGB documents at 8, 16 and 32 bits. It retains supported text, masks, adjustments, effects and embedded Smart Objects. Unsupported features can be rasterized or approximated. Review the compatibility report and keep the XCF master. Native Smart Object caches are limited to 128 MiB of XCF per source. Embedded sources for PSD/PSB interchange have a separate 32 MiB limit.
+  - **PSD/PSB limits** — NeuralChroma 1.7 reads and writes supported layered RGB documents at 8, 16 and 32 bits. It retains supported text, masks, adjustments, effects and embedded Smart Objects. Unsupported features can be rasterized or approximated. Review the compatibility report and keep the XCF master. Native Smart Object caches are limited to 128 MiB of XCF per source. Embedded sources for PSD/PSB interchange have a separate 32 MiB limit.
 - **Protected-open safety (W6 / A13):** Files referencing missing GEGL operations or unfaithful dependencies open in Protected mode: ordinary `Save` refuses with `PROTECTED_DOCUMENT`, presenting a layer-grouped Compatibility Report and explicit `Save Converted Copy` or `Close` exits.
 - **Tested raster codecs (`session.inventory`):** `xcf` (`gimp:xcf`), `png` (`gegl:png`, 8/16-bit + `pHYs` DPI), `jpeg` (`gegl:jpg`, sRGB + EXIF auto-orientation), `webp` (`gegl:webp`, alpha), `tiff` (`gegl:tiff`, 8/16/32-bit float + DPI + alpha + EXIF auto-orientation).
 - **Tested native live non-destructive filters:** `gegl:gaussian-blur`, `gegl:exposure`, `gegl:levels`, `gegl:unsharp-mask`, `gegl:hue-chroma`, `gimp:curves`, `gimp:color-balance`.
@@ -24,7 +24,7 @@
 ## 3. Frozen Persisted Schemas & Upgrade / Downgrade Policy (M8)
 
 All 5 persisted/wire schemas are frozen under `modernization/protocol/schemas/` (JSON Schema Draft 2020-12):
-1. `protocol-v1.schema.json` (168 native commands verified against `session.commands` and the Rust allowlist. Four additional Vision commands run in the desktop host)
+1. `protocol-v1.schema.json` (174 native commands verified against `session.commands` and the Rust allowlist. Four additional Vision commands run in the desktop host)
 2. `workspace-prefs-v1.schema.json` (`schemaVersion: 1`, theme, locale `system|en|es|de`, dock layout, recents)
 3. `export-recipe-v1.schema.json` (W3/A06 recipes with explicit native ID binding & portable JSON export)
 4. `recovery-manifest-v1.schema.json` (W5 SHA-256 verified generation checkpoints & external-save detection)

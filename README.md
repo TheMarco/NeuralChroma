@@ -15,7 +15,7 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 
 ## What’s new in NeuralChroma 1.7
 
-[Explore 30 everyday editing workflows](modernization/everyday-workflows.md) in [NeuralChroma 1.7.0](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.0). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
+[Explore 30 everyday editing workflows](https://themarco.github.io/NeuralChroma/manual/#everyday) in [NeuralChroma 1.7.0](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.0). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
 
 **Save As** switches to the new XCF. **Save Copy** keeps you in the current file. Close All saves Smart Object contents before their parent projects.
 
@@ -60,7 +60,7 @@ My answer was a giant **"Whatever, chuds!"** — taking decades of rock-solid GE
   - **Non-Destructive Editable AI Layers (`✦ AI`)**: Every generated or inline-filled layer stores its reproducible recipe (provider, tool, prompt, seed, parameters, cost) so you can edit prompts, re-roll seeds, flip between reversible takes (`v1`/`v2`/`v3`), or copy the JSON recipe right from the Layer Inspector.
 - **Built-In Local MCP Server — Full Native Vector, Photoshop & SVG Authoring (`--mcp-stdio` + `http://127.0.0.1:47321/mcp`)**:
   - **Zero-Config 1-Click Client Setup & `neuralchroma` CLI Alias**: Install into **Claude Desktop, Cursor, Windsurf, or Antigravity** with 1 click (or copy `claude mcp add` / `codex mcp add` commands). NeuralChroma's native `--mcp-stdio` bridge (`/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio`, linked onto PATH by Homebrew) automatically discovers your active port and OS Keychain bearer token so configs never break across restarts or token rotations!
-  - **Command discovery** covers 168 native commands and four Vision shortcuts. Set `batchOnly` to true on `neuralchroma_list_commands` or `neuralchroma_describe_command` to limit results to document edits and queries available to agents. Check `mcp.atomic` before requesting rollback. File paths, clipboard access and interactive exports stay under user control.
+  - **Command discovery** covers 174 native commands and four Vision shortcuts. Set `batchOnly` to true on `neuralchroma_list_commands` or `neuralchroma_describe_command` to limit results to document edits and queries available to agents. Check `mcp.atomic` before requesting rollback. File paths, clipboard access and interactive exports stay under user control.
   - **29 Native Semantic & Power Tools + One-Shot SVG-to-Layers Importer**:
     - **Illustrator/CAD-Grade Vector Shapes (`neuralchroma_add_shape`)**: Polygons, polylines, full SVG 1.1 cubic-Bezier/arc `path`, arbitrary rotation & pivot, multi-stop linear/radial `fillGradient`, CAD hatch/crosshatch/dots/grid `fillPattern`, dashed strokes, `lineCap`/`lineJoin`, independent `fillOpacity`/`strokeOpacity`, and explicit `(x1, y1, x2, y2)` line/arrow endpoints.
     - **Native SVG-to-Layers (`neuralchroma_import_svg_as_layers`)**: Pure-Rust SVG compiler turning `<g>` → Layer Groups, `<defs>` gradients + `<path>/<rect>/<circle>/<polygon>` → native vector shapes, and `<text>`/`<tspan>` → live editable GIMP text layers in a single atomic call.

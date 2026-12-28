@@ -2,33 +2,59 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **20 Chapters · 27 Real High-Resolution Screenshots · 251 A–Z Master Index Entries**
+> **Version 1.7.1 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
 >
-> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.6](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
+> Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
 ## Table of Contents
 
 1. **[Welcome to NeuralChroma & Architecture](#welcome-and-architecture)** — *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
    - [What Is NeuralChroma? (Origin Story & License)](#about-neuralchroma-origin)
    - [Welcome Studio, Opening Files & OS File Associations](#welcome-and-opening-files) (`⌘N / ⌘O`)
-   - [Drag-and-Drop Workflows, Protected Open & Crash Recovery](#drag-and-drop-and-recovery) (`⇧⌘S`)
+   - [Drag-and-Drop Workflows, Protected Open & Crash Recovery](#drag-and-drop-and-recovery) (`⌥⇧⌘S`)
+   - [Save As and Save Copy](#save-as-and-save-copy) (`⇧⌘S · ⌥⇧⌘S`)
+   - [Open Recent](#open-recent)
+   - [New Document presets](#new-document-presets) (`⌘N`)
+   - [Close All and Close Other Tabs](#close-all-tabs)
 2. **[Interface, Workspaces & Command Palette](#interface-and-workspaces)** — *Floating glass chrome, WebGL2 GPU viewport, curated workspaces, canvas navigation, and ⌘K search + CLI bar*
    - [Anatomy of the Studio Workspace](#studio-ui-anatomy) (`Tab / ⌘0 / ⌘1`)
    - [⌘K Command Palette & > CLI Script Bar](#command-palette-and-cli) (`⌘K`)
    - [Viewport Navigation, Rotation, Split Compare & Inspection Backdrops](#canvas-navigation-and-view-modes) (`Space+Drag · ⌘0 · ⌘1 · ⌘R · ⌥[ / ⌥]`)
+   - [Color Samplers](#color-samplers) (`Eyedropper · Shift-click`)
+   - [Reference Image](#reference-image)
+   - [Zoom to Selection or Layer](#zoom-to-selection)
+   - [Grid, Guides & Snapping](#grid-guides-snapping)
+   - [Pixel Grid](#pixel-grid)
+   - [Navigator](#navigator)
+   - [Second View](#second-view)
 3. **[Selection, Marching Ants & Direct Transform](#selection-and-direct-transform)** — *Figma-grade direct manipulation, live Smart Guides, animated marching ants, click-to-deselect, and neural masking*
    - [Universal Move, Direct Transform & Live Smart Guides](#universal-move-and-smart-guides) (`V`)
    - [Selection Tools, Animated Marching Ants & Click-to-Deselect](#marquees-marching-ants-and-deselect) (`M · L · W · ⇧W · Q · ⌘D · ⇧⌘I`)
    - [Select Subject, Select Sky, Range Masks & Select and Mask (Refine Edge)](#neural-select-and-refine-edge) (`⌥⌘R`)
+   - [Crop ratios and portrait swap](#crop-ratios) (`C`)
+   - [Straighten a horizon](#straighten)
+   - [Hide selection edges](#hide-selection-edges) (`⇧⌘H`)
+   - [Magic Wand and All Matching](#wand-all-matching) (`W`)
+   - [Fixed Size and Fixed Ratio marquees](#fixed-marquee) (`M`)
 4. **[Layers, Masks, Styles & Non-Destructive Stacks](#layers-masks-and-nondestructive-stack)** — *Full Photoshop-grade layer management, clipping masks, adjustment layers, fx styles, live GEGL filters, and history*
    - [Layer Comps and editable fills](#layer-comps-and-fills)
    - [Apply Image and Calculations](#channel-blending)
    - [Layer Types & Photoshop-Familiar Operations](#layer-types-and-photoshop-operations) (`⇧⌘N · ⌘J · ⌘E · ⇧⌘E · ⌥⇧⌘E · ⌘G`)
    - [Layer Masks, Clipping Masks & Blend Modes](#masks-clipping-and-blend-modes) (`⌥Click Layer Border`)
    - [Adjustment Layers, Layer Styles (fx) & Non-Destructive GEGL Filters](#adjustment-layers-styles-and-live-filters)
+   - [Lock Transparency and Lock Position](#layer-alpha-position-locks)
+   - [Reorder selected layers together](#reorder-selected-layers)
+   - [Color labels and layer filters](#layer-color-labels)
+   - [Copy or move a layer mask](#copy-move-layer-mask)
+   - [Layers Here](#layers-here) (`Shift+F10`)
+   - [Mask Density and Feather](#mask-density-feather)
 5. **[Painting, Retouching & Brush Engine](#painting-and-retouching)** — *Krita-grade painting dynamics, stroke stabilizer, mandala symmetry, .abr Photoshop brushes, and retouching*
    - [Complete Painting, Retouching & Shape Toolkit](#brush-retouch-and-vector-tools) (`B · E · S · J · O · G · U · P · I · [ / ] · X · D`)
    - [Stroke Stabilizer, Pressure Curves, Radial Symmetry & Photoshop .ABR Brushes](#krita-engine-symmetry-and-abr) (`⇧Q`)
+   - [Clone and Heal on a new retouch layer](#new-retouch-layer) (`S · J`)
+   - [Eyedropper sample area](#average-eyedropper) (`I`)
+   - [Bucket fill with Close Gap and Grow](#bucket-close-gap) (`G`)
+   - [Temporary Eraser](#temporary-eraser) (`Hold E`)
 6. **[Color Modes, Wide-Gamut ICC, CMYK Print & 32-Bit HDR](#color-modes-cmyk-and-hdr)** — *RGB, live ICC CMYK Soft-Proofing, Grayscale, Indexed Color, 16/32-bit Linear HDR, EV scrubber, and GPU gamut warnings*
    - [Color Modes, Bit Depths & Studio ICC Profiles](#color-modes-bit-depths-and-profiles)
    - [WebGL2 HDR Display EV Scrubber, CMYK Gamut Warning & Scopes](#hdr-ev-scrubber-and-gamut-warning) (`⇧J (Clipping)`)
@@ -43,6 +69,7 @@
    - [Organic Mesh Gradient & Halftone / Risograph Print Screen Studio](#mesh-gradient-and-halftone-studio)
    - [Tactile Print Effects: CMYK Rosette & 2-Ink Risograph](#halftone-risograph-preview)
    - [Unified Typography Inspector & Text Warp / Curved Path Type Studio](#typography-and-text-warp) (`T`)
+   - [Find and Replace Text](#find-replace-text)
 10. **[Local AI Superpowers & Cross-Platform Fallbacks](#local-ai-superpowers)** — *Offline Content-Aware Fill (⇧⌫), OCR De-Rasterize Text, 1-Click Explode Image into Layers, Smart Portrait Studio, and Linux/Windows degradation*
    - [Snapshots, History Brush and content-aware tools](#history-and-retouch)
    - [Offline Content-Aware Fill (⇧⌫)](#content-aware-fill-offline) (`⇧⌫ (Shift+Backspace)`)
@@ -53,11 +80,13 @@
    - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
-   - [Built-In Local MCP Server (1.6 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance](#built-in-local-mcp-server)
+   - [Local MCP server, 174 native commands, Macro Skills and C2PA provenance](#built-in-local-mcp-server)
    - [Vision-LLM Art Director (⇧⌘P), A/B Variant Sheet & Voice Studio (⇧⌘V)](#vision-llm-copilot-variants-and-voice) (`⇧⌘P · ⇧⌘V`)
 13. **[Export Studio, Multi-Artboards, AI Batch Folder & Print](#export-batch-artboards-and-print)** — *Clear Save vs Export workflows, layered XCF / 8/16/32-bit PSD & PSB / CMYK TIFF / 32-bit HDR exports, multi-scale recipes, artboards, and bulk AI folder processing*
    - [Save Project vs Export Image & Complete Format Support](#save-vs-export-and-pro-formats) (`⌘S · ⌥⇧⌘W · ⌘P`)
    - [Export Recipes, Multi-Artboards, Layered Window Capture & AI Batch Folder Studio](#recipes-artboards-window-capture-and-ai-batch)
+   - [Export Again](#export-again)
+   - [Export Selected Layers](#export-selected-layers)
 14. **[Generative Expand, 3D Relighting Rig, Node Graph & Auto-Polish](#next-gen-ai-and-3d-gpu)** — *Crop-tool outpainting, 60fps WebGL2 normal-map multi-light rigs, visual DAG node compositing, and autonomous Vision-LLM polish loops*
    - [Generative Expand / Outpainting Directly on the Crop Tool (C)](#crop-generative-expand) (`C`)
    - [Real-Time 3D WebGL2 Relighting Rig & Normal Map Studio](#realtime-3d-relighting-rig)
@@ -88,17 +117,23 @@
    - [Export web slices and layout variations](#slices-and-layouts)
    - [Trim video and mix audio for MP4](#movie-export)
    - [Save a workspace, bind commands and review plug-in packs](#workspace-and-packs)
-19. **[Photoshop compatibility](#photoshop-compatibility)** — *37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.*
+19. **[Photoshop compatibility](#photoshop-compatibility)** — *37 workflows in NeuralChroma 1.7. Keep an XCF master and inspect a copy before delivery.*
    - [Files, compositing and handoff](#compatibility-files)
    - [Selections, masks and channels](#compatibility-selections)
    - [Painting, retouching and transforms](#compatibility-painting)
    - [Photography, print and design](#compatibility-design)
    - [Automation, collaboration and motion](#compatibility-automation)
-20. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
-   - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`F1 · ⌘K`)
+20. **[What’s new in 1.7](#everyday)** — *Try 30 everyday editing workflows. Choose a task below to open its instructions in this manual.*
+   - [Make a variant and deliver the right files](#everyday-files)
+   - [Straighten, crop and retouch a photograph](#everyday-retouch)
+   - [Revise a layered design](#everyday-layers)
+   - [Work close up and check the whole image](#everyday-view)
+21. **[Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide](#reference-shortcuts-migration-and-troubleshooting)** — *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
+   - [Master Keyboard Shortcuts Reference](#complete-keyboard-shortcuts) (`? · F1`)
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
-21. **[A–Z Master Index (251 Entries)](#a-z-master-index)**
+   - [Customize keyboard shortcuts](#customize-shortcuts) (`?`)
+22. **[A–Z Master Index (282 Entries)](#a-z-master-index)**
 
 ---
 
@@ -114,7 +149,7 @@
 
 **An AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8 licensed under GPL-3.0-or-later.**
 
-New to NeuralChroma 1.6? Start with chapter 18 for guided projects and chapter 19 for the Photoshop compatibility reference. Some screenshots show earlier versions.
+Start with chapter 20 for 30 everyday workflows in NeuralChroma 1.7. Chapter 18 walks through the Solstice project and chapter 19 covers Photoshop compatibility. Some screenshots show earlier versions.
 
 NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
 
@@ -155,20 +190,68 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 *Welcome Studio — Recent projects, quick canvas presets, and instant access to studio workflows.*
 
 <a id="drag-and-drop-and-recovery"></a>
-### Drag-and-Drop Workflows, Protected Open & Crash Recovery · `⇧⌘S`
+### Drag-and-Drop Workflows, Protected Open & Crash Recovery · `⌥⇧⌘S`
 
-**Menu:** `File → Place Linked Asset… · File → Save Copy… (⇧⌘S)`
+**Menu:** `File → Place Linked Asset… · File → Save Copy… (⌥⇧⌘S)`
 
 **Drop images as Smart Linked Layers or New Tabs, protect legacy files, and survive crashes without data loss.**
+
+Choose File → Open Recent to return to a project. Choose Save As (⇧⌘S) to keep working in a new XCF. Save Copy (⌥⇧⌘S) writes a separate file and keeps your current document active. Export Again reuses the last successful export for this tab and asks before replacing a file.
+
+Use My presets in New Document to save a named size, resolution, precision, color space and background. To finish a session, choose File → Close All or right-click a tab to keep it open and review the others.
 
 Dragging an image or layered project (.xcf, .psd, .psb) onto an empty NeuralChroma window opens it immediately as a new document tab. Dragging one or more images onto an already-open canvas triggers the Drop Choice Overlay, letting you pick between Place as New Layer (retaining full resolution as a smart linked layer) or Open as New Tab (preserving full layer hierarchy for .xcf, .psd, and .psb files).
 
 NeuralChroma continuously writes atomic SHA-256 recovery checkpoints in the background under a single-instance manifest lock (with live-PID and CAS ownership guards so multiple windows never clobber each other's checkpoints) without modifying your original source file on disk. Long host inference, studio, and worker operations can be canceled cleanly without restarting a healthy engine; if you ever need Restart Engine, recovery checkpoints are preserved and native quit guards protect unsaved or uncertain edits across Cmd+Q, Dock Quit, and Window Close.
 
-If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⇧⌘S) without ever overwriting the original.
+If a legacy .xcf file references an unavailable third-party GEGL operation, NeuralChroma opens it in Protected Mode with a clear Compatibility Report so you can inspect the artwork safely and save a Converted Copy (⌥⇧⌘S) without ever overwriting the original.
 
 > [!IMPORTANT]
 > **Safe Mode Protection:** After repeated unclean startups, NeuralChroma automatically engages Safe Mode (disabling optional background bridges and resetting workspace chrome cleanly) until startup completes healthy.
+
+<a id="save-as-and-save-copy"></a>
+### Save As and Save Copy · `⇧⌘S · ⌥⇧⌘S`
+
+**Menu:** `File → Save As… · File → Save Copy…`
+
+**Save As switches the active project to a new XCF. Save Copy leaves you editing the original.**
+
+To make a client variant, choose Save As, enter a different name and check the tab before continuing. The next Save writes to the variant. Choose Save Copy instead to make a backup while you work on the master.
+
+On Windows and Linux, use Ctrl+Shift+S for Save As and Ctrl+Alt+Shift+S for Save Copy. A protected project keeps its conversion safeguards. Save embedded Smart Object contents back to their parent before making a separate version of the project.
+
+<a id="open-recent"></a>
+### Open Recent
+
+**Menu:** `File → Open Recent…`
+
+**Reopen a file while keeping the current project open, or jump to its tab if it is already open.**
+
+Choose a name from the list or search for it in the command palette. If the file moved, locate it at its new path. Remove a single entry or use Clear Recent to clear the list. Both actions leave the files on disk.
+
+On a Mac you can also Control-click an image in Finder and choose Open With → NeuralChroma. Reopening the file uses the same import route, including for JP2, ICO and TGA images.
+
+<a id="new-document-presets"></a>
+### New Document presets · `⌘N`
+
+**Menu:** `File → New Document → My presets`
+
+**Save the starting settings for a recurring job, such as a product image or print layout.**
+
+Set the units, width, height, resolution, precision, color space and background. Expand My presets, enter a name and save it. Choose the name the next time you create a document.
+
+Select a saved preset to update or delete it. Presets stay on this device and store document settings only. To reuse artwork, open a master XCF and choose Save As.
+
+<a id="close-all-tabs"></a>
+### Close All and Close Other Tabs
+
+**Menu:** `File → Close All… · File → Close Other Tabs…`
+
+**Review several projects at once and choose which to save, discard or keep open.**
+
+Right-click a tab and choose Close Other Tabs to keep it and any parent projects it needs. In the review, check each modified document before choosing Continue. Discard changes removes that tab’s recovery copy.
+
+Close All saves nested Smart Object contents first, then saves the parent projects they changed. Save or keep a parent if you save its contents. Canceling a save keeps all tabs open. Earlier saves still stand. If another edit arrives during review, check the remaining tabs again.
 
 ---
 
@@ -242,6 +325,81 @@ Toggle Rulers (⌘R) and drag from any ruler edge to place horizontal or vertica
 | 3×3 Wrap-Around | View → Wrap-Around Tiling | Paint seamless repeating textures across tile seams |
 | Rulers & Guides | ⌘R | Toggle pixel rulers; drag guides from top/left rulers |
 
+<a id="color-samplers"></a>
+### Color Samplers · `Eyedropper · Shift-click`
+
+**Menu:** `View → Color Samplers`
+
+**Pin up to eight readings and compare them before and after a color correction.**
+
+With the Eyedropper active, Shift-click a highlight, a midtone and a shadow. Open Color Samplers to compare each point’s initial and current composite sRGB values and see the current document RGBA values.
+
+Remove individual points or choose Clear points. Points belong to the open tab and stay out of exported images.
+
+<a id="reference-image"></a>
+### Reference Image
+
+**Menu:** `View → Reference Image`
+
+**Keep a second image beside the canvas and sample colors from it.**
+
+Load a reference, zoom to the area you need and click a color to sample it. The reference stays separate from your layers. Its displayed size is limited to 4096 pixels on the longest side.
+
+The reference shares a panel with Navigator, Second View and Color Samplers. Closing it releases the loaded reference.
+
+<a id="zoom-to-selection"></a>
+### Zoom to Selection or Layer
+
+**Menu:** `View → Zoom to Selection or Layer · Previous Zoom`
+
+**Fit the active selection in the window, then return to the previous framing.**
+
+Make a selection and choose Zoom to Selection or Layer. With no selection, the command fits the active layer. To fit a specific row directly, right-click it in Layers and choose Zoom to Layer.
+
+Choose Previous Zoom to return to the earlier zoom and pan position. These view changes leave the image dimensions alone.
+
+<a id="grid-guides-snapping"></a>
+### Grid, Guides & Snapping
+
+**Menu:** `View → Grid, Guides & Snapping…`
+
+**Place guides precisely or lay out columns and rows with margins and gutters.**
+
+Enter a guide position in pixels or use a percentage such as 50% to mark the center. For a layout, enter the row and column counts, margins and gutters. Check the positions and apply the guides.
+
+Choose the Move tool’s snap targets independently. Use View to lock or hide guides. Save the XCF to retain guide positions. Grid display and snapping settings belong to the open tab.
+
+<a id="pixel-grid"></a>
+### Pixel Grid
+
+**Menu:** `View → Pixel Grid`
+
+**Check individual pixel boundaries when drawing icons, repairing edges or editing pixel art.**
+
+Enable Pixel Grid and zoom to 500% or higher. Zoom out below the threshold to hide the lines temporarily. The grid is a viewing aid and does not appear in the export.
+
+<a id="navigator"></a>
+### Navigator
+
+**Menu:** `View → Navigator`
+
+**Move around a large canvas while keeping the main view zoomed in.**
+
+Click a destination in the overview to center the main canvas there. Drag across the overview to pan. The outline tracks the current viewport as you zoom, rotate or mirror the view.
+
+Use Navigator to move the main canvas. Choose Second View to inspect a different framing independently.
+
+<a id="second-view"></a>
+### Second View
+
+**Menu:** `View → Second View`
+
+**Check the whole composition while working on a detail, or inspect the detail at 100%.**
+
+Open Second View and pan or zoom its preview independently. Keep the main canvas at the scale you need for editing. At 100% the preview reads full-resolution pixels from the same document.
+
+The preview refreshes when you commit an edit or undo it. To bring in an unrelated image for comparison, choose Reference Image.
+
 ---
 
 <a id="selection-and-direct-transform"></a>
@@ -258,7 +416,7 @@ Toggle Rulers (⌘R) and drag from any ruler edge to place horizontal or vertica
 
 GIMP's #1 historical usability pain point was unpredictable dragging and hidden transform modes. NeuralChroma's Move & Transform tool (V) makes manipulation completely transparent: hovering any visible layer displays a crisp blue outline and name tag; selecting a layer reveals 8 transform handles plus corner rotation zones outside each corner.
 
-While dragging a layer, Live Smart Guides automatically snap edges and centers to the canvas boundaries, canvas midpoints, user guides, and every visible sibling layer. Active snap axes glow in crisp magenta hairlines, accompanied by live magenta distance pills showing the exact pixel gap to neighboring layers. Hold Alt while dragging to temporarily bypass snapping, or hold Shift to constrain movement horizontally/vertically.
+Choose the Move tool’s snap targets in View → Grid, Guides & Snapping. When enabled, Smart Guides snap edges and centers to the canvas boundaries, canvas midpoints, user guides, and every visible sibling layer. Active snap axes glow in crisp magenta hairlines, accompanied by live magenta distance pills showing the exact pixel gap to neighboring layers. Hold Alt while dragging to temporarily bypass snapping, or hold Shift to constrain movement horizontally/vertically.
 
 The bottom contextual pill exposes explicit Move Target Modes: Auto (clicks directly pick the top opaque layer under your cursor — never accidentally dragging a background photo through transparent pixels of a text layer!), Active Layer, Selection Pixels (lifts and moves selected pixels cleanly), and Selection Outline (repositions the marquee without cutting pixels).
 
@@ -272,7 +430,7 @@ The bottom contextual pill exposes explicit Move Target Modes: Auto (clicks dire
 
 **Rectangular, Elliptical, Freehand & Polygonal Lasso, Magic Wand, animated marching ants, and Photoshop click-to-deselect.**
 
-NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with adjustable Tolerance and Sample Merged).
+NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with Contiguous or All Matching, Tolerance and Sample Merged).
 
 Every active selection renders with classic dual-contrast animated Marching Ants that smoothly march along exact rectangular, elliptical, or polygonal contours. Just like Photoshop, clicking once inside or outside an active selection without dragging immediately deselects it (you can also press ⌘D or Esc).
 
@@ -309,6 +467,59 @@ Isolate foreground subjects or skies in a single click via Select → Select Sub
 Open Select & Mask / Refine Edge (⌥⌘R) to polish hair, fur, glass, and tricky silhouettes with live Smooth, Feather, Edge Contrast, Shift Edge (contract/expand matte), and Color Decontamination sliders that strip background halo fringes cleanly.
 
 For precision tonal grading, open Select → Luminosity / Hue Range Mask to target Highlights, Midtones, Shadows, Skin Tones, Sky Blues, or Foliage automatically with feathered falloff.
+
+<a id="crop-ratios"></a>
+### Crop ratios and portrait swap · `C`
+
+**Menu:** `Crop → Aspect ratio`
+
+**Constrain a crop to the original proportions, a preset or a custom width and height ratio.**
+
+Choose Original to keep the photograph’s proportions or Custom to enter a pair of values. For a portrait, enter 4 and 5. Use ⇄ to switch to 5 by 4 without retyping. Drag the crop to frame the subject, then apply it.
+
+The ratio controls shape. Use Image Size after cropping if the finished file also needs exact pixel dimensions.
+
+<a id="straighten"></a>
+### Straighten a horizon
+
+**Menu:** `Image → Straighten… · Crop → Straighten`
+
+**Use a horizontal or vertical edge in the photograph to measure the rotation.**
+
+Drag a line along a horizon, door frame or other edge that should be level or upright. Fine-tune the angle and choose Straighten. The canvas keeps its dimensions and clips rotated edges. Inspect the corners before cropping.
+
+Use unlocked raster artwork. If text, linked artwork or other editable layers prevent rotation, keep your master and work on a flattened copy.
+
+<a id="hide-selection-edges"></a>
+### Hide selection edges · `⇧⌘H`
+
+**Menu:** `View → Show / Hide Selection Edges`
+
+**Hide the marching ants while you inspect a boundary. The selection still limits your edits.**
+
+Press Shift+Command+H on Mac or Ctrl+Shift+H on Windows and Linux. Repeat the shortcut or click the hidden-edges indicator to bring the outline back. To remove the selection itself, choose Deselect.
+
+<a id="wand-all-matching"></a>
+### Magic Wand and All Matching · `W`
+
+**Menu:** `Magic Wand → Contiguous / All Matching`
+
+**Select every patch of a similar color, including areas separated by other pixels.**
+
+Click Contiguous to switch to All Matching. Click a color and check all matching regions, such as the disconnected areas inside several letters. Adjust tolerance and try again if the selection includes too much.
+
+Use Sample Merged to compare the visible composite. Switch back to Contiguous when the selection should stop at a break in the color.
+
+<a id="fixed-marquee"></a>
+### Fixed Size and Fixed Ratio marquees · `M`
+
+**Menu:** `Rectangle or Elliptical Marquee → Constraint`
+
+**Place a selection with exact dimensions or keep its proportions while dragging.**
+
+Choose Fixed Size, enter width and height in pixels and click to place the selection. Choose Fixed Ratio to control the shape while dragging. Equal values with Elliptical Marquee give you a circle.
+
+Hold Shift to add to an existing selection or Option (Alt) to subtract. Choose Free to draw without a size or ratio constraint.
 
 ---
 
@@ -411,6 +622,72 @@ Open Layer Styles (fx) to stack live Stroke (Inside/Center/Outside), Drop Shadow
 
 Every GEGL filter applied from the Filter menu or Properties Quick-Effects grid (Exposure, Curves, Levels, Gaussian Blur, Motion Blur, Unsharp Mask, High Pass, Denoise, Film Grain, Pixelate, Drop Shadow) is stored as an editable non-destructive filter pill underneath its layer — toggle its eye icon, click to re-edit parameters anytime, or delete it cleanly. Switch to the History tab in the right inspector to jump back to any revision.
 
+<a id="layer-alpha-position-locks"></a>
+### Lock Transparency and Lock Position
+
+**Menu:** `Layers → Alpha · Position`
+
+**Protect a silhouette while recoloring it, or pin artwork in place while editing its pixels.**
+
+Select one or more layers. Enable Alpha to preserve transparency as you paint. If it is unavailable, check that the selected layers have an alpha channel. Try a broad stroke across an edge to see the effect.
+
+Enable Position to prevent movement. The locks work independently. Turn Position off before moving the layer again.
+
+<a id="reorder-selected-layers"></a>
+### Reorder selected layers together
+
+**Menu:** `Layers → Drag selected rows`
+
+**Move several rows in the layer stack without changing their relative order.**
+
+Clear any layer filters, select the rows, then drag a selected row to the new insertion point. The stack order determines the order after the drop, even if you selected the rows from bottom to top.
+
+A selected group moves with its children. Drop the rows back in their original position to leave the stack and redo history unchanged.
+
+<a id="layer-color-labels"></a>
+### Color labels and layer filters
+
+**Menu:** `Layers → Color label`
+
+**Tag related layers and groups, then narrow the Layers panel to the rows you need.**
+
+Select the layers that need review and assign a color label. Choose that color in the Layers filter. Parent groups stay visible so you can see where each match belongs.
+
+Clear the filter to see the full stack or reorder layers. XCF saves the labels. They do not change the colors of the artwork.
+
+<a id="copy-move-layer-mask"></a>
+### Copy or move a layer mask
+
+**Menu:** `Layer → Copy Layer Mask · Paste Layer Mask`
+
+**Reuse a pixel mask on another layer in the same document.**
+
+Select the source layer and choose Copy Layer Mask. Select the destination and choose Paste Layer Mask. The app reads the source at paste time, so edits you make before pasting are included.
+
+You can also drag a mask thumbnail to move it. Option-drag on Mac or Alt-drag on Windows and Linux to copy it. Check the destination before confirming replacement of an existing mask.
+
+<a id="layers-here"></a>
+### Layers Here · `Shift+F10`
+
+**Menu:** `Move → Right-click canvas → Layers Here`
+
+**Choose a layer underneath overlapping artwork without hiding the layers above it.**
+
+Right-click the part of the design you want to edit with Move active. Open Layers Here and use the thumbnails and group paths to distinguish visible layers at that point.
+
+For keyboard access, press Shift+F10. The menu uses the pointer position or the center of the canvas if no pointer position is available.
+
+<a id="mask-density-feather"></a>
+### Mask Density and Feather
+
+**Menu:** `Layer → Mask Density and Feather…`
+
+**Reduce how much a pixel mask hides or soften its edge without repainting it.**
+
+Select a layer with a pixel mask. Lower Density to reveal some of the hidden artwork. Increase Feather to soften the transition in pixels. Apply the settings, then reopen the dialog to fine-tune them.
+
+XCF retains the unmodified source for editable masks up to 64 MiB. To paint on that original, reset to 100% density and zero feather and apply first. Painting directly on an adjusted mask makes the painted result the new starting point. The controls reopen at 100% and zero so the adjustment is not applied twice.
+
 ---
 
 <a id="painting-and-retouching"></a>
@@ -445,6 +722,44 @@ Choose File → Import Photoshop Brushes (.abr)… or View → Brush Library. Se
 Spacing sets the distance between stamps as a percentage of brush size. Scatter varies placement. Size and opacity jitter vary each stamp. You can assign pressure to size, opacity or both. Sampled tips use the original edge softness. For a generated brush, adjust hardness. Choose Round brush to leave the imported preset.
 
 For magazine-grade portrait skin retouching, run Filter → Frequency Separation to split High-Frequency texture (Linear Light) from Low-Frequency color/tone in one click.
+
+<a id="new-retouch-layer"></a>
+### Clone and Heal on a new retouch layer · `S · J`
+
+**Menu:** `Clone or Heal → New Retouch Layer`
+
+**Sample visible artwork and put the repair on a separate transparent layer.**
+
+Choose Clone (S) or Heal (J) and click New Retouch Layer. This creates a blank layer and selects All Visible. Option-click a clean source area (Alt-click on Windows or Linux), then paint over the distraction. Toggle the retouch layer’s eye to compare.
+
+All Visible includes visible color adjustments. Hide a grade first if you want to sample ungraded pixels. Choose Current Layer to restrict the source to the active layer.
+
+<a id="average-eyedropper"></a>
+### Eyedropper sample area · `I`
+
+**Menu:** `Eyedropper → Sample area`
+
+**Average a patch of color to avoid picking a single grain or compression artifact.**
+
+Choose a single pixel for pixel art or an exact swatch. Try 3 × 3, 5 × 5 or 11 × 11 on a noisy photograph, then click to sample. Keep the patch inside one material so the average does not pull in a neighboring color.
+
+<a id="bucket-close-gap"></a>
+### Bucket fill with Close Gap and Grow · `G`
+
+**Menu:** `Bucket → Close Gap · Grow`
+
+**Fill enclosed line art even when small breaks interrupt the outline.**
+
+Put a color layer under the ink and sample the merged image. Click well inside the intended region. If color escapes through a narrow break, undo, raise Close Gap a little and fill again.
+
+Increase Grow to tuck the fill under the ink and remove a pale fringe. Check tight corners at high zoom. Set both values to zero for ordinary bucket filling.
+
+<a id="temporary-eraser"></a>
+### Temporary Eraser · `Hold E`
+
+**Hold E for a quick correction, or tap it to keep the Eraser active.**
+
+While painting, hold E, erase the stray mark and release E to return to the previous tool. If you release the key during a stroke, the tool switches back when the stroke ends.
 
 ---
 
@@ -641,6 +956,17 @@ For curved headlines, streetwear graphics, badges, and circular stamps, open Fil
 ![NeuralChroma Text Warp dialog displaying curved white NeuralChroma STUDIO text over a dark checkerboard with bend and stroke sliders.](images/10-text-warp-studio.jpg)
 *Text Warp & Curved Path Type Studio — Real-time curved typography preview with Arc, Arch, Circle Emblem, Flag, Wave, Bulge, and Rise styles.*
 
+<a id="find-replace-text"></a>
+### Find and Replace Text
+
+**Menu:** `Edit → Find and Replace Text…`
+
+**Update a repeated name or date across editable type layers in a single undo step.**
+
+Enter the exact text, including capitalization, and a replacement. Step through the matches and review the preview. Locked layers and unsupported formatting are flagged so you can inspect them separately.
+
+Choose Replace All to apply the eligible changes. Check fixed text boxes for overflow, especially when the replacement is longer. Undo once to revert the batch.
+
 ---
 
 <a id="local-ai-superpowers"></a>
@@ -776,7 +1102,7 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 *Set-of-Mark Computer-Use Mode (⇧⌘A) — Numbered tool badges (T1–T19) and color-coded layer bounding boxes over the live canvas.*
 
 <a id="built-in-local-mcp-server"></a>
-### Built-In Local MCP Server (1.6 · 29 Native Tools · 168 Documented Commands · --mcp-stdio), Macro Skills & C2PA Provenance
+### Local MCP server, 174 native commands, Macro Skills and C2PA provenance
 
 **Menu:** `Filter → Agent Hub, Local MCP Server & Skills… · C2PA Edit & AI Provenance Ledger…`
 
@@ -792,12 +1118,14 @@ Use `neuralchroma_scene_graph` to inspect Smart Object IDs, artboards, saved sel
 
 The agent cannot set the system clipboard, pick files or send host filesystem paths. Use the editor for linked files, ABR export, packaging and video. For pixels, use `neuralchroma_add_image_layer` and `neuralchroma_export_preview`.
 
-168/168 Documented Commands, Query Data & Atomic Rollback: `neuralchroma_describe_command` documents every single one of NeuralChroma's 168 native GIMP commands (+ 4 local Vision shortcuts, including `path.*`, `paint.*`, `layer.applyStyle`, `layer.addAdjustment`, `layer.groupSelected`, `select.lasso`, `document.state`), while `neuralchroma_batch_execute` returns every step's native `data` payload (fonts, layerId, pathId, documents, color, histogram), supports `$lastLayer`/`$lastPath`/friendly names, and rolls back exact `undoDepth` on failure when `atomic: true`. Arbitrary host filesystem paths remain strictly sandboxed.
+Use `neuralchroma_describe_command` to inspect the 174 native commands and four host-side Vision shortcuts. Set `batchOnly` to true to find commands available in a batch. `neuralchroma_batch_execute` returns each step’s data. Use `$lastLayer` or `$lastPath` for earlier results. An atomic batch rolls back the group on failure.
+
+External MCP agents can edit the open document with `layer.properties`, `mask.transfer`, `mask.properties`, `image.guides`, `image.straighten` and `text.replace`. These edits support undo. File access, plug-ins, Vision and atomic batches have separate restrictions.
 
 Switch to Macro Skills to record any manual workflow (`REC Skill`) and publish it automatically as `skill_<name>` on the Local MCP Server, or inspect C2PA Provenance to export an immutable edit & AI audit manifest.
 
 ![NeuralChroma Agent Hub dialog displaying Local MCP Server status, 1-click client setup, --mcp-stdio config, and built-in MCP tools.](images/13-agent-hub-mcp-server.jpg)
-*Agent Hub (v1.5.3) — 1-click Claude/Cursor/Windsurf/Antigravity installers, native --mcp-stdio bridge, persistent Keychain token with live rotation, session-bound document isolation, 29 native MCP tools, 168 documented engine commands, Resources, Prompts, Macro Skills, and C2PA Provenance.*
+*Agent Hub in an earlier release. Use the local MCP server to connect an editor, inspect commands and review the active session.*
 
 **Zero-Token Native --mcp-stdio Config (Auto-Installed via 1-Click Setup)**
 ```json
@@ -885,6 +1213,28 @@ Need to auto-enhance, remove backgrounds, 2× upscale, convert to 4-channel CMYK
 
 ![NeuralChroma AI Batch Folder Studio dialog showing input/output folder pickers, Built-in AI Preset vs Saved Macro Skill selector, and output format controls.](images/16-ai-batch-folder.jpg)
 *AI Batch Folder Studio — Process up to 200 images per folder using cross-platform AI presets or saved Macro Skills into PNG, WebP, JPEG, or 4-Channel CMYK TIFF.*
+
+<a id="export-again"></a>
+### Export Again
+
+**Menu:** `File → Export Again…`
+
+**Repeat the last successful export for the active tab after a revision.**
+
+Export an image once to establish its format, settings and destination. After editing, choose Export Again and check the proposed path. Choose Replace file to update that deliverable, or Choose another file to keep both versions.
+
+Each tab remembers its own export. If the destination is an open source file, choose a different path. Save your XCF separately to keep the editable layers.
+
+<a id="export-selected-layers"></a>
+### Export Selected Layers
+
+**Menu:** `File → Export Selected Layers…`
+
+**Write a transparent PNG for each selected layer or group in a new Layers folder.**
+
+Select rows in Layers, right-click and choose Export Selected Layers. For PNG bounds, choose Layer to use each layer’s dimensions or Canvas to preserve each object’s position on an equally sized background.
+
+Check the proposed names and choose a destination folder. The export uses 1× scale and creates a fresh subfolder for each run. A selected group includes its children, so selecting them too does not produce duplicate files.
 
 ---
 
@@ -1125,7 +1475,7 @@ return [mix(r, dr, params.mixAmt), mix(g, dg, params.mixAmt), mix(b, db, params.
 
 NeuralChroma offers a disk image for Apple silicon Macs running macOS 15 or later, AppImage and DEB packages for Linux, and EXE and MSI installers for Windows. Check the release page for available versions.
 
-Open chapter 18 for the 1.6 workflows and chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates.
+Open chapter 20 for the 1.7 workflows, chapter 18 for the Solstice project or chapter 19 for Photoshop compatibility. The optional Workday test build on Mac uses its own settings, recovery files, plug-ins and Local Versions and skips public updates.
 
 ---
 
@@ -1312,7 +1662,7 @@ For an action file, use File → Import Adobe Assets and review the skipped ATN 
 <a id="photoshop-compatibility"></a>
 ## Chapter 19: Photoshop compatibility
 
-*37 workflows in NeuralChroma 1.6. Keep an XCF master and inspect a copy before delivery.*
+*37 workflows in NeuralChroma 1.7. Keep an XCF master and inspect a copy before delivery.*
 
 <a id="compatibility-files"></a>
 ### Files, compositing and handoff
@@ -1321,7 +1671,7 @@ For an action file, use File → Import Adobe Assets and review the skipped ATN 
 
 Available means you can finish the named task within the listed limits. Partial means some steps or editable data do not transfer. External requires a separate application. Out of scope covers Adobe-hosted services.
 
-For step-by-step instructions, see chapter 18. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file.
+See chapters 18 and 20 for step-by-step instructions. The Photoshop return checks cover selected examples, including mixed text, compound masks, artboards, spot inks and shared sources. They cannot predict every file.
 
 | Workflow | Support | What you can do in NeuralChroma |
 | --- | --- | --- |
@@ -1397,25 +1747,105 @@ For step-by-step instructions, see chapter 18. The Photoshop return checks cover
 
 ---
 
+<a id="everyday"></a>
+## Chapter 20: What’s new in 1.7
+
+*Try 30 everyday editing workflows. Choose a task below to open its instructions in this manual.*
+
+<a id="everyday-files"></a>
+### Make a variant and deliver the right files
+
+**Keep a master XCF, prepare a second version and export individual assets.**
+
+Open a recent project and use Save As to work under a new name. Select the layers you need for delivery and export them to a fresh folder. If you also exported a composite, use Export Again after the next revision.
+
+When you finish, review all modified tabs together. Save nested Smart Object contents before closing the parent project.
+
+- [Save As and Save Copy](#save-as-and-save-copy)
+- [Open Recent](#open-recent)
+- [New Document presets](#new-document-presets)
+- [Close All and Close Other Tabs](#close-all-tabs)
+- [Export Again](#export-again)
+- [Export Selected Layers](#export-selected-layers)
+
+<a id="everyday-retouch"></a>
+### Straighten, crop and retouch a photograph
+
+**Make a portrait crop and remove a small distraction without painting on the source layer.**
+
+Start on an unlocked raster copy. Trace a horizon with Straighten, then set a 4 by 5 crop. Choose Heal and create a retouch layer. Sample nearby texture and paint over the distraction. Toggle that layer to compare the repair.
+
+Pin a color reading before adjusting the image. Switch to a reference image to sample a target color, then return to Color Samplers to check the result.
+
+- [Crop ratios and portrait swap](#crop-ratios)
+- [Straighten a horizon](#straighten)
+- [Clone and Heal on a new retouch layer](#new-retouch-layer)
+- [Eyedropper sample area](#average-eyedropper)
+- [Bucket fill with Close Gap and Grow](#bucket-close-gap)
+- [Temporary Eraser](#temporary-eraser)
+- [Color Samplers](#color-samplers)
+- [Reference Image](#reference-image)
+
+<a id="everyday-layers"></a>
+### Revise a layered design
+
+**Find an object under the pointer, reuse a cutout and update repeated text.**
+
+Use Layers Here to identify a product in a busy composition. Copy its mask to an alternate photo. Soften the edge with Feather, then lock the position of the approved artwork.
+
+Use a color label to collect the rows you still need to review. Clear the filter before dragging the selected rows together. Check the proposed text replacements before applying them in one undo step.
+
+- [Lock Transparency and Lock Position](#layer-alpha-position-locks)
+- [Reorder selected layers together](#reorder-selected-layers)
+- [Color labels and layer filters](#layer-color-labels)
+- [Copy or move a layer mask](#copy-move-layer-mask)
+- [Layers Here](#layers-here)
+- [Find and Replace Text](#find-replace-text)
+- [Mask Density and Feather](#mask-density-feather)
+
+<a id="everyday-view"></a>
+### Work close up and check the whole image
+
+**Set up guides and a second view, then inspect a selection at pixel scale.**
+
+Frame an area with a fixed-size marquee and zoom to the selection. Hide the selection edges while checking the boundary against the pixel grid. Restore the outline before you continue painting.
+
+Keep Second View zoomed out while you work on details. Switch to Navigator when you need to move the main view. Press ? to customize a shortcut for a command you use often.
+
+- [Hide selection edges](#hide-selection-edges)
+- [Magic Wand and All Matching](#wand-all-matching)
+- [Customize keyboard shortcuts](#customize-shortcuts)
+- [Zoom to Selection or Layer](#zoom-to-selection)
+- [Grid, Guides & Snapping](#grid-guides-snapping)
+- [Pixel Grid](#pixel-grid)
+- [Navigator](#navigator)
+- [Fixed Size and Fixed Ratio marquees](#fixed-marquee)
+- [Second View](#second-view)
+
+---
+
 <a id="reference-shortcuts-migration-and-troubleshooting"></a>
-## Chapter 20: Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide
+## Chapter 21: Reference: Shortcuts, Migration Tables & Never-Get-Stuck Guide
 
 *Complete keyboard shortcut map, Photoshop & GIMP Rosetta Stones, troubleshooting matrix, and building from source*
 
 <a id="complete-keyboard-shortcuts"></a>
-### Master Keyboard Shortcuts Reference · `F1 · ⌘K`
+### Master Keyboard Shortcuts Reference · `? · F1`
 
 **Menu:** `Help → Keyboard Shortcuts & Accessibility`
 
-**Every tool, layer, selection, view, and AI studio shortcut at a glance — press F1 or ? anytime.**
+**Press ? for keyboard help or F1 for this manual. The table lists default shortcuts.**
 
-NeuralChroma aligns its primary shortcuts with universal creative-suite muscle memory so Photoshop, Affinity, Pixelmator, and Figma users feel productive in the first 60 seconds. Open Help → Keyboard Shortcuts & Accessibility anytime for the live quick card.
+On Windows and Linux, use Ctrl for ⌘ and Alt for ⌥. The ⇧ symbol means Shift. Press ? outside a text field and open Customize to check or change your bindings. Quick Commands assigns numbered slots separately.
 
 ![NeuralChroma Keyboard Shortcuts and Accessibility dialog showing grouped shortcuts for tools, canvas, layers, and AI studios.](images/18-keyboard-shortcuts.jpg)
 *Keyboard Shortcuts & Accessibility Quick Card — Full reference accessible anytime from Help or ⌘K.*
 
 | Category | Shortcut | Action |
 | --- | --- | --- |
+| Files | ⌘S · ⇧⌘S · ⌥⇧⌘S · ⌥⇧⌘W | Save Project · Save As · Save Copy · Export Image |
+| View and picking | ⇧⌘H · Shift+F10 · Shift-click with Eyedropper | Toggle selection edges · Layers Here · Pin a color sampler |
+| Eraser and masks | Hold E · Option-drag mask thumbnail | Erase until release · Copy a mask to another layer |
 | Tools | V · M · L · W · C · U · T | Move · Marquee · Lasso · Magic Wand · Crop · Shape · Text |
 | Painting | B · E · S · Y · J · O · R · P | Brush · Eraser · Clone · History Brush · Heal · Dodge/Burn · Smudge · Pencil |
 | Tools | N · I · G · H · Z | Pen · Eyedropper · Bucket or Gradient · Hand · Zoom |
@@ -1466,7 +1896,10 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 | Eraser paints background color instead of transparency | Layer lacks an alpha channel | Click 'Enable Transparency' on the Unstuck Banner (Layer → Enable Transparency) |
 | Painting hides pixels instead of applying color | Editing Layer Mask instead of Pixels | Check Properties breadcrumb (`Mask · White reveals`); click layer thumbnail to switch back to Pixels |
 | Colors look duller than expected on screen | CMYK Print Soft-Proofing is active | Check Image → Color Mode & CMYK Profiles (or toggle Soft-Proofing off) |
-| A menu in the manual is missing | An older build may be open | Check the version in F1 Help. Chapter 18 describes NeuralChroma 1.6. |
+| A selection still limits painting but has no outline | Selection edges are hidden | Use View → Show / Hide Selection Edges (⇧⌘H) or click the indicator. Deselect to remove the selection. |
+| Layers will not reorder | The Layers list is filtered or a layer is locked | Clear the filter and check the Position lock before dragging the selected rows. |
+| A mask adjustment reopened at 100% and zero feather | Direct painting changed the mask | Undo the paint to recover the earlier controls or continue from the painted result. |
+| A menu in the manual is missing | An older build may be open | Check the version in F1 Help. Chapter 20 covers the 1.7 tools. Use ⌘K to find a command by name. |
 | A web slice disappeared after a crop | The rectangle is outside the canvas | Undo the crop or expand the canvas with the correct offset. Saving other slices retains hidden regions. |
 | A Smart Object link is offline | The source moved | Relink from the package’s Links folder or embed the cached version for all instances. |
 | MP4 export cannot start | Missing local media or tools | Check source paths, FFmpeg, ffprobe and the destination name. A previous export is never overwritten. |
@@ -1477,10 +1910,21 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 | Canvas edited while an async AI job was running | Stale-work revision protection | Choose Place as New Layer, Re-run on Latest, or Discard on the non-blocking AI Conflict Banner |
 | Want to report a bug or share GPU diagnostics | In-App Bug Report Composer | Open Help → Report a Bug… (or click Report… on any error toast) to open a pre-filled, privacy-redacted GitHub Issue |
 
+<a id="customize-shortcuts"></a>
+### Customize keyboard shortcuts · `?`
+
+**Menu:** `Keyboard help → Customize`
+
+**Find a command by name or key, change its shortcut and resolve conflicts.**
+
+Outside a text field, press ? and choose Customize. Search for a command or key. Click its binding and press a letter with optional modifiers. Escape cancels capture.
+
+Review a conflict before choosing Reassign. System, editing and special keys can be reserved. Changes stay on this device. Restore defaults clears your custom assignments. Use Quick Commands separately to assign a command to a numbered slot.
+
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (251 Entries)
+## A–Z Master Index (282 Entries)
 
 ### #
 
@@ -1532,6 +1976,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Brand Kit & Design Tokens Drawer](#brand-kit-and-ai-style-lock)** — Multi-brand swatches, fonts, and AI Style Lock management
 - **[Brush Library and Photoshop brushes (.abr)](#krita-engine-symmetry-and-abr)** — Import, browse and save brush tips. Edit spacing, scatter, size and opacity jitter, angle, roundness and pressure.
 - **[Brush Tool & Dynamics](#brush-retouch-and-vector-tools)** (`B`) — Pressure-sensitive painting with [ / ] sizing and stabilizer
+- **[Bucket fill with Close Gap and Grow](#bucket-close-gap)** (`G`) — Fill enclosed line art even when small breaks interrupt the outline.
 - **[Bug Report Composer (In-App Sanitized Diagnostics)](#cross-platform-ci-and-homebrew)** — Help → Report a Bug… with redacted OS/GPU/error diagnostics and pre-filled GitHub Issue Forms
 ### C
 
@@ -1553,12 +1998,16 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Clipboard New Document](#clipboard-new-doc-and-tether)** (`⌥⌘V`) — Instantly create an auto-sized document from system clipboard
 - **[Clipping Mask (Clip to Layer Below)](#masks-clipping-and-blend-modes)** — Constrain upper layer visibility to the opaque silhouette beneath
 - **[Clipping Warnings (Shadow/Highlight Zebra)](#hdr-ev-scrubber-and-gamut-warning)** (`⇧J`) — Real-time red/blue GPU overlay flagging blown whites and crushed blacks
+- **[Clone and Heal on a new retouch layer](#new-retouch-layer)** (`S · J`) — Sample visible artwork and put the repair on a separate transparent layer.
 - **[Clone Stamp & Healing Brush](#brush-retouch-and-vector-tools)** (`S / J`) — Option-click source sampling for clean pixel retouching
+- **[Close All and Close Other Tabs](#close-all-tabs)** — Review several projects at once and choose which to save, discard or keep open.
 - **[CMYK 4-Channel TIFF & JPEG Export](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — Genuine 4-channel print-press CMYK files (macOS ColorSync + Rust TIFF)
 - **[CMYK Out-of-Gamut Neon Warning](#hdr-ev-scrubber-and-gamut-warning)** — Real-time GPU zebra overlay marking unprintable neon RGB colors
 - **[CMYK Print Soft-Proofing (FOGRA39 / SWOP)](#color-modes-bit-depths-and-profiles)** — Live ICC press ink preview via libgimpcolor proofing transform
+- **[Color labels and layer filters](#layer-color-labels)** — Tag related layers and groups, then narrow the Layers panel to the rows you need.
 - **[Color Match (Reinhard LAB Transfer)](#luts-color-wheels-and-color-match)** — Match the color mood of any reference image automatically
 - **[Color Modes (RGB / CMYK / Grayscale / Indexed)](#color-modes-bit-depths-and-profiles)** — Complete document color model management
+- **[Color Samplers](#color-samplers)** (`Eyedropper · Shift-click`) — Pin up to eight readings and compare them before and after a color correction.
 - **[ComfyUI Local Offline Repair](#inline-generative-fill-and-live-sketch)** — Strict loopback 127.0.0.1 local diffusion inpainting workflow
 - **[Command Palette (Natural-Language Search)](#command-palette-and-cli)** (`⌘K`) — Instant fuzzy search over all actions, synonyms, and CLI script bar
 - **[Compact Pro Mode & Focus Mode](#studio-ui-anatomy)** (`Tab`) — High-density workspace mode and distraction-free full-canvas focus
@@ -1567,12 +2016,15 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Content-Aware Move and Patch Tool](#history-and-retouch)** — Move a subject and repair the gap or drag a defect onto clean texture.
 - **[Content-Aware Scale](#history-and-retouch)** — Protect a selection or saved channel when resizing a layer.
 - **[Copy Merged](#clipboard-and-paste)** — Copy the visible composite to another Mac app
+- **[Copy or move a layer mask](#copy-move-layer-mask)** — Reuse a pixel mask on another layer in the same document.
 - **[Crash Recovery Checkpoints](#drag-and-drop-and-recovery)** — SHA-256 background checkpoints that never corrupt source files
+- **[Crop ratios and portrait swap](#crop-ratios)** (`C`) — Constrain a crop to the original proportions, a preset or a custom width and height ratio.
 - **[Crop Tool Generative Expand (Outpainting)](#crop-generative-expand)** (`C`) — Drag crop handles outside canvas to outpaint offline or with MCP AI
 - **[Cross-Platform Graceful Degradation](#portrait-retouch-and-cross-platform-matrix)** — Exact Linux, Windows, and macOS engines for every AI & CMYK feature
 - **[CRT Phosphor Tube & Scanlines FX](#pro-creative-fx-and-plugin-sandbox)** — Barrel curvature, RGB phosphor triads, and retro scanlines
 - **[Curves, Levels & Exposure Filters](#adjustment-layers-styles-and-live-filters)** — Live editable non-destructive GEGL tonal adjustments
 - **[Custom Plugin Sandbox (.neuralchroma-plugin.json)](#pro-creative-fx-and-plugin-sandbox)** — Write, live-preview, and save custom JS pixel-kernel plugins
+- **[Customize keyboard shortcuts](#customize-shortcuts)** (`?`) — Find a command by name or key, change its shortcut and resolve conflicts.
 ### D
 
 - **[De-Rasterize Text (OCR → Live Text)](#ocr-derasterize-and-explode-layers)** — Convert flat raster text back into editable text layers + clean BG
@@ -1595,9 +2047,12 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[EXIF, XMP & ICC Metadata Preservation](#save-vs-export-and-pro-formats)** — Full EXIF, UTF-8/16/32 XMP, DPI & ICC round-trips across JPEG, PNG, TIFF, WebP, PSD & PSB
 - **[Expand Layer to Canvas](#layer-types-and-photoshop-operations)** — Grow layer bounds to match full document dimensions
 - **[Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)** — 1-click separation into Clean BG + Sky + Subject + OCR Text layers
+- **[Export Again](#export-again)** — Repeat the last successful export for the active tab after a revision.
 - **[Export Image Studio](#save-vs-export-and-pro-formats)** (`⌥⇧⌘W`) — Export PNG, JPEG, WebP, 8/16/32-bit PSD & PSB, CMYK TIFF/JPEG, HDR, HEIC, PDF
 - **[Export Recipes (@1x/@2x/@3x)](#recipes-artboards-window-capture-and-ai-batch)** — Repeatable multi-scale asset delivery recipes
+- **[Export Selected Layers](#export-selected-layers)** — Write a transparent PNG for each selected layer or group in a new Layers folder.
 - **[Eyedropper Color Sampler](#brush-retouch-and-vector-tools)** (`I`) — Sample merged or active-layer color values with out-of-gamut readouts
+- **[Eyedropper sample area](#average-eyedropper)** (`I`) — Average a patch of color to avoid picking a single grain or compression artifact.
 ### F
 
 - **[Face Landmarks & Portrait Retouch](#portrait-retouch-and-cross-platform-matrix)** — Automated skin smoothing, eye brightening, and lip vibrance
@@ -1606,6 +2061,8 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Fill Layers](#layer-comps-and-fills)** — Edit solid colors, gradient stops and pattern tiles independently of the mask.
 - **[Film Grain (Anti-Banding & Noise)](#mesh-gradient-and-halftone-studio)** — Procedural gradient dither grain and GEGL RGB film grain filter
 - **[Filter Stacks and Smart Filters](#filter-recipes)** — Copy a stack and its mask from another layer
+- **[Find and Replace Text](#find-replace-text)** — Update a repeated name or date across editable type layers in a single undo step.
+- **[Fixed Size and Fixed Ratio marquees](#fixed-marquee)** (`M`) — Place a selection with exact dimensions or keep its proportions while dragging.
 - **[Flatten Image](#layer-types-and-photoshop-operations)** — Composite all layers into a single opaque base layer
 - **[Focus Stacking (Macro Photo Merge)](#photo-merge-hdr-focus-panorama)** — Laplacian sharpness energy fusion across macro depth slices
 - **[FOGRA39 & SWOP v2 CMYK Profiles](#color-modes-bit-depths-and-profiles)** — European and North American offset press ICC profiles
@@ -1623,6 +2080,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[GPU Safe Mode (Solid Panels)](#studio-ui-anatomy)** — Persisted Workspace toggle disabling glass blur for rock-solid Windows 10/11 & NVIDIA RTX rendering
 - **[Gradient Map & Split Toning](#develop-studio-panels)** — 3-stop tonal color remapping and shadow/highlight tinting
 - **[Grayscale & Indexed Color Modes](#color-modes-bit-depths-and-profiles)** — Choose 2–256 colors, custom palettes and dithering
+- **[Grid, Guides & Snapping](#grid-guides-snapping)** — Place guides precisely or lay out columns and rows with margins and gutters.
 - **[Group & Ungroup Layers](#layer-types-and-photoshop-operations)** (`⌘G / ⇧⌘G`) — Organize layer hierarchies in pass-through folders
 - **[Guides & Pixel Rulers](#canvas-navigation-and-view-modes)** (`⌘R`) — Drag alignment guides from top and left rulers
 ### H
@@ -1633,6 +2091,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[HDR Tone Mapping (ACES / Reinhard / Drago)](#develop-studio-panels)** — Compress 16/32-bit float dynamic range for display and print
 - **[Hedra & Higgsfield MCP Connectors](#connecting-any-mcp-server)** — Connect generative video/image MCP providers with OAuth
 - **[HEIC / PSD / PSB / HDR / SVG / PDF Import](#welcome-and-opening-files)** — Broad cross-format file opening with 8/16/32-bit layered PSD & PSB fidelity
+- **[Hide selection edges](#hide-selection-edges)** (`⇧⌘H`) — Hide the marching ants while you inspect a boundary. The selection still limits your edits.
 - **[Histogram & Live RGB Scopes](#hdr-ev-scrubber-and-gamut-warning)** — Real-time Luminance, Red, Green, and Blue tonal distribution HUD
 - **[History Brush and Snapshots](#history-and-retouch)** (`Y`) — Paint from a saved state, restore pixels or open a layered copy.
 - **[History Timeline](#adjustment-layers-styles-and-live-filters)** — Jump directly to any past undo state from the right inspector
@@ -1655,6 +2114,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Layer Masks (White Reveals / Black Hides)](#masks-clipping-and-blend-modes)** — Non-destructive grayscale transparency masks
 - **[Layer Styles (fx)](#adjustment-layers-styles-and-live-filters)** — Stroke, Drop Shadow, Glow, Bevel, Color & Gradient Overlay
 - **[Layer via Copy / Cut](#layer-types-and-photoshop-operations)** (`⌘J / ⇧⌘J`) — Duplicate layer or lift active selection onto a new layer
+- **[Layers Here](#layers-here)** (`Shift+F10`) — Choose a layer underneath overlapping artwork without hiding the layers above it.
 - **[Lift Subject / Remove Background](#neural-select-and-refine-edge)** — One-click local neural foreground subject cutout mask
 - **[Lightroom & Camera Raw .xmp Presets](#adobe-creative-assets-migration-hub)** — Import single .xmp or preset folders & export grades from Develop Studio
 - **[Linked Smart Assets (Retained Transform)](#drag-and-drop-and-recovery)** — Place external files retaining non-destructive original resolution
@@ -1663,18 +2123,21 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Liquify Persona (WebGL2)](#liquify-mesh-warp-and-depth-studio)** (`⇧⌘X`) — GPU Push, Bloat, Pinch, Twirl, and Reconstruct brushes
 - **[Live AI Sketch / ControlNet Mode](#inline-generative-fill-and-live-sketch)** — Iteratively paint sketches with automatic MCP generation refresh
 - **[Live Watch Folder (Tethered Camera)](#clipboard-new-doc-and-tether)** — Auto-import newly arriving DSLR, Continuity Camera, or AI outputs
-- **[Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 168/168 documented commands, SVG-to-layers, Resources & Prompts
+- **[Local MCP Server — Native Vector, SVG & Photoshop Tools (--mcp-stdio)](#built-in-local-mcp-server)** — Zero-token stdio bridge, 1-click Claude/Cursor/Codex setup, session-bound isolation, 29 tools, 174 documented native commands, SVG-to-layers, Resources & Prompts
 - **[Local MCP Server (127.0.0.1:47321/mcp)](#built-in-local-mcp-server)** — Authenticated HTTP JSON-RPC server so AI agents can drive NeuralChroma
 - **[Local Versions](#versions-and-recovery)** — Save a named revision and open an independent copy
+- **[Lock Transparency and Lock Position](#layer-alpha-position-locks)** — Protect a silhouette while recoloring it, or pin artwork in place while editing its pixels.
 - **[Luminosity & Hue Range Mask](#neural-select-and-refine-edge)** — Select highlights, shadows, midtones, skin tones, or sky automatically
 ### M
 
 - **[Macro Skill Recorder](#built-in-local-mcp-server)** — Record reusable multi-step editing recipes for 1-click & batch replay
+- **[Magic Wand and All Matching](#wand-all-matching)** (`W`) — Select every patch of a similar color, including areas separated by other pixels.
 - **[Magic Wand Selection](#marquees-marching-ants-and-deselect)** (`W`) — Select contiguous matching color regions with adjustable tolerance
 - **[Magnetic Lasso](#marquees-marching-ants-and-deselect)** (`L`) — Snap a freehand trace to contrasting edges
 - **[Magnific Creative Upscaler MCP](#connecting-any-mcp-server)** — Connect Magnific MCP for creative 4× detail upscaling
 - **[Mandala & Quad Brush Symmetry](#krita-engine-symmetry-and-abr)** — Vertical, horizontal, 4-way quad, and 6/8/12-axis radial painting
 - **[Marching Ants (Animated Selection Contour)](#marquees-marching-ants-and-deselect)** — Classic Photoshop-style dual-contrast animated selection outline
+- **[Mask Density and Feather](#mask-density-feather)** — Reduce how much a pixel mask hides or soften its edge without repainting it.
 - **[Merge Down / Merge Visible / Stamp Visible](#layer-types-and-photoshop-operations)** (`⌘E · ⇧⌘E · ⌥⇧⌘E`) — Photoshop-familiar layer merging and non-destructive stamping
 - **[Mesh Gradient Studio (Organic Aura Orbs)](#mesh-gradient-and-halftone-studio)** — Interactive draggable color orbs with anti-banding film grain
 - **[Mesh Warp & Perspective Transform](#liquify-mesh-warp-and-depth-studio)** — 4-corner perspective pinning and multi-node Bézier surface warping
@@ -1684,8 +2147,10 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[My workspaces](#workspace-and-packs)** — Save layouts and switch between tasks
 ### N
 
+- **[Navigator](#navigator)** — Move around a large canvas while keeping the main view zoomed in.
 - **[NeuralChroma plug-in packs](#workspace-and-packs)** — Review a local .ncpack.json file before installing it
 - **[Never Get Stuck (Canvas Unstuck Banners)](#never-get-stuck-troubleshooting)** — Actionable on-canvas explanations and 1-click fixes for blocked edits
+- **[New Document presets](#new-document-presets)** (`⌘N`) — Save the starting settings for a recurring job, such as a product image or print layout.
 - **[Node-Graph Compositor (.neuralchroma-graph.json)](#visual-node-graph-compositor)** — Visual DAG editor wiring GEGL filters and Local AI nodes
 - **[Normal Map Estimation & Inspection](#realtime-3d-relighting-rig)** — Multi-scale surface relief normal map generated from 2D photos
 ### O
@@ -1695,6 +2160,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[OCR De-Rasterize Text](#ocr-derasterize-and-explode-layers)** — Extract raster text into live editable text layers + inpaint background
 - **[Ollama Local Vision-LLM](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — 100% private on-device multimodal Copilot via local Ollama
 - **[Onion Skinning (Frame Animation)](#animation-and-motion-timeline)** — Ghost previous and next layers while previewing cel animations
+- **[Open Recent](#open-recent)** — Reopen a file while keeping the current project open, or jump to its tab if it is already open.
 - **[OpenAI Vision-LLM Copilot](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — GPT-4o / GPT-4.1 visual critique, planning, and verification
 - **[Outpainting (Offline Rust / MCP AI)](#crop-generative-expand)** (`C`) — Seamlessly extend images beyond original borders from Crop Tool
 - **[Overwrite Source (Save Back JPEG / PNG)](#save-vs-export-and-pro-formats)** — Save opened raster images back cleanly while protecting internal staging & clipboard files
@@ -1714,6 +2180,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Photoshop compatibility · Photography, print and design](#compatibility-design)** — Check RAW adjustments, color plates, lettering and layout exports before delivery.
 - **[Photoshop compatibility · Selections, masks and channels](#compatibility-selections)** — Choose a selection tool and decide how to store or combine the resulting mask.
 - **[Photoshop Handoff](#psd-handoff)** — Send a layered copy to Photoshop and inspect the returned file
+- **[Pixel Grid](#pixel-grid)** — Check individual pixel boundaries when drawing icons, repairing edges or editing pixel art.
 - **[Portrait Retouch Studio](#portrait-retouch-and-cross-platform-matrix)** — Edge-preserving skin smoothing, eye catchlights, and lip vibrance
 - **[Print & PDF Export](#save-vs-export-and-pro-formats)** (`⌘P`) — Native print sheet rendering and PDF output
 - **[Private Network / LAN MCP Server Opt-In](#connecting-any-mcp-server)** — Per-server LAN/Tailscale/Docker opt-in paired with DNS-rebinding-safe SSRF protection and stateful stdio sessions
@@ -1728,16 +2195,20 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### R
 
 - **[Radiance .HDR Export](#save-vs-export-and-pro-formats)** — 32-bit float RGBE high-dynamic-range export for 3D lighting/VFX
+- **[Reference Image](#reference-image)** — Keep a second image beside the canvas and sample colors from it.
 - **[Refine Edge (Select & Mask)](#neural-select-and-refine-edge)** (`⌥⌘R`) — Smooth, feather, shift edge, and decontaminate hair/fur halos
 - **[Refine Edge Brush and Refine Hair](#marquees-marching-ants-and-deselect)** — Recover fine details locally or around a selection
+- **[Reorder selected layers together](#reorder-selected-layers)** — Move several rows in the layer stack without changing their relative order.
 - **[Repeat Last Filter](#filter-recipes)** — Apply the most recent eligible filter
 - **[Reverse-Engineer Look (Vision-LLM)](#vision-llm-copilot-variants-and-voice)** — Analyze a reference photo and generate a matching GEGL filter plan
 - **[Risograph 2-Ink Duotone Print Screen](#halftone-risograph-preview)** — Authentic two-ink multiply overprinted halftone screen effect
 ### S
 
 - **[Safe Mode](#drag-and-drop-and-recovery)** — Automatic clean startup protection after repeated crashes
+- **[Save As and Save Copy](#save-as-and-save-copy)** (`⇧⌘S · ⌥⇧⌘S`) — Save As switches the active project to a new XCF. Save Copy leaves you editing the original.
 - **[Save Project (.xcf) vs Export Image](#save-vs-export-and-pro-formats)** (`⌘S / ⌥⇧⌘W`) — Clear distinction between editable project and deliverable image
 - **[Scenario Studio MCP](#connecting-any-mcp-server)** — Built-in Scenario OAuth & multi-part upload asset support
+- **[Second View](#second-view)** — Check the whole composition while working on a detail, or inspect the detail at 100%.
 - **[Select Sky](#neural-select-and-refine-edge)** — One-click sky isolation mask for sky replacement and grading
 - **[Semantic Select (Vision-LLM Grounding)](#vision-llm-copilot-variants-and-voice)** — Describe any object in plain English to create an accurate mask
 - **[Set-of-Mark (SoM) Agent Mode](#set-of-mark-computer-use)** (`⇧⌘A`) — Numbered tool & layer bounding overlays for computer-use agents
@@ -1748,6 +2219,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[Solo Layer Visibility](#layer-types-and-photoshop-operations)** (`⌥Click Eye`) — Isolate one layer instantly; Option-click again to restore all
 - **[Stabilizer (Brush Ink Smoothing)](#krita-engine-symmetry-and-abr)** — 0%–92% weighted stroke smoothing for clean linework
 - **[Stale-Work AI Conflict Banner](#connecting-any-mcp-server)** — Place as New Layer, Re-run on Latest, or Discard when canvas edits happen during an async AI job
+- **[Straighten a horizon](#straighten)** — Use a horizontal or vertical edge in the photograph to measure the rotation.
 - **[Super Resolution (2× / 4× Upscale)](#portrait-retouch-and-cross-platform-matrix)** — Local crisp upscaling via CoreImage Metal or pure-Rust bicubic-sharpen
 - **[SVG True Vector Export](#bezier-vector-pathfinder-svg)** — Download clean standalone .svg vector paths from Boolean Pathfinder
 - **[SVG-to-Layers Native Importer (MCP)](#built-in-local-mcp-server)** — Convert SVG <g>, <path>/<rect>/<circle>, gradients & <text> into native GIMP layer groups, vector shapes & live text
@@ -1755,6 +2227,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### T
 
 - **[TAC % (Total Area Coverage Heatmap)](#cmyk-plates-and-tac-heatmap)** — Prepress ink density checker preventing muddy offset prints
+- **[Temporary Eraser](#temporary-eraser)** (`Hold E`) — Hold E for a quick correction, or tap it to keep the Eraser active.
 - **[Tesseract CLI OCR Fallback](#ocr-derasterize-and-explode-layers)** — Automatic offline OCR engine on Linux and Windows
 - **[Tethered Camera Watch Folder](#clipboard-new-doc-and-tether)** — 1.5-second live folder watcher streaming shots onto canvas
 - **[Text Tool & Unified Typography Inspector](#typography-and-text-warp)** (`T`) — Persistent editable typography with single unified right inspector
@@ -1773,6 +2246,7 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 - **[WebGL2 Tile Viewport](#studio-ui-anatomy)** — 60fps GPU tile rendering with HDR EV, clipping, and gamut shaders
 - **[Welcome Studio](#welcome-and-opening-files)** — Recent documents, calibrated presets, and studio launchpad
 - **[What’s new in NeuralChroma 1.6](#workday-start)** — Choose a build, find sample projects and keep profiles separate
+- **[What’s new in NeuralChroma 1.7](#everyday-files)** — 30 everyday workflows for projects, retouching, layers and canvas views
 - **[Workspaces (Essentials / Photo / Design / Pro)](#studio-ui-anatomy)** — Curated layouts plus one-click Reset Workspace & Panels
 - **[Wrap-Around 3×3 Tiling](#canvas-navigation-and-view-modes)** — Seamless texture painting across repeating tile edges
 ### X
@@ -1781,3 +2255,4 @@ Classic GIMP infamously needed an entire manual chapter called 'What to do if yo
 ### Z
 
 - **[Zero-GTK Architecture Verification](#about-neuralchroma-origin)** — Verified zero libgtk/libgdk linkage in gimp-next-worker
+- **[Zoom to Selection or Layer](#zoom-to-selection)** — Fit the active selection in the window, then return to the previous framing.
