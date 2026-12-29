@@ -812,21 +812,23 @@ apply_lut_cmd (Request   *r,
                         str_eq (preset, "fuji-velvia") || str_eq (preset, "matte-film") ||
                         str_eq (preset, "noir-bw") || str_eq (preset, "bleach-bypass")))
     return invalid (r, "preset");
+  if (json_object_has_member (r->args, "asNewLayer") &&
+      ! get_bool (r->args, "asNewLayer", &as_new))
+    return invalid (r, "asNewLayer");
   if (g_strcmp0 (comp, "mask") == 0)
     {
       target_layer_mask = gimp_layer_get_mask (layer);
       if (! target_layer_mask)
         return fail (r, "INVALID_TARGET", "Layer does not have a mask", "component");
-      target_mask = TRUE;
+      /* A new grade samples the layer even if its mask is selected.
+       * Only an in-place edit targets mask samples. */
+      target_mask = ! as_new;
     }
   else if (g_strcmp0 (comp, "layer") != 0)
     return invalid (r, "component");
   if (json_object_has_member (r->args, "strength") &&
       (! get_number (r->args, "strength", &strength) || strength < 0.0 || strength > 1.0))
     return invalid (r, "strength");
-  if (json_object_has_member (r->args, "asNewLayer") &&
-      ! get_bool (r->args, "asNewLayer", &as_new))
-    return invalid (r, "asNewLayer");
   if (! as_new && ! target_mask && is_live_adjustment (layer))
     return fail (r, "INVALID_TARGET", "Rasterize the adjustment before applying a 3D LUT", "layerId");
   if (! as_new && ! target_mask && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
