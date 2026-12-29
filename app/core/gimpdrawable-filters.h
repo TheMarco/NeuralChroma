@@ -31,6 +31,7 @@ void            _gimp_drawable_filters_finalize     (GimpDrawable *drawable);
 GimpContainer * gimp_drawable_get_filters           (GimpDrawable *drawable);
 
 gboolean        gimp_drawable_has_visible_filters   (GimpDrawable *drawable);
+gboolean        gimp_drawable_has_direct_filter_stack (GimpDrawable *drawable);
 
 gboolean        gimp_drawable_n_editable_filters    (GimpDrawable *drawable,
                                                      gint         *n_editable,

@@ -752,10 +752,12 @@ gimp_image_merge_layers (GimpImage     *image,
 
       layer = layers->data;
 
-      /* Render the live graph below, including any compositing after the
-       * filter stack. Baking filters into the source first bypasses shared
-       * masks and backdrop inputs. Keep the source layers intact so undo
-       * can restore disabled filters as well as visible ones. */
+      /* Match GIMP's rounding to drawable precision before compositing
+       * ordinary filters. Keep backdrop and shared-mask graphs live, and
+       * leave disabled filters on the original layer for undo. */
+      if (gimp_drawable_has_visible_filters (GIMP_DRAWABLE (layer)) &&
+          gimp_drawable_has_direct_filter_stack (GIMP_DRAWABLE (layer)))
+        gimp_drawable_merge_filters (GIMP_DRAWABLE (layer));
 
       if (gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH)
         {

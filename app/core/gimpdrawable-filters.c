@@ -90,6 +90,27 @@ gimp_drawable_has_visible_filters (GimpDrawable *drawable)
   return FALSE;
 }
 
+/* Only a direct buffer -> stack -> output chain can be baked into the
+ * layer before merging. Other graphs can depend on the backdrop or mix
+ * the unfiltered input back in through a shared mask. */
+gboolean
+gimp_drawable_has_direct_filter_stack (GimpDrawable *drawable)
+{
+  GeglNode *source;
+  GeglNode *stack;
+  GeglNode *out;
+
+  g_return_val_if_fail (GIMP_IS_DRAWABLE (drawable), FALSE);
+
+  source = gimp_drawable_get_source_node (drawable);
+  stack  = gimp_filter_stack_get_graph (GIMP_FILTER_STACK (drawable->private->filter_stack));
+  out    = gegl_node_get_output_proxy (source, "output");
+
+  return drawable->private->buffer_source_node &&
+         gegl_node_get_producer (stack, "input", NULL) == drawable->private->buffer_source_node &&
+         gegl_node_get_producer (out, "input", NULL) == stack;
+}
+
 gboolean
 gimp_drawable_n_editable_filters (GimpDrawable *drawable,
                                   gint         *n_editable,

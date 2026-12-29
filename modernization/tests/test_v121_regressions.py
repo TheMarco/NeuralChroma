@@ -1658,6 +1658,24 @@ def check_lut_edits(client: Client, td: Path) -> None:
 
 def check_merge_effects(client: Client, td: Path) -> None:
     call = client.call
+    # Ordinary stacks round at drawable precision before blending (F0).
+    # Baking the visible filter must leave the disabled one intact for undo.
+    call("document.create", width=48, height=32, background="white")
+    top = call("layer.create", name="Direct", fill="white")["layerId"]
+    call("filter.applyStack", layerId=top, filters=[
+        dict(operation="gegl:invert-gamma", properties={}),
+        dict(operation="gegl:invert-gamma", properties={}, visible=False),
+    ])
+    call("select.rect", x=2, y=3, width=6, height=7)
+    original, pixels = client.state, client.projection()
+    call("layer.mergeDown", layerId=top)
+    assert client.pixel(15, 20)[0] == 0 and client.projection() == pixels
+    call("history.undo")
+    assert client.state["layers"] == original["layers"] and client.projection() == pixels
+    call("history.redo")
+    assert client.state["selection"] == original["selection"] and client.projection() == pixels
+    call("document.close")
+
     for command in ("layer.mergeDown", "layer.mergeVisible", "image.flatten"):
         base = call("document.create", width=48, height=32, background="white")["snapshot"]["layers"][0]["id"]
         call("layer.setVisibility", layerId=base, visible=False)
