@@ -7,7 +7,6 @@ import {
   SavedAgentSkill,
   pluginsRunPipeline,
   runInteractiveActionPipeline,
-  agentServerStart,
   deleteExportRecipe,
   findLayerById,
   findLayerLocation,
@@ -66,6 +65,7 @@ import { CreativeFxPluginDialog } from "./components/CreativeFxPluginDialog";
 import { UpdateCheckDialog } from "./components/UpdateCheckDialog";
 import { BugReportDialog } from "./components/BugReportDialog";
 import { AiCopilotDialog } from "./components/AiCopilotDialog";
+import { useAgentServer } from "./useAgentServer";
 import { AgentHubDialog } from "./components/AgentHubDialog";
 import { VariantContactSheetDialog } from "./components/VariantContactSheetDialog";
 import { ChannelBlendDialog } from "./components/ChannelBlendDialog";
@@ -177,6 +177,11 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
     }
     return out.slice(0, 4);
   }, [activeLayer, doc]);
+
+  // These dialogs are siblings. Sharing a key can leave an orphaned native
+  // modal blocking the editor when React reconciles a workspace update.
+  const documentKey = doc ? checkpointKey(doc) : worker?.session ?? "";
+  const agentServer = useAgentServer(prefs.autoStartAgentMcp ?? false, prefs.agentMcpPort);
 
   const pendingCloseTab = useMemo(
     () => (pendingCloseKey ? tabs.find((x) => checkpointKey(x.snapshot) === pendingCloseKey) ?? null : null),
@@ -406,7 +411,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc && channelsDialog?.key === checkpointKey(doc) && (
         <SelectionChannelsDialog
-          key={channelsDialog.key}
+          key={`selection-channels:${documentKey}`}
           mode={channelsDialog.mode}
           channels={doc.alphaChannels ?? []}
           hasSelection={hasSelection}
@@ -444,7 +449,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
       {doc?.session && (
         <SelectAndMaskDialog
           deep={!doc.precision.startsWith("u8")}
-          key={checkpointKey(doc)}
+          key={`select-and-mask:${documentKey}`}
           workerSession={doc.session}
           open={selectMaskOpen}
           documentId={doc.document}
@@ -464,7 +469,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <ColorWheelsAndPresetsDialog
-          key={checkpointKey(doc)}
+          key={`color-wheels-and-presets:${documentKey}`}
           workerSession={doc.session}
           open={colorStudioOpen !== false}
           initialTab={colorStudioOpen || "presets"}
@@ -485,7 +490,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <LiquifyStudioDialog
-          key={checkpointKey(doc)}
+          key={`liquify-studio:${documentKey}`}
           workerSession={doc.session}
           open={liquifyOpen}
           documentId={doc.document}
@@ -501,7 +506,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <MeshWarpDialog
-          key={checkpointKey(doc)}
+          key={`mesh-warp:${documentKey}`}
           workerSession={doc.session}
           open={meshWarpOpen}
           documentId={doc.document}
@@ -611,7 +616,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <DepthStudioDialog
-          key={checkpointKey(doc)}
+          key={`depth-studio:${documentKey}`}
           workerSession={doc.session}
           open={depthStudioOpen}
           documentId={doc.document}
@@ -630,7 +635,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <DevelopStudioDialog
-          key={checkpointKey(doc)}
+          key={`develop-studio:${documentKey}`}
           workerSession={doc.session}
           open={developStudioOpen}
           documentId={doc.document}
@@ -767,7 +772,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <ChannelsStudioDialog
-          key={checkpointKey(doc)}
+          key={`channels-studio:${documentKey}`}
           workerSession={doc.session}
           open={channelsStudioOpen !== false}
           initialTab={channelsStudioOpen === "blendif" ? "blendif" : "channels"}
@@ -794,7 +799,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <ProceduralStudioDialog
-          key={checkpointKey(doc)}
+          key={`procedural-studio:${documentKey}`}
           workerSession={doc.session}
           open={proceduralStudioOpen !== false}
           initialTab={proceduralStudioOpen === "halftone" ? "halftone" : "mesh"}
@@ -832,7 +837,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <RelightStudioDialog
-          key={checkpointKey(doc)}
+          key={`relight-studio:${documentKey}`}
           workerSession={doc.session}
           open={relightOpen}
           documentId={doc.document}
@@ -850,7 +855,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <AutoPolishDialog
-          key={checkpointKey(doc)}
+          key={`auto-polish:${documentKey}`}
           workerSession={doc.session}
           open={autoPolishOpen}
           documentId={doc.document}
@@ -865,7 +870,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
       {doc?.session && (
         <NodeGraphDialog
           onProtocolFailure={handleProtocolFailure}
-          key={checkpointKey(doc)}
+          key={`node-graph:${documentKey}`}
           workerSession={doc.session}
           open={nodeGraphOpen}
           documentId={doc.document}
@@ -893,7 +898,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <SmartMockupDialog
-          key={checkpointKey(doc)}
+          key={`smart-mockup:${documentKey}`}
           workerSession={doc.session}
           open={smartMockupOpen}
           documentId={doc.document}
@@ -924,7 +929,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc && (
         <AnimationStudioDialog
-          key={checkpointKey(doc)}
+          key={`animation-studio:${documentKey}`}
           open={animationOpen}
           doc={doc}
           activeLayer={activeLayer}
@@ -967,7 +972,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <CreativeFxPluginDialog
-          key={checkpointKey(doc)}
+          key={`creative-fx-plugin:${documentKey}`}
           workerSession={doc.session}
           open={creativeFxOpen}
           documentId={doc.document}
@@ -1260,15 +1265,18 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       <AgentHubDialog
         open={agentHubOpen}
+        server={agentServer}
+        onPortStarted={(port) => {
+          if (port !== agentServer.preferredPort) updatePrefs(p => ({ ...p, agentMcpPort: port }));
+        }}
         initialTab={agentHubTab}
-        key={doc ? checkpointKey(doc) : worker?.session ?? ""}
+        key={`agent-hub:${documentKey}`}
         workerSession={doc?.session ?? worker?.session ?? ""}
         documentId={doc?.document ?? null}
         incarnation={doc?.incarnation ?? null}
         autoStartMcp={prefs.autoStartAgentMcp ?? false}
         onToggleAutoStartMcp={(enabled) => {
           updatePrefs((p) => ({ ...p, autoStartAgentMcp: enabled }));
-          if (enabled) void agentServerStart().catch(() => {});
         }}
         isRecordingSkill={isRecordingSkill}
         recordedSteps={recordedSteps}
@@ -1282,7 +1290,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc?.session && (
         <VariantContactSheetDialog
-          key={checkpointKey(doc)}
+          key={`variant-contact-sheet:${documentKey}`}
           workerSession={doc.session}
           open={variantSheetOpen}
           documentId={doc.document}
@@ -1311,7 +1319,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
       {toolProps && activeLayer && studioTool==="layer.placement" && <SmartPlacement {...toolProps} layer={activeLayer}/>}
       {studioTool==="file.versions"&&<LocalVersions doc={doc} close={closeStudio} busy={busyCmd}
         restore={(path,versionLabel)=>openAnyPath(path,{versionLabel})}/>}
-      {toolProps && studioTool==="file.assets"&&<AssetLibrary key={checkpointKey(toolProps.doc)} {...toolProps}/>}
+      {toolProps && studioTool==="file.assets"&&<AssetLibrary key={`assets:${checkpointKey(toolProps.doc)}`} {...toolProps}/>}
       {toolProps && studioTool==="file.webSlices" && <Slices {...toolProps}/>}
       {toolProps && studioTool==="file.photoshop" && <PhotoshopHandoff {...toolProps} openPaths={openPaths}/>}
       {toolProps && studioTool==="file.movie" && <Movie {...toolProps}/>}
@@ -1335,7 +1343,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
           }} />
       )}
       {doc && workflowAction === "web" && (
-        <SaveForWebDialog key={checkpointKey(doc) + "/" + doc.revision} documentColors={paletteColors?.length ?? 0}
+        <SaveForWebDialog key={`save-for-web:${documentKey}/${doc.revision}`} documentColors={paletteColors?.length ?? 0}
           busy={busyCmd} onClose={closeWorkflow} onPreview={previewWeb}
           onExport={async (web) => {
             if (await handleExportImage({ format: "png8", quality: 90, matteHex: web.matteHex, bitDepth: 8, web })) closeWorkflow();
@@ -1346,7 +1354,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
           onApply={(colors) => runWorkflowEdit("image.setColorTable", { colors })} />
       )}
       {doc && activeLayer && workflowAction === "contentScale" && (
-        <ContentScaleDialog key={checkpointKey(doc) + activeLayer.id} doc={doc} layer={activeLayer}
+        <ContentScaleDialog key={`content-scale:${documentKey}/${activeLayer.id}`} doc={doc} layer={activeLayer}
           busy={busyCmd} onClose={closeWorkflow} onApply={args => retargetLayer("scale", args)} />
       )}
       {doc && workflowAction && workflowAction !== "contentScale" && workflowAction !== "table" && workflowAction !== "web" && (
@@ -1361,7 +1369,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
 
       {doc && indexedOpen && (
         <IndexedColorDialog
-          key={checkpointKey(doc)}
+          key={`indexed-color:${documentKey}`}
           doc={doc}
           busy={busyCmd}
           onClose={() => setIndexedTarget(null)}

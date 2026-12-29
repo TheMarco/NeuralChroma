@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { useAgentServer } from "../useAgentServer";
 import {
   ArrowsClockwise,
   Check,
@@ -19,7 +20,6 @@ import {
 } from "@phosphor-icons/react";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
-  AgentServerStatus,
   DocumentSnapshot,
   ProvenanceEntry,
   RecordedSkillStep,
@@ -33,9 +33,6 @@ import {
   agentRunSkill,
   agentSaveSkill,
   agentServerRotateToken,
-  agentServerStart,
-  agentServerStatus,
-  agentServerStop,
 } from "../protocol";
 
 export type AgentHubTab = "mcp" | "skills" | "provenance";
@@ -46,6 +43,8 @@ interface AgentHubDialogProps {
   workerSession: string;
   documentId: string | null;
   incarnation: number | null;
+  server: ReturnType<typeof useAgentServer>;
+  onPortStarted: (port: number) => void;
   autoStartMcp?: boolean;
   onToggleAutoStartMcp?: (enabled: boolean) => void;
   isRecordingSkill: boolean;
@@ -76,7 +75,7 @@ const CORE_MCP_TOOLS = [
   { name: "neuralchroma_select_and_mask", desc: "Rect/ellipse/lasso/layer-alpha/all/clear/invert selections + subject/sky/bg masks" },
   { name: "neuralchroma_undo_redo", desc: "Undo or redo 1–20 steps with live GUI sync" },
   { name: "neuralchroma_sample_and_histogram", desc: "Sample pixel RGBA/hex + compute RGB/luminance histogram" },
-  { name: "neuralchroma_describe_command", desc: "100% schemas & examples for all 120 native GIMP commands + 4 Vision shortcuts" },
+  { name: "neuralchroma_describe_command", desc: "Schemas and examples for 174 native commands and 4 Vision shortcuts" },
   { name: "neuralchroma_export_preview", desc: "Return inline PNG/JPEG preview (sandboxed, zero FS write)" },
   { name: "neuralchroma_scene_graph", desc: "Compact JSON scene graph of layers, bounds, masks, text & filters" },
   { name: "neuralchroma_render_annotated", desc: "Set-of-Mark annotated preview PNG with numbered layer boxes" },
@@ -84,7 +83,7 @@ const CORE_MCP_TOOLS = [
   { name: "neuralchroma_visual_diff", desc: "Execute steps & return Before|After PNG + changed-pixel %" },
   { name: "neuralchroma_vision_action", desc: "Apple Neural Engine / Metal (lift-subject, select-sky, super-res)" },
   { name: "neuralchroma_semantic_mask", desc: "Ground normalized [x,y,w,h] object box onto foreground matte" },
-  { name: "neuralchroma_list_commands", desc: "Full 120-command engine inventory" },
+  { name: "neuralchroma_list_commands", desc: "List native commands and their permissions" },
   { name: "neuralchroma_provenance_report", desc: "C2PA-style edit & AI provenance ledger" },
 ];
 
@@ -109,6 +108,8 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   workerSession,
   documentId,
   incarnation,
+  server,
+  onPortStarted,
   autoStartMcp = false,
   onToggleAutoStartMcp,
   isRecordingSkill,
@@ -120,8 +121,9 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [tab, setTab] = useState<AgentHubTab>(initialTab);
-  const [status, setStatus] = useState<AgentServerStatus | null>(null);
-  const [portInput, setPortInput] = useState("47321");
+  const { status, pending, failure, refresh } = server;
+  const [portDraft, setPortDraft] = useState<string | null>(null);
+  const portInput = status?.running ? String(status.port) : portDraft ?? String(failure?.port ?? server.preferredPort);
   const [transportMode, setTransportMode] = useState<"stdio" | "http">("stdio");
   const [skills, setSkills] = useState<SavedAgentSkill[]>([]);
   const [provenance, setProvenance] = useState<ProvenanceEntry[]>([]);
@@ -138,39 +140,47 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   const [somPreviewB64, setSomPreviewB64] = useState<string | null>(null);
   const [somLegendCount, setSomLegendCount] = useState<number>(0);
 
-  const refreshAll = async () => {
+  const refreshAll = useCallback(async () => {
+    void refresh();
     try {
-      const [st, sk, prov] = await Promise.all([
-        agentServerStatus(),
+      const [sk, prov] = await Promise.all([
         agentListSkills(),
         agentListProvenance(workerSession, documentId, incarnation),
       ]);
-      setStatus(st);
-      setPortInput(String(st.port || 47321));
       setSkills(sk);
       setProvenance(prov);
     } catch {
       // Browser preview fallback
     }
-  };
+  }, [workerSession, documentId, incarnation, refresh]);
 
   useEffect(() => {
     const el = dialogRef.current;
-    if (!el) return;
-    if (open) {
-      setTab(initialTab);
-      setBanner(null);
-      setSomPreviewB64(null);
-      if (!el.open) el.showModal();
-      void refreshAll();
-    } else if (el.open) {
-      el.close();
-    }
-  }, [open, initialTab, workerSession, documentId, incarnation]);
+    if (!open || !el) return;
+    setTab(initialTab);
+    setPortDraft(null);
+    setBanner(null);
+    setSomPreviewB64(null);
+    if (!el.open) el.showModal();
+    void refreshAll();
+  }, [open, initialTab, refreshAll]);
 
   if (!open) return null;
 
-  const endpoint = status?.endpoint ?? `http://127.0.0.1:${portInput || "47321"}/mcp`;
+  const dismiss = () => {
+    // Let the browser restore focus before React removes the dialog.
+    dialogRef.current?.close();
+    onClose();
+  };
+
+  const port = Number(portInput);
+  const validPort = /^\d+$/.test(portInput) && port >= 1024 && port <= 65535;
+  const conflict = Boolean(failure?.port);
+  const stateLabel = pending === "start" ? "STARTING…" : pending === "stop" ? "STOPPING…"
+    : status?.running ? "LISTENING (127.0.0.1)"
+    : failure?.port === port ? "PORT IN USE"
+    : status ? "STOPPED" : failure ? "UNAVAILABLE" : "CHECKING…";
+  const endpoint = status?.running ? status.endpoint : `http://127.0.0.1:${server.preferredPort}/mcp`;
   const authToken = status?.authToken ?? "<start-server-to-reveal-token>";
   const binaryPath = status?.binaryPath || "/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma";
 
@@ -223,8 +233,8 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
     setBusy(true);
     setBanner(null);
     try {
-      const next = await agentServerRotateToken();
-      setStatus(next);
+      await agentServerRotateToken();
+      await refresh();
       setBanner({
         kind: "ok",
         text: "Rotated persistent Keychain bearer token live! Clients using --mcp-stdio pick up the new token automatically.",
@@ -250,24 +260,15 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
   };
 
   const handleToggleServer = async () => {
-    setBusy(true);
     setBanner(null);
-    try {
-      if (status?.running) {
-        const next = await agentServerStop();
-        setStatus(next);
-        setBanner({ kind: "ok", text: "NeuralChroma Local MCP Server stopped." });
-      } else {
-        const port = Math.max(1024, Math.min(65535, Number(portInput) || 47321));
-        const next = await agentServerStart(port);
-        setStatus(next);
-        setBanner({ kind: "ok", text: `Live MCP Server listening on ${next.endpoint} (127.0.0.1 loopback only).` });
-      }
-    } catch (e) {
-      setBanner({ kind: "err", text: String(e) });
-    } finally {
-      setBusy(false);
-    }
+    const next = status?.running ? await server.change("stop") : await server.change("start", port);
+    if (!next) return;
+    if (next.running) onPortStarted(next.port);
+    setPortDraft(null);
+    setBanner({
+      kind: "ok",
+      text: next.running ? `Live MCP Server listening on ${next.endpoint} (127.0.0.1 loopback only).` : "NeuralChroma Local MCP Server stopped.",
+    });
   };
 
   const handleTestSomPreview = async () => {
@@ -386,7 +387,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       aria-labelledby="agent-hub-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        dismiss();
       }}
     >
       <div className="dialog-header">
@@ -394,7 +395,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
           <PlugsConnected size={18} weight="duotone" aria-hidden="true" />
           NeuralChroma Agent Hub · Local MCP Server, Macro Skills &amp; Provenance
         </h2>
-        <button type="button" className="icon-btn" aria-label="Close Agent Hub" onClick={onClose}>
+        <button type="button" className="icon-btn" aria-label="Close Agent Hub" onClick={dismiss}>
           <X size={15} aria-hidden="true" />
         </button>
       </div>
@@ -446,14 +447,17 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
 
         {tab === "mcp" && (
           <>
+            {failure && (
+              <div className="agent-alert is-error" role="alert">{failure.message}</div>
+            )}
             <div className="enhance-card" style={{ gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                 <div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className={`agent-status-pill ${status?.running ? "is-live" : ""}`}>
-                      {status?.running ? "LISTENING (127.0.0.1)" : "STOPPED"}
+                    <span className={`agent-status-pill ${status?.running ? "is-live" : ""}`} role="status">
+                      {stateLabel}
                     </span>
-                    <code style={{ fontSize: 12 }}>{endpoint}</code>
+                    {status?.running && <code style={{ fontSize: 12 }}>{endpoint}</code>}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>
                     External coding &amp; AI agents (Claude Code, Codex, Cursor, Antigravity) can inspect your open canvas, run batch GIMP commands, and watch live canvas updates in real time.
@@ -466,26 +470,28 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                       className="text-input"
                       style={{ width: 72 }}
                       value={portInput}
-                      disabled={status?.running}
-                      onChange={(e) => setPortInput(e.target.value)}
+                      disabled={status?.running || !!pending}
+                      aria-invalid={!validPort}
+                      onChange={(e) => setPortDraft(e.target.value)}
                     />
                   </label>
                   <button
                     type="button"
                     className={`btn ${status?.running ? "btn-secondary" : "btn-primary"}`}
-                    disabled={busy}
+                    disabled={busy || !!pending || (!status?.running && (!validPort || (!status && !failure)))}
                     onClick={() => void handleToggleServer()}
                   >
-                    {status?.running ? "Stop Server" : "Start Live MCP Server"}
+                    {status?.running ? "Stop Server" : failure?.port === port ? "Retry Start" : "Start Live MCP Server"}
                   </button>
                 </div>
               </div>
 
+              {!validPort && <div role="alert">Enter a port from 1024 to 65535.</div>}
               <div className="agent-stats-row">
                 <div><strong>Requests:</strong> {status?.requestCount ?? 0}</div>
                 <div><strong>Tools:</strong> {CORE_MCP_TOOLS.length + skills.length} ({skills.length} skills)</div>
                 <div><strong>Resources / Prompts:</strong> {MCP_RESOURCES.length} / {MCP_PROMPTS.length}</div>
-                <div><strong>Active Canvas:</strong> {documentId ? "Synced Live" : "Ready (agent can create)"}</div>
+                <div><strong>Active Canvas:</strong> {!status?.running ? "Offline" : documentId ? "Synced Live" : "Ready (agent can create)"}</div>
               </div>
 
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
@@ -505,7 +511,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                   <button
                     type="button"
                     className="btn btn-secondary btn-xs"
-                    disabled={busy}
+                    disabled={busy || !!pending || conflict}
                     onClick={() => void handleRotateToken()}
                     title="Generate a fresh 256-bit bearer token in OS Keychain immediately"
                   >
@@ -515,7 +521,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
               </div>
             </div>
 
-            <div className="enhance-card" style={{ gap: 8 }}>
+            {!conflict && !pending && <div className="enhance-card" style={{ gap: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                 <div>
                   <strong style={{ fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -588,7 +594,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
                 </button>
               </div>
               <pre className="agent-code-pre">{transportMode === "stdio" ? stdioConfig : httpConfig}</pre>
-            </div>
+            </div>}
 
             <div className="enhance-card" style={{ gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -790,7 +796,7 @@ export const AgentHubDialog: React.FC<AgentHubDialogProps> = ({
       </div>
 
       <div className="dialog-footer">
-        <button type="button" className="btn btn-secondary" onClick={onClose}>
+        <button type="button" className="btn btn-secondary" onClick={dismiss}>
           Close
         </button>
       </div>

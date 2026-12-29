@@ -670,6 +670,7 @@ export interface WorkspacePrefs {
   layoutLocked?: boolean;
   autoExpandLayer?: boolean;
   autoStartAgentMcp?: boolean;
+  agentMcpPort?: number;
   autoCheckUpdates?: boolean;
   autoInstallUpdates?: boolean;
   showLayerBoundary: boolean;

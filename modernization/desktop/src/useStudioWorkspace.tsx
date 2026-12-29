@@ -42,7 +42,6 @@ import {
   WorkerStatus,
   WorkspacePrefs,
   WorkspacePreset,
-  agentServerStart,
   agentSetActiveDoc,
   captureMacosLayeredWindows,
   checkForUpdates,
@@ -8444,15 +8443,6 @@ export function useStudioWorkspace() {
       activeLayer?.id ?? null
     ).catch(() => {});
   }, [doc?.session, doc?.document, doc?.incarnation, activeLayer?.id]);
-
-  // Auto-start Local MCP Server on launch when user enabled autoStartAgentMcp
-  const autoStartMcpTriggeredRef = useRef(false);
-  useEffect(() => {
-    if (prefs.autoStartAgentMcp && !autoStartMcpTriggeredRef.current) {
-      autoStartMcpTriggeredRef.current = true;
-      void agentServerStart().catch(() => {});
-    }
-  }, [prefs.autoStartAgentMcp]);
 
   // Record error banners automatically into the anonymized diagnostic buffer
   useEffect(() => {

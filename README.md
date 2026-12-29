@@ -15,6 +15,8 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 
 ## What’s new in NeuralChroma 1.7
 
+**1.7.3** fixes dialogs that could stay open after a document update. Agent Hub now reports port conflicts when the local MCP server starts, offers a retry, and remembers the last port that worked. If another copy of NeuralChroma is using the port, quit that copy before retrying.
+
 **1.7.2** keeps redo history intact when an edit changes nothing, improves mask and Smart Object alignment after transforms, and prevents accidental overwrites when exporting selected layers. It also fixes text replacement for styled text and emoji.
 
 Press **F1** and choose **What’s new in 1.7** to open the new task guide. The [offline manual](docs/manual/index.html) and [illustrated text version](docs/manual/MANUAL.md#everyday) include the same instructions.
@@ -173,7 +175,7 @@ meson test -C _build-ref --suite modernization
 bash modernization/packaging/build_macos_release.sh _build-ref
 ```
 
-Release artifacts (`NeuralChroma-1.7.2-macos-arm64.dmg`, `NeuralChroma-1.7.2-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
+Release artifacts (`NeuralChroma-1.7.3-macos-arm64.dmg`, `NeuralChroma-1.7.3-macos-arm64.tar.gz`, `SHA256SUMS.txt`, and `RELEASE_BOM.json`) are generated in `_build-ref/release/`.
 
 Under **Help → Check for Updates…**, you can turn off background installation, disable checks entirely or skip a release. By default NeuralChroma checks GitHub Releases three seconds after launch and every six hours while open. It sends no telemetry or unique identifiers. When a signed update is available, the app downloads the signature and package over HTTPS. Your OS may request permission. See [release signing and distribution](modernization/packaging/AUTOMATIC_UPDATES.md) for maintainer setup.
 

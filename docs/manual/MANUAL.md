@@ -2,7 +2,7 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Version 1.7.2 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
+> **Version 1.7.3 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
 >
 > Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
@@ -1124,7 +1124,13 @@ Whether an AI agent operates NeuralChroma visually via screenshots or programmat
 
 **Zero-config 1-click setup for Claude Desktop, Claude Code, Cursor, Windsurf, Codex & Antigravity via native --mcp-stdio, with session-bound document isolation, 29 Photoshop/vector/SVG/multi-doc tools, 100% command schema coverage, live Resources, and Prompts.**
 
-Open Filter → Agent Hub, Local MCP Server & Skills… to enable NeuralChroma's built-in loopback MCP Server (`http://127.0.0.1:47321/mcp`, with optional Auto-Start on Launch). Your CSPRNG 256-bit Bearer token is persisted securely in your OS Keychain (failing closed if Keychain is unavailable on cold start, and rotatable live with one click via Rotate Token) so agent configs never break when you restart NeuralChroma.
+Open Filter → Agent Hub, Local MCP Server & Skills… and select Local MCP Server. Click Start Live MCP Server or enable Auto-start to start it whenever NeuralChroma launches. Check for LISTENING in the copy you want agents to control. The default address is `http://127.0.0.1:47321/mcp`.
+
+If you see PORT IN USE, another process has the port. Check for another copy of NeuralChroma, including older builds. Save any work there, quit that copy, then click Retry Start in this copy. You can also enter a free port from 1024 to 65535 and click Start Live MCP Server. Auto-start remembers the last port that worked. Update direct HTTP clients if you change the port.
+
+Use Close, the X or Escape to dismiss Agent Hub. Closing the dialog leaves the server running. Click Stop Server to stop it for this session. Clear Auto-start to keep it off on the next launch.
+
+The server uses a persistent bearer token. Use Rotate Token to replace it. If you use direct HTTP, update the token in your clients after rotating it.
 
 Zero-Token `--mcp-stdio` Bridge, Session Isolation & 1-Click Setup: Click Install Claude Desktop, Install Cursor, Install Windsurf, or Install Antigravity — or copy the one-line `claude mcp add` / `codex mcp add` CLI command. NeuralChroma's native `--mcp-stdio` flag (exposed cleanly via `/Applications/NeuralChroma.app/Contents/MacOS/neuralchroma --mcp-stdio` and on PATH via Homebrew) automatically discovers your active port and OS Keychain token without pasting secrets into config files. Every external MCP session stays bound to its target document and live worker session (so clicking another tab never misroutes agent edits, and agents cannot undo your own manual edits).
 

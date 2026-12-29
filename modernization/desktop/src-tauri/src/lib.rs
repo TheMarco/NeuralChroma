@@ -8221,22 +8221,13 @@ fn agent_server_start(
     app: AppHandle,
     state: State<'_, AppState>,
     port: Option<u16>,
-) -> Result<agent_server::AgentServerStatus, String> {
+) -> Result<agent_server::AgentServerStatus, agent_server::AgentStartError> {
     let cfg_dir = resolve_config_dir(&app);
     state.agent.set_config_dir(cfg_dir.clone());
-    if state.agent.running.load(std::sync::atomic::Ordering::SeqCst) {
-        return Ok(state.agent.status());
-    }
-    state.agent.ensure_persistent_token(&cfg_dir)?;
     let listen_port = port.unwrap_or(47321).max(1024);
-    if let Ok(mut p) = state.agent.port.lock() {
-        *p = listen_port;
-    }
     let app_clone = app.clone();
     let worker_clone = Arc::clone(&state.worker);
     let agent_clone = Arc::clone(&state.agent);
-    let running_flag = Arc::clone(&state.agent.running);
-    let token_arc = Arc::clone(&state.agent.token);
     let cfg_for_handler = cfg_dir.clone();
     let handler = Arc::new(move |method: &str, path: &str, body: &str, session: Option<&str>| {
         handle_neuralchroma_mcp_rpc(
@@ -8244,19 +8235,13 @@ fn agent_server_start(
             &worker_clone, &agent_clone, &cfg_for_handler,
             method, path, body, session)
     });
-    agent_server::spawn_mcp_http_server(listen_port, running_flag, token_arc, handler)?;
-    state.agent.write_connection_meta(&cfg_dir, listen_port, true);
+    state.agent.start_http(&cfg_dir, listen_port, handler)?;
     Ok(state.agent.status())
 }
 
 #[tauri::command]
 fn agent_server_stop(app: AppHandle, state: State<'_, AppState>) -> agent_server::AgentServerStatus {
-    state
-        .agent
-        .running
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let port = state.agent.port.lock().map(|g| *g).unwrap_or(47321);
-    state.agent.write_connection_meta(&resolve_config_dir(&app), port, false);
+    state.agent.stop_http(&resolve_config_dir(&app));
     state.agent.status()
 }
 
@@ -8283,7 +8268,11 @@ fn agent_install_mcp_client(
     if transport.as_deref() == Some("http") {
         state.agent.ensure_persistent_token(&cfg_dir)?;
     }
-    let st = state.agent.status();
+    let mut st = state.agent.status();
+    if !st.running && transport.as_deref() == Some("http") {
+        let port = load_prefs(&cfg_dir).agent_mcp_port;
+        st.endpoint = format!("http://127.0.0.1:{port}/mcp");
+    }
     let target_path = agent_server::resolve_mcp_client_config_path(&client)?;
     let mode = transport.unwrap_or_else(|| "stdio".to_string());
     agent_server::install_mcp_client_config_at(

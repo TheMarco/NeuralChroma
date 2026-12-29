@@ -227,9 +227,30 @@ struct McpSessionState {
     document: Option<(String, u64)>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum AgentStartError {
+    PortInUse {
+        #[serde(rename = "portInUse")]
+        port: u16,
+    },
+    Message(String),
+}
+
+impl From<String> for AgentStartError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+struct AgentListener {
+    port: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
 pub struct AgentServerManager {
     pub config_dir: Mutex<PathBuf>,
-    pub port: Mutex<u16>,
+    listener: Mutex<AgentListener>,
     pub token: Arc<Mutex<Option<String>>>,
     pub token_persisted: AtomicBool,
     pub running: Arc<AtomicBool>,
@@ -247,7 +268,7 @@ impl AgentServerManager {
     pub fn new() -> Self {
         Self {
             config_dir: Mutex::new(std::env::temp_dir().join("neuralchroma-agent")),
-            port: Mutex::new(47321),
+            listener: Mutex::new(AgentListener { port: 47321, thread: None }),
             token: Arc::new(Mutex::new(None)),
             token_persisted: AtomicBool::new(false),
             running: Arc::new(AtomicBool::new(false)),
@@ -318,7 +339,39 @@ impl AgentServerManager {
         Ok(fresh)
     }
 
-    pub fn write_connection_meta(&self, config_dir: &Path, port: u16, running: bool) {
+    pub fn start_http<F>(&self, config_dir: &Path, port: u16, handler: Arc<F>) -> Result<(), AgentStartError>
+    where
+        F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String) + Send + Sync + 'static,
+    {
+        let mut listener = self.listener.lock().map_err(|_| "MCP listener lock poisoned".to_string())?;
+        if self.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.ensure_persistent_token(config_dir)?;
+        let thread = spawn_mcp_http_server(port, self.running.clone(), self.token.clone(), handler)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::AddrInUse => AgentStartError::PortInUse { port },
+                _ => AgentStartError::Message(format!("Could not start the local MCP server on port {port}. {err}")),
+            })?;
+        listener.port = port;
+        listener.thread = Some(thread);
+        self.write_connection_meta(config_dir, port, true);
+        Ok(())
+    }
+
+    pub fn stop_http(&self, config_dir: &Path) {
+        if let Ok(mut listener) = self.listener.lock() {
+            if let Some(thread) = listener.thread.take() {
+                self.running.store(false, Ordering::SeqCst);
+                // Wait for the nonblocking accept loop to release the socket
+                // before an immediate restart can reuse the same port.
+                let _ = thread.join();
+                self.write_connection_meta(config_dir, listener.port, false);
+            }
+        }
+    }
+
+    fn write_connection_meta(&self, config_dir: &Path, port: u16, running: bool) {
         let _ = std::fs::create_dir_all(config_dir);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -564,7 +617,7 @@ impl AgentServerManager {
     }
 
     pub fn status(&self) -> AgentServerStatus {
-        let port = self.port.lock().map(|g| *g).unwrap_or(47321);
+        let port = self.listener.lock().map(|g| g.port).unwrap_or(47321);
         let token = self.auth_token();
         let count = self.request_count.lock().map(|g| *g).unwrap_or(0);
         let (doc, active_layer_id) = self.active_doc.lock().ok()
@@ -2041,6 +2094,21 @@ pub fn validate_external_agent_path(path: &str) -> Result<PathBuf, String> {
     Ok(pb)
 }
 
+fn bind_mcp_listener(port: u16) -> std::io::Result<TcpListener> {
+    // A listener that just exited can briefly keep the address occupied.
+    // Retry only this port, and bound the total delay on the UI thread.
+    let address = ("127.0.0.1", port);
+    for delay_ms in [5, 15, 30] {
+        match TcpListener::bind(address) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    TcpListener::bind(address)
+}
+
 /// Minimal, zero-dependency HTTP/1.1 Streamable MCP transport bound strictly to 127.0.0.1
 /// with mandatory Bearer token authentication (supporting live token rotation!), Host validation, and strict Origin rejection.
 pub fn spawn_mcp_http_server<F>(
@@ -2048,23 +2116,20 @@ pub fn spawn_mcp_http_server<F>(
     running: Arc<AtomicBool>,
     expected_token: Arc<Mutex<Option<String>>>,
     handler: Arc<F>,
-) -> Result<(), String>
+) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: Fn(&str, &str, &str, Option<&str>) -> (u16, String, String) + Send + Sync + 'static,
 {
-    if expected_token.lock().map_err(|_| "MCP token lock poisoned")?
+    if expected_token.lock().map_err(|_| std::io::Error::other("MCP token lock poisoned"))?
         .as_deref().unwrap_or_default().is_empty()
     {
-        return Err("MCP authentication token unavailable".into());
+        return Err(std::io::Error::other("MCP authentication token unavailable"));
     }
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("Failed binding NeuralChroma MCP Server on 127.0.0.1:{port}: {e}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+    let listener = bind_mcp_listener(port)?;
+    listener.set_nonblocking(true)?;
     running.store(true, Ordering::SeqCst);
 
-    std::thread::spawn(move || {
+    Ok(std::thread::spawn(move || {
         while running.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -2080,8 +2145,9 @@ where
                 Err(_) => break,
             }
         }
-    });
-    Ok(())
+        drop(listener);
+        running.store(false, Ordering::SeqCst);
+    }))
 }
 
 fn handle_http_conn<F>(
@@ -2945,6 +3011,40 @@ mod tests {
     }
 
     #[test]
+    fn mcp_port_conflict_then_retry_and_immediate_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONNECTION_META_FILE);
+        let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let previous = json!({"running":true, "port":port, "pid":123}).to_string();
+        std::fs::write(&path, &previous).unwrap();
+
+        let mgr = AgentServerManager::new();
+        mgr.set_config_dir(dir.path().to_owned());
+        *mgr.token.lock().unwrap() = Some("in-memory-test-only".into());
+        let start = || mgr.start_http(dir.path(), port, Arc::new(
+            |_: &str, _: &str, _: &str, _: Option<&str>| (200, "text/plain".into(), String::new()),
+        ));
+        let err = start().unwrap_err();
+        assert_eq!(serde_json::to_value(err).unwrap(), json!({"portInUse":port}));
+        assert!(!mgr.status().running);
+        mgr.stop_http(dir.path());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), previous);
+        drop(other);
+
+        for _ in 0..2 {
+            start().unwrap();
+            start().unwrap();
+            assert!(mgr.status().running);
+            assert_eq!(mgr.status().port, port);
+            assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
+            mgr.stop_http(dir.path());
+            assert!(!mgr.status().running);
+        }
+        assert!(bind_mcp_listener(port).is_ok());
+    }
+
+    #[test]
     fn mcp_token_cold_start_refuses_http_without_randomness() {
         let mgr = AgentServerManager::new();
         assert!(mgr.token.lock().unwrap().is_none());
@@ -2955,7 +3055,7 @@ mod tests {
             mgr.token.clone(),
             Arc::new(|_: &str, _: &str, _: &str, _: Option<&str>| unreachable!()),
         );
-        assert!(result.unwrap_err().contains("token unavailable"));
+        assert!(result.unwrap_err().to_string().contains("token unavailable"));
         assert!(!mgr.running.load(Ordering::SeqCst));
     }
 

@@ -76,6 +76,7 @@ pub struct WorkspacePrefs {
     pub auto_expand_layer: bool,
     #[serde(default)]
     pub auto_start_agent_mcp: bool,
+    pub agent_mcp_port: u16,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     #[serde(default = "default_auto_check_updates")]
@@ -102,6 +103,7 @@ impl Default for WorkspacePrefs {
             layout_locked: false,
             auto_expand_layer: true,
             auto_start_agent_mcp: false,
+            agent_mcp_port: 47321,
             auto_check_updates: default_auto_check_updates(),
             auto_install_updates: default_auto_check_updates(),
             show_layer_boundary: false,
@@ -117,6 +119,9 @@ impl Default for WorkspacePrefs {
 
 impl WorkspacePrefs {
     pub fn sanitized(mut self) -> Self {
+        if self.agent_mcp_port < 1024 {
+            self.agent_mcp_port = 47321;
+        }
         if cfg!(feature = "workday") {
             self.auto_check_updates = false;
             self.auto_install_updates = false;
@@ -324,6 +329,7 @@ mod tests {
         p.show_layer_boundary = true;
         p.inspector_width = 999;
         p.properties_split_pct = 5;
+        p.agent_mcp_port = 51782;
         let saved = save_prefs(&dir, p).expect("save prefs");
         assert_eq!(saved.schema_version, 1);
         assert_eq!(saved.theme, "dark");
@@ -333,6 +339,7 @@ mod tests {
 
         let loaded = load_prefs(&dir);
         assert!(loaded.show_layer_boundary);
+        assert_eq!(loaded.agent_mcp_port, 51782);
         assert_eq!(loaded.inspector_width, 480);
         assert_eq!(loaded.properties_split_pct, 22);
         let _ = fs::remove_dir_all(&dir);
@@ -364,6 +371,7 @@ mod tests {
         let migrated = load_prefs(&dir);
         assert_eq!(migrated.schema_version, 1);
         assert!(!migrated.show_layer_boundary);
+        assert_eq!(migrated.agent_mcp_port, 47321);
         assert_eq!(migrated.theme, "light");
         assert_eq!(migrated.locale, "system");
         assert_eq!(migrated.inspector_width, 360);
