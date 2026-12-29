@@ -19,7 +19,7 @@ Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesig
 
 Press **F1** and choose **What’s new in 1.7** to open the new task guide. The [offline manual](docs/manual/index.html) and [illustrated text version](docs/manual/MANUAL.md#everyday) include the same instructions.
 
-[Explore 30 everyday editing workflows](https://themarco.github.io/NeuralChroma/manual/#everyday) in [NeuralChroma 1.7.1](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.1). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
+[Explore 30 everyday editing workflows](https://themarco.github.io/NeuralChroma/manual/#everyday) in [NeuralChroma 1.7.2](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.2). Retouch a photo on a blank layer, straighten the horizon, compare a second view and export just the layers you select. Find and Replace Text updates editable type layers in one undo step.
 
 **Save As** switches to the new XCF. **Save Copy** keeps you in the current file. Close All saves Smart Object contents before their parent projects.
 
