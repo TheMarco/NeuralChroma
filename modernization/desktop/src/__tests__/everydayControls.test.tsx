@@ -2,8 +2,12 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
-import { CloseTabs } from "../components/EverydayDialogs";
+import { ExportDialog } from "../components/ExportDialog";
+import type { DocumentSnapshot } from "../protocol";
+import { CloseTabs, LayerActions } from "../components/EverydayDialogs";
 import { CropRatio } from "../components/EverydayTools";
+import { useEveryday, type Guide } from "../useEveryday";
+import { MANUAL_CHAPTERS } from "../data/manualIndex";
 import { useStudioShortcuts } from "../useStudioShortcuts";
 import type { StudioCommands } from "../useStudioCommands";
 import type { StudioWorkspace } from "../useStudioWorkspace";
@@ -63,6 +67,125 @@ it("swaps proportions and remembers the last custom crop", () => {
   expect(change).toHaveBeenCalledExactlyOnceWith("5:4");
   expect(localStorage.getItem("nc.crop.ratio")).toBe("5:4");
   localStorage.removeItem("nc.crop.ratio");
+});
+
+it("remembers the source format for Export Again after overwriting an imported JPEG", async () => {
+  const overwrite = vi.fn().mockResolvedValue(true);
+  const doc = {
+    document: "a", imported: true, importedPath: "/images/scene.JPG", name: "scene.JPG",
+    precision: "u16-non-linear", width: 30, height: 40, layers: [],
+  } as unknown as DocumentSnapshot;
+  act(() => root.render(
+    <ExportDialog open doc={doc} onClose={vi.fn()} onExport={vi.fn()} onOverwriteOriginal={overwrite} />,
+  ));
+  expect(host.querySelector("select")!.value).toBe("png");
+  const button = Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Overwrite Source")!;
+  act(() => button.click());
+  expect(overwrite).not.toHaveBeenCalled();
+  await act(async () => button.click());
+  expect(overwrite).toHaveBeenCalledWith(expect.objectContaining({ format: "jpeg", bitDepth: 8 }));
+});
+
+it("prevents Export Again from replacing another tab's source under a Unicode alias", () => {
+  const w = {
+    doc: { name: "Edit" }, tabs: [{ snapshot: { importedPath: "/photos/Straße.png" } }],
+  } as unknown as StudioWorkspace;
+  const b = {
+    utility: "repeat",
+    everyday: { repeat: { request: { format: "png" }, format: "png", path: "/photos/STRASSE.png" } },
+  } as unknown as StudioCommands;
+  act(() => root.render(<LayerActions w={w} b={b} close={vi.fn()} />));
+  expect(host.querySelector<HTMLButtonElement>(".btn-primary")!.disabled).toBe(true);
+  expect(host.textContent).toContain("open source");
+});
+
+function tabTools(edit = async (_name: string, _args: Record<string, unknown>) => {}) {
+  const onError = vi.fn();
+  let view = { zoom: 2, panX: 12, panY: 21, viewRotationDeg: 0, viewMirroredX: false };
+  const ctrl = {
+    syncGuides: vi.fn(),
+    onGuidesChanged: undefined as ((lines: Guide[]) => void) | undefined,
+    getViewportSnapshot: () => view,
+    setViewportSnapshot: (next: typeof view) => { view = next; },
+    fitRegion: () => { view = { ...view, zoom: 8, panX: -35, panY: -60 }; },
+  };
+  const controllerRef = { current: ctrl };
+  const tabs = ["A", "B"].map((document, i) => ({
+    snapshot: {
+      document, incarnation: 1, guides: [{ axis: "v", pos: i + 1 }],
+      layers: [{ id: document, width: 2, height: 3, offsetX: 0, offsetY: 0 }],
+    },
+  }));
+  let tools!: ReturnType<typeof useEveryday>;
+  function Harness({ index }: { index: number }) {
+    const doc = tabs[index].snapshot;
+    tools = useEveryday({
+      doc, tabs, controllerRef, activeLayer: doc.layers[0], exportRecords: {}, toolSettings: {},
+    } as unknown as StudioWorkspace, edit, onError);
+    return null;
+  }
+  const show = (index: number) => act(() => root.render(<Harness index={index} />));
+  const command = (id: string) => tools.commands.find(c => c.id === id)!;
+  show(0);
+  return { ctrl, tabs, command, show, onError };
+}
+
+it("keeps Previous Zoom independent in each open document", () => {
+  const { ctrl, show, command } = tabTools();
+  const first = ctrl.getViewportSnapshot();
+  act(() => { command("view.zoomLayer").run(); });
+  const fitted = ctrl.getViewportSnapshot();
+  show(1);
+  expect(command("view.lastZoom").enabled).toBe(false);
+  ctrl.setViewportSnapshot({ ...first, zoom: 3 });
+  act(() => { command("view.zoomSelection").run(); });
+  show(0);
+  ctrl.setViewportSnapshot(fitted);
+  expect(command("view.lastZoom").enabled).toBe(true);
+  act(() => { command("view.lastZoom").run(); });
+  expect(ctrl.getViewportSnapshot()).toEqual(first);
+  act(() => { command("view.lastZoom").run(); });
+  expect(ctrl.getViewportSnapshot()).toEqual(fitted);
+});
+
+it("a rejected guide edit cannot replace the new tab's guides", async () => {
+  let reject!: (e: Error) => void;
+  const pending = new Promise<void>((_, fail) => { reject = fail; });
+  const { ctrl, tabs, show, onError } = tabTools(() => pending);
+  ctrl.onGuidesChanged!([{ axis: "v", pos: 14 }]);
+  show(1);
+  const failure = new Error("Cancelled edit");
+  await act(async () => { reject(failure); });
+  expect(onError).toHaveBeenCalledWith(failure);
+  expect(ctrl.syncGuides).toHaveBeenLastCalledWith(tabs[1].snapshot.guides);
+});
+
+it("the documented Inline Fill shortcut works on groups without ungrouping the artwork", () => {
+  const ungroup = vi.fn();
+  const open = vi.fn();
+  const scope = vi.fn();
+  const commands = { shortcutRef: { current: { remapped: new Map() } } } as unknown as StudioCommands;
+  function Harness() {
+    useStudioShortcuts({
+      toolSettings: { cropAspect: "free" }, prefs: {}, controllerRef: { current: null },
+      doc: { selection: { empty: false } }, activeLayer: { kind: "group", id: "folder" },
+      handleUngroupLayer: ungroup, setInlineAiOpen: open, setInlineAiScope: scope,
+    } as unknown as StudioWorkspace, commands);
+    return null;
+  }
+  act(() => root.render(<Harness />));
+  const shortcut = MANUAL_CHAPTERS.flatMap(chapter => chapter.sections)
+    .find(section => section.id === "inline-generative-fill-and-live-sketch")!.shortcut!;
+  const key = shortcut.slice(-1);
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", {
+      key, code: key === "/" ? "Slash" : "Key" + key,
+      metaKey: shortcut.includes("⌘"), shiftKey: shortcut.includes("⇧"),
+    }));
+  });
+  expect(ungroup).not.toHaveBeenCalled();
+  expect(scope).toHaveBeenCalledWith("selection");
+  expect(open).toHaveBeenCalledOnce();
 });
 
 it("holds the eraser temporarily, distinguishes taps and never triggers a custom tool while typing", () => {
@@ -139,6 +262,37 @@ it.each(["closeAll", "closeOthers"])("forwards only explicit discards to guarded
   });
   expect(handleCloseDoc).toHaveBeenCalledWith("untouched", expect.objectContaining({ forceDiscard: false }));
   expect(b.workflowError).not.toHaveBeenCalled();
+});
+
+it("does not carry a discard choice to an edit received during Close All", async () => {
+  const handleCloseDoc = vi.fn().mockResolvedValue(true);
+  const b = { utility: "closeAll", everyday: {}, workflowError: vi.fn() } as unknown as StudioCommands;
+  function render(revision: number) {
+    const tabs = [{
+      snapshot: { document: "doc", name: "Poster", revision, incarnation: 1, session: "s", dirty: true },
+    }];
+    const w = { tabs, tabsRef: { current: tabs }, activeTab: tabs[0], handleCloseDoc } as unknown as StudioWorkspace;
+    act(() => root.render(<CloseTabs w={w} b={b} close={() => {}} />));
+  }
+  render(3);
+  const choice = host.querySelector("select")!;
+  act(() => {
+    choice.value = "discard";
+    choice.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  render(4);
+  expect(host.querySelector("select")!.value).toBe("keep");
+  await act(async () => host.querySelector<HTMLButtonElement>(".btn-primary")!.click());
+  expect(handleCloseDoc).not.toHaveBeenCalled();
+  expect(b.workflowError).not.toHaveBeenCalled();
+});
+
+it("cannot turn Close Other Tabs into Close All when its target disappears", () => {
+  const tabs = [{ snapshot: { document: "A", name: "A", revision: 1, incarnation: 1, session: "s" } }];
+  const w = { tabs, tabsRef: { current: tabs }, activeTab: tabs[0] } as unknown as StudioWorkspace;
+  const b = { utility: "closeOthers", everyday: { keepTab: "missing" } } as unknown as StudioCommands;
+  act(() => root.render(<CloseTabs w={w} b={b} close={() => {}} />));
+  expect(host.querySelector<HTMLButtonElement>(".btn-primary")!.disabled).toBe(true);
 });
 
 it("keeps every ancestor of the chosen Smart Object even when another tab is active", async () => {

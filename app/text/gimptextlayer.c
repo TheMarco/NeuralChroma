@@ -335,18 +335,21 @@ gimp_text_layer_set_buffer (GimpDrawable        *drawable,
   is_rasterized = gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer));
 
   if (push_undo && ! is_rasterized)
-    gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
-                                 undo_desc);
+    {
+      /* Restoring editable text renders the glyphs. Save the rasterized
+       * flag first so undo swaps the transformed pixels into the redo
+       * buffer before that render can overwrite them. */
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
+                                   undo_desc);
+      gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
+    }
 
   GIMP_DRAWABLE_CLASS (parent_class)->set_buffer (drawable,
                                                   push_undo, undo_desc,
                                                   buffer, bounds);
 
   if (push_undo && ! is_rasterized)
-    {
-      gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), push_undo);
-      gimp_image_undo_group_end (image);
-    }
+    gimp_image_undo_group_end (image);
 }
 
 static void
@@ -365,17 +368,17 @@ gimp_text_layer_push_undo (GimpDrawable *drawable,
   is_rasterized = gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer));
 
   if (! is_rasterized)
-    gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE, undo_desc);
+    {
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE, undo_desc);
+      gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
+    }
 
   GIMP_DRAWABLE_CLASS (parent_class)->push_undo (drawable, undo_desc,
                                                  buffer,
                                                  x, y, width, height);
 
   if (! is_rasterized)
-    {
-      gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
-      gimp_image_undo_group_end (image);
-    }
+    gimp_image_undo_group_end (image);
 }
 
 static void

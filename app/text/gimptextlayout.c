@@ -644,6 +644,89 @@ gimp_text_layout_apply_tags (GimpTextLayout *layout,
   return result;
 }
 
+static gboolean
+gimp_text_layout_emoji_component (gunichar c)
+{
+  return (c == 0xfe0e || c == 0xfe0f || c == 0x200d || c == 0x20e3 ||
+          (c >= 0x1f1e6 && c <= 0x1f1ff) || (c >= 0x1f3fb && c <= 0x1f3ff) ||
+          (c >= 0xe0020 && c <= 0xe007f));
+}
+
+/* A style boundary inside an emoji can send an isolated variation
+ * selector to the font shaper or turn one glyph into several. Use the
+ * first character's style for the complete emoji during layout. Keep the
+ * original markup, including its exact ranges, for editing and saving. */
+static void
+gimp_text_layout_join_emoji (PangoLayout *layout)
+{
+  const gchar *text = pango_layout_get_text (layout);
+  const gchar *cursor;
+  PangoLogAttr *breaks;
+  GHashTable *ends;
+  PangoAttrList *styled;
+  GSList *attributes;
+  gint count = 0;
+
+  for (cursor = text; *cursor; cursor = g_utf8_next_char (cursor))
+    {
+      gunichar c = g_utf8_get_char (cursor);
+
+      if (gimp_text_layout_emoji_component (c))
+        break;
+    }
+  if (! *cursor) return;
+
+  count = g_utf8_strlen (text, -1);
+  breaks = g_new0 (PangoLogAttr, count + 1);
+  pango_get_log_attrs (text, -1, -1, pango_language_get_default (), breaks, count + 1);
+  ends = g_hash_table_new (g_direct_hash, g_direct_equal);
+  cursor = text;
+  for (gint i = 0; i < count;)
+    {
+      const gchar *start = cursor;
+      gboolean emoji = FALSE;
+
+      do
+        {
+          gunichar c = g_utf8_get_char (cursor);
+
+          if (gimp_text_layout_emoji_component (c))
+            emoji = TRUE;
+          cursor = g_utf8_next_char (cursor);
+          i++;
+        }
+      while (i < count && ! breaks[i].is_cursor_position);
+
+      if (emoji)
+        for (const gchar *p = g_utf8_next_char (start); p < cursor; p = g_utf8_next_char (p))
+          g_hash_table_insert (ends, GUINT_TO_POINTER (p - text), GUINT_TO_POINTER (cursor - text));
+    }
+  g_free (breaks);
+
+  if (g_hash_table_size (ends))
+    {
+      styled = pango_attr_list_new ();
+      attributes = pango_attr_list_get_attributes (pango_layout_get_attributes (layout));
+      for (GSList *it = attributes; it; it = it->next)
+        {
+          PangoAttribute *attr = it->data;
+          gpointer start = g_hash_table_lookup (ends, GUINT_TO_POINTER (attr->start_index));
+          gpointer end   = g_hash_table_lookup (ends, GUINT_TO_POINTER (attr->end_index));
+
+          if (start) attr->start_index = GPOINTER_TO_UINT (start);
+          if (end)   attr->end_index = GPOINTER_TO_UINT (end);
+          if (attr->start_index < attr->end_index)
+            pango_attr_list_insert (styled, attr);
+          else
+            pango_attribute_destroy (attr);
+        }
+      g_slist_free (attributes);
+      pango_layout_set_attributes (layout, styled);
+      pango_attr_list_unref (styled);
+    }
+  g_hash_table_unref (ends);
+}
+
 static void
 gimp_text_layout_set_markup (GimpTextLayout  *layout,
                              GError         **error)
@@ -712,6 +795,8 @@ gimp_text_layout_set_markup (GimpTextLayout  *layout,
   else
     {
       pango_layout_set_markup (layout->layout, markup, -1);
+      if (text->markup)
+        gimp_text_layout_join_emoji (layout->layout);
     }
 
   g_free (markup);

@@ -1000,6 +1000,21 @@ it.each(["deleted", "absent", "replaced"])("reconciles %s while a recovered tab 
   }
 });
 
+it("keeps the revision guard on a confirmed Close All discard", async () => {
+  const { tabs, a } = liveApp();
+  harness.invoke.mockResolvedValueOnce({ ok: false, error: { code: "STALE_REVISION" } })
+    .mockResolvedValueOnce({ ok: true, data: { snapshot: { ...a, revision: 11, dirty: true } } });
+  const closed = await harness.handlers.get("settleDiscardedDocument")!("A", {
+    origKey: "W1:A:1", forceDiscard: true, baseRevision: 10,
+  });
+  expect(closed).toBe(false);
+  expect(harness.invoke).toHaveBeenCalledWith("doc_command", expect.objectContaining({
+    command: "document.close", document: "A", baseRevision: 10,
+  }));
+  expect(harness.invoke).not.toHaveBeenCalledWith("settle_discarded_document", expect.anything());
+  expect(tabs.current.some(t => t.snapshot.document === "A")).toBe(true);
+});
+
 it("does not close a replacement tab while a previous discard is settling", async () => {
   const { tabs, a } = liveApp();
   tabs.current[0].snapshot = { ...a, document: "doc-1" };

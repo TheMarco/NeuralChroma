@@ -108,6 +108,8 @@ import {
   boundDocument,
   requireWorkerSession,
   isInternalStagingPath,
+  sourceExportFormat,
+  outputPathKey,
   makeRecoveryKey,
   placementAttributes,
   type PlacementResult,
@@ -1451,6 +1453,10 @@ export function useStudioWorkspace() {
         });
         return null;
       }
+      if (comp === "layer" && layer.adjustment) {
+        setBanner({ severity: "warning", message: "Select the adjustment mask to fill it, or choose Layer → Rasterize Layer first." });
+        return null;
+      }
       if (comp === "layer" && layer.fillSource) {
         setBanner({severity:"warning", message:"Use Edit Fill Layer to change this fill, or rasterize it before editing pixels."});
         return null;
@@ -1779,7 +1785,7 @@ export function useStudioWorkspace() {
 
   // Expand raster layer to match canvas dimensions ("Layer to Image Size" in plain English)
   const handleExpandLayerToCanvas = useCallback(
-    async (layerId?: string) => {
+    async (layerId?: string, preserveOutside = false) => {
       const st = stateRef.current;
       const targetId = layerId ?? st.activeTarget?.layerId;
       if (!st.doc || !targetId) return false;
@@ -1789,7 +1795,7 @@ export function useStudioWorkspace() {
       }>("layer.resizeToImage", {
         ...boundDocument(st.doc),
         baseRevision: st.doc.revision,
-        arguments: { layerId: targetId },
+        arguments: { layerId: targetId, preserveOutside },
       });
       recordCommandTiming("layer.resizeToImage", env);
       if (env.ok && env.data?.snapshot) {
@@ -2421,6 +2427,10 @@ export function useStudioWorkspace() {
           return false;
         }
 
+        if (!isMask && layer.adjustment) {
+          setBanner({ severity: "warning", message: "Select the adjustment mask to paint on it, or choose Layer → Rasterize Layer first." });
+          return false;
+        }
         if (!isMask && !st.maskEditor && layer.fillSource) {
           setBanner({severity:"warning",message:"Paint on the fill mask, or use Layer → Rasterize Fill Layer first."});
           return false;
@@ -2509,6 +2519,11 @@ export function useStudioWorkspace() {
           return false;
         }
 
+        if (paintTool === "eraser" && !isMask && layer.lockAlpha) {
+          setBanner({ severity: "warning", message: "Unlock transparency in Layers before erasing pixels." });
+          return false;
+        }
+
         if (paintTool === "eraser" && !isMask && layer.hasAlpha === false) {
           setUnstuckNotice({
             id: "no-alpha",
@@ -2558,9 +2573,9 @@ export function useStudioWorkspace() {
         if (!isMask && layer.kind === "layer") {
           const outsideLayer =
             coord.x < layer.offsetX ||
-            coord.x > layer.offsetX + layer.width ||
+            coord.x >= layer.offsetX + layer.width ||
             coord.y < layer.offsetY ||
-            coord.y > layer.offsetY + layer.height;
+            coord.y >= layer.offsetY + layer.height;
           if (outsideLayer) {
             if (st.prefs.autoExpandLayer !== false) {
               const expandEnv = await docCommand<{
@@ -2571,14 +2586,16 @@ export function useStudioWorkspace() {
                 document: strokeOrigin.document,
                 incarnation: strokeOrigin.incarnation,
                 baseRevision: activeDocRev,
-                arguments: { layerId: layer.id },
+                arguments: { layerId: layer.id, preserveOutside: true },
               });
               recordCommandTiming("layer.resizeToImage", expandEnv);
-              if (expandEnv.ok && expandEnv.data?.snapshot) {
-                applySnapshot(expandEnv.data.snapshot, expandEnv.data.dirtyRegions);
-                activeDocRev = expandEnv.data.snapshot.revision;
-                announce(`Auto-expanded ${layer.name} to canvas`);
+              if (!expandEnv.ok || !expandEnv.data?.snapshot) {
+                handleProtocolFailure("layer.resizeToImage", expandEnv);
+                return false;
               }
+              applySnapshot(expandEnv.data.snapshot, expandEnv.data.dirtyRegions);
+              activeDocRev = expandEnv.data.snapshot.revision;
+              announce(`Auto-expanded ${layer.name} to canvas`);
               if (
                 tabSwitchGenRef.current !== beginEpoch ||
                 activeDocIdRef.current !== strokeOrigin.document
@@ -2596,14 +2613,14 @@ export function useStudioWorkspace() {
                     label: "Expand Layer to Canvas",
                     primary: true,
                     onClick: () => {
-                      void stateRef.current.handleExpandLayerToCanvas(layer.id);
+                      void stateRef.current.handleExpandLayerToCanvas(layer.id, true);
                     },
                   },
                   {
                     label: "Enable Auto-Expand",
                     onClick: () => {
                       updatePrefs((p) => ({ ...p, autoExpandLayer: true }));
-                      void stateRef.current.handleExpandLayerToCanvas(layer.id);
+                      void stateRef.current.handleExpandLayerToCanvas(layer.id, true);
                     },
                   },
                 ],
@@ -2981,7 +2998,7 @@ export function useStudioWorkspace() {
     const blocked =
       !activeLayer.visible ||
       (isMask ? activeLayer.maskLockContent : activeLayer.lockContent) ||
-      (!isMask && activeLayer.kind !== "layer") ||
+      (!isMask && (activeLayer.kind !== "layer" || !!activeLayer.adjustment)) ||
       (!isMask && tool === "eraser" && activeLayer.hasAlpha === false);
     controllerRef.current?.setPaintBlocked(blocked);
   }, [
@@ -2992,6 +3009,7 @@ export function useStudioWorkspace() {
     activeLayer?.lockContent,
     activeLayer?.maskLockContent,
     activeLayer?.kind,
+    activeLayer?.adjustment,
     activeLayer?.hasAlpha,
     activeTarget?.component,
     tool,
@@ -4305,21 +4323,12 @@ export function useStudioWorkspace() {
   const handleOverwriteOriginal = useCallback(
     async (req: ExportRequest): Promise<boolean> => {
       const sourcePath = doc?.importedPath || (doc?.imported ? doc.path : "");
-      if (!doc?.imported || !sourcePath || isInternalStagingPath(sourcePath)) return false;
+      const inferredFormat = sourceExportFormat(sourcePath);
+      if (!doc?.imported || !inferredFormat) return false;
       setBusyCmd(true);
       try {
         await cancelBlendModePreview();
         const exportRevision = latestDocument(doc, latestSnapshotByDocRef.current).revision;
-        const lower = sourcePath.toLowerCase();
-        const inferredFormat = lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-          ? "jpeg"
-          : lower.endsWith(".webp")
-          ? "webp"
-          : lower.endsWith(".tif") || lower.endsWith(".tiff")
-          ? "tiff"
-          : lower.endsWith(".hdr")
-          ? "hdr"
-          : "png";
         const exportArgs: Record<string, unknown> = {
           destPath: sourcePath,
           format: inferredFormat,
@@ -4523,50 +4532,30 @@ export function useStudioWorkspace() {
       canvas?: { width: number; height: number; offsetX?: number; offsetY?: number };
       ppi?: number;
     }) => {
-      if (!doc) return;
-      let currentDoc = doc;
-      if (opts.canvas) {
-        const env = await docCommand<{
-          snapshot: DocumentSnapshot;
-          dirtyRegions?: DirtyRect[];
-        }>("image.resizeCanvas", {
-          ...boundDocument(currentDoc),
-          baseRevision: currentDoc.revision,
-          arguments: {
-            width: opts.canvas.width,
-            height: opts.canvas.height,
-            ...(opts.canvas.offsetX !== undefined ? { offsetX: opts.canvas.offsetX } : {}),
-            ...(opts.canvas.offsetY !== undefined ? { offsetY: opts.canvas.offsetY } : {}),
-          },
-        });
-        recordCommandTiming("image.resizeCanvas", env);
-        if (env.ok && env.data?.snapshot) {
-          currentDoc = env.data.snapshot;
-          applySnapshot(env.data.snapshot, env.data.dirtyRegions);
-          announce(
-            `Resized canvas to ${opts.canvas.width} by ${opts.canvas.height} pixels`
-          );
-        } else {
-          handleProtocolFailure("image.resizeCanvas", env);
-          return;
-        }
+      if (!doc || (!opts.canvas && opts.ppi === undefined)) return "No canvas change to apply.";
+      const command = opts.canvas ? "image.resizeCanvas" : "image.setResolution";
+      const env = await docCommand<{
+        snapshot: DocumentSnapshot;
+        dirtyRegions?: DirtyRect[];
+      }>(command, {
+        ...boundDocument(doc),
+        baseRevision: doc.revision,
+        arguments: {
+          ...opts.canvas,
+          ...(opts.ppi !== undefined ? { resolutionX: opts.ppi, resolutionY: opts.ppi } : {}),
+        },
+      });
+      recordCommandTiming(command, env);
+      if (!env.ok || !env.data?.snapshot) {
+        handleProtocolFailure(command, env);
+        return env.error?.message || "Could not update the canvas.";
       }
-      if (opts.ppi !== undefined) {
-        const env = await docCommand<{ snapshot: DocumentSnapshot }>(
-          "image.setResolution",
-          {
-            ...boundDocument(currentDoc),
-            arguments: { resolutionX: opts.ppi, resolutionY: opts.ppi },
-          }
-        );
-        recordCommandTiming("image.setResolution", env);
-        if (env.ok && env.data?.snapshot) {
-          applySnapshot(env.data.snapshot);
-          announce(`Print resolution set to ${opts.ppi} ppi`);
-        } else {
-          handleProtocolFailure("image.setResolution", env);
-        }
-      }
+      applySnapshot(env.data.snapshot, env.data.dirtyRegions);
+      const summary = [
+        opts.canvas && `Resized canvas to ${opts.canvas.width} by ${opts.canvas.height} pixels`,
+        opts.ppi !== undefined && `Print resolution set to ${opts.ppi} ppi`,
+      ];
+      announce(summary.filter(Boolean).join(". "));
     },
     [announce, applySnapshot, doc, handleProtocolFailure, recordCommandTiming]
   );
@@ -4728,9 +4717,9 @@ export function useStudioWorkspace() {
           });
           return { ok: false };
         }
-        const normalized = (path: string) => path.normalize("NFC").toLowerCase();
+        const destination = outputPathKey(picked);
         if (tabsRef.current.some(t => t.snapshot.document !== targetDoc.document &&
-            [t.snapshot.path, t.snapshot.importedPath].some(path => path && normalized(path) === normalized(picked)))) {
+            [t.snapshot.path, t.snapshot.importedPath].some(path => path && outputPathKey(path) === destination))) {
           setBanner({ severity: "warning", message: "This file is open in another tab. Choose a different destination." });
           return { ok: false };
         }
@@ -5813,10 +5802,10 @@ export function useStudioWorkspace() {
       };
       if (!stillOpen()) return false;
       const expectedSession = guard?.expectedSession ?? requireWorkerSession(targetTab.snapshot);
-      // B2: Always enforce baseRevision unless user explicitly chose "Close Without Saving".
-      const baseRevision = guard?.forceDiscard
-        ? undefined
-        : (guard?.baseRevision ?? targetTab.snapshot.revision);
+      // Batch discards are scoped to the reviewed revision. Only an explicit
+      // unversioned discard can close an uncertain or stale single tab.
+      const baseRevision = guard?.baseRevision ??
+        (guard?.forceDiscard ? undefined : targetTab.snapshot.revision);
       const env = await docCommand("document.close", {
         expectedSession,
         document: targetTab.snapshot.document,
@@ -6957,7 +6946,7 @@ export function useStudioWorkspace() {
   );
 
   const handleScaleImage = useCallback(
-    async (width: number, height: number, interpolation: ScaleInterpolation) => {
+    async (width: number, height: number, interpolation: ScaleInterpolation, confirmScale = false) => {
       if (!doc) return;
       setBusyCmd(true);
       try {
@@ -6967,7 +6956,7 @@ export function useStudioWorkspace() {
         }>("image.scale", {
           ...boundDocument(doc),
           baseRevision: doc.revision,
-          arguments: { width, height, interpolation },
+          arguments: { width, height, interpolation, ...(confirmScale ? { confirmScale } : {}) },
         });
         recordCommandTiming("image.scale", env);
         if (env.ok && env.data?.snapshot) {
@@ -6975,7 +6964,9 @@ export function useStudioWorkspace() {
           controllerRef.current?.fitToViewport();
           announce(`Resized image to ${width} × ${height} px (${interpolation})`);
         } else {
-          handleProtocolFailure("image.scale", env);
+          const confirm = env.error?.code === "SCALE_REQUIRES_CONFIRMATION";
+          if (!confirm) handleProtocolFailure("image.scale", env);
+          return { message: env.error?.message || "Could not resize the image.", confirm };
         }
       } finally {
         setBusyCmd(false);

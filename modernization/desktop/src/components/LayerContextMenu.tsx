@@ -321,7 +321,9 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
         <span>Rotate 90° CCW</span>
       </button>
       {!isGroup && !isText && (
-        <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onExpandToCanvas(layer.id))}>
+        <button type="button" className="ctx-item" role="menuitem"
+          disabled={layer.lockPosition || layer.lockContent}
+          onClick={() => run(() => onExpandToCanvas(layer.id))}>
           <ArrowsOut size={14} aria-hidden="true" />
           <span>Expand Layer to Canvas</span>
         </button>
@@ -337,8 +339,10 @@ export const LayerContextMenu: React.FC<LayerContextMenuProps> = ({
         </button>
       ) : (
         <>
-          {!isGroup && (
-            <button type="button" className="ctx-item" role="menuitem" onClick={() => run(() => onApplyMask(layer.id))}>
+          {!isGroup && !layer.smartObject && !layer.fillSource && !layer.adjustment && (
+            <button type="button" className="ctx-item" role="menuitem"
+              disabled={layer.maskLockContent || layer.lockContent}
+              onClick={() => run(() => onApplyMask(layer.id))}>
               <MaskHappy size={14} aria-hidden="true" />
               <span>Apply Layer Mask</span>
             </button>

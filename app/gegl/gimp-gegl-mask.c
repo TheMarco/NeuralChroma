@@ -24,6 +24,48 @@
 #include "gegl/gimp-gegl-mask.h"
 
 
+/* Interpolation can produce IEEE negative zero, notably at the edges of
+ * a rotated selection. Either sign is empty. Never mask off the high bit
+ * of integer coverage, where it represents a real selection. */
+static guint64
+mask_value_bits (const Babl *format)
+{
+  if (babl_format_get_n_components (format) == 1)
+    {
+      const Babl *type = babl_format_get_type (format, 0);
+
+      if (type == babl_type ("half"))   return G_MAXUINT16 >> 1;
+      if (type == babl_type ("float"))  return G_MAXUINT32 >> 1;
+      if (type == babl_type ("double")) return G_MAXUINT64 >> 1;
+    }
+
+  return G_MAXUINT64;
+}
+
+static inline gboolean
+mask_pixels_zero (const guint8 *data,
+                  gint          bpp,
+                  gint          count,
+                  guint64       bits)
+{
+  if (gegl_memeq_zero (data, bpp * count))
+    return TRUE;
+  if (bits == G_MAXUINT64)
+    return FALSE;
+
+  for (; count > 0; count--, data += bpp)
+    {
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+      if ((data[bpp - 1] & 0x7f) || ! gegl_memeq_zero (data, bpp - 1))
+#else
+      if ((data[0] & 0x7f) || ! gegl_memeq_zero (data + 1, bpp - 1))
+#endif
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
 gboolean
 gimp_gegl_mask_bounds (GeglBuffer *buffer,
                        gint        *x1,
@@ -36,6 +78,7 @@ gimp_gegl_mask_bounds (GeglBuffer *buffer,
   const GeglRectangle *roi;
   const Babl          *format;
   gint                 bpp;
+  guint64              bits;
   gint                 tx1, tx2, ty1, ty2;
 
   g_return_val_if_fail (GEGL_IS_BUFFER (buffer), FALSE);
@@ -54,6 +97,7 @@ gimp_gegl_mask_bounds (GeglBuffer *buffer,
 
   format = gegl_buffer_get_format (buffer);
   bpp    = babl_format_get_bytes_per_pixel (format);
+  bits   = mask_value_bits (format);
 
   iter = gegl_buffer_iterator_new (buffer, NULL, 0, format,
                                    GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
@@ -74,8 +118,8 @@ gimp_gegl_mask_bounds (GeglBuffer *buffer,
           /* Check upper left and lower right corners to see if we can
            * avoid checking the rest of the pixels in this tile
            */
-          if (! gegl_memeq_zero (data_u8,                            bpp) &&
-              ! gegl_memeq_zero (data_u8 + (iter->length - 1) * bpp, bpp))
+          if (! mask_pixels_zero (data_u8,                            bpp, 1, bits) &&
+              ! mask_pixels_zero (data_u8 + (iter->length - 1) * bpp, bpp, 1, bits))
             {
               /*  "ex/ey - 1" because the internal variables are the
                *  right/bottom pixel of the mask's contents, not one
@@ -107,14 +151,14 @@ gimp_gegl_mask_bounds (GeglBuffer *buffer,
                                                                              \
                         for (x1 = 0; x1 < roi->width; x1++)                  \
                           {                                                  \
-                            if (data[x1])                                    \
+                            if (data[x1] & (type) bits)                      \
                               {                                              \
                                 gint x2;                                     \
                                 gint x2_end = MAX (x1, tx2 - roi->x);        \
                                                                              \
                                 for (x2 = roi->width - 1; x2 > x2_end; x2--) \
                                   {                                          \
-                                    if (data[x2])                            \
+                                    if (data[x2] & (type) bits)              \
                                       break;                                 \
                                   }                                          \
                                                                              \
@@ -166,15 +210,15 @@ gimp_gegl_mask_bounds (GeglBuffer *buffer,
 
                         for (x1 = 0; x1 < roi->width; x1++)
                           {
-                            if (! gegl_memeq_zero (data + x1 * bpp, bpp))
+                            if (! mask_pixels_zero (data + x1 * bpp, bpp, 1, bits))
                               {
                                 gint x2;
                                 gint x2_end = MAX (x1, tx2 - roi->x);
 
                                 for (x2 = roi->width - 1; x2 > x2_end; x2--)
                                   {
-                                    if (! gegl_memeq_zero (data + x2 * bpp,
-                                                           bpp))
+                                    if (! mask_pixels_zero (data + x2 * bpp,
+                                                           bpp, 1, bits))
                                       {
                                         break;
                                       }
@@ -230,18 +274,20 @@ gimp_gegl_mask_is_empty (GeglBuffer *buffer)
   GeglBufferIterator *iter;
   const Babl         *format;
   gint                bpp;
+  guint64             bits;
 
   g_return_val_if_fail (GEGL_IS_BUFFER (buffer), FALSE);
 
   format = gegl_buffer_get_format (buffer);
   bpp    = babl_format_get_bytes_per_pixel (format);
+  bits   = mask_value_bits (format);
 
   iter = gegl_buffer_iterator_new (buffer, NULL, 0, format,
                                    GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
 
   while (gegl_buffer_iterator_next (iter))
     {
-      if (! gegl_memeq_zero (iter->items[0].data, bpp * iter->length))
+      if (! mask_pixels_zero (iter->items[0].data, bpp, iter->length, bits))
         {
           gegl_buffer_iterator_stop (iter);
 

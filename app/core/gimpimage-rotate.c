@@ -439,20 +439,20 @@ gimp_image_rotate_sample_points (GimpImage        *image,
         {
         case GIMP_ROTATE_DEGREES90:
           gimp_sample_point_set_position (sample_point,
-                                          gimp_image_get_height (image) - old_y,
+                                          gimp_image_get_height (image) - 1 - old_y,
                                           old_x);
           break;
 
         case GIMP_ROTATE_DEGREES180:
           gimp_sample_point_set_position (sample_point,
-                                          gimp_image_get_width  (image) - old_x,
-                                          gimp_image_get_height (image) - old_y);
+                                          gimp_image_get_width  (image) - 1 - old_x,
+                                          gimp_image_get_height (image) - 1 - old_y);
           break;
 
         case GIMP_ROTATE_DEGREES270:
           gimp_sample_point_set_position (sample_point,
                                           old_y,
-                                          gimp_image_get_width (image) - old_x);
+                                          gimp_image_get_width (image) - 1 - old_x);
           break;
         }
     }

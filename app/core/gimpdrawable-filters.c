@@ -273,6 +273,16 @@ gimp_drawable_lower_filter (GimpDrawable *drawable,
 void
 gimp_drawable_merge_filters (GimpDrawable *drawable)
 {
+  gimp_drawable_merge_filters_with_output (drawable, NULL);
+}
+
+/* A caller that composites the entire filter stack through a shared mask
+ * can supply that node. Render it before the layer's own blending and mask,
+ * at the drawable's precision, just like the unmasked stack. */
+void
+gimp_drawable_merge_filters_with_output (GimpDrawable *drawable,
+                                         GeglNode     *stack_output)
+{
   GimpImage   *image;
   GimpChannel *selection;
   GeglBuffer  *buffer;
@@ -297,7 +307,7 @@ gimp_drawable_merge_filters (GimpDrawable *drawable)
    * Instead we get the result of the top filter and change the
    * drawable's buffer.
    */
-  if (GIMP_LIST (drawable->private->filter_stack)->queue->head)
+  if (stack_output || GIMP_LIST (drawable->private->filter_stack)->queue->head)
     {
       GimpDrawableFilter *filter    = NULL;
       gboolean            add_alpha = FALSE;
@@ -316,7 +326,7 @@ gimp_drawable_merge_filters (GimpDrawable *drawable)
             }
         }
 
-      if (filter)
+      if (filter || stack_output)
         {
           GimpApplicator *applicator;
           GeglNode       *graph;
@@ -328,12 +338,19 @@ gimp_drawable_merge_filters (GimpDrawable *drawable)
 
           graph       = gimp_filter_stack_get_graph (GIMP_FILTER_STACK (drawable->private->filter_stack));
           output      = gegl_node_get_output_proxy (graph, "output");
-          output_rect = gegl_node_get_bounding_box (output);
+          output_rect = gegl_node_get_bounding_box (stack_output ? stack_output : output);
+          if (stack_output && gegl_rectangle_is_empty (&output_rect))
+            output_rect = *gegl_buffer_get_extent (gimp_drawable_get_buffer (drawable));
           buffer      = gegl_buffer_new (&output_rect, gimp_drawable_get_format (drawable));
 
-          applicator  = gimp_filter_get_applicator (GIMP_FILTER (filter));
-          gimp_applicator_set_dest_buffer (applicator, buffer);
-          gimp_applicator_blit (applicator, gegl_buffer_get_extent (buffer));
+          if (stack_output)
+            gegl_node_blit_buffer (stack_output, buffer, &output_rect, 0, GEGL_ABYSS_NONE);
+          else
+            {
+              applicator = gimp_filter_get_applicator (GIMP_FILTER (filter));
+              gimp_applicator_set_dest_buffer (applicator, buffer);
+              gimp_applicator_blit (applicator, gegl_buffer_get_extent (buffer));
+            }
           gimp_drawable_set_buffer (drawable, TRUE, NULL, buffer);
           g_clear_object (&buffer);
         }

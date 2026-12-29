@@ -466,10 +466,12 @@ gimp_image_merge_group_layer (GimpImage      *image,
 
   /* Merge down filter effects */
   gimp_drawable_merge_filters (GIMP_DRAWABLE (group));
-  gimp_drawable_clear_filters (GIMP_DRAWABLE (group));
 
   layer = GIMP_LAYER (gimp_item_duplicate (GIMP_ITEM (group),
                                            GIMP_TYPE_LAYER));
+  /* Disabled filters were not baked. Leave them on the original for
+   * undo, and remove only their copies from the rasterized layer. */
+  gimp_drawable_clear_filters (GIMP_DRAWABLE (layer));
 
   gimp_object_set_name (GIMP_OBJECT (layer), gimp_object_get_name (group));
 
@@ -750,9 +752,10 @@ gimp_image_merge_layers (GimpImage     *image,
 
       layer = layers->data;
 
-      /* Merge down filter effects so they can be restored on undo */
-      gimp_drawable_merge_filters (GIMP_DRAWABLE (layer));
-      gimp_drawable_clear_filters (GIMP_DRAWABLE (layer));
+      /* Render the live graph below, including any compositing after the
+       * filter stack. Baking filters into the source first bypasses shared
+       * masks and backdrop inputs. Keep the source layers intact so undo
+       * can restore disabled filters as well as visible ones. */
 
       if (gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH)
         {
@@ -770,6 +773,21 @@ gimp_image_merge_layers (GimpImage     *image,
           gimp_item_get_offset (GIMP_ITEM (layer), &off_x, &off_y);
           width  = gimp_item_get_width (GIMP_ITEM (layer));
           height = gimp_item_get_height (GIMP_ITEM (layer));
+
+          if (gimp_drawable_has_visible_filters (GIMP_DRAWABLE (layer)))
+            {
+              GeglNode      *source = gimp_drawable_get_source_node (GIMP_DRAWABLE (layer));
+              GeglRectangle  bounds = gegl_node_get_bounding_box (source);
+
+              if (! gegl_rectangle_is_empty (&bounds) &&
+                  ! gegl_rectangle_is_infinite_plane (&bounds))
+                {
+                  off_x += bounds.x;
+                  off_y += bounds.y;
+                  width  = bounds.width;
+                  height = bounds.height;
+                }
+            }
         }
 
       switch (merge_type)

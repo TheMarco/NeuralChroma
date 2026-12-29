@@ -270,6 +270,22 @@ export function isInternalStagingPath(path: string): boolean {
   return /(?:^|[\\/])(?:recovery|photo-merge-tmp|external-imports|vision-work|gen-expand-tmp|window-captures|clipboard)[\\/]/i.test(path);
 }
 
+/** Compare output names conservatively on case-insensitive volumes. Uppercasing
+ * expands ligatures and ß, and unifies final and medial Greek sigma. */
+export function outputPathKey(path: string): string {
+  return path.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
+}
+
+/** Only formats with a matching local encoder can replace their source. */
+export function sourceExportFormat(path: string) {
+  if (isInternalStagingPath(path)) return null;
+  const ext = /\.(png|jpe?g|webp|tiff?|hdr)$/i.exec(path)?.[1].toLowerCase();
+  if (ext === "jpg" || ext === "jpeg") return "jpeg";
+  if (ext === "tif" || ext === "tiff") return "tiff";
+  if (ext === "png" || ext === "webp" || ext === "hdr") return ext;
+  return null;
+}
+
 export function makeRecoveryKey(): string {
   if (typeof crypto.randomUUID === "function") return `rec-${crypto.randomUUID()}`;
   // WebViews can expose getRandomValues without the secure-context UUID API.

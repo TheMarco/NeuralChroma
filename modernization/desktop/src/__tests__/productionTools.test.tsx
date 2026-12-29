@@ -6,6 +6,8 @@ import {registerLayers} from "../utils/registerLayers";
 import {inverseRegistration,alignment,pinMap,portraitMap,plane,remap,type Point} from "../utils/layerTransforms";
 import {composeTip} from "../components/BrushBuilder";
 import {TypeStylesDialog} from "../components/TypeStylesDialog";
+import {SmartPlacement} from "../components/SmartPlacement";
+import type {LayerNode} from "../protocol";
 import {PathEditorDialog} from "../components/PathEditorDialog";
 
 describe("Production tools",()=>{
@@ -49,6 +51,28 @@ describe("Production tools",()=>{
     const [x,y]=p.unproject(...p.project(.55,.26));
     expect(x).toBeCloseTo(.55);expect(y).toBeCloseTo(.26);
     expect(plane([pts[0],pts[2],pts[1],pts[3]])).toBeUndefined();
+  });
+  it("accepts mirrored Smart Object corners and rejects crossed edges",async()=>{
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+    Object.assign(HTMLDialogElement.prototype,{showModal:vi.fn()});
+    const div=document.createElement("div"),root=createRoot(div);
+    const edit=vi.fn(async()=>{});
+    const show=async(quad:number[])=>{
+      const layer={id:"layer-1",width:64,height:40,name:"Card",smartObject:{quad}} as LayerNode;
+      await act(async()=>root.render(<SmartPlacement key={quad.join()} layer={layer} edit={edit} busy={false} close={()=>{}}/>));
+      return div.querySelector<HTMLButtonElement>(".btn-primary")!;
+    };
+    try {
+      const quad=[1,0,0,0,0,1,1,1];
+      const apply=await show(quad);
+      expect(apply.disabled).toBe(false);
+      await act(async()=>apply.click());
+      expect(edit).toHaveBeenCalledWith("smart.resize",expect.objectContaining({quad}));
+      expect((await show([0,0,1,1,1,0,0,1])).disabled).toBe(true);
+    } finally {
+      await act(async()=>root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
   it("limits face edits to the selected landmarks",()=>{
     const map=portraitMap({faceBox:[0,0,100,100],leftEyeBox:[10,20,12,8]},60,0,0);

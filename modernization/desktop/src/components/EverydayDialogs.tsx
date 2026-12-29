@@ -2,7 +2,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { docCommand, flattenLayers, type LayerNode } from "../protocol";
-import { boundDocument, checkpointKey, needsSave } from "../utils/documentEdits";
+import { boundDocument, checkpointKey, needsSave, outputPathKey } from "../utils/documentEdits";
 import { pruneSelectedDescendants } from "../studioDocuments";
 import { replaceType } from "../utils/inlineType";
 import type { StudioWorkspace } from "../useStudioWorkspace";
@@ -28,9 +28,9 @@ export function LayerActions({ w, b, close }: ToolsProps) {
   if (!doc) return null;
   if (b.utility === "repeat" && repeat?.request) {
     const dest = repeat.path;
-    const normalize = (s: string) => s.normalize("NFC").toLowerCase();
+    const destination = outputPathKey(dest);
     const unsafe = w.tabs.some((t) =>
-      [t.snapshot.path, t.snapshot.importedPath].some((p) => p && normalize(p) === normalize(dest)),
+      [t.snapshot.path, t.snapshot.importedPath].some((p) => p && outputPathKey(p) === destination),
     );
     return (
       <ToolDialog title="Export Again" close={close}>
@@ -389,8 +389,8 @@ export function layerFiles(layers: LayerNode[]) {
         .join("") || "Layer";
     let name = stem + ".png",
       n = 1;
-    while (used.has(name.toLowerCase())) name = stem + "-" + ++n + ".png";
-    used.add(name.toLowerCase());
+    while (used.has(outputPathKey(name))) name = stem + "-" + ++n + ".png";
+    used.add(outputPathKey(name));
     return { l, name };
   });
 }
@@ -418,10 +418,14 @@ export function ExportLayers({ w, close }: ToolsProps) {
     if (!parent || Array.isArray(parent)) return;
     w.setBusyCmd(true);
     const skipped: string[] = [];
+    let dir = "";
+    let current = "";
+    let completed = 0;
     try {
-      const dir = await invoke<string>("create_layer_export_folder", { parent });
+      dir = await invoke<string>("create_layer_export_folder", { parent });
       for (const { l, name } of files) {
-        status("Exporting " + name + "…");
+        current = name;
+        status(`Exporting ${name} to ${dir}…`);
         const env = await docCommand("export.recipeRun", {
           ...boundDocument(doc),
           baseRevision: doc.revision,
@@ -442,21 +446,15 @@ export function ExportLayers({ w, close }: ToolsProps) {
             ],
           },
         });
-        if (!env.ok) skipped.push(name + " · " + env.error?.message);
+        if (env.ok) completed++;
+        else skipped.push(`${name} · ${env.error?.message ?? "Export failed"}`);
       }
-      status(
-        "Exported " +
-          (files.length - skipped.length) +
-          " of " +
-          files.length +
-          " to " +
-          dir +
-          ". " +
-          skipped.join(" · "),
-      );
     } catch (e) {
-      status(String(e));
+      // A failed IPC round trip leaves the current file unconfirmed.
+      skipped.push(current ? `Stopped at ${current}. ${String(e)}` : String(e));
     } finally {
+      const summary = dir ? `Exported ${completed} of ${files.length} to ${dir}. ` : "";
+      status(summary + skipped.join(" · "));
       w.setBusyCmd(false);
     }
   }
@@ -488,7 +486,11 @@ export function ExportLayers({ w, close }: ToolsProps) {
 }
 
 export function CloseTabs({ w, b, close }: ToolsProps) {
-  const [decisions, choose] = useState<Record<string, string>>({});
+  const [decisions, choose] = useState<Record<string, {
+    action: string;
+    revision: number;
+    uncertain: boolean;
+  }>>({});
   const others = b.utility === "closeOthers";
   const keep = others
     ? w.tabs.find((t) => t.snapshot.document === (b.everyday.keepTab ?? w.activeTab?.snapshot.document))
@@ -505,8 +507,18 @@ export function CloseTabs({ w, b, close }: ToolsProps) {
     .reverse()
     .filter((t) => !protectedKeys.has(checkpointKey(t.snapshot)))
     .sort((a, b) => Number(needsSave(b)) - Number(needsSave(a)));
-  const decision = (t: (typeof rows)[number]) =>
-    decisions[checkpointKey(t.snapshot)] ?? (needsSave(t) ? "save" : "close");
+  const decision = (t: (typeof rows)[number]) => {
+    const choice = decisions[checkpointKey(t.snapshot)];
+    if (!choice) return needsSave(t) ? "save" : "close";
+    // Consent to discard only covers the revision shown when it was chosen.
+    if (choice.revision !== t.snapshot.revision || choice.uncertain !== !!t.uncertainDirty)
+      return "keep";
+    return choice.action;
+  };
+  const updated = rows.some(t => {
+    const choice = decisions[checkpointKey(t.snapshot)];
+    return choice && choice.action !== "keep" && decision(t) === "keep";
+  });
   // A tab can itself be embedded in another project. Finish every child
   // before its parent, regardless of tab order or the dialog's dirty-first sort.
   const order: typeof rows = [];
@@ -531,8 +543,11 @@ export function CloseTabs({ w, b, close }: ToolsProps) {
   const conflict = rows.some((t) => savingInto.has(checkpointKey(t.snapshot)) && decision(t) === "discard");
 
   async function run() {
+    if (others && !keep) return;
     const expected = new Map(w.tabs.map((tab) => [checkpointKey(tab.snapshot), tab.snapshot.revision]));
     const current = (key: string) => {
+      if (keep && !w.tabsRef.current.some(t => checkpointKey(t.snapshot) === checkpointKey(keep.snapshot)))
+        return undefined;
       const tab = w.tabsRef.current.find((t) => checkpointKey(t.snapshot) === key);
       return tab && tab.snapshot.revision === expected.get(key) ? tab : undefined;
     };
@@ -590,6 +605,8 @@ export function CloseTabs({ w, b, close }: ToolsProps) {
         {rows.filter(needsSave).length} modified · {rows.length} tabs{" "}
         {keep ? " · Keeping " + keep.snapshot.name : ""}
       </p>
+      {others && !keep && <p role="alert">The tab you wanted to keep is no longer open. Choose another tab.</p>}
+      {updated && <p role="alert">A document changed after you chose an action. It will stay open unless you choose again.</p>}
       {orphan && <p role="alert">Keep the parent document open while editing its contents.</p>}
       {conflict && <p role="alert">Save or keep the parent document to preserve the contents you’re saving.</p>}
       {rows.map((t) => (
@@ -598,7 +615,14 @@ export function CloseTabs({ w, b, close }: ToolsProps) {
           <select
             aria-label={"Action for " + t.snapshot.name}
             value={decision(t)}
-            onChange={(e) => choose({ ...decisions, [checkpointKey(t.snapshot)]: e.target.value })}
+            onChange={(e) => choose({
+              ...decisions,
+              [checkpointKey(t.snapshot)]: {
+                action: e.target.value,
+                revision: t.snapshot.revision,
+                uncertain: !!t.uncertainDirty,
+              },
+            })}
           >
             {needsSave(t) ? (
               <>
@@ -614,7 +638,7 @@ export function CloseTabs({ w, b, close }: ToolsProps) {
       ))}
       <button
         className="btn btn-primary"
-        disabled={orphan || conflict || !rows.length || w.busyCmd}
+        disabled={(others && !keep) || orphan || conflict || !rows.length || w.busyCmd}
         onClick={() => void run().catch(b.workflowError)}
       >
         Continue

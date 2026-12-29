@@ -153,7 +153,7 @@ describe("document edits", () => {
   });
 });
 
-describe("multi-layer opacity", () => {
+describe("recorded gestures", () => {
   afterEach(() => {
     setSkillRecorderHook(null);
     resetSkillRecorderPreviewState();
@@ -175,6 +175,41 @@ describe("multi-layer opacity", () => {
     moved.finish(false);
     expect(siblings).toEqual([0.7, 0.7]);
     expect(end).toHaveBeenCalledWith(0.7);
+  });
+
+  it("keeps the final blend operation without hover state or dialog reads", async () => {
+    const recorded: RecordedSkillStep[] = [];
+    setSkillRecorderHook((step) => recorded.push(step));
+    const opts = { document: doc.document, incarnation: 1, expectedSession: doc.session };
+    const target = { layerId: "one", layerIds: ["two", "one"] };
+    invoke.mockResolvedValue({ ok: true, data: {} });
+    for (const command of ["layer.fillTile", "path.geometry", "paint.captureTip", "mask.setShow"]) {
+      await docCommand(command, { ...opts, arguments: { layerId: "one" } });
+    }
+    await docCommand("layer.setMode", { ...opts, arguments: { ...target, mode: "screen", preview: true } });
+    const args = { ...target, mode: "screen", baselineMode: "multiply" };
+    await docCommand("layer.setMode", { ...opts, arguments: args });
+    expect(args.baselineMode).toBe("multiply");
+    expect(recorded.map(s => s.arguments)).toEqual([{ ...target, mode: "screen" }]);
+    invoke.mockResolvedValueOnce({ ok: true, data: { committed: false } });
+    await docCommand("layer.setMode", { ...opts, arguments: args });
+    expect(recorded).toHaveLength(1);
+  });
+
+  it("does not replay a slider drag that finished at its starting opacity", async () => {
+    const recorded: RecordedSkillStep[] = [];
+    setSkillRecorderHook((step) => recorded.push(step));
+    const opts = { document: doc.document, incarnation: 1, expectedSession: doc.session };
+    invoke.mockResolvedValueOnce({ ok: true, data: { gestureId: "drag", baseline: 1 } })
+      .mockResolvedValueOnce({ ok: true, data: { opacity: 0.2 } })
+      .mockResolvedValueOnce({ ok: true, data: { opacity: 1 } })
+      .mockResolvedValueOnce({ ok: true, data: { committed: false } });
+    await docCommand("opacity.begin", { ...opts, arguments: { layerId: "one" } });
+    for (const opacity of [0.2, 1]) {
+      await docCommand("opacity.update", { ...opts, arguments: { gestureId: "drag", opacity } });
+    }
+    await docCommand("opacity.commit", { ...opts, arguments: { gestureId: "drag" } });
+    expect(recorded).toEqual([]);
   });
 
   it("records the original target set and final opacity without a gesture id", async () => {

@@ -113,6 +113,12 @@ static void       gimp_link_layer_flip           (GimpItem              *item,
                                                   GimpOrientationType    flip_type,
                                                   gdouble                axis,
                                                   gboolean               clip_result);
+static void       gimp_link_layer_rotate         (GimpLayer             *layer,
+                                                  GimpContext           *context,
+                                                  GimpRotationType       rotate_type,
+                                                  gdouble                center_x,
+                                                  gdouble                center_y,
+                                                  gboolean               clip_result);
 static void       gimp_link_layer_scale          (GimpItem              *item,
                                                   gint                   new_width,
                                                   gint                   new_height,
@@ -157,6 +163,8 @@ static void       gimp_link_layer_convert_type   (GimpLayer         *layer,
 
 static void       gimp_link_layer_render_full    (GimpLinkLayer     *layer);
 static gboolean   gimp_link_layer_render_link    (GimpLinkLayer     *layer);
+static gboolean   gimp_link_layer_render_pixels  (GimpLinkLayer     *layer);
+static void       gimp_link_layer_sync_mask      (GimpLinkLayer     *layer);
 
 static gboolean
                gimp_link_layer_is_scaling_matrix (GimpLinkLayer     *layer,
@@ -201,6 +209,7 @@ gimp_link_layer_class_init (GimpLinkLayerClass *klass)
   item_class->rename                = gimp_rasterizable_rename;
   item_class->translate             = gimp_link_layer_translate;
   item_class->flip                  = gimp_link_layer_flip;
+  layer_class->rotate               = gimp_link_layer_rotate;
   item_class->scale                 = gimp_link_layer_scale;
   item_class->transform             = gimp_link_layer_transform;
 
@@ -338,10 +347,14 @@ gimp_link_layer_duplicate (GimpItem *item,
       GimpLinkLayer *layer     = GIMP_LINK_LAYER (item);
       GimpLinkLayer *new_layer = GIMP_LINK_LAYER (new_item);
       GimpLink      *link      = NULL;
+      GimpLayerMask *mask      = GIMP_LAYER (new_layer)->mask;
       GeglBuffer    *buffer;
       gint           width;
       gint           height;
 
+      /* Parent duplication already copied the mask at the transformed
+       * size. Keep it out of the temporary full-resolution link render. */
+      GIMP_LAYER (new_layer)->mask = NULL;
       gimp_config_sync (G_OBJECT (layer), G_OBJECT (new_layer), 0);
 
       if (layer->p->link)
@@ -375,6 +388,7 @@ gimp_link_layer_duplicate (GimpItem *item,
       gimp_gegl_buffer_copy (buffer, NULL, GEGL_ABYSS_NONE,
                              gimp_drawable_get_buffer (GIMP_DRAWABLE (new_layer)), NULL);
 
+      GIMP_LAYER (new_layer)->mask = mask;
       new_layer->p->scaled_only   = layer->p->scaled_only;
       gimp_rasterizable_set_auto_rename (GIMP_RASTERIZABLE (new_layer),
                                          gimp_rasterizable_get_auto_rename (GIMP_RASTERIZABLE (layer)));
@@ -402,7 +416,8 @@ gimp_link_layer_translate (GimpItem *item,
 {
   GimpLinkLayer *layer = GIMP_LINK_LAYER (item);
 
-  if (! gimp_matrix3_is_identity (&layer->p->matrix))
+  if (gimp_link_layer_is_monitored (layer) &&
+      ! gimp_matrix3_is_identity (&layer->p->matrix))
     gimp_matrix3_translate (&layer->p->matrix, offset_x, offset_y);
 
   GIMP_ITEM_CLASS (parent_class)->translate (item, offset_x, offset_y, push_undo);
@@ -422,12 +437,71 @@ gimp_link_layer_flip (GimpItem            *item,
       GimpMatrix3 matrix = layer->p->matrix;
 
       gimp_transform_matrix_flip (&matrix, flip_type, axis);
-      gimp_link_layer_set_transform (layer, &matrix, layer->p->interpolation, TRUE);
+      if (! gimp_link_layer_set_transform (layer, &matrix, layer->p->interpolation, TRUE))
+        {
+          layer->p->keep_monitoring = TRUE;
+          GIMP_LAYER_CLASS (parent_class)->flip (GIMP_LAYER (item), context,
+                                                 flip_type, axis, clip_result);
+          layer->p->keep_monitoring = FALSE;
+        }
+      if (GIMP_LAYER (item)->mask)
+        gimp_item_flip (GIMP_ITEM (GIMP_LAYER (item)->mask), context,
+                        flip_type, axis, clip_result);
     }
   else
     {
       GIMP_ITEM_CLASS (parent_class)->flip (item, context, flip_type, axis, clip_result);
     }
+}
+
+static void
+gimp_link_layer_rotate (GimpLayer        *layer,
+                        GimpContext      *context,
+                        GimpRotationType  rotate_type,
+                        gdouble           center_x,
+                        gdouble           center_y,
+                        gboolean          clip_result)
+{
+  GimpLinkLayer *linked = GIMP_LINK_LAYER (layer);
+
+  if (gimp_link_layer_is_monitored (linked) && ! clip_result)
+    {
+      GimpMatrix3 matrix = linked->p->matrix;
+      GimpMatrix3 turn;
+      gint        x, y, width, height;
+      gdouble     center[2] = { center_x, center_y };
+
+      /* Match the pixel-aligned origin of the normal quarter turn, including
+       * when width and height have different parity. The layer class rotates
+       * the attached mask separately. */
+      gimp_item_get_offset (GIMP_ITEM (layer), &x, &y);
+      width  = gimp_item_get_width (GIMP_ITEM (layer));
+      height = gimp_item_get_height (GIMP_ITEM (layer));
+      gimp_matrix3_identity (&turn);
+      gimp_transform_matrix_rotate (&turn, rotate_type, 0, 0);
+      for (gint i = 0; i < 2; i++)
+        {
+          gdouble *row = turn.coeff[i];
+          gdouble  minimum;
+
+          row[0] = round (row[0]);
+          row[1] = round (row[1]);
+          minimum = row[0] * x + row[1] * y +
+                    MIN (0.0, row[0] * width) + MIN (0.0, row[1] * height);
+          row[2] = RINT (center[i] + minimum - row[0] * center_x - row[1] * center_y) - minimum;
+        }
+      gimp_matrix3_mult (&turn, &matrix);
+      if (! gimp_link_layer_set_transform (linked, &matrix, linked->p->interpolation, TRUE))
+        {
+          linked->p->keep_monitoring = TRUE;
+          GIMP_LAYER_CLASS (parent_class)->rotate (layer, context, rotate_type,
+                                                   center_x, center_y, clip_result);
+          linked->p->keep_monitoring = FALSE;
+        }
+    }
+  else
+    GIMP_LAYER_CLASS (parent_class)->rotate (layer, context, rotate_type,
+                                             center_x, center_y, clip_result);
 }
 
 static void
@@ -442,6 +516,14 @@ gimp_link_layer_scale (GimpItem              *item,
   GimpLinkLayer   *link_layer = GIMP_LINK_LAYER (item);
   GimpLayer       *layer      = GIMP_LAYER (item);
   GimpObjectQueue *queue      = NULL;
+
+  if (! gimp_link_layer_is_monitored (link_layer))
+    {
+      GIMP_ITEM_CLASS (parent_class)->scale (item, new_width, new_height,
+                                             new_offset_x, new_offset_y,
+                                             interpolation_type, progress);
+      return;
+    }
 
   if (progress && layer->mask)
     {
@@ -476,59 +558,47 @@ gimp_link_layer_scale (GimpItem              *item,
       gimp_item_set_offset (item, new_offset_x, new_offset_y);
       gimp_link_layer_render_link (link_layer);
     }
-  else if (! gimp_matrix3_is_identity (&link_layer->p->matrix))
-    {
-      GimpMatrix3 matrix = link_layer->p->matrix;
-      gdouble     x_scale_factor;
-      gdouble     y_scale_factor;
-      gint        offset_x;
-      gint        offset_y;
-
-      x_scale_factor = (gdouble) new_width / gimp_item_get_width (item);
-      y_scale_factor = (gdouble) new_height / gimp_item_get_height (item);
-
-      gimp_matrix3_scale (&matrix, x_scale_factor, y_scale_factor);
-
-      gimp_link_layer_set_transform (link_layer, &matrix, interpolation_type, TRUE);
-
-      /* Unfortunately we can't know the proper translation offset to
-       * set before we replay the full matrix (the offsets may have been
-       * changed in previous transformations).
-       * To avoid re-loading the source image twice though, I don't call
-       * gimp_link_layer_set_transform() again but directly edit the
-       * matrix and set the offset.
-       */
-      gimp_item_get_offset (item, &offset_x, &offset_y);
-      gimp_matrix3_translate (&link_layer->p->matrix,
-                              new_offset_x - offset_x,
-                              new_offset_y - offset_y);
-      gimp_item_set_offset (item, new_offset_x, new_offset_y);
-      gimp_drawable_update_all (GIMP_DRAWABLE (layer));
-    }
-  else if (gimp_link_is_monitored (link_layer->p->link))
-    {
-      GimpMatrix3 matrix = link_layer->p->matrix;
-      gdouble     x_scale_factor;
-      gdouble     y_scale_factor;
-      gint        offset_x;
-      gint        offset_y;
-
-      x_scale_factor = (gdouble) new_width / gimp_item_get_width (item);
-      y_scale_factor = (gdouble) new_height / gimp_item_get_height (item);
-
-      gimp_matrix3_scale (&matrix, x_scale_factor, y_scale_factor);
-      gimp_item_get_offset (item, &offset_x, &offset_y);
-      gimp_matrix3_translate (&matrix,
-                              new_offset_x - offset_x,
-                              new_offset_y - offset_y);
-      gimp_link_layer_set_transform (link_layer, &matrix, interpolation_type, TRUE);
-    }
   else
     {
-      GIMP_ITEM_CLASS (parent_class)->scale (GIMP_ITEM (layer),
-                                             new_width, new_height,
-                                             new_offset_x, new_offset_y,
-                                             interpolation_type, progress);
+      GimpMatrix3 matrix = link_layer->p->matrix;
+      gint        x, y, origin[2], size[2];
+      gint        new_size[2] = { new_width, new_height };
+      gint        new_origin[2] = { new_offset_x, new_offset_y };
+
+      /* The requested origin is already in the scaled coordinate space.
+       * Scale relative to the old layer origin, not the canvas origin. */
+      gimp_item_get_offset (item, &x, &y);
+      gimp_matrix3_translate (&matrix, -x, -y);
+      gimp_matrix3_scale (&matrix,
+                          (gdouble) new_width  / gimp_item_get_width (item),
+                          (gdouble) new_height / gimp_item_get_height (item));
+      gimp_matrix3_translate (&matrix, new_offset_x, new_offset_y);
+
+      /* A previous fractional scale can have transparent padding at one
+       * edge. Map axis-aligned source edges to the exact requested extent
+       * so the layer and its mask still have identical dimensions. */
+      gimp_link_get_size (link_layer->p->link, &size[0], &size[1]);
+      gimp_link_layer_get_transform (link_layer, NULL, &origin[0], &origin[1], NULL);
+      if (gimp_matrix3_is_affine (&matrix))
+        for (gint i = 0; i < 2; i++)
+          {
+            gdouble *row = matrix.coeff[i];
+            gint     j = row[0] == 0.0 ? 1 : 0;
+
+            if (row[1 - j] != 0.0 || row[j] == 0.0 || size[j] <= 0)
+              continue;
+
+            row[j] = copysign ((gdouble) new_size[i] / size[j], row[j]);
+            row[2] = new_origin[i] - origin[j] * row[j] + (row[j] < 0 ? new_size[i] : 0);
+          }
+      if (! gimp_link_layer_set_transform (link_layer, &matrix, interpolation_type, TRUE))
+        {
+          link_layer->p->keep_monitoring = TRUE;
+          GIMP_LAYER_CLASS (parent_class)->scale (layer, new_width, new_height,
+                                                  new_offset_x, new_offset_y,
+                                                  interpolation_type, progress);
+          link_layer->p->keep_monitoring = FALSE;
+        }
     }
 
   if (layer->mask)
@@ -561,9 +631,15 @@ gimp_link_layer_transform (GimpItem               *item,
   if (gimp_matrix3_is_identity (matrix))
     return;
 
-  if (push_undo)
-    gimp_image_undo_push_link_layer (gimp_item_get_image (GIMP_ITEM (layer)),
-                                     _("Transform Link Layer"), layer);
+  if (! gimp_link_layer_is_monitored (layer))
+    {
+      GIMP_ITEM_CLASS (parent_class)->transform (item, context,
+                                                 matrix, direction,
+                                                 interpolation_type,
+                                                 clip_result, progress,
+                                                 push_undo);
+      return;
+    }
 
   if (gimp_link_is_vector (layer->p->link)    &&
       gimp_link_is_monitored (layer->p->link) &&
@@ -609,7 +685,18 @@ gimp_link_layer_transform (GimpItem               *item,
         gimp_matrix3_invert (&left);
 
       gimp_matrix3_mult (&left, &right);
-      gimp_link_layer_set_transform (layer, &right, interpolation_type, TRUE);
+      if (! gimp_link_layer_set_transform (layer, &right, interpolation_type, push_undo))
+        {
+          layer->p->keep_monitoring = TRUE;
+          GIMP_LAYER_CLASS (parent_class)->transform (GIMP_LAYER (item), context,
+                                                      matrix, direction, interpolation_type,
+                                                      clip_result, progress, push_undo);
+          layer->p->keep_monitoring = FALSE;
+        }
+      if (GIMP_LAYER (item)->mask)
+        gimp_item_transform (GIMP_ITEM (GIMP_LAYER (item)->mask), context,
+                             matrix, direction, interpolation_type,
+                             clip_result, progress);
     }
   else
     {
@@ -634,10 +721,20 @@ gimp_link_layer_set_buffer (GimpDrawable        *drawable,
   GimpLinkLayer *layer = GIMP_LINK_LAYER (drawable);
   GimpImage     *image = gimp_item_get_image (GIMP_ITEM (layer));
 
+  /* Frozen links and transforms of a missing source's cached image use
+   * regular pixel history. The latter already recorded the link state. */
+  if (! gimp_link_layer_is_monitored (layer) || layer->p->keep_monitoring)
+    {
+      GIMP_DRAWABLE_CLASS (parent_class)->set_buffer (drawable, push_undo,
+                                                      undo_desc, buffer, bounds);
+      return;
+    }
+
   if (push_undo)
     {
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, undo_desc);
       gimp_image_undo_push_link_layer (image, NULL, layer);
+      gimp_image_undo_push_drawable_mod (image, NULL, drawable, FALSE);
     }
 
   GIMP_DRAWABLE_CLASS (parent_class)->set_buffer (drawable,
@@ -647,10 +744,7 @@ gimp_link_layer_set_buffer (GimpDrawable        *drawable,
 
   if (push_undo)
     {
-      if (layer->p->link                          &&
-          gimp_link_is_monitored (layer->p->link) &&
-          ! layer->p->keep_monitoring)
-        gimp_link_freeze (layer->p->link);
+      gimp_link_freeze (layer->p->link);
 
       gimp_image_undo_group_end (image);
     }
@@ -702,8 +796,8 @@ gimp_link_layer_set_rasterized (GimpRasterizable *rasterizable,
   else
     {
       gimp_link_thaw (layer->p->link);
-      gimp_matrix3_identity (&layer->p->matrix);
-      gimp_link_layer_render_link (layer);
+      if (! gimp_link_is_broken (layer->p->link))
+        gimp_link_layer_render_full (layer);
     }
 }
 
@@ -735,7 +829,7 @@ gimp_link_layer_convert_type (GimpLayer         *layer,
       if (push_undo)
         gimp_image_undo_push_link_layer (image, NULL, link_layer);
 
-      gimp_link_layer_render_link (link_layer);
+      gimp_link_layer_render_full (link_layer);
     }
 }
 
@@ -836,12 +930,19 @@ gimp_link_layer_set_link_with_matrix (GimpLinkLayer         *layer,
             }
           else
             {
-              if (! gimp_matrix3_is_identity (matrix))
+              gimp_drawable_update_all (GIMP_DRAWABLE (layer));
+              layer->p->offset_x = offset_x;
+              layer->p->offset_y = offset_y;
+              if (gimp_link_is_broken (link))
                 {
-                  layer->p->offset_x = offset_x;
-                  layer->p->offset_y = offset_y;
+                  layer->p->matrix = *matrix;
+                  layer->p->interpolation = interpolation_type;
                 }
-              rendered = gimp_link_layer_set_transform (layer, matrix, interpolation_type, push_undo);
+              else
+                {
+                  gimp_item_set_offset (GIMP_ITEM (layer), offset_x, offset_y);
+                  rendered = gimp_link_layer_set_transform (layer, matrix, interpolation_type, FALSE);
+                }
             }
         }
     }
@@ -872,10 +973,15 @@ gimp_link_layer_get_transform (GimpLinkLayer         *layer,
 
   if (matrix)
     *matrix = layer->p->matrix;
-  if (offset_x)
-    *offset_x = layer->p->offset_x;
-  if (offset_y)
-    *offset_y = layer->p->offset_y;
+  if (gimp_matrix3_is_identity (&layer->p->matrix))
+    gimp_item_get_offset (GIMP_ITEM (layer), offset_x, offset_y);
+  else
+    {
+      if (offset_x)
+        *offset_x = layer->p->offset_x;
+      if (offset_y)
+        *offset_y = layer->p->offset_y;
+    }
   if (interpolation)
     *interpolation = layer->p->interpolation;
 
@@ -896,25 +1002,55 @@ gimp_link_layer_set_transform (GimpLinkLayer         *layer,
 
   gimp = (gimp_item_get_image (GIMP_ITEM (layer)))->gimp;
 
+  /* Snapshot the source and placement before rendering resets the buffer.
+   * The rendered pixels are derived, so they do not get a second undo. */
+  if (push_undo && gimp_item_is_attached (GIMP_ITEM (layer)))
+    gimp_image_undo_push_link_layer (gimp_item_get_image (GIMP_ITEM (layer)),
+                                     _("Transform Link Layer"), layer);
+
   if (gimp_matrix3_is_identity (&layer->p->matrix))
     /* First transformation: store the initial offset. */
     gimp_item_get_offset (GIMP_ITEM (layer), &layer->p->offset_x, &layer->p->offset_y);
 
+  /* Keep a missing source's placement for Repair, without moving or
+   * re-rendering its stored pixels. The caller applies the incremental
+   * operation directly to that buffer, with ordinary drawable undo. */
+  if (gimp_link_is_broken (layer->p->link))
+    {
+      layer->p->matrix = *matrix;
+      layer->p->interpolation = interpolation_type;
+      return FALSE;
+    }
+
+  /* Invalidate the old footprint before returning to source coordinates.
+   * Otherwise undo can leave pixels outside the restored bounds. */
+  gimp_drawable_update_all (GIMP_DRAWABLE (layer));
   gimp_item_set_offset (GIMP_ITEM (layer), layer->p->offset_x, layer->p->offset_y);
 
-  rendered = gimp_link_layer_render_link (layer);
-  if (! gimp_matrix3_is_identity (matrix))
+  rendered = gimp_link_layer_render_pixels (layer);
+  if (rendered && ! gimp_matrix3_is_identity (matrix))
     {
+      /* A signed permutation with integral translation is lossless. Cubic
+       * interpolation here would blur opaque edges even at 100% scale. */
+      gboolean exact = gimp_matrix3_is_affine (matrix) &&
+                       gimp_matrix3_is_simple (matrix) &&
+                       (matrix->coeff[0][0] == 0.0 || matrix->coeff[0][1] == 0.0) &&
+                       (matrix->coeff[1][0] == 0.0 || matrix->coeff[1][1] == 0.0) &&
+                       matrix->coeff[0][2] == round (matrix->coeff[0][2]) &&
+                       matrix->coeff[1][2] == round (matrix->coeff[1][2]);
+
       layer->p->keep_monitoring = TRUE;
-      GIMP_ITEM_CLASS (parent_class)->transform (GIMP_ITEM (layer),
-                                                 gimp_get_user_context (gimp),
-                                                 matrix,
-                                                 GIMP_TRANSFORM_FORWARD,
-                                                 interpolation_type,
-                                                 GIMP_TRANSFORM_RESIZE_ADJUST,
-                                                 NULL, push_undo);
+      GIMP_LAYER_GET_CLASS (layer)->transform (GIMP_LAYER (layer),
+                                               gimp_get_user_context (gimp),
+                                               matrix,
+                                               GIMP_TRANSFORM_FORWARD,
+                                               exact ? GIMP_INTERPOLATION_NONE : interpolation_type,
+                                               GIMP_TRANSFORM_RESIZE_ADJUST,
+                                               NULL, FALSE);
       layer->p->keep_monitoring = FALSE;
     }
+  if (rendered && ! push_undo)
+    gimp_link_layer_sync_mask (layer);
 
   layer->p->matrix = *matrix;
 
@@ -938,6 +1074,59 @@ gimp_item_is_link_layer (GimpItem *item)
 }
 
 void
+gimp_link_layer_set_xcf_transform (GimpLinkLayer         *layer,
+                                   const GimpMatrix3     *matrix,
+                                   gint                   offset_x,
+                                   gint                   offset_y,
+                                   GimpInterpolationType  interpolation)
+{
+  GimpLink *link = layer->p->link;
+  gint      origin[2] = { offset_x, offset_y };
+  gint      size[2];
+
+  if (! gimp_link_layer_is_monitored (layer))
+    return;
+
+  /* XCF stores floats. Recover pixel-aligned axes before computing the
+   * bounds or attaching a mask. A tiny rounding error at an integral edge
+   * can otherwise add a row/column. Require a float round trip, allowing
+   * double-precision cancellation at zero in the translation. */
+  layer->p->matrix = *matrix;
+  gimp_link_get_size (link, &size[0], &size[1]);
+  if (gimp_matrix3_is_affine (matrix))
+    for (gint i = 0; i < 2; i++)
+      {
+        gdouble *row = layer->p->matrix.coeff[i];
+        gint     j = row[0] == 0.0 ? 1 : 0;
+        gdouble  scale, translation;
+
+        if (row[1 - j] != 0.0 || row[j] == 0.0 || size[j] <= 0)
+          continue;
+
+        scale = round (row[j] * size[j]) / size[j];
+        translation = round (row[2] + origin[j] * scale) - origin[j] * scale;
+        if ((gfloat) scale == row[j] &&
+            ((gfloat) translation == row[2] || fabs (translation - row[2]) < EPSILON))
+          {
+            row[j] = scale;
+            row[2] = translation;
+          }
+      }
+
+  layer->p->offset_x = offset_x;
+  layer->p->offset_y = offset_y;
+  layer->p->interpolation = interpolation;
+
+  /* An unavailable source still needs its transform for a later relink.
+   * Its stored raster has already been transformed. */
+  if (! gimp_link_is_broken (link))
+    {
+      gimp_item_set_offset (GIMP_ITEM (layer), offset_x, offset_y);
+      gimp_link_layer_render_full (layer);
+    }
+}
+
+void
 gimp_link_layer_set_xcf_flags (GimpLinkLayer *layer,
                                guint32        flags)
 {
@@ -947,10 +1136,7 @@ gimp_link_layer_set_xcf_flags (GimpLinkLayer *layer,
                                      (flags & LINK_LAYER_XCF_DONT_AUTO_RENAME) == 0);
 
   if ((flags & LINK_LAYER_XCF_MODIFIED) != 0)
-    {
-      gimp_link_freeze (layer->p->link);
-      gimp_rasterizable_set_undo_rasterized (GIMP_RASTERIZABLE (layer), TRUE);
-    }
+    gimp_rasterizable_set_undo_rasterized (GIMP_RASTERIZABLE (layer), TRUE);
 }
 
 guint32
@@ -975,27 +1161,56 @@ gimp_link_layer_get_xcf_flags (GimpLinkLayer *link_layer)
 static void
 gimp_link_layer_render_full (GimpLinkLayer *layer)
 {
-  gimp_link_layer_render_link (layer);
-  if (! gimp_matrix3_is_identity (&layer->p->matrix))
+  gimp_link_layer_set_transform (layer, &layer->p->matrix,
+                                 layer->p->interpolation, FALSE);
+}
+
+/* A layer mask is already in layer coordinates. It must never be resized
+ * to the source file and then transformed again when refreshing a link,
+ * loading XCF or undoing a rasterization. Accommodate an actual change in
+ * the final raster size without adding a history step on file load. */
+static void
+gimp_link_layer_sync_mask (GimpLinkLayer *layer)
+{
+  GimpLayerMask *mask = gimp_layer_get_mask (GIMP_LAYER (layer));
+  GimpItem      *item = GIMP_ITEM (layer);
+  gint           width, height;
+  GeglRectangle  bounds = { 0, };
+
+  if (! mask)
+    return;
+
+  width  = gimp_item_get_width (item);
+  height = gimp_item_get_height (item);
+  gimp_item_get_offset (item, &bounds.x, &bounds.y);
+  if (width  != gimp_item_get_width (GIMP_ITEM (mask)) ||
+      height != gimp_item_get_height (GIMP_ITEM (mask)))
     {
-      Gimp *gimp = (gimp_item_get_image (GIMP_ITEM (layer)))->gimp;
+      GeglBuffer *buffer;
 
-      gimp_item_set_offset (GIMP_ITEM (layer), layer->p->offset_x, layer->p->offset_y);
-
-      layer->p->keep_monitoring = TRUE;
-      GIMP_ITEM_CLASS (parent_class)->transform (GIMP_ITEM (layer),
-                                                 gimp_get_user_context (gimp),
-                                                 &layer->p->matrix,
-                                                 GIMP_TRANSFORM_FORWARD,
-                                                 layer->p->interpolation,
-                                                 GIMP_TRANSFORM_RESIZE_ADJUST,
-                                                 NULL, FALSE);
-      layer->p->keep_monitoring = FALSE;
+      buffer = gimp_gegl_buffer_resize (gimp_drawable_get_buffer (GIMP_DRAWABLE (mask)),
+                                        width, height, 0, 0, NULL, NULL, 0, 0);
+      gimp_drawable_set_buffer_full (GIMP_DRAWABLE (mask), FALSE, NULL,
+                                     buffer, &bounds, TRUE);
+      g_object_unref (buffer);
     }
+  else
+    gimp_item_set_offset (GIMP_ITEM (mask), bounds.x, bounds.y);
 }
 
 static gboolean
 gimp_link_layer_render_link (GimpLinkLayer *layer)
+{
+  gboolean rendered = gimp_link_layer_render_pixels (layer);
+
+  if (rendered)
+    gimp_link_layer_sync_mask (layer);
+
+  return rendered;
+}
+
+static gboolean
+gimp_link_layer_render_pixels (GimpLinkLayer *layer)
 {
   GimpDrawable   *drawable;
   GimpItem       *item;
@@ -1044,20 +1259,6 @@ gimp_link_layer_render_link (GimpLinkLayer *layer)
                                                       FALSE, NULL,
                                                       new_buffer, &bounds);
       g_object_unref (new_buffer);
-
-      if (gimp_layer_get_mask (GIMP_LAYER (layer)))
-        {
-          GimpLayerMask *mask = gimp_layer_get_mask (GIMP_LAYER (layer));
-
-          static GimpContext *unused_eek = NULL;
-
-          if (! unused_eek)
-            unused_eek = gimp_context_new (image->gimp, "eek", NULL);
-
-          gimp_item_resize (GIMP_ITEM (mask),
-                            unused_eek, GIMP_FILL_TRANSPARENT,
-                            width, height, 0, 0);
-        }
     }
 
   gimp_rasterizable_auto_rename (GIMP_RASTERIZABLE (layer),

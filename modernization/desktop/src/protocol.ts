@@ -1080,9 +1080,13 @@ const QUIET_RECORD_COMMANDS = new Set([
   "session.ping",
   "session.inventory",
   "session.commands",
+  "session.documents",
   "document.snapshot",
   "document.state",
   "document.open",
+  "document.importImage",
+  "document.openFilterMask",
+  "document.openSmart",
   "document.create",
   "document.close",
   "document.save",
@@ -1090,6 +1094,16 @@ const QUIET_RECORD_COMMANDS = new Set([
   "document.exportImage",
   "image.histogram",
   "image.previewIndexed",
+  "assist.capturePatch",
+  "projection.readRect",
+  "layer.exportPng",
+  "layer.thumbnail",
+  "layer.fillTile",
+  "mask.setShow",
+  "filter.maskBytes",
+  "smart.bytes",
+  "path.geometry",
+  "paint.captureTip",
   "color.sample",
   "layer.pickAt",
   "text.listFonts",
@@ -1220,6 +1234,11 @@ export async function docCommand<T = Record<string, unknown>>(
     !(command === "layer.setMode" && (args.preview === true || args.restorePreview === true)) &&
     command !== "filter.previewBegin"
   ) {
+    // The primary layer can return to its starting value while other
+    // selected layers still change. Only the worker knows the whole set.
+    if ((command === "opacity.commit" || command === "layer.setMode") &&
+        env.data && typeof env.data === "object" &&
+        "committed" in env.data && env.data.committed === false) return env;
     if (command === "filter.commitLive" && commitPreviewSnapshot) {
       const cleanArgs = stripPreviewId(commitPreviewSnapshot);
       recorderAtDispatch({
@@ -1250,6 +1269,9 @@ export async function docCommand<T = Record<string, unknown>>(
           : command === "opacity.commit"
           ? stripGestureId(args)
           : { ...args };
+      // A hover baseline belongs to the live UI. Replay resolves its own
+      // original mode, and the agent API rejects this transient field.
+      if (command === "layer.setMode") delete cleanArgs.baselineMode;
       recorderAtDispatch({
         command,
         arguments: cleanArgs,

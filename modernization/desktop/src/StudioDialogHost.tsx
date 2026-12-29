@@ -1393,7 +1393,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
           open={canvasSizeOpen}
           doc={doc}
           onClose={() => setDialogs({ canvasSizeOpen: false })}
-          onApply={(opts) => void handleApplyCanvasAndResolution(opts)}
+          onApply={handleApplyCanvasAndResolution}
         />
       )}
 

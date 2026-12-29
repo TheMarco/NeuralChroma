@@ -17,7 +17,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         keywords: ["generative expand", "outpaint", "crop expand", "uncrop", "aspect ratio", "patchmatch", "border fill"],
         paragraphs: [
           "Activate the Crop Tool (`C`) and drag any corner or edge handle beyond the existing document boundaries. The crop frame immediately transforms into a luminous violet `✦ EXPAND · W × H px` overlay highlighting the newly added border zone.",
-          "The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using NeuralChroma's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⇧⌘G`) so any connected MCP model can paint creative new scenery."
+          "The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using NeuralChroma's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⌘/`) so any connected MCP model can paint creative new scenery."
         ],
         steps: [
           "Press C to select the Crop Tool and optionally pick an aspect preset (16:9, 4:3, 1:1).",
@@ -128,7 +128,7 @@ export const MANUAL_CHAPTERS_PART_3: ManualChapter[] = [
         paragraphs: [
           "Open Filter → Brand Kit, Design Tokens & AI Style-Lock… to maintain multiple client or personal brand identities inside NeuralChroma.",
           "Store named color tokens (click any swatch to load it immediately as your active brush/shape color) and author an AI Style Prompt Lock capturing your brand's exact lighting, camera aesthetic, color harmony, and art direction.",
-          "When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and NeuralChroma automatically appends your brand style guardrails to every Inline Generative Fill (`⇧⌘G`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns."
+          "When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and NeuralChroma automatically appends your brand style guardrails to every Inline Generative Fill (`⌘/`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns."
         ],
         figure: {
           image: "24-brand-kit-tokens",

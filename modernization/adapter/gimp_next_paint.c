@@ -149,6 +149,8 @@ paint_begin (Request   *r,
     target = component (r, layer);
   if (! target)
     return FALSE;
+  if (is_live_adjustment (target))
+    return fail (r, "INVALID_TARGET", "Paint the adjustment mask or rasterize the layer first", "component");
   if (gimp_viewable_get_children (GIMP_VIEWABLE (target)))
     return fail (r, "INVALID_TARGET", "Cannot paint a layer group", "component");
   if (g_strcmp0 (name, "pencil") == 0)
@@ -159,6 +161,8 @@ paint_begin (Request   *r,
         return fail (r, "NO_ALPHA_CHANNEL",
                      "Layer has no alpha channel; add an alpha channel before erasing to transparency",
                      "layerId");
+      if (target == GIMP_ITEM (layer) && gimp_layer_is_alpha_locked (layer, NULL))
+        return fail (r, "TARGET_LOCKED", "Unlock transparency before erasing pixels", "layerId");
       tool = GIMP_NEXT_ERASER;
     }
   else if (g_strcmp0 (name, "dodge") == 0)
@@ -313,6 +317,20 @@ paint_append (Request *r)
   return TRUE;
 }
 
+static void
+commit_paint_part (Document *doc, GimpNextPaint *tx, const gchar *label, gboolean *changed)
+{
+  if (! gimp_next_paint_finish_dabs (tx))
+    {
+      gimp_next_paint_cancel (tx);
+      return;
+    }
+  if (! *changed && label)
+    gimp_image_undo_group_start (doc->image, GIMP_UNDO_GROUP_PAINT, label);
+  gimp_next_paint_commit (tx);
+  *changed = TRUE;
+}
+
 gboolean
 paint_command (Request *r)
 {
@@ -335,11 +353,15 @@ paint_command (Request *r)
                             ? json_node_get_array (replicas_node) : NULL;
       guint n_replicas = replicas ? json_array_get_length (replicas) : 0;
 
+      GimpItem *item = GIMP_ITEM (doc->paint_drawable);
+      gboolean shape = gimp_item_parasite_find (item, SHAPE_PARASITE_NAME) != NULL;
+      gboolean changed = FALSE;
+      const gchar *label = n_replicas ? "Symmetry stroke" : shape ? "Paint on shape" : NULL;
+
+      commit_paint_part (doc, g_steal_pointer (&doc->paint), label, &changed);
       if (n_replicas > 0 && doc->paint_drawable != NULL && doc->paint_color != NULL)
         {
           guint k;
-          gimp_image_undo_group_start (doc->image, GIMP_UNDO_GROUP_PAINT, "Symmetry stroke");
-          g_clear_pointer (&doc->paint, gimp_next_paint_commit);
           for (k = 0; k < n_replicas; k++)
             {
               JsonNode *stroke_node = json_array_get_element (replicas, k);
@@ -376,19 +398,18 @@ paint_command (Request *r)
                   if (parse_coords (pt_node, &c, &t_ms) || parse_coords (pt_node, &c, NULL))
                     gimp_next_paint_append (rep_tx, &c, t_ms);
                 }
-              gimp_next_paint_commit (rep_tx);
+              commit_paint_part (doc, rep_tx, label, &changed);
             }
-          gimp_image_undo_group_end (doc->image);
         }
-      else
-        {
-          g_clear_pointer (&doc->paint, gimp_next_paint_commit);
-        }
+      if (changed && shape)
+        gimp_item_parasite_detach (item, SHAPE_PARASITE_NAME, TRUE);
+      if (changed && label)
+        gimp_image_undo_group_end (doc->image);
       doc->paint_drawable = NULL;
       g_clear_pointer (&doc->paint_color, g_free);
       g_clear_pointer (&doc->paint_extra.mask, g_bytes_unref);
       g_clear_pointer (&doc->interaction, g_free);
-      doc->revision++;
+      if (changed) doc->revision++;
       json_object_set_boolean_member (r->data, "committed", TRUE);
     }
   return TRUE;

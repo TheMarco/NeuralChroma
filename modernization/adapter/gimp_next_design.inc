@@ -322,7 +322,7 @@ export_comp (Request *r)
         {
           Document *original = r->doc;
           r->doc = &temp;
-          if (comp_recall (r,comp))
+          if (comp_recall (r,comp,FALSE,NULL))
             {
               sync_clipping_masks (temp.image);
               gimp_pickable_flush (GIMP_PICKABLE (temp.image));

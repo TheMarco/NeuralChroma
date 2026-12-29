@@ -74,10 +74,11 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     title: "Crop ratios and portrait swap",
     summary: "Constrain a crop to the original proportions, a preset or a custom width and height ratio.",
     menuPath: "Crop → Aspect ratio", shortcut: "C",
-    keywords: ["aspect ratio", "portrait", "landscape", "4:5", "9:16", "custom crop", "swap"],
+    keywords: ["aspect ratio", "portrait", "landscape", "4:5", "9:16", "custom crop", "swap", "Image Size", "resize warning"],
     paragraphs: [
       "Choose Original to keep the photograph’s proportions or Custom to enter a pair of values. For a portrait, enter 4 and 5. Use ⇄ to switch to 5 by 4 without retyping. Drag the crop to frame the subject, then apply it.",
-      "The ratio controls shape. Use Image Size after cropping if the finished file also needs exact pixel dimensions."
+      "The ratio controls shape. Use Image Size after cropping if the finished file also needs exact pixel dimensions.",
+      "Image Size warns when a layer would shrink to zero pixels or a growing layer would need more than 128 MiB, including pixels outside the canvas. Choose a different size or check Resize anyway to continue. Save a copy first if you need to keep tiny layers."
     ]
   },
   {
@@ -160,7 +161,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     summary: "Protect a silhouette while recoloring it, or pin artwork in place while editing its pixels.",
     menuPath: "Layers → Alpha · Position", keywords: ["alpha lock", "lock alpha", "preserve transparency", "position lock", "lock pixels"],
     paragraphs: [
-      "Select one or more layers. Enable Alpha to preserve transparency as you paint. If it is unavailable, check that the selected layers have an alpha channel. Try a broad stroke across an edge to see the effect.",
+      "Select one or more layers. Enable Alpha to preserve transparency as you paint. If it is unavailable, check that the selected layers have an alpha channel. Try a broad stroke across an edge to see the effect. Turn Alpha off before erasing, clearing, cutting, or moving selected pixels. You can still copy pixels or edit an unlocked layer mask.",
       "Enable Position to prevent movement. The locks work independently. Turn Position off before moving the layer again."
     ]
   },
@@ -192,7 +193,8 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: ["mask transfer", "copy layer mask", "paste layer mask", "duplicate mask", "move mask", "drag mask"],
     paragraphs: [
       "Select the source layer and choose Copy Layer Mask. Select the destination and choose Paste Layer Mask. The app reads the source at paste time, so edits you make before pasting are included.",
-      "You can also drag a mask thumbnail to move it. Option-drag on Mac or Alt-drag on Windows and Linux to copy it. Check the destination before confirming replacement of an existing mask."
+      "You can also drag a mask thumbnail to move it. Option-drag on Mac or Alt-drag on Windows and Linux to copy it. Check the destination before confirming replacement of an existing mask.",
+      "Masks stay aligned to the canvas. A disabled mask stays disabled. Layers with the same size and position keep editable Density and Feather settings. When the bounds differ, the visible mask pixels are clipped or padded with black and become the new starting point."
     ]
   },
   {
@@ -224,6 +226,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: ["mask properties", "soft edge", "opacity", "mask feather", "density", "reset mask"],
     paragraphs: [
       "Select a layer with a pixel mask. Lower Density to reveal some of the hidden artwork. Increase Feather to soften the transition in pixels. Apply the settings, then reopen the dialog to fine-tune them.",
+      "On a Smart Object or fill layer, edit the mask without unlocking the artwork. Each Smart Object instance can have its own mask. To apply a mask permanently to generated pixels, rasterize the layer first.",
       "XCF retains the unmodified source for editable masks up to 64 MiB. To paint on that original, reset to 100% density and zero feather and apply first. Painting directly on an adjusted mask makes the painted result the new starting point. The controls reopen at 100% and zero so the adjustment is not applied twice."
     ]
   },

@@ -156,7 +156,7 @@ export function FillLayerDialog({ initial, editing, hasSelection, busy, onClose,
             {kind === "gradient" && (<>
               <label htmlFor="fill-style" className="field-label">Shape</label>
               <select id="fill-style" className="text-input" disabled={busy} value={style} onChange={(e) => setStyle(e.target.value as FillConfig["style"])}><option value="linear">Linear</option><option value="radial">Radial</option></select>
-              {style === "linear" && (<><label htmlFor="fill-angle" className="field-label">Angle (°)</label><input id="fill-angle" className="text-input" type="number" min={-180} max={180} step={1} disabled={busy} value={angleDraft} onChange={(e) => setAngleDraft(e.target.value)} />{errors.angle && <span role="alert" style={ERR}>{errors.angle}</span>}</>)}
+              {style === "linear" && (<><label htmlFor="fill-angle" className="field-label">Angle (°)</label><input id="fill-angle" className="text-input" type="number" min={-180} max={180} step="any" disabled={busy} value={angleDraft} onChange={(e) => setAngleDraft(e.target.value)} />{errors.angle && <span role="alert" style={ERR}>{errors.angle}</span>}</>)}
               <label htmlFor="fill-scale" className="field-label">Scale (%)</label>
               <input id="fill-scale" className="text-input" type="number" min={1} max={1000} step={1} disabled={busy} value={scaleDraft} onChange={(e) => setScaleDraft(e.target.value)} />
               {errors.scale && <span role="alert" style={ERR}>{errors.scale}</span>}

@@ -176,7 +176,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           >
             <Sparkle size={14} weight="fill" aria-hidden="true" />
             <span>Generative Fill / Edit Selection…</span>
-            <kbd>⇧⌘G</kbd>
+            <kbd>⌘/</kbd>
           </button>
           <button
             type="button"
@@ -231,7 +231,6 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           >
             <Sparkle size={14} weight="duotone" aria-hidden="true" />
             <span>AI Edit Layer…</span>
-            <kbd>⇧⌘G</kbd>
           </button>
           <button
             type="button"

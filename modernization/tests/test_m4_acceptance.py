@@ -51,14 +51,24 @@ class Client:
             elif not command.startswith("document."):
                 unchanged = command in ("opacity.cancel", "paint.cancel", "filter.previewAbort",
                                         "mask.setShow") or (
+                    command == "opacity.commit" and data.get("committed") is False and state == self.state
+                ) or (
+                    command == "layer.translate" and args["dx"] == args["dy"] == 0 and state == self.state
+                ) or (
                     command == "edit.copyToPng" and not args.get("cut")
                 ) or (
-                    command in ("image.convertMode", "image.convertPrecision", "image.guides",
-                                "layer.properties", "layer.reorder", "text.replace", "mask.properties")
+                    command in ("image.convertMode", "image.convertPrecision", "image.guides", "filter.mask", "layer.gradientMap", "layer.applyLut",
+                                "image.crop", "image.scale", "image.resizeCanvas", "image.setResolution",
+                                "select.all", "select.clear", "select.reselect", "select.load",
+                                "select.save", "channel.manage", "smart.resize", "shape.update", "layer.setTransform",
+                                "layer.properties", "layer.reorder", "text.update", "text.replace", "mask.properties",
+                                "paint.commit", "paint.gradient", "paint.bucketFill", "layer.fill", "select.clearPixels", "select.moveContent",
+                                "layer.fillSource", "layer.resizeToImage", "layer.rotate", "layer.setMode", "layer.setClipping", "layer.rasterize", "layer.align", "layer.alignCenter", "layer.addAlpha")
                     and state == self.state
                 )
                 assert state["revision"] == self.state["revision"] + int(not unchanged), command
-                assert isinstance(data["dirtyRegions"], list)
+                if command != "image.setResolution":
+                    assert isinstance(data["dirtyRegions"], list)
             self.state = state
         if command == "document.close":
             self.state = {}

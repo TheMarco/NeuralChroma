@@ -222,13 +222,13 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
       },
       {
         id: "inline-generative-fill-and-live-sketch",
-        title: "Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair",
+        title: "Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair",
         summary: "Prompt directly inside any selection on canvas, preview live progress, Keep or discard in one click, or run 100% offline ComfyUI.",
-        menuPath: "Filter → Inline Generative Fill… (⇧⌘G) · Live AI Sketch · Local ComfyUI Repair…",
-        shortcut: "⇧⌘G",
+        menuPath: "Filter → Inline Generative Fill… (⌘/) · Live AI Sketch · Local ComfyUI Repair…",
+        shortcut: "⌘/",
         keywords: ["generative fill", "inline ai", "inpaint", "selection fill", "live sketch", "controlnet", "comfyui", "local"],
         paragraphs: [
-          "Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⇧⌘G (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.",
+          "Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⌘/ (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.",
           "NeuralChroma automatically exports the cropped context + exact alpha mask, runs the MCP job asynchronously with live step-by-step progress (so you can keep editing or switch tabs), fits the output to the exact selection pixel dimensions, and inserts it live as a masked non-destructive layer with one-click Keep, Open as New Doc, Retry, or Discard buttons.",
           "Prefer 100% local open-weight diffusion? Enable Filter → Local ComfyUI Repair… (strict loopback `127.0.0.1` trust boundary — disabled and offline by default!) or toggle Filter → Live AI Sketch to iterate interactively from rough brush strokes."
         ]
@@ -431,7 +431,7 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
             ["—", "Camera Raw Filter", "Camera RAW & Develop Studio (Filter Menu)"],
             ["—", "Content-Aware Fill (⇧⌫)", "Content-Aware Fill — Offline Rust PatchMatch (⇧⌫)"],
             ["—", "Blending Options → Blend If", "Channels, CMYK Prepress & Blend-If Studio (Filter Menu)"],
-            ["—", "Generative Fill", "Inline Generative Fill via ANY MCP Server (⇧⌘G)"]
+            ["—", "Generative Fill", "Inline Generative Fill via ANY MCP Server (⌘/)"]
           ]
         }
       },

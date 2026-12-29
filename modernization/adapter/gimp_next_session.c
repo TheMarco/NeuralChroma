@@ -14,6 +14,7 @@
 #include <tiffio.h>
 
 #include "gimp_next_session.h"
+#include "gimp_next_cache.h"
 #include "plug-ins/file-jpeg/jpeg-icc.h"
 #include <gegl-metadatahash.h>
 #include <gegl-plugin.h>
@@ -101,6 +102,7 @@ struct _GimpNextPaint
   GimpPaintOptions *options;
   GList            *drawables;
   guint32           time;
+  gboolean          finished;
   GimpTempBuf      *textured;
   GimpNextPaintExtra texture;
   gdouble           diameter;
@@ -108,15 +110,17 @@ struct _GimpNextPaint
 
 G_DEFINE_QUARK (gimp-next-error-quark, gimp_next_error)
 
-/* A fill's own content lock protects the generated pixels. Its mask
- * remains independently editable, subject to mask and ancestor locks. */
+/* Content locks on generated previews protect the pixels. Their masks
+ * remain independently editable, subject to mask and ancestor locks. */
 gboolean
 gimp_next_mask_locked (GimpLayer *layer)
 {
   GimpLayerMask *mask = gimp_layer_get_mask (layer);
 
   if (mask && gimp_item_get_lock_content (GIMP_ITEM (mask))) return TRUE;
-  if (GIMP_IS_GROUP_LAYER (layer) || gimp_item_parasite_find (GIMP_ITEM (layer), NC_FILL_META))
+  if (GIMP_IS_GROUP_LAYER (layer) ||
+      gimp_item_parasite_find (GIMP_ITEM (layer), NC_FILL_META) ||
+      gimp_item_parasite_find (GIMP_ITEM (layer), SMART_META))
     {
       GimpLayer *p = GIMP_IS_GROUP_LAYER (layer) ? layer : gimp_layer_get_parent (layer);
       for (; p; p = gimp_layer_get_parent (p))
@@ -523,20 +527,6 @@ gimp_next_create_image (GimpNextSession *session,
   return image;
 }
 
-/* In 3.2.8 xcf_load_file_equal() dereferences a NULL GFileInfo during
- * circular-reference checking if a linked file is missing. In that case
- * only, present a read-only view of the XCF with "." in place of each
- * missing pathname. This exists but isn't a loadable image, so XCF reads
- * its stored raster. Rebind the broken native link by tattoo afterwards.
- * Never create placeholders in the user's filesystem.
- */
-typedef struct
-{
-  GimpTattoo    tattoo;
-  const gchar  *path;
-  const guchar *transform;
-} MissingLink;
-
 static guint32
 read_be32 (const guchar *p)
 {
@@ -544,195 +534,6 @@ read_be32 (const guchar *p)
 
   memcpy (&value, p, sizeof (value));
   return GUINT32_FROM_BE (value);
-}
-
-static GInputStream *
-missing_link_stream (GMappedFile *map,
-                     GFile       *parent,
-                     GArray      *missing)
-{
-  const guchar *data = (const guchar *) g_mapped_file_get_contents (map);
-  gsize         size = g_mapped_file_get_length (map);
-  gsize         table = 14 + 4 * 4;
-  gsize         start = 0;
-  g_autoptr (GInputStream) stream = NULL;
-
-  /* Link layers first appeared in XCF v25. Skip the image property list
-   * to the 64-bit layer offsets. Only inspect bounded property headers.
-   */
-  if (size < table)
-    return NULL;
-  while (size - table >= 8)
-    {
-      guint32 type = read_be32 (data + table);
-      guint32 length = read_be32 (data + table + 4);
-
-      table += 8;
-      if (type == PROP_END)
-        break;
-      if (length > size - table)
-        return NULL;
-      table += length;
-    }
-  while (size - table >= 8)
-    {
-      MissingLink record = { 0 };
-      guint64     offset;
-      gsize       pos;
-      guint32     name_len;
-
-      memcpy (&offset, data + table, 8);
-      table += 8;
-      pos = GUINT64_FROM_BE (offset);
-      if (! pos || pos > size - 16 || pos < table || pos < start)
-        break;
-      name_len = read_be32 (data + pos + 12);
-      pos += 16;
-      if (name_len > size - pos)
-        break;
-      pos += name_len;
-      while (size - pos >= 8)
-        {
-          guint32 type = read_be32 (data + pos);
-          gsize   length = read_be32 (data + pos + 4);
-
-          pos += 8;
-          if (type == PROP_END || length > size - pos)
-            break;
-          if (type == PROP_TATTOO && length == 4)
-            record.tattoo = read_be32 (data + pos);
-          else if (type == PROP_TRANSFORM && length == 48)
-            record.transform = data + pos;
-          else if (type == PROP_LINK_LAYER && length >= 14)
-            {
-              guint32      n = read_be32 (data + pos + 4);
-              const gchar *path = (const gchar *) data + pos + 8;
-
-              /* xcf_save_prop() excludes the string length word from
-               * this property's declared size.
-               */
-              if (n < 2 || n > size - pos - 8 || path[n - 1] || length != (gsize) n + 12)
-                break;
-              length = 16 + (gsize) n;
-              if (length > size - pos)
-                break;
-              if (g_utf8_validate (path, n - 1, NULL))
-                {
-                  g_autoptr (GFile) asset = g_file_resolve_relative_path (parent, path);
-
-                  if (! g_file_query_exists (asset, NULL))
-                    record.path = path;
-                }
-            }
-          pos += length;
-        }
-      if (record.path && record.tattoo)
-        {
-          gsize where = (const guchar *) record.path - data;
-
-          if (! stream)
-            stream = g_memory_input_stream_new ();
-          g_memory_input_stream_add_data (G_MEMORY_INPUT_STREAM (stream),
-                                          data + start, where - start, NULL);
-          g_memory_input_stream_add_data (G_MEMORY_INPUT_STREAM (stream), ".", 2, NULL);
-          start = where + 2;
-          g_array_append_val (missing, record);
-        }
-    }
-  if (stream)
-    g_memory_input_stream_add_data (G_MEMORY_INPUT_STREAM (stream), data + start, size - start, NULL);
-  return g_steal_pointer (&stream);
-}
-
-/* XCF stores the matrix as floats. An almost-integral transformed edge
- * (e.g. 40 * 0.200000003) can grow by one pixel under RESIZE_ADJUST.
- * Recover exact pixel-aligned scales only if they round-trip to the
- * identical stored floats, including both translations.
- */
-static gboolean
-align_link_scale (GimpLink    *link,
-                  GimpMatrix3 *matrix,
-                  gint         x,
-                  gint         y)
-{
-  gint     size[2], origin[2] = { x, y };
-  gboolean changed = FALSE;
-  gint     i;
-
-  if (matrix->coeff[0][1] || matrix->coeff[1][0] || matrix->coeff[2][0] ||
-      matrix->coeff[2][1] || matrix->coeff[2][2] != 1)
-    return FALSE;
-  gimp_link_get_size (link, &size[0], &size[1]);
-  for (i = 0; i < 2; i++)
-    {
-      gdouble *row = matrix->coeff[i];
-      gdouble  scale, translation;
-
-      if (size[i] <= 0 || row[i] <= 0)
-        continue;
-      scale = round (row[i] * size[i]) / size[i];
-      translation = round (row[2] + origin[i] * scale) - origin[i] * scale;
-      if (scale != row[i] && (gfloat) scale == row[i] && (gfloat) translation == row[2])
-        {
-          row[i] = scale;
-          row[2] = translation;
-          changed = TRUE;
-        }
-    }
-  return changed;
-}
-
-static void
-restore_missing_link (GimpImage   *image,
-                      GFile       *parent,
-                      MissingLink *record)
-{
-  GimpLayer        *layer = gimp_image_get_layer_by_tattoo (image, record->tattoo);
-  g_autoptr (GFile) asset = g_file_resolve_relative_path (parent, record->path);
-  GimpLink         *link;
-  gint              width, height;
-
-  if (! GIMP_IS_LINK_LAYER (layer))
-    return;
-  link = gimp_link_layer_get_link (GIMP_LINK_LAYER (layer));
-  gimp_link_get_size (link, &width, &height);
-  gimp_link_set_file (link, asset, width, height, FALSE, NULL, NULL);
-  if (record->transform)
-    {
-      const guchar  *p = record->transform;
-      GimpMatrix3    matrix;
-      gint           i;
-      GeglRectangle  bounds = { 0 };
-      GimpDrawable  *drawable = GIMP_DRAWABLE (layer);
-      GeglBuffer    *backup;
-
-      for (i = 0; i < 9; i++)
-        {
-          guint32 bits = read_be32 (p + 12 + i * 4);
-          gfloat  value;
-
-          memcpy (&value, &bits, 4);
-          matrix.coeff[i / 3][i % 3] = value;
-        }
-      /* Only restore the adapter's scale/translation matrices. The XCF
-       * backup already has the transform baked into it. Keep that exact
-       * buffer while restoring the retained state for Repair and Save.
-       */
-      if (! (matrix.coeff[0][0] >= 0.05 && matrix.coeff[0][0] <= 10 &&
-             matrix.coeff[1][1] >= 0.05 && matrix.coeff[1][1] <= 10 &&
-             fabs (matrix.coeff[0][2]) <= GIMP_MAX_IMAGE_SIZE &&
-             fabs (matrix.coeff[1][2]) <= GIMP_MAX_IMAGE_SIZE) ||
-          matrix.coeff[0][1] || matrix.coeff[1][0] || matrix.coeff[2][0] ||
-          matrix.coeff[2][1] || matrix.coeff[2][2] != 1)
-        return;
-      align_link_scale (link, &matrix, (gint32) read_be32 (p), (gint32) read_be32 (p + 4));
-      backup = g_object_ref (gimp_drawable_get_buffer (drawable));
-      gimp_item_get_offset (GIMP_ITEM (layer), &bounds.x, &bounds.y);
-      gimp_item_set_offset (GIMP_ITEM (layer), (gint32) read_be32 (p), (gint32) read_be32 (p + 4));
-      gimp_link_layer_set_transform (GIMP_LINK_LAYER (layer), &matrix, GIMP_INTERPOLATION_CUBIC, FALSE);
-      gimp_drawable_set_buffer_full (drawable, FALSE, NULL, backup, &bounds, TRUE);
-      g_object_unref (backup);
-    }
 }
 
 /* XCF and native filter undo temporarily store masks in ordinary channels.
@@ -840,35 +641,17 @@ gimp_next_open_xcf (GimpNextSession  *session,
   GimpPlugInProcedure     *proc = xcf_procedure (gimp, "gimp-xcf-load", error);
   GimpPDBStatusType        status = GIMP_PDB_EXECUTION_ERROR;
   g_autoptr (GFile)        file = g_file_new_for_path (path);
-  g_autoptr (GFile)        parent = g_file_get_parent (file);
-  g_autoptr (GMappedFile)  map = g_mapped_file_new (path, FALSE, NULL);
-  g_autoptr (GArray)       missing = NULL;
-  g_autoptr (GInputStream) stream = NULL;
   GimpImage               *image;
   GQuark                   proof_handler;
 
   if (! proc)
     return NULL;
 
-  if (map && parent && g_mapped_file_get_length (map) >= 14 &&
-      (! memcmp (g_mapped_file_get_contents (map), "gimp xcf v025", 14) ||
-       ! memcmp (g_mapped_file_get_contents (map), "gimp xcf v026", 14)))
-    {
-      missing = g_array_new (FALSE, FALSE, sizeof (MissingLink));
-      stream = missing_link_stream (map, parent, missing);
-    }
   proof_handler = gimp_container_add_handler (gimp->images, "parasite-attached",
                                               G_CALLBACK (load_xcf_color_setting), NULL);
-  if (stream)
-    /* The header scan probes each asset with a shared error location.
-     * A directory has no loader, so allow that lookup to fail without
-     * leaving a stale error for the next link. Check the image below.
-     */
-    image = xcf_load_stream (gimp, stream, file, NULL, NULL);
-  else
-    image = file_open_image (gimp, gimp_get_user_context (gimp), NULL, file,
-                             0, 0, FALSE, FALSE, proc, GIMP_RUN_NONINTERACTIVE,
-                             NULL, &status, NULL, error);
+  image = file_open_image (gimp, gimp_get_user_context (gimp), NULL, file,
+                           0, 0, FALSE, FALSE, proc, GIMP_RUN_NONINTERACTIVE,
+                           NULL, &status, NULL, error);
   gimp_container_remove_handler (gimp->images, proof_handler);
 
   if (image)
@@ -891,35 +674,6 @@ gimp_next_open_xcf (GimpNextSession  *session,
       g_autofree guchar *colors = _gimp_image_get_colormap (image, &count);
 
       gimp_next_restore_colormap (image, colors, count);
-    }
-  if (image && missing)
-    {
-      GList *layers = gimp_image_get_layer_list (image);
-      GList *iter;
-      guint  i;
-
-      gimp_image_undo_disable (image);
-      for (i = 0; i < missing->len; i++)
-        restore_missing_link (image, parent, &g_array_index (missing, MissingLink, i));
-      for (iter = layers; iter; iter = iter->next)
-        if (GIMP_IS_LINK_LAYER (iter->data))
-          {
-            GimpLinkLayer         *layer = iter->data;
-            GimpLink              *link = gimp_link_layer_get_link (layer);
-            GimpMatrix3            matrix;
-            GimpInterpolationType  interpolation;
-            gint                   x, y;
-
-            if (gimp_link_layer_is_monitored (layer) && ! gimp_link_is_broken (link) &&
-                gimp_link_layer_get_transform (layer, &matrix, &x, &y, &interpolation) &&
-                align_link_scale (link, &matrix, x, y))
-              gimp_link_layer_set_transform (layer, &matrix, interpolation, FALSE);
-          }
-      g_list_free (layers);
-      gimp_image_undo_enable (image);
-      if (stream)
-        gimp_image_set_load_proc (image, proc);
-      gimp_image_clean_all (image);
     }
   if (! image && error && ! *error)
     g_set_error (error, GIMP_NEXT_ERROR, GIMP_NEXT_ERROR_FAILED,
@@ -2973,6 +2727,65 @@ gimp_next_paint_append (GimpNextPaint    *tx,
   gimp_paint_core_interpolate (tx->core, tx->drawables, tx->options, &point, time_ms);
 }
 
+/* Selection masks and saved channels both store raw coverage, even when
+ * their gray transfer curves differ. Compare native tiles without converting
+ * or allocating a second image. */
+gboolean
+gimp_next_same_pixels (GeglBuffer *target, GeglBuffer *source, const GeglRectangle *area)
+{
+  const Babl         *format = gegl_buffer_get_format (target);
+  const Babl         *other = gegl_buffer_get_format (source);
+  gint                bpp = babl_format_get_bytes_per_pixel (format);
+  GeglBufferIterator *iter;
+
+  if (source == target)
+    return TRUE;
+  if (! gegl_rectangle_equal (gegl_buffer_get_extent (target), gegl_buffer_get_extent (source)) ||
+      babl_format_get_type (format, 0) != babl_format_get_type (other, 0) ||
+      bpp != babl_format_get_bytes_per_pixel (other))
+    return FALSE;
+
+  iter = gegl_buffer_iterator_new (target, area, 0, format, GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 2);
+  gegl_buffer_iterator_add (iter, source, area, 0, other, GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
+  while (gegl_buffer_iterator_next (iter))
+    if (memcmp (iter->items[0].data, iter->items[1].data, (gsize) iter->length * bpp) != 0)
+      {
+        gegl_buffer_iterator_stop (iter);
+        return FALSE;
+      }
+  return TRUE;
+}
+
+/* The paint core records a bounding box even for dabs clipped out by
+ * the selection. Compare the affected native tiles with the undo buffer
+ * after the last dab and before starting any journal entry. */
+gboolean
+gimp_next_paint_finish_dabs (GimpNextPaint *tx)
+{
+  GimpPaintCore *core = tx->core;
+  GimpDrawable *drawable = tx->drawables->data;
+  GeglBuffer *before;
+  GeglBuffer *after;
+  GeglRectangle area;
+
+  if (! tx->finished)
+    {
+      gimp_paint_core_paint (core, tx->drawables, tx->options,
+                             GIMP_PAINT_STATE_FINISH, tx->time);
+      tx->finished = TRUE;
+    }
+  if (core->x1 == core->x2 || core->y1 == core->y2) return FALSE;
+  before = g_hash_table_lookup (core->undo_buffers, drawable);
+  after = gimp_drawable_get_buffer (drawable);
+  if (! before || ! gegl_rectangle_equal (gegl_buffer_get_extent (before), gegl_buffer_get_extent (after)))
+    return TRUE;
+  if (! gegl_rectangle_intersect (&area, gegl_buffer_get_extent (after),
+                                  GEGL_RECTANGLE (core->x1, core->y1,
+                                                  core->x2 - core->x1, core->y2 - core->y1)))
+    return FALSE;
+  return ! gimp_next_same_pixels (after, before, &area);
+}
+
 static void
 paint_end (GimpNextPaint *tx,
            gboolean       commit)
@@ -2980,8 +2793,9 @@ paint_end (GimpNextPaint *tx,
   GimpPaintCore *core = tx->core;
   GimpDrawable  *drawable = tx->drawables->data;
 
-  gimp_paint_core_paint (core, tx->drawables, tx->options,
-                         GIMP_PAINT_STATE_FINISH, tx->time);
+  if (! tx->finished)
+    gimp_paint_core_paint (core, tx->drawables, tx->options,
+                           GIMP_PAINT_STATE_FINISH, tx->time);
   if (commit)
     gimp_paint_core_finish (core, tx->drawables, TRUE);
   else
@@ -3429,34 +3243,34 @@ get_display_srgb_transform (GimpImage   *image,
   return transform;
 }
 
-static GList *
-hide_inspected_masks (GimpImage *image)
+GList *
+gimp_next_hide_inspected_masks (GimpImage *image)
 {
   GList *layers = gimp_image_get_layer_list (image);
   GList *shown = NULL;
   GList *iter;
 
-  /* Mask inspection changes the projection. Suppress it only for the
-   * synchronous copy, including on nested layers, without pushing undo.
-   */
+  /* Keep the inspected layer alive through merges. Undo may reattach
+   * that same object, including its original display state. */
   for (iter = layers; iter; iter = iter->next)
     if (gimp_layer_get_mask (iter->data) && gimp_layer_get_show_mask (iter->data))
       {
-        shown = g_list_prepend (shown, iter->data);
+        shown = g_list_prepend (shown, g_object_ref (iter->data));
         gimp_layer_set_show_mask (iter->data, FALSE, FALSE);
       }
   g_list_free (layers);
   return shown;
 }
 
-static void
-restore_inspected_masks (GList *shown)
+void
+gimp_next_restore_inspected_masks (GList *shown)
 {
   GList *iter;
 
   for (iter = shown; iter; iter = iter->next)
-    gimp_layer_set_show_mask (iter->data, TRUE, FALSE);
-  g_list_free (shown);
+    if (gimp_layer_get_mask (iter->data))
+      gimp_layer_set_show_mask (iter->data, TRUE, FALSE);
+  g_list_free_full (shown, g_object_unref);
 }
 
 static GeglBuffer *
@@ -3500,7 +3314,7 @@ export_projection (GimpImage           *image,
   dest.x -= bounds->x;
   dest.y -= bounds->y;
 
-  shown = hide_inspected_masks (image);
+  shown = gimp_next_hide_inspected_masks (image);
   gimp_image_flush (image);
   gimp_pickable_flush (projection);
   source = gimp_pickable_get_buffer (projection);
@@ -3509,7 +3323,7 @@ export_projection (GimpImage           *image,
   else
     gegl_buffer_copy (source, &src, GEGL_ABYSS_NONE, pixels, &dest);
 
-  restore_inspected_masks (shown);
+  gimp_next_restore_inspected_masks (shown);
   return pixels;
 }
 
@@ -3519,7 +3333,7 @@ gimp_next_histogram (GimpImage *image,
                      gint       bins,
                      guint64    counts[4][256])
 {
-  GList              *shown = hide_inspected_masks (image);
+  GList              *shown = gimp_next_hide_inspected_masks (image);
   GimpPickable       *source = layer ? GIMP_PICKABLE (layer) :
                                GIMP_PICKABLE (gimp_image_get_projection (image));
   GeglBuffer         *buffer;
@@ -3557,7 +3371,7 @@ gimp_next_histogram (GimpImage *image,
             total++;
           }
     }
-  restore_inspected_masks (shown);
+  gimp_next_restore_inspected_masks (shown);
   return total;
 }
 
@@ -3609,7 +3423,7 @@ gimp_next_sample_color (GimpImage *image,
     {
       GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
 
-      shown = hide_inspected_masks (image);
+      shown = gimp_next_hide_inspected_masks (image);
       gimp_image_flush (image);
       gimp_pickable_flush (projection);
       source = gimp_pickable_get_buffer (projection);
@@ -3621,7 +3435,7 @@ gimp_next_sample_color (GimpImage *image,
   gegl_buffer_get (source, GEGL_RECTANGLE (rect.x, rect.y, MAX (rect.width, 2), rect.height),
                    1.0, babl_format_with_space (babl_format_get_encoding (input), gegl_buffer_get_format (source)),
                    pixels, sizeof (pixels[0]), GEGL_ABYSS_NONE);
-  restore_inspected_masks (shown);
+  gimp_next_restore_inspected_masks (shown);
   for (i = 0; i < rect.height; i++)
     for (j = 0; j < rect.width; j++)
       for (k = 0; k < channels; k++)

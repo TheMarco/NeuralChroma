@@ -165,13 +165,29 @@ gimp_link_init (GimpLink *link)
   link->p->idle_changed_source = 0;
 }
 
+/* A file event may already have queued a low-priority refresh when a
+ * document is closed, a different file is assigned, or a link is frozen.
+ * Stop both callbacks before the link or its source can go away. */
+static void
+gimp_link_stop_monitoring (GimpLink *link)
+{
+  g_clear_handle_id (&link->p->idle_changed_source, g_source_remove);
+  if (link->p->monitor)
+    {
+      g_signal_handlers_disconnect_by_func (link->p->monitor,
+                                            gimp_link_file_changed, link);
+      g_file_monitor_cancel (link->p->monitor);
+      g_clear_object (&link->p->monitor);
+    }
+}
+
 static void
 gimp_link_finalize (GObject *object)
 {
   GimpLink *link = GIMP_LINK (object);
 
   g_clear_object (&link->p->file);
-  g_clear_object (&link->p->monitor);
+  gimp_link_stop_monitoring (link);
   g_clear_object (&link->p->buffer);
   g_clear_error  (&link->p->error);
 
@@ -239,14 +255,12 @@ gimp_link_file_changed (GFileMonitor      *monitor,
 {
   switch (event_type)
     {
+    case G_FILE_MONITOR_EVENT_CREATED:
     case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
       if (link->p->idle_changed_source == 0)
         link->p->idle_changed_source = g_idle_add_full (G_PRIORITY_LOW,
                                                         gimp_link_emit_changed,
                                                         link, NULL);
-      break;
-    case G_FILE_MONITOR_EVENT_CREATED:
-      g_signal_emit (link, link_signals[CHANGED], 0);
       break;
     case G_FILE_MONITOR_EVENT_DELETED:
       link->p->broken = TRUE;
@@ -254,6 +268,14 @@ gimp_link_file_changed (GFileMonitor      *monitor,
       g_set_error_literal (&link->p->error,
                            G_FILE_ERROR, G_FILE_ERROR_FAILED,
                            _("The file got deleted"));
+      /* A monitor tied to the removed inode may never observe a new
+       * file at this path. A fresh monitor can watch a missing pathname.
+       * During an atomic replacement the new file may already exist. */
+      if (! g_file_query_exists (link->p->file, NULL))
+        {
+          gimp_link_stop_monitoring (link);
+          gimp_link_start_monitoring (link);
+        }
       break;
 
     default:
@@ -271,12 +293,13 @@ gimp_link_file_changed (GFileMonitor      *monitor,
 static gboolean
 gimp_link_emit_changed (gpointer data)
 {
-  GimpLink *link = GIMP_LINK (data);
+  GimpLink *link = g_object_ref (data);
 
-  gimp_link_update_buffer (link, NULL, NULL);
-
-  g_signal_emit (link, link_signals[CHANGED], 0);
   link->p->idle_changed_source = 0;
+  gimp_link_update_buffer (link, NULL, NULL);
+  if (link->p->monitor)
+    g_signal_emit (link, link_signals[CHANGED], 0);
+  g_object_unref (link);
 
   return G_SOURCE_REMOVE;
 }
@@ -380,9 +403,10 @@ gimp_link_start_monitoring (GimpLink *link)
                                      G_FILE_MONITOR_WATCH_HARD_LINKS,
 #endif
                                      NULL, NULL);
-  g_signal_connect (link->p->monitor, "changed",
-                    G_CALLBACK (gimp_link_file_changed),
-                    link);
+  if (link->p->monitor)
+    g_signal_connect (link->p->monitor, "changed",
+                      G_CALLBACK (gimp_link_file_changed),
+                      link);
 }
 
 /**
@@ -608,7 +632,7 @@ gimp_link_set_file (GimpLink      *link,
   link->p->height     = vector_height;
   link->p->keep_ratio = keep_ratio;
 
-  g_clear_object (&link->p->monitor);
+  gimp_link_stop_monitoring (link);
 
   g_set_object (&link->p->file, file);
 
@@ -659,7 +683,7 @@ gimp_link_freeze (GimpLink *link)
   g_return_if_fail (GIMP_IS_LINK (link));
   g_return_if_fail (link->p->monitor != NULL);
 
-  g_clear_object (&link->p->monitor);
+  gimp_link_stop_monitoring (link);
 }
 
 void

@@ -44,6 +44,9 @@ export const ShapeInspector: React.FC<ShapeInspectorProps> = ({
         <span className="typo-badge">Parametric</span>
       </div>
 
+      <p className="field-hint">
+        Direct pixel edits rasterize this shape. Paint on a new layer or a mask to keep it editable.
+      </p>
       <div className="segmented-mini shape-kind-seg" role="group" aria-label="Shape geometry">
         {(
           [

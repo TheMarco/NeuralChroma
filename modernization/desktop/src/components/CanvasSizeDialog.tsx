@@ -8,7 +8,7 @@ interface CanvasSizeDialogProps {
   onApply: (opts: {
     canvas?: { width: number; height: number; offsetX: number; offsetY: number };
     ppi?: number;
-  }) => void;
+  }) => Promise<string | undefined>;
 }
 
 const ANCHOR_LABELS: Array<{ row: 0 | 1 | 2; col: 0 | 1 | 2; label: string }> = [
@@ -32,39 +32,50 @@ export const CanvasSizeDialog: React.FC<CanvasSizeDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [widthDraft, setWidthDraft] = useState(String(doc.width));
   const [heightDraft, setHeightDraft] = useState(String(doc.height));
-  const [ppiDraft, setPpiDraft] = useState(String(Math.round(doc.resolutionX ?? 300)));
+  const horizontal = doc.resolutionX ?? 300;
+  const vertical = doc.resolutionY ?? horizontal;
+  const mixed = horizontal !== vertical;
+  const initialPpi = mixed ? "" : String(horizontal);
+  const [ppiDraft, setPpiDraft] = useState(initialPpi);
+  const [saving, setSaving] = useState(false);
+  const [error, showError] = useState("");
   const [anchor, setAnchor] = useState<{ row: 0 | 1 | 2; col: 0 | 1 | 2 }>({ row: 1, col: 1 });
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (open && !dialog.open) {
+    if (open) {
+      showError("");
       setWidthDraft(String(doc.width));
       setHeightDraft(String(doc.height));
-      setPpiDraft(String(Math.round(doc.resolutionX ?? 300)));
+      setPpiDraft(initialPpi);
       setAnchor({ row: 1, col: 1 });
-      dialog.showModal();
+      if (!dialog.open) dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [doc.height, doc.resolutionX, doc.width, open]);
+  }, [doc.document, doc.incarnation, doc.height, initialPpi, doc.width, open]);
 
-  const width = parseInt(widthDraft, 10);
-  const height = parseInt(heightDraft, 10);
-  const ppi = parseInt(ppiDraft, 10);
+  const width = Number(widthDraft);
+  const height = Number(heightDraft);
+  const ppi = Number(ppiDraft);
+  const keepAxes = mixed && !ppiDraft;
+  const ppiLabel = keepAxes ? `${horizontal} × ${vertical}` : String(ppi);
   const validSize =
-    Number.isFinite(width) &&
-    Number.isFinite(height) &&
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
     width >= 1 &&
     width <= 32768 &&
     height >= 1 &&
     height <= 32768;
-  const validPpi = Number.isFinite(ppi) && ppi >= 1 && ppi <= 2400;
-  const inchesW = validSize && validPpi ? (width / ppi).toFixed(2) : "—";
-  const inchesH = validSize && validPpi ? (height / ppi).toFixed(2) : "—";
+  const validPpi = keepAxes || (Number.isFinite(ppi) && ppi >= 1 && ppi <= 2400);
+  const inchesW = validSize && validPpi ? (width / (keepAxes ? horizontal : ppi)).toFixed(2) : "—";
+  const inchesH = validSize && validPpi ? (height / (keepAxes ? vertical : ppi)).toFixed(2) : "—";
 
   const sizeChanged = validSize && (width !== doc.width || height !== doc.height);
-  const ppiChanged = validPpi && Math.abs(ppi - (doc.resolutionX ?? 300)) >= 0.5;
+  const ppiChanged = validPpi && !keepAxes &&
+    (Math.abs(ppi - horizontal) >= 1e-5 || Math.abs(ppi - vertical) >= 1e-5);
+  const disabled = saving || !validSize || !validPpi || (!sizeChanged && !ppiChanged);
   const offsetX = validSize ? Math.round(((width - doc.width) * anchor.col) / 2) : 0;
   const offsetY = validSize ? Math.round(((height - doc.height) * anchor.row) / 2) : 0;
 
@@ -75,18 +86,27 @@ export const CanvasSizeDialog: React.FC<CanvasSizeDialogProps> = ({
       aria-labelledby="canvas-size-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!saving) onClose();
       }}
     >
       <form
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
-          if (!validSize || !validPpi) return;
-          onApply({
-            canvas: sizeChanged ? { width, height, offsetX, offsetY } : undefined,
-            ppi: ppiChanged ? ppi : undefined,
-          });
-          onClose();
+          if (disabled) return;
+          setSaving(true);
+          showError("");
+          try {
+            const message = await onApply({
+              canvas: sizeChanged ? { width, height, offsetX, offsetY } : undefined,
+              ppi: ppiChanged ? ppi : undefined,
+            });
+            if (message) showError(message);
+            else onClose();
+          } catch (reason) {
+            showError(String(reason));
+          } finally {
+            setSaving(false);
+          }
         }}
       >
         <div className="dialog-header">
@@ -162,10 +182,12 @@ export const CanvasSizeDialog: React.FC<CanvasSizeDialogProps> = ({
                 className="text-input tabular"
                 min={1}
                 max={2400}
+                step="any"
+                placeholder={mixed ? `${horizontal} × ${vertical}` : undefined}
                 value={ppiDraft}
                 onChange={(e) => setPpiDraft(e.target.value)}
               />
-              <span className="meta-dim">ppi (no pixel resampling)</span>
+              <span className="meta-dim">{mixed ? "Enter a value for both axes" : "ppi (no pixel resampling)"}</span>
             </div>
           </div>
 
@@ -192,19 +214,20 @@ export const CanvasSizeDialog: React.FC<CanvasSizeDialogProps> = ({
 
           <p className={`resolved-note tabular ${validSize && validPpi ? "" : "is-error"}`}>
             {validSize && validPpi
-              ? `Print size: ${inchesW} × ${inchesH} inches (${width.toLocaleString()} × ${height.toLocaleString()} px @ ${ppi} ppi). Changing resolution alone leaves pixels untouched.`
-              : "Width/height must be 1..32,768 px; resolution 1..2,400 ppi."}
+              ? `Print size: ${inchesW} × ${inchesH} inches (${width.toLocaleString()} × ${height.toLocaleString()} px @ ${ppiLabel} ppi). Changing resolution alone leaves pixels untouched.`
+              : "Use whole dimensions from 1 to 32,768 px and 1 to 2,400 ppi."}
           </p>
+          {error && <p role="alert" className="resolved-note is-error">{error}</p>}
         </div>
 
         <div className="dialog-footer">
-          <button type="button" className="btn btn-secondary" onClick={onClose}>
+          <button type="button" className="btn btn-secondary" disabled={saving} onClick={onClose}>
             Cancel
           </button>
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={!validSize || !validPpi || (!sizeChanged && !ppiChanged)}
+            disabled={disabled}
           >
             Apply
           </button>

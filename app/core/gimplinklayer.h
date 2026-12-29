@@ -80,6 +80,11 @@ gboolean    gimp_item_is_link_layer              (GimpItem              *item);
 
 /* Only to be used for XCF loading/saving. */
 
+void        gimp_link_layer_set_xcf_transform    (GimpLinkLayer         *layer,
+                                                  const GimpMatrix3     *matrix,
+                                                  gint                   offset_x,
+                                                  gint                   offset_y,
+                                                  GimpInterpolationType  interpolation);
 guint32     gimp_link_layer_get_xcf_flags        (GimpLinkLayer         *layer);
 void        gimp_link_layer_set_xcf_flags        (GimpLinkLayer         *layer,
                                                   guint32                flags);

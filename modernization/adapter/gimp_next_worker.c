@@ -5,8 +5,12 @@
 
 #include "gimp_next_request.h"
 #include "core/gimpimage-guides.h"
+#include "path/gimpvectorlayer.h"
 #include "core/gimpguide.h"
+#include "core/gimpdrawablemodundo.h"
+#include "gegl/gimp-gegl-loops.h"
 #include "core/gimpimage-transform.h"
+#include "core/gimp-transform-resize.h"
 #include "core/gimppickable-contiguous-region.h"
 
 static GimpLayer *
@@ -630,8 +634,8 @@ snapshot_link (GimpLinkLayer *layer)
   gimp_link_layer_get_transform (layer, &matrix, NULL, NULL, NULL);
   json_object_set_string_member (result, "path", g_file_peek_path (file));
   json_object_set_boolean_member (result, "broken", gimp_link_is_broken (link));
-  json_object_set_double_member (result, "scaleX", matrix.coeff[0][0]);
-  json_object_set_double_member (result, "scaleY", matrix.coeff[1][1]);
+  json_object_set_double_member (result, "scaleX", hypot (matrix.coeff[0][0], matrix.coeff[1][0]));
+  json_object_set_double_member (result, "scaleY", hypot (matrix.coeff[0][1], matrix.coeff[1][1]));
   json_object_set_int_member (result, "originalWidth", width);
   json_object_set_int_member (result, "originalHeight", height);
   return result;
@@ -651,6 +655,8 @@ static gboolean path_in_use (GimpImage *image, GimpItem *path);
 #define NC_FILTER_MASK "nc-filter-mask-v1"
 #define NC_FILTER_MASK_VERSION "nc-filter-mask-version"
 static const gchar *parasite_string (GimpItem *item, const gchar *name);
+static void attach_uid (GimpItem *item, const gchar *name, const gchar *uid, gboolean undo);
+static const guint8 *nc_filter_mask (GimpItem *item, guint *width, guint *height);
 #define STYLES_PARASITE_NAME "aimp-layer-styles-v1"
 #define LAYER_UID_PARASITE_NAME "nc-layer-uid"
 #define FX_OWNER_PARASITE_NAME "nc-fx-owner-uid"
@@ -664,6 +670,7 @@ snapshot_shape (GimpItem *item)
 }
 
 static JsonObject *current_mask_settings (GimpLayerMask *mask);
+static JsonObject *snapshot_fill_source (GimpItem *item);
 
 static JsonArray *
 snapshot_layers (GimpContainer *layers)
@@ -687,7 +694,7 @@ snapshot_layers (GimpContainer *layers)
                            NULL, &mode, NULL, NULL);
       set_id (entry, "id", "layer", gimp_item_get_id (item));
       json_object_set_string_member (entry, "name", gimp_object_get_name (layer));
-      if (GIMP_IS_LINK_LAYER (layer))
+      if (gimp_item_is_link_layer (item))
         {
           kind = "link";
           json_object_set_object_member (entry, "link", snapshot_link (GIMP_LINK_LAYER (layer)));
@@ -727,7 +734,7 @@ snapshot_layers (GimpContainer *layers)
 
         JsonObject *smart = snapshot_parasite_json (item, SMART_META);
         JsonObject *type = snapshot_parasite_json (item, NC_PATH_TYPE);
-        JsonObject *fill = snapshot_parasite_json (item, NC_FILL_META);
+        JsonObject *fill = snapshot_fill_source (item);
         JsonObject *board = snapshot_parasite_json (item, NC_BOARD);
         GeglRectangle frame;
         if (board && board_bounds (layer, &frame))
@@ -1186,24 +1193,179 @@ static void read_display_rect (Request *r, const GeglRectangle *rect, gdouble sc
 #define NC_PLATE "nc-print-plate-v1"
 #include "gimp_next_channels.inc"
 
+/* Shapes have an editable recipe on an ordinary raster layer. A pixel
+ * edit must retire that recipe in the same undo group or the next style
+ * change would silently replace the edited pixels. Only shapes need this
+ * copy-on-write snapshot. An untouched target stays editable. */
+static GeglBuffer *
+capture_shape_pixels (GimpItem *item)
+{
+  if (! gimp_item_parasite_find (item, SHAPE_PARASITE_NAME)) return NULL;
+  return gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (item)));
+}
+
+static void
+finish_shape_pixels (GimpItem *item, GeglBuffer *before)
+{
+  if (before && ! gimp_next_same_pixels (gimp_drawable_get_buffer (GIMP_DRAWABLE (item)), before, NULL))
+    gimp_item_parasite_detach (item, SHAPE_PARASITE_NAME, TRUE);
+}
+
+static GeglBuffer *
+begin_shape_edit (GimpItem *item, const gchar *label)
+{
+  GeglBuffer *before = capture_shape_pixels (item);
+  if (before)
+    gimp_image_undo_group_start (gimp_item_get_image (item), GIMP_UNDO_GROUP_DRAWABLE_MOD, label);
+  return before;
+}
+
+static void
+end_shape_edit (GimpItem *item, GeglBuffer *before)
+{
+  if (! before) return;
+  finish_shape_pixels (item, before);
+  gimp_image_undo_group_end (gimp_item_get_image (item));
+  g_object_unref (before);
+}
+
 static gboolean snapshot (Request *r);
 #include "gimp_next_layer_comps.inc"
 #include "gimp_next_slices.h"
 
+/* Keep Reselect outside the image channel list and XCF. Its private
+ * channel changes buffers, never pixels in place. The regular drawable
+ * undo object retains the previous buffer and counts it in the undo limit. */
 static gboolean
-begin_slice_edit (GimpImage *image, GimpUndoType group, double xx, double xy,
-                  double yx, double yy, double tx, double ty)
+can_reselect (Document *doc)
 {
+  return doc->last_selection && ! gimp_channel_is_empty (doc->last_selection);
+}
+
+static void
+push_reselect_undo (Document *doc)
+{
+  gimp_image_undo_push (doc->image, GIMP_TYPE_DRAWABLE_MOD_UNDO,
+                        GIMP_UNDO_DRAWABLE_MOD, "Reselect", GIMP_DIRTY_NONE,
+                        "item", doc->last_selection, "copy-buffer", FALSE, NULL);
+}
+
+static void
+remember_selection (Document    *doc,
+                    GimpChannel *selection)
+{
+  GeglBuffer *buffer = gimp_drawable_get_buffer (GIMP_DRAWABLE (selection));
+  g_autoptr (GeglBuffer) copy = gegl_buffer_dup (buffer);
+
+  if (! doc->last_selection)
+    doc->last_selection = g_object_ref_sink (gimp_channel_new (doc->image,
+                                                               gegl_buffer_get_width (buffer),
+                                                               gegl_buffer_get_height (buffer),
+                                                               "Reselect", NULL));
+  push_reselect_undo (doc);
+  gimp_drawable_set_buffer (GIMP_DRAWABLE (doc->last_selection), FALSE, NULL, copy);
+}
+
+static void
+resize_previous_selection (Document *doc,
+                           gint      w,
+                           gint      h,
+                           gint      x,
+                           gint      y)
+{
+  if (! can_reselect (doc)) return;
+  push_reselect_undo (doc);
+  gimp_item_resize (GIMP_ITEM (doc->last_selection), gimp_get_user_context (doc->image->gimp),
+                    GIMP_FILL_TRANSPARENT, w, h, x, y);
+}
+
+/* Overlays, remembered selection and comp positions share the canvas
+ * transform and history step with the artwork. */
+typedef struct
+{
+  gboolean    grouped;
+  GHashTable *origins;
+  double      xx, xy, yx, yy;
+} CanvasEdit;
+
+static CanvasEdit
+begin_canvas_edit (Document *doc, GimpUndoType group, gint w, gint h,
+                   GimpInterpolationType interp, double xx, double xy,
+                   double yx, double yy, double tx, double ty)
+{
+  GimpImage *image = doc->image;
   g_autoptr (JsonArray) old = document_list (image, NC_SLICES);
   g_autoptr (JsonArray) next = NULL;
-  gboolean started;
-  if (! json_array_get_length (old)) return FALSE;
-  next = nc_web_transform (old, gimp_image_get_width (image), gimp_image_get_height (image),
-                           xx, xy, yx, yy, tx, ty);
-  if (json_array_equal (old, next)) return FALSE;
-  started = gimp_image_undo_group_start (image, group, NULL);
-  document_store (image, NC_SLICES, next, TRUE);
-  return started;
+  gboolean reselect = can_reselect (doc);
+  CanvasEdit edit = { FALSE, comp_origins (image), xx, xy, yx, yy };
+
+  if (json_array_get_length (old))
+    next = nc_web_transform (old, gimp_image_get_width (image), gimp_image_get_height (image),
+                             xx, xy, yx, yy, tx, ty);
+  if (next && json_array_equal (old, next)) g_clear_pointer (&next, json_array_unref);
+  if (! next && ! reselect && ! edit.origins) return edit;
+
+  edit.grouped = gimp_image_undo_group_start (image, group, NULL);
+  if (next) document_store (image, NC_SLICES, next, TRUE);
+  if (reselect)
+    {
+      GimpItem *item = GIMP_ITEM (doc->last_selection);
+
+      if (group == GIMP_UNDO_GROUP_IMAGE_CROP || group == GIMP_UNDO_GROUP_IMAGE_RESIZE)
+        resize_previous_selection (doc, w, h, (gint) tx, (gint) ty);
+      else if (group == GIMP_UNDO_GROUP_IMAGE_SCALE)
+        {
+          push_reselect_undo (doc);
+          gimp_item_scale (item, w, h, 0, 0, interp, NULL);
+        }
+      else if (group == GIMP_UNDO_GROUP_IMAGE_FLIP || group == GIMP_UNDO_GROUP_IMAGE_ROTATE)
+        {
+          /* Use the same pixel permutations as the active selection. A
+           * nearest-neighbor matrix still rounds 32-bit integer samples. */
+          GimpDrawable *mask = GIMP_DRAWABLE (gimp_image_get_mask (image));
+          GimpContext *context = gimp_get_user_context (image->gimp);
+          GeglBuffer *input = gimp_drawable_get_buffer (GIMP_DRAWABLE (item));
+          g_autoptr (GeglBuffer) output = NULL;
+          GimpColorProfile *profile;
+          gint x, y;
+
+          if (group == GIMP_UNDO_GROUP_IMAGE_FLIP)
+            output = gimp_drawable_transform_buffer_flip (mask, context, input, 0, 0,
+                       xx < 0 ? GIMP_ORIENTATION_HORIZONTAL : GIMP_ORIENTATION_VERTICAL,
+                       (xx < 0 ? w : h) * 0.5, FALSE, &profile, &x, &y);
+          else
+            output = gimp_drawable_transform_buffer_rotate (mask, context, input, 0, 0,
+                       xx < 0 ? GIMP_ROTATE_DEGREES180 :
+                       xy < 0 ? GIMP_ROTATE_DEGREES90 : GIMP_ROTATE_DEGREES270,
+                       gimp_image_get_width (image) * 0.5, gimp_image_get_height (image) * 0.5,
+                       FALSE, &profile, &x, &y);
+          push_reselect_undo (doc);
+          gimp_drawable_set_buffer (GIMP_DRAWABLE (item), FALSE, NULL, output);
+        }
+      else
+        {
+          GimpMatrix3 matrix = { { { xx, xy, tx }, { yx, yy, ty }, { 0, 0, 1 } } };
+          GeglBuffer *input = gimp_drawable_get_buffer (GIMP_DRAWABLE (item));
+          g_autoptr (GeglBuffer) output = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h),
+                                                          gegl_buffer_get_format (input));
+
+          push_reselect_undo (doc);
+          gimp_gegl_apply_transform (input, NULL, NULL, output, interp, &matrix);
+          gimp_drawable_set_buffer (GIMP_DRAWABLE (item), FALSE, NULL, output);
+        }
+    }
+  return edit;
+}
+
+static void
+end_canvas_edit (GimpImage *image, CanvasEdit edit)
+{
+  if (edit.origins)
+    {
+      comp_transform_positions (image, edit.origins, edit.xx, edit.xy, edit.yx, edit.yy);
+      g_hash_table_unref (edit.origins);
+    }
+  if (edit.grouped) gimp_image_undo_group_end (image);
 }
 
 static JsonArray *snapshot_slices (GimpImage *image);
@@ -1242,7 +1404,7 @@ snapshot (Request *r)
   if (! empty)
     gimp_item_bounds (GIMP_ITEM (mask), &x, &y, &w, &h);
   json_object_set_boolean_member (selection, "empty", empty);
-  json_object_set_boolean_member (selection, "canReselect", doc->last_selection != NULL);
+  json_object_set_boolean_member (selection, "canReselect", can_reselect (doc));
   set_rect (selection, x, y, w, h);
   if (! empty && w > 0 && h > 0)
     {
@@ -3037,8 +3199,11 @@ link_asset (Request   *r,
   GimpLink         *link;
   gint              x = 0, y = 0;
 
-  if (target && ! GIMP_IS_LINK_LAYER (target))
+  if (target && ! gimp_item_is_link_layer (GIMP_ITEM (target)))
     return fail (r, "INVALID_TARGET", "Expected a linked layer", "layerId");
+  if (target && (gimp_item_is_content_locked (GIMP_ITEM (target), NULL) ||
+                 gimp_item_is_position_locked (GIMP_ITEM (target), NULL)))
+    return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
   if (! path || ! g_path_is_absolute (path) || ! gimp_next_raster_format (path))
     return invalid (r, "path");
   if (! g_file_test (path, G_FILE_TEST_IS_REGULAR))
@@ -3058,6 +3223,7 @@ link_asset (Request   *r,
   if (target)
     {
       GimpLinkLayer         *layer = GIMP_LINK_LAYER (target);
+      GimpLayerMask         *mask = gimp_layer_get_mask (target);
       gboolean               broken = gimp_link_is_broken (gimp_link_layer_get_link (layer));
       GimpMatrix3            matrix;
       GimpInterpolationType  interpolation;
@@ -3066,19 +3232,20 @@ link_asset (Request   *r,
       /* Record the source and matrix together, without an additional
        * drawable transform undo for the derived raster.
        */
+      gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Repair link");
+      if (mask)
+        gimp_image_undo_push_drawable_mod (image, NULL, GIMP_DRAWABLE (mask), TRUE);
       if (broken)
         {
           /* A missing source has no full-size buffer to re-render on
            * undo. Restore its cached XCF pixels after swapping links.
            */
-          gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Repair link");
           gimp_image_undo_push_drawable_mod (image, NULL, GIMP_DRAWABLE (layer), TRUE);
           gimp_image_undo_push_item_rename (image, NULL, GIMP_ITEM (layer));
         }
       gimp_image_undo_push_link_layer (image, "Repair link", layer);
       gimp_link_layer_set_link_with_matrix (layer, link, &matrix, interpolation, x, y, FALSE);
-      if (broken)
-        gimp_image_undo_group_end (image);
+      gimp_image_undo_group_end (image);
     }
   else
     {
@@ -3120,8 +3287,8 @@ set_transform (Request   *r,
   if (json_object_has_member (r->args, "allowResample") &&
       ! get_bool (r->args, "allowResample", &resample))
     return invalid (r, "allowResample");
-  if (gimp_item_is_content_locked (item, NULL))
-    return fail (r, "TARGET_LOCKED", "Content locked", "layerId");
+  if (gimp_item_is_content_locked (item, NULL) || gimp_item_is_position_locked (item, NULL))
+    return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
   gimp_item_get_offset (item, &x, &y);
   target_x = x;
   target_y = y;
@@ -3137,43 +3304,100 @@ set_transform (Request   *r,
         return invalid (r, "offsetY");
       target_y = (gint) opt_y;
     }
-  if (GIMP_IS_LINK_LAYER (layer))
+  if (gimp_item_is_link_layer (item))
     {
       GimpLinkLayer *linked = GIMP_LINK_LAYER (layer);
-      GimpMatrix3    matrix;
-      gint           original_x, original_y;
+      GimpLink      *link = gimp_link_layer_get_link (linked);
+      GimpLayerMask *mask = gimp_layer_get_mask (layer);
+      GimpMatrix3    matrix, previous;
+      gdouble        scale[2] = { sx, sy };
+      gint           origin[2], size[2], target[2] = { target_x, target_y };
 
-      if (! gimp_link_layer_is_monitored (linked) ||
-          gimp_link_is_broken (gimp_link_layer_get_link (linked)))
+      if (gimp_link_is_broken (link))
         return fail (r, "INVALID_TARGET", "Repair the link before scaling", "layerId");
-      if (! gimp_link_layer_get_transform (linked, &matrix, &original_x, &original_y, NULL))
+      gimp_link_get_size (link, &size[0], &size[1]);
+      gimp_link_layer_get_transform (linked, &previous, &origin[0], &origin[1], NULL);
+      if (! gimp_matrix3_is_affine (&previous))
+        return fail (r, "INVALID_TARGET", "Cannot scale a perspective link", "layerId");
+
+      /* Set absolute source-axis scales without dropping a previous flip or
+       * turn. Pin the transformed bounding box to the requested top left. */
+      matrix = previous;
+      for (gint i = 0; i < 2; i++)
         {
-          original_x = x;
-          original_y = y;
+          gdouble length = hypot (previous.coeff[0][i], previous.coeff[1][i]);
+
+          if (length < 1e-10 || size[i] <= 0)
+            return invalid (r, "scale");
+          if (fabs (scale[i] - length) <= 1e-7)
+            continue;
+          matrix.coeff[0][i] = previous.coeff[0][i] / length * scale[i];
+          matrix.coeff[1][i] = previous.coeff[1][i] / length * scale[i];
         }
-      gimp_matrix3_identity (&matrix);
-      gimp_matrix3_translate (&matrix, -original_x, -original_y);
-      gimp_matrix3_scale (&matrix, sx, sy);
-      gimp_matrix3_translate (&matrix, target_x, target_y);
-      gimp_image_undo_push_link_layer (r->doc->image, "Scale linked layer", linked);
-      gimp_link_layer_set_transform (linked, &matrix, GIMP_INTERPOLATION_CUBIC, FALSE);
+      if (x == target_x && y == target_y && gimp_matrix3_equal (&previous, &matrix))
+        return TRUE;
+      for (gint i = 0; i < 2; i++)
+        {
+          gdouble *row = matrix.coeff[i];
+
+          if (fabs (row[0]) * size[0] + fabs (row[1]) * size[1] > GIMP_MAX_IMAGE_SIZE)
+            return invalid (r, "scale");
+          row[2] = target[i] - row[0] * origin[0] - row[1] * origin[1]
+                   - MIN (0.0, row[0] * size[0]) - MIN (0.0, row[1] * size[1]);
+        }
+      gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_ITEM_SCALE, "Scale linked layer");
+      gimp_link_layer_set_transform (linked, &matrix, GIMP_INTERPOLATION_CUBIC, TRUE);
+      if (mask)
+        {
+          gimp_item_get_offset (item, &x, &y);
+          gimp_item_scale (GIMP_ITEM (mask), gimp_item_get_width (item),
+                           gimp_item_get_height (item), x, y, GIMP_INTERPOLATION_CUBIC, NULL);
+        }
+      gimp_image_undo_group_end (r->doc->image);
     }
   else
     {
       gint width = MAX (1, (gint) llround (gimp_item_get_width (item) * sx));
       gint height = MAX (1, (gint) llround (gimp_item_get_height (item) * sy));
 
-      if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+      if (GIMP_IS_GROUP_LAYER (layer) || has_live_source (layer))
         return fail (r, "INVALID_TARGET", "Expected a raster or linked layer", "layerId");
       if (! resample)
         return fail (r, "RESAMPLE_REQUIRED", "Scaling raster pixels requires allowResample",
                      "allowResample");
       if (width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE)
         return invalid (r, "scale");
-      gimp_item_scale (item, width, height, target_x, target_y, GIMP_INTERPOLATION_CUBIC, NULL);
+      if (width == gimp_item_get_width (item) && height == gimp_item_get_height (item) &&
+          target_x == x && target_y == y)
+        return TRUE;
+      if (gimp_item_parasite_find (item, SHAPE_PARASITE_NAME))
+        {
+          GimpMatrix3 change;
+          GimpInterpolationType interp = GIMP_INTERPOLATION_CUBIC;
+
+          gimp_matrix3_identity (&change);
+          gimp_matrix3_scale (&change, (gdouble) width / gimp_item_get_width (item),
+                              (gdouble) height / gimp_item_get_height (item));
+          gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_ITEM_SCALE, "Scale shape");
+          gimp_item_scale (item, width, height, target_x, target_y, interp, NULL);
+          transform_source_placement (item, &change, &interp);
+          gimp_image_undo_group_end (r->doc->image);
+        }
+      else
+        gimp_item_scale (item, width, height, target_x, target_y, GIMP_INTERPOLATION_CUBIC, NULL);
     }
   r->doc->revision++;
   return TRUE;
+}
+
+/* The group's aggregate lock also counts its children, including the
+ * protected preview we are moving. Only actual ancestor locks apply here. */
+static gboolean
+parent_content_locked (GimpItem *item)
+{
+  for (GimpItem *p = gimp_item_get_parent (item); p; p = gimp_item_get_parent (p))
+    if (gimp_item_get_lock_content (p)) return TRUE;
+  return FALSE;
 }
 
 /* A Smart Object protects its preview pixels, not its position in the
@@ -3182,15 +3406,76 @@ static gboolean
 layer_structure_locked (GimpLayer *layer)
 {
   GimpItem *item = GIMP_ITEM (layer);
-  GimpLayer *parent = gimp_layer_get_parent (layer);
 
   if (gimp_item_parasite_find (item, SMART_META) || gimp_item_parasite_find (item, NC_FILL_META))
-    return parent && gimp_item_is_content_locked (GIMP_ITEM (parent), NULL);
+    return parent_content_locked (item);
   return gimp_item_is_content_locked (item, NULL);
 }
 
 static gboolean ordered_layer_roots (Request *r, guint limit, GPtrArray *roots);
+static GArray *source_frames (GimpImage *image);
+static void update_source_frames (GimpImage *image, GArray *frames, gint crop_x, gint crop_y,
+                                  const GimpInterpolationType *interp, const GimpMatrix3 *transform);
+static GeglBuffer *nc_filter_mask_buffer (const guint8 *pixels, guint mw, guint mh, gint w, gint h);
+
+/* Scale-only changes can keep the original samples. Crops, padding and
+ * arbitrary turns need a new mask in layer coordinates. Check the existing
+ * XCF filter-mask byte limit before editing the image or its history. */
+static gboolean
+filter_mask_fits (Request *r, GimpItem *item, gint w, gint h)
+{
+  if ((guint64) w * h > MAX_BINARY - 8 && gimp_item_parasite_find (item, NC_FILTER_MASK))
+    return fail (r, "FRAME_TOO_LARGE", "The transformed filter mask would exceed 32 MiB", "layerId");
+  return TRUE;
+}
+
+static gboolean
+filter_transform_fits (Request *r, GimpItem *item, const GimpMatrix3 *matrix)
+{
+  gint x, y, x1, y1, x2, y2;
+
+  if (! gimp_item_parasite_find (item, NC_FILTER_MASK)) return TRUE;
+  gimp_item_get_offset (item, &x, &y);
+  gimp_transform_resize_boundary (matrix, GIMP_TRANSFORM_RESIZE_ADJUST, x, y,
+                                  x + gimp_item_get_width (item), y + gimp_item_get_height (item),
+                                  &x1, &y1, &x2, &y2);
+  return filter_mask_fits (r, item, x2 - x1, y2 - y1);
+}
+
 #include "gimp_next_everyday.inc"
+
+static void
+transform_filter_mask (GimpItem *item, gint old_w, gint old_h, GimpMatrix3 *change,
+                       GimpInterpolationType interp)
+{
+  guint mw, mh;
+  const guint8 *src = nc_filter_mask (item, &mw, &mh);
+  gint w = gimp_item_get_width (item), h = gimp_item_get_height (item);
+  g_autoptr (GeglBuffer) input = NULL;
+  g_autoptr (GeglBuffer) output = NULL;
+  g_autofree guint8 *data = NULL;
+  GeglRectangle rect = { 0, 0, w, h };
+
+  if (! src || ! gimp_item_is_attached (item) ||
+      (old_w == w && old_h == h && gimp_matrix3_is_identity (change))) return;
+  g_return_if_fail ((guint64) w * h <= MAX_BINARY - 8);
+
+  input = nc_filter_mask_buffer (src, mw, mh, old_w, old_h);
+  if (interp == GIMP_INTERPOLATION_NONE)
+    {
+      rect.x = -change->coeff[0][2];
+      rect.y = -change->coeff[1][2];
+      output = g_steal_pointer (&input);
+    }
+  else
+    {
+      output = gegl_buffer_new (&rect, babl_format ("Y u8"));
+      gimp_gegl_apply_transform (input, NULL, NULL, output, interp, change);
+    }
+  data = g_malloc (8 + (gsize) w * h);
+  gegl_buffer_get (output, &rect, 1.0, babl_format ("Y u8"), data + 8, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+  store_filter_mask (item, w, h, data);
+}
 
 static gboolean
 change_layer (Request   *r,
@@ -3235,17 +3520,69 @@ change_layer (Request   *r,
         return fail (r, "INVALID_TARGET", "Cannot add alpha to a layer group", "layerId");
       if (gimp_item_is_content_locked (target, NULL))
         return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
-      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
-        gimp_layer_add_alpha (layer);
+      if (gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        return TRUE;
+      gimp_layer_add_alpha (layer);
     }
   else if (str_eq (r->command, "layer.resizeToImage"))
     {
-      if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+      GimpImage *image = r->doc->image;
+      gint       x, y;
+      gint       width = gimp_item_get_width (target);
+      gint       height = gimp_item_get_height (target);
+      gint64     new_width = gimp_image_get_width (image);
+      gint64     new_height = gimp_image_get_height (image);
+      gboolean   preserve = FALSE;
+      gboolean   source = gimp_item_parasite_find (target, SHAPE_PARASITE_NAME) ||
+                          gimp_item_parasite_find (target, NC_FILTER_MASK);
+
+      if (json_object_has_member (r->args, "preserveOutside") &&
+          ! get_bool (r->args, "preserveOutside", &preserve))
+        return invalid (r, "preserveOutside");
+
+      if (GIMP_IS_GROUP_LAYER (layer) || has_live_source (layer))
         return fail (r, "INVALID_TARGET", "Expand to canvas requires a raster layer", "layerId");
       if (gimp_item_is_content_locked (target, NULL))
         return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
-      gimp_layer_resize_to_image (layer, gimp_get_user_context (r->doc->image->gimp),
-                                  GIMP_FILL_TRANSPARENT);
+      if (gimp_item_is_position_locked (target, NULL))
+        return fail (r, "TARGET_LOCKED", "Layer position is locked", "layerId");
+      gimp_item_get_offset (target, &x, &y);
+      if (preserve)
+        {
+          /* A brush stroke can require more space but should never crop the
+           * layer. Resize to the union, retaining the original pixel origin. */
+          new_width = MAX (new_width, (gint64) x + width) - MIN (0, x);
+          new_height = MAX (new_height, (gint64) y + height) - MIN (0, y);
+          if (new_width > GIMP_MAX_IMAGE_SIZE || new_height > GIMP_MAX_IMAGE_SIZE)
+            return fail (r, "INVALID_TARGET", "Expanded layer exceeds the size limit", "layerId");
+          x = MAX (0, x);
+          y = MAX (0, y);
+        }
+      if (! x && ! y && width == new_width && height == new_height)
+        return TRUE;
+      if (! filter_mask_fits (r, target, new_width, new_height)) return FALSE;
+      if (preserve || source)
+        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_RESIZE,
+                                     preserve ? "Expand layer for painting" : "Layer to image size");
+      if (preserve)
+        {
+          /* Without alpha GIMP substitutes the background color for transparent fill. */
+          if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+            gimp_layer_add_alpha (layer);
+          gimp_item_resize (target, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
+                            new_width, new_height, x, y);
+        }
+      else
+        gimp_layer_resize_to_image (layer, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT);
+      if (source)
+        {
+          GimpMatrix3 change;
+          gimp_matrix3_identity (&change);
+          gimp_matrix3_translate (&change, x, y);
+          transform_source_placement (target, &change, NULL);
+          transform_filter_mask (target, width, height, &change, GIMP_INTERPOLATION_NONE);
+        }
+      if (preserve || source) gimp_image_undo_group_end (image);
     }
   else if (str_eq (r->command, "layer.rotate"))
     {
@@ -3262,11 +3599,8 @@ change_layer (Request   *r,
         return fail (r, "INVALID_TARGET", "Rotate requires an individual layer", "layerId");
       if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
         return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
-      if (fabs (angle_deg) < 0.01)
+      if (fabs (angle_deg) < 0.01 || fabs (angle_deg) == 360.0)
         return TRUE;
-      gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_TRANSFORM, "Rotate layer");
-      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
-        gimp_layer_add_alpha (layer);
       gimp_item_get_offset (target, &ox, &oy);
       lw = gimp_item_get_width (target);
       lh = gimp_item_get_height (target);
@@ -3277,10 +3611,27 @@ change_layer (Request   *r,
       gimp_matrix3_translate (&matrix, -cx, -cy);
       gimp_matrix3_rotate (&matrix, rad);
       gimp_matrix3_translate (&matrix, cx, cy);
+      if (! filter_transform_fits (r, target, &matrix)) return FALSE;
+      gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_TRANSFORM, "Rotate layer");
+      if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
+        gimp_layer_add_alpha (layer);
       gimp_item_transform (target, gimp_get_user_context (r->doc->image->gimp),
                            &matrix, GIMP_TRANSFORM_FORWARD,
                            GIMP_INTERPOLATION_CUBIC,
                            GIMP_TRANSFORM_RESIZE_ADJUST, NULL);
+      if (gimp_item_parasite_find (target, SHAPE_PARASITE_NAME) ||
+          gimp_item_parasite_find (target, NC_FILTER_MASK))
+        {
+          GimpMatrix3 change;
+          GimpInterpolationType interp = GIMP_INTERPOLATION_CUBIC;
+
+          gimp_matrix3_identity (&change);
+          gimp_matrix3_translate (&change, ox, oy);
+          gimp_matrix3_mult (&matrix, &change);
+          gimp_matrix3_translate (&change, -gimp_item_get_offset_x (target), -gimp_item_get_offset_y (target));
+          transform_source_placement (target, &change, &interp);
+          transform_filter_mask (target, lw, lh, &change, interp);
+        }
       gimp_image_undo_group_end (r->doc->image);
     }
   else if (str_eq (r->command, "layer.rename"))
@@ -3330,12 +3681,13 @@ change_layer (Request   *r,
           GimpLayer           *l = g_ptr_array_index (targets, i);
           GimpLayerModeContext ctx = GIMP_IS_GROUP_LAYER (l) ?
                                      GIMP_LAYER_MODE_CONTEXT_GROUP : GIMP_LAYER_MODE_CONTEXT_LAYER;
-          if (mode == GIMP_LAYER_MODE_PASS_THROUGH &&
+          if ((mode == GIMP_LAYER_MODE_PASS_THROUGH ||
+               ! gimp_layer_mode_is_composite_mode_mutable (mode)) &&
               gimp_layer_get_composite_mode (l) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP)
             {
               g_ptr_array_unref (targets);
               return fail (r, "INVALID_ARGUMENT",
-                           "Disable clipping before switching a group to Pass Through", "mode");
+                           "Disable clipping before switching to this blend mode", "mode");
             }
           if (! (gimp_layer_mode_get_context (mode) & ctx))
             {
@@ -3440,7 +3792,7 @@ change_layer (Request   *r,
           if (changed_count == 0)
             {
               g_ptr_array_unref (targets);
-              r->doc->revision++;
+              json_object_set_boolean_member (r->data, "committed", FALSE);
               return TRUE;
             }
           if (changed_count > 1)
@@ -3467,8 +3819,9 @@ change_layer (Request   *r,
       gimp_item_get_offset (target, &x, &y);
       dx = (gimp_image_get_width (image) - gimp_item_get_width (target)) / 2 - x;
       dy = (gimp_image_get_height (image) - gimp_item_get_height (target)) / 2 - y;
-      if (dx || dy)
-        gimp_item_translate (target, dx, dy, TRUE);
+      if (! dx && ! dy)
+        return TRUE;
+      gimp_item_translate (target, dx, dy, TRUE);
     }
   else if (str_eq (r->command, "layer.translate"))
     {
@@ -3624,13 +3977,21 @@ change_mask (Request   *r,
     return fail (r, "INVALID_TARGET", "Layer has no mask", "layerId");
   else if (str_eq (r->command, "mask.delete"))
     {
+      GeglBuffer *before;
+
       if (json_object_has_member (r->args, "apply") && ! get_bool (r->args, "apply", &value))
         return invalid (r, "apply");
       if (value && GIMP_IS_GROUP_LAYER (layer))
         return invalid (r, "apply");
+      if (value && is_live_adjustment (layer))
+        return fail (r, "INVALID_TARGET", "Rasterize the adjustment before applying its mask", "layerId");
       if (value && gimp_item_parasite_find (GIMP_ITEM (layer), NC_FILL_META))
         return fail (r, "TARGET_LOCKED", "Rasterize the fill before applying its mask", "layerId");
+      if (value && gimp_item_parasite_find (GIMP_ITEM (layer), SMART_META))
+        return fail (r, "TARGET_LOCKED", "Rasterize the Smart Object before applying its mask", "layerId");
+      before = value ? begin_shape_edit (GIMP_ITEM (layer), "Apply layer mask") : NULL;
       gimp_layer_apply_mask (layer, value ? GIMP_MASK_APPLY : GIMP_MASK_DISCARD, TRUE);
+      end_shape_edit (GIMP_ITEM (layer), before);
     }
   else if (str_eq (r->command, "mask.setShow"))
     {
@@ -4527,118 +4888,62 @@ parse_hex_rgb (const gchar *hex,
 
 typedef struct
 {
-  GimpLayer *layer;
-  gint       x;
-  gint       y;
-  gint       w;
-  gint       h;
+  GimpItem *item;
+  gint      origin;
+  gint      extent;
 } AlignItem;
 
 static gint
-cmp_align_x (gconstpointer a,
-             gconstpointer b)
+cmp_align_origin (gconstpointer a, gconstpointer b)
 {
   const AlignItem *ia = a;
   const AlignItem *ib = b;
 
-  return (ia->x > ib->x) - (ia->x < ib->x);
-}
-
-static gint
-cmp_align_y (gconstpointer a,
-             gconstpointer b)
-{
-  const AlignItem *ia = a;
-  const AlignItem *ib = b;
-
-  return (ia->y > ib->y) - (ia->y < ib->y);
+  return (ia->origin > ib->origin) - (ia->origin < ib->origin);
 }
 
 static gboolean
 align_layers (Request *r)
 {
-  GimpImage   *image = r->doc->image;
+  GimpImage *image = r->doc->image;
   const gchar *alignment = get_string (r->args, "alignment");
-  JsonNode    *ids_node = json_object_get_member (r->args, "layerIds");
-  GArray      *items = NULL;
-  guint        i;
-  gint         ref_x = 0, ref_y = 0;
-  gint         ref_w = gimp_image_get_width (image);
-  gint         ref_h = gimp_image_get_height (image);
-  gboolean     moved = FALSE;
+  gboolean multi = json_object_has_member (r->args, "layerIds");
+  gboolean horizontal = str_eq (alignment, "left") || str_eq (alignment, "centerH") ||
+                        str_eq (alignment, "right") || str_eq (alignment, "distributeH");
+  gboolean distribute = str_eq (alignment, "distributeH") || str_eq (alignment, "distributeV");
+  gboolean center = str_eq (alignment, "centerH") || str_eq (alignment, "centerV");
+  gboolean end = str_eq (alignment, "right") || str_eq (alignment, "bottom");
+  g_autoptr (GPtrArray) targets = NULL;
+  g_autoptr (GArray) items = g_array_new (FALSE, FALSE, sizeof (AlignItem));
+  GimpLayer *primary = NULL;
+  gint origin = 0;
+  gint extent = horizontal ? gimp_image_get_width (image) : gimp_image_get_height (image);
+  gint first = G_MAXINT, last = G_MININT, largest = 0;
+  gint64 total = 0, preceding = 0;
+  gboolean moved = FALSE;
 
-  if (! alignment || (! str_eq (alignment, "left") &&
-                      ! str_eq (alignment, "centerH") &&
-                      ! str_eq (alignment, "right") &&
-                      ! str_eq (alignment, "top") &&
-                      ! str_eq (alignment, "centerV") &&
-                      ! str_eq (alignment, "bottom") &&
-                      ! str_eq (alignment, "distributeH") &&
-                      ! str_eq (alignment, "distributeV")))
+  if (! horizontal && ! str_eq (alignment, "top") && ! center && ! end && ! distribute)
     return invalid (r, "alignment");
+  if (! multi && ! (primary = lookup_layer (r, "layerId"))) return FALSE;
 
-  items = g_array_new (FALSE, FALSE, sizeof (AlignItem));
-  if (ids_node && JSON_NODE_HOLDS_ARRAY (ids_node))
+  /* A selected child already moves with its group. Resolve each root once
+   * and check the entire selection before moving anything. */
+  targets = resolve_target_layers (r, primary, TRUE);
+  if (! targets) return FALSE;
+  for (guint i = 0; i < targets->len; i++)
     {
-      JsonArray *arr = json_node_get_array (ids_node);
-      guint      len = json_array_get_length (arr);
+      GimpItem *item = g_ptr_array_index (targets, i);
+      AlignItem ai;
 
-      if (len < 1 || len > 256)
-        {
-          g_array_unref (items);
-          return invalid (r, "layerIds");
-        }
-      for (i = 0; i < len; i++)
-        {
-          const gchar *lid = array_string (arr, i);
-          gint         id = parse_id (lid, "layer-");
-          GimpItem    *item = id ? gimp_item_get_by_id (image->gimp, id) : NULL;
-          AlignItem    ai;
-
-          if (! lid)
-            {
-              g_array_unref (items);
-              return invalid (r, "layerIds");
-            }
-          if (! GIMP_IS_LAYER (item) || gimp_item_get_image (item) != image ||
-              ! gimp_item_is_attached (item))
-            {
-              g_array_unref (items);
-              return fail (r, "INVALID_TARGET", "Layer not found in document", "layerIds");
-            }
-          if (gimp_item_is_position_locked (item, NULL))
-            {
-              g_array_unref (items);
-              return fail (r, "TARGET_LOCKED", "Layer position is locked", "layerIds");
-            }
-          ai.layer = GIMP_LAYER (item);
-          gimp_item_get_offset (item, &ai.x, &ai.y);
-          ai.w = gimp_item_get_width (item);
-          ai.h = gimp_item_get_height (item);
-          g_array_append_val (items, ai);
-        }
-    }
-  else
-    {
-      GimpLayer *layer = lookup_layer (r, "layerId");
-      GimpItem  *item;
-      AlignItem  ai;
-
-      if (! layer)
-        {
-          g_array_unref (items);
-          return FALSE;
-        }
-      item = GIMP_ITEM (layer);
       if (gimp_item_is_position_locked (item, NULL))
-        {
-          g_array_unref (items);
-          return fail (r, "TARGET_LOCKED", "Layer position is locked", "layerId");
-        }
-      ai.layer = layer;
-      gimp_item_get_offset (item, &ai.x, &ai.y);
-      ai.w = gimp_item_get_width (item);
-      ai.h = gimp_item_get_height (item);
+        return fail (r, "TARGET_LOCKED", "Layer position is locked", multi ? "layerIds" : "layerId");
+      ai.item = item;
+      ai.origin = horizontal ? gimp_item_get_offset_x (item) : gimp_item_get_offset_y (item);
+      ai.extent = horizontal ? gimp_item_get_width (item) : gimp_item_get_height (item);
+      first = MIN (first, ai.origin);
+      last = MAX (last, ai.origin + ai.extent);
+      largest = MAX (largest, ai.extent);
+      total += ai.extent;
       g_array_append_val (items, ai);
     }
 
@@ -4646,116 +4951,103 @@ align_layers (Request *r)
       ! JSON_NODE_HOLDS_NULL (json_object_get_member (r->args, "relativeTo")))
     {
       GimpLayer *rel = lookup_layer (r, "relativeTo");
-      if (! rel)
-        {
-          g_array_unref (items);
-          return FALSE;
-        }
-      gimp_item_get_offset (GIMP_ITEM (rel), &ref_x, &ref_y);
-      ref_w = gimp_item_get_width (GIMP_ITEM (rel));
-      ref_h = gimp_item_get_height (GIMP_ITEM (rel));
+      if (! rel) return FALSE;
+      origin = horizontal ? gimp_item_get_offset_x (GIMP_ITEM (rel)) : gimp_item_get_offset_y (GIMP_ITEM (rel));
+      extent = horizontal ? gimp_item_get_width (GIMP_ITEM (rel)) : gimp_item_get_height (GIMP_ITEM (rel));
     }
   else if (items->len > 1)
     {
-      gint min_x = G_MAXINT, min_y = G_MAXINT;
-      gint max_x = G_MININT, max_y = G_MININT;
-
-      for (i = 0; i < items->len; i++)
+      origin = first;
+      extent = last - first;
+      if (center)
         {
-          AlignItem *ai = &g_array_index (items, AlignItem, i);
-
-          min_x = MIN (min_x, ai->x);
-          min_y = MIN (min_y, ai->y);
-          max_x = MAX (max_x, ai->x + ai->w);
-          max_y = MAX (max_y, ai->y + ai->h);
-        }
-      ref_x = min_x;
-      ref_y = min_y;
-      ref_w = max_x - min_x;
-      ref_h = max_y - min_y;
-    }
-
-  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_DISPLACE, "Align layers");
-  if (str_eq (alignment, "distributeH") && items->len >= 3)
-    {
-      gint    total_w = 0;
-      gdouble cursor;
-      gdouble gap;
-
-      g_array_sort (items, cmp_align_x);
-      for (i = 0; i < items->len; i++)
-        total_w += g_array_index (items, AlignItem, i).w;
-      gap = (gdouble) (ref_w - total_w) / (gdouble) (items->len - 1);
-      cursor = (gdouble) ref_x;
-      for (i = 0; i < items->len; i++)
-        {
-          AlignItem *ai = &g_array_index (items, AlignItem, i);
-          gint       dx = (gint) llround (cursor) - ai->x;
-
-          if (dx != 0)
-            {
-              gimp_item_translate (GIMP_ITEM (ai->layer), dx, 0, TRUE);
-              moved = TRUE;
-            }
-          cursor += ai->w + gap;
+          /* Center the largest layer first. Its bounds become the new
+           * selection bounds, so centering again cannot shift odd-sized
+           * siblings by another pixel. */
+          origin += (extent - largest) / 2;
+          extent = largest;
         }
     }
-  else if (str_eq (alignment, "distributeV") && items->len >= 3)
+
+  if (distribute)
     {
-      gint    total_h = 0;
-      gdouble cursor;
-      gdouble gap;
+      if (items->len < 3) return TRUE;
+      g_array_sort (items, cmp_align_origin);
+    }
+  for (guint i = 0; i < items->len; i++)
+    {
+      AlignItem *ai = &g_array_index (items, AlignItem, i);
+      gint desired = origin;
+      gint delta;
 
-      g_array_sort (items, cmp_align_y);
-      for (i = 0; i < items->len; i++)
-        total_h += g_array_index (items, AlignItem, i).h;
-      gap = (gdouble) (ref_h - total_h) / (gdouble) (items->len - 1);
-      cursor = (gdouble) ref_y;
-      for (i = 0; i < items->len; i++)
+      if (distribute)
         {
-          AlignItem *ai = &g_array_index (items, AlignItem, i);
-          gint       dy = (gint) llround (cursor) - ai->y;
-
-          if (dy != 0)
-            {
-              gimp_item_translate (GIMP_ITEM (ai->layer), 0, dy, TRUE);
-              moved = TRUE;
-            }
-          cursor += ai->h + gap;
+          /* Round each absolute position once, without accumulating
+           * rounding errors from fractional gaps. */
+          desired = llround (origin + preceding + (gdouble) (extent - total) * i / (items->len - 1));
+          preceding += ai->extent;
         }
+      else if (center)
+        desired += (extent - ai->extent) / 2;
+      else if (end)
+        desired += extent - ai->extent;
+
+      delta = desired - ai->origin;
+      if (! delta) continue;
+      if (! moved) gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_DISPLACE, "Align layers");
+      gimp_item_translate (ai->item, horizontal ? delta : 0, horizontal ? 0 : delta, TRUE);
+      moved = TRUE;
+    }
+  if (moved)
+    {
+      gimp_image_undo_group_end (image);
+      r->doc->revision++;
+    }
+  return TRUE;
+}
+
+/* Selection bounds can cover a layer that lies entirely in a hole.
+ * Examine only their intersection and stop at the first affected pixel.
+ * Moving or clearing pixels also needs non-zero source alpha. */
+static gboolean
+selection_hits_target (GimpItem *item, gboolean require_pixels)
+{
+  GimpChannel *selection = gimp_image_get_mask (gimp_item_get_image (item));
+  gboolean selected = ! gimp_channel_is_empty (selection);
+  gboolean alpha = require_pixels && gimp_drawable_has_alpha (GIMP_DRAWABLE (item));
+  GeglBufferIterator *iter;
+  GeglRectangle rect;
+
+  if (! selected && ! alpha) return TRUE;
+  if (! gimp_item_mask_intersect (item, &rect.x, &rect.y, &rect.width, &rect.height))
+    return FALSE;
+  if (selected)
+    {
+      GeglRectangle region = rect;
+      region.x += gimp_item_get_offset_x (item);
+      region.y += gimp_item_get_offset_y (item);
+      iter = gegl_buffer_iterator_new (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)),
+                                       &region, 0, babl_format ("Y float"),
+                                       GEGL_ACCESS_READ, GEGL_ABYSS_NONE, alpha ? 2 : 1);
+      if (alpha)
+        gegl_buffer_iterator_add (iter, gimp_drawable_get_buffer (GIMP_DRAWABLE (item)),
+                                  &rect, 0, babl_format ("A float"), GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
     }
   else
+    iter = gegl_buffer_iterator_new (gimp_drawable_get_buffer (GIMP_DRAWABLE (item)),
+                                     &rect, 0, babl_format ("A float"), GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
+  while (gegl_buffer_iterator_next (iter))
     {
-      for (i = 0; i < items->len; i++)
-        {
-          AlignItem *ai = &g_array_index (items, AlignItem, i);
-          gint       dx = 0, dy = 0;
-
-          if (str_eq (alignment, "left"))
-            dx = ref_x - ai->x;
-          else if (str_eq (alignment, "centerH"))
-            dx = ref_x + (ref_w - ai->w) / 2 - ai->x;
-          else if (str_eq (alignment, "right"))
-            dx = ref_x + ref_w - ai->w - ai->x;
-          else if (str_eq (alignment, "top"))
-            dy = ref_y - ai->y;
-          else if (str_eq (alignment, "centerV"))
-            dy = ref_y + (ref_h - ai->h) / 2 - ai->y;
-          else if (str_eq (alignment, "bottom"))
-            dy = ref_y + ref_h - ai->h - ai->y;
-
-          if (dx != 0 || dy != 0)
-            {
-              gimp_item_translate (GIMP_ITEM (ai->layer), dx, dy, TRUE);
-              moved = TRUE;
-            }
-        }
+      const gfloat *coverage = iter->items[0].data;
+      const gfloat *opacity = selected && alpha ? iter->items[1].data : NULL;
+      for (gint i = 0; i < iter->length; i++)
+        if (coverage[i] > 0 && (! opacity || opacity[i] > 0))
+          {
+            gegl_buffer_iterator_stop (iter);
+            return TRUE;
+          }
     }
-  gimp_image_undo_group_end (image);
-  g_array_unref (items);
-  if (moved)
-    r->doc->revision++;
-  return TRUE;
+  return FALSE;
 }
 
 static gboolean
@@ -4791,6 +5083,7 @@ move_selection_content (Request *r)
     }
 
   {
+    g_autoptr (GeglBuffer) before = NULL;
     GimpLayer     *layer = lookup_layer (r, "layerId");
     GList         *drawables;
     GimpLayer     *floating;
@@ -4801,14 +5094,20 @@ move_selection_content (Request *r)
 
     if (! layer)
       return FALSE;
-    if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+    if (requires_rasterization (layer))
       return fail (r, "INVALID_TARGET", "Moving selected pixels requires a raster layer", "layerId");
     if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
       return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
 
+    if (gimp_layer_is_alpha_locked (layer, NULL))
+      return fail (r, "TARGET_LOCKED", "Unlock transparency before moving selected pixels", "layerId");
+    if (! selection_hits_target (GIMP_ITEM (layer), TRUE))
+      return fail (r, "NO_SELECTION", "The selection contains no pixels on this layer", "selection");
+
     if (! detach)
       saved_sel = gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)));
 
+    before = capture_shape_pixels (GIMP_ITEM (layer));
     gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_FS_FLOAT,
                                  detach ? "Lift selected pixels to layer" : "Move selected pixels");
     if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
@@ -4849,6 +5148,7 @@ move_selection_content (Request *r)
         gimp_drawable_update (GIMP_DRAWABLE (selection), 0, 0, -1, -1);
       }
 
+    finish_shape_pixels (GIMP_ITEM (layer), before);
     gimp_image_undo_group_end (image);
     g_clear_object (&saved_sel);
   }
@@ -4859,6 +5159,7 @@ move_selection_content (Request *r)
 static gboolean
 stroke_selection (Request *r)
 {
+  GeglBuffer *before;
   GimpImage         *image = r->doc->image;
   GimpChannel       *selection = gimp_image_get_mask (image);
   GimpLayer         *layer = lookup_layer (r, "layerId");
@@ -4874,7 +5175,7 @@ stroke_selection (Request *r)
     return FALSE;
   if (gimp_channel_is_empty (selection))
     return fail (r, "NO_SELECTION", "No active selection to outline", "selection");
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+  if (requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Outline selection requires a raster layer", "layerId");
   if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
@@ -4890,9 +5191,11 @@ stroke_selection (Request *r)
   g_object_unref (color);
   g_object_set (options, "width", width, NULL);
   drawables = g_list_prepend (NULL, GIMP_DRAWABLE (layer));
+  before = begin_shape_edit (GIMP_ITEM (layer), "Stroke Selection");
   success = gimp_item_stroke (GIMP_ITEM (selection), drawables,
                               gimp_get_user_context (image->gimp),
                               options, NULL, TRUE, NULL, &error);
+  end_shape_edit (GIMP_ITEM (layer), before);
   g_list_free (drawables);
   g_object_unref (options);
   if (! success)
@@ -4901,25 +5204,20 @@ stroke_selection (Request *r)
   return TRUE;
 }
 
-static GimpDrawableFilter *find_internal_clip_filter (GimpLayer *layer);
-
-/* Native layer opacity includes the layer mask, but not the temporary
- * filter that clips the layer to its base. Sample the same coverage that
- * the renderer uses, in the clipped layer's local coordinates. */
+/* Hit-testing uses the same post-filter coverage as the layer renderer. */
 static gdouble
 clip_opacity_at (GimpLayer *layer,
                  gint       x,
                  gint       y)
 {
-  GimpDrawableFilter    *filter = find_internal_clip_filter (layer);
-  GeglNode              *source = filter ? g_object_get_data (G_OBJECT (filter), "nc-clip-src") : NULL;
+  GeglNode              *source = g_object_get_data (G_OBJECT (layer), "nc-clip-src");
   g_autoptr (GeglBuffer) buffer = NULL;
   gdouble                alpha = 0.0;
 
   if (source)
     gegl_node_get (source, "buffer", &buffer, NULL);
   if (buffer)
-    gegl_buffer_sample (buffer, x, y, NULL, &alpha, babl_format ("A double"),
+    gegl_buffer_sample (buffer, x, y, NULL, &alpha, babl_format ("Y double"),
                         GEGL_SAMPLER_NEAREST, GEGL_ABYSS_NONE);
   return alpha;
 }
@@ -5226,22 +5524,35 @@ change_selection (Request *r)
   gint         op;
 
   if (str_eq (cmd, "select.all"))
-    gimp_channel_all (selection, TRUE);
+    {
+      if (selection_is_all (selection))
+        return TRUE;
+      gimp_channel_all (selection, TRUE);
+    }
   else if (str_eq (cmd, "select.clear"))
     {
-      if (! gimp_channel_is_empty (selection))
-        {
-          g_clear_object (&r->doc->last_selection);
-          r->doc->last_selection = gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)));
-        }
+      if (gimp_channel_is_empty (selection))
+        return TRUE;
+      gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_MASK, "Deselect");
+      remember_selection (r->doc, selection);
       gimp_channel_clear (selection, NULL, TRUE);
+      gimp_image_undo_group_end (r->doc->image);
     }
   else if (str_eq (cmd, "select.reselect"))
     {
-      if (! r->doc->last_selection)
+      GeglBuffer *previous;
+
+      if (! can_reselect (r->doc))
         return fail (r, "NO_SELECTION", "No previous selection", "selection");
-      gimp_channel_select_buffer (selection, "Reselect", r->doc->last_selection, 0, 0,
-                                  GIMP_CHANNEL_OP_REPLACE, FALSE, 0, 0);
+      previous = gimp_drawable_get_buffer (GIMP_DRAWABLE (r->doc->last_selection));
+      if (same_coverage (selection, previous))
+        return TRUE;
+      /* Combining clamps floating-point interpolation values, so a second
+       * Reselect would change history and a later transform would drift. */
+      gimp_channel_push_undo (selection, "Reselect");
+      gimp_gegl_buffer_copy (previous, NULL, GEGL_ABYSS_NONE,
+                             gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)), NULL);
+      gimp_drawable_update (GIMP_DRAWABLE (selection), 0, 0, -1, -1);
     }
   else if (str_eq (cmd, "select.invert"))
     gimp_channel_invert (selection, TRUE);
@@ -5497,6 +5808,7 @@ static gboolean
 stroke_path (Request  *r,
              GimpPath *path)
 {
+  GeglBuffer *before;
   GimpLayer         *layer = lookup_layer (r, "layerId");
   const gchar       *hex = optional_string (r->args, "colorHex", "#ffffff");
   gdouble            width = 2.0;
@@ -5507,7 +5819,7 @@ stroke_path (Request  *r,
 
   if (! layer)
     return FALSE;
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+  if (requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Stroke requires a raster layer", "layerId");
   if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Content locked", "layerId");
@@ -5521,7 +5833,9 @@ stroke_path (Request  *r,
   gimp_context_set_foreground (GIMP_CONTEXT (options), color);
   g_object_unref (color);
   g_object_set (options, "width", width, NULL);
+  before = begin_shape_edit (GIMP_ITEM (layer), "Stroke Path");
   success = gimp_drawable_stroke_path (GIMP_DRAWABLE (layer), options, path, TRUE, &error);
+  end_shape_edit (GIMP_ITEM (layer), before);
   g_object_unref (options);
   return success || native_error (r, error, "pathId");
 }
@@ -5554,13 +5868,104 @@ change_path (Request *r)
   return TRUE;
 }
 
-static void
-crop_with_slices (GimpImage *image, gint x, gint y, gint w, gint h, gboolean trim)
+/* Read the final bounds rather than predicting per-group rounding.
+ * Store IDs because scaling or trimming may remove a layer. */
+typedef struct
 {
-  gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_CROP, 1, 0, 0, 1, -x, -y);
+  gint id, x, y, width, height;
+} SourceFrame;
+
+static GArray *
+source_frames (GimpImage *image)
+{
+  g_autoptr (GList) layers = gimp_image_get_layer_list (image);
+  GArray *frames = g_array_new (FALSE, FALSE, sizeof (SourceFrame));
+
+  for (GList *it = layers; it; it = it->next)
+    {
+      GimpItem *item = it->data;
+      SourceFrame frame;
+
+      if (! gimp_item_parasite_find (item, SHAPE_PARASITE_NAME) &&
+          ! gimp_item_parasite_find (item, NC_FILL_META) &&
+          ! gimp_item_parasite_find (item, NC_FILTER_MASK)) continue;
+      frame.id = gimp_item_get_id (item);
+      frame.width = gimp_item_get_width (item);
+      frame.height = gimp_item_get_height (item);
+      gimp_item_get_offset (item, &frame.x, &frame.y);
+      g_array_append_val (frames, frame);
+    }
+  return frames;
+}
+
+static void
+update_source_frames (GimpImage *image, GArray *frames, gint crop_x, gint crop_y,
+                     const GimpInterpolationType *interp, const GimpMatrix3 *transform)
+{
+  for (guint i = 0; i < frames->len; i++)
+    {
+      SourceFrame f = g_array_index (frames, SourceFrame, i);
+      GimpItem *item = gimp_item_get_by_id (image->gimp, f.id);
+      GimpMatrix3 change;
+
+      if (! item || ! gimp_item_is_attached (item)) continue;
+      gimp_matrix3_identity (&change);
+      if (transform)
+        {
+          gimp_matrix3_translate (&change, f.x, f.y);
+          gimp_matrix3_mult (transform, &change);
+          gimp_matrix3_translate (&change, -gimp_item_get_offset_x (item), -gimp_item_get_offset_y (item));
+        }
+      else if (interp)
+        gimp_matrix3_scale (&change, (gdouble) gimp_item_get_width (item) / f.width,
+                            (gdouble) gimp_item_get_height (item) / f.height);
+      else
+        gimp_matrix3_translate (&change, f.x - crop_x - gimp_item_get_offset_x (item),
+                                f.y - crop_y - gimp_item_get_offset_y (item));
+      transform_source_placement (item, &change, interp);
+      if (transform || ! interp)
+        transform_filter_mask (item, f.width, f.height, &change,
+                               transform ? GIMP_INTERPOLATION_CUBIC : GIMP_INTERPOLATION_NONE);
+    }
+}
+
+static void
+crop_canvas (Document *doc, gint x, gint y, gint w, gint h, gboolean trim)
+{
+  GimpImage *image = doc->image;
+  g_autoptr (GArray) sources = trim ? source_frames (image) : NULL;
+  CanvasEdit edit = begin_canvas_edit (doc, GIMP_UNDO_GROUP_IMAGE_CROP, w, h,
+                                        GIMP_INTERPOLATION_NONE, 1, 0, 0, 1, -x, -y);
+  if (sources && sources->len && ! edit.grouped)
+    edit.grouped = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_CROP, NULL);
   gimp_image_crop (image, gimp_get_user_context (image->gimp), GIMP_FILL_TRANSPARENT,
                    x, y, w, h, trim);
-  if (grouped) gimp_image_undo_group_end (image);
+  if (sources) update_source_frames (image, sources, x, y, NULL, NULL);
+  end_canvas_edit (image, edit);
+}
+
+/* A full-canvas crop can still discard pixels outside the canvas. Match
+ * the top-level layer eligibility checks in gimp_image_crop(). */
+static gboolean
+has_trimmable_layers (GimpImage *image)
+{
+  GList *it;
+
+  for (it = gimp_image_get_layer_iter (image); it; it = it->next)
+    {
+      GimpItem *item = it->data;
+      gint      x, y;
+
+      if (has_live_source (item) ||
+          gimp_item_is_content_locked (item, NULL))
+        continue;
+      gimp_item_get_offset (item, &x, &y);
+      if (x < 0 || y < 0 ||
+          (gint64) x + gimp_item_get_width (item) > gimp_image_get_width (image) ||
+          (gint64) y + gimp_item_get_height (item) > gimp_image_get_height (image))
+        return TRUE;
+    }
+  return FALSE;
 }
 
 static gboolean
@@ -5582,8 +5987,47 @@ crop_image (Request *r)
   if (json_object_has_member (args, "deletePixels") && ! get_bool (args, "deletePixels", &trim))
     return invalid (r, "deletePixels");
 
-  crop_with_slices (image, x, y, w, h, trim);
+  if (w == gimp_image_get_width (image) && h == gimp_image_get_height (image) &&
+      (! trim || ! has_trimmable_layers (image)))
+    return TRUE;
+  if (trim && w * h > MAX_BINARY - 8)
+    {
+      g_autoptr (GList) all = gimp_image_get_layer_list (image);
+
+      for (GList *it = all; it; it = it->next)
+        {
+          GimpItem *item = it->data;
+          gint ox, oy, width = gimp_item_get_width (item), height = gimp_item_get_height (item);
+          gint clipped_w, clipped_h;
+
+          if (has_live_source (item) || gimp_item_is_content_locked (item, NULL)) continue;
+          gimp_item_get_offset (item, &ox, &oy);
+          clipped_w = MAX (0, MIN (ox + width, x + w) - MAX (ox, x));
+          clipped_h = MAX (0, MIN (oy + height, y + h) - MAX (oy, y));
+          if ((clipped_w != width || clipped_h != height) &&
+              ! filter_mask_fits (r, item, clipped_w, clipped_h)) return FALSE;
+        }
+    }
+  crop_canvas (r->doc, x, y, w, h, trim);
   r->doc->revision++;
+  return TRUE;
+}
+
+static gboolean
+read_resolution (Request  *r,
+                 gdouble  *x,
+                 gdouble  *y,
+                 gboolean *changed)
+{
+  gdouble old_x, old_y;
+
+  if (! get_number (r->args, "resolutionX", x) || ! isfinite (*x) || *x < 1.0 || *x > 2400.0)
+    return invalid (r, "resolutionX");
+  if (! get_number (r->args, "resolutionY", y) || ! isfinite (*y) || *y < 1.0 || *y > 2400.0)
+    return invalid (r, "resolutionY");
+  gimp_image_get_resolution (r->doc->image, &old_x, &old_y);
+  /* Match gimp_image_set_resolution's threshold before creating history. */
+  *changed = fabs (*x - old_x) >= 1e-5 || fabs (*y - old_y) >= 1e-5;
   return TRUE;
 }
 
@@ -5594,6 +6038,8 @@ resize_canvas (Request *r)
   GimpImage  *image = r->doc->image;
   gint64      w, h;
   gint        x, y;
+  gdouble     xres = 0, yres = 0;
+  gboolean    resize, change_ppi = FALSE;
 
   if (! get_int (args, "width", &w) || w < 1 || w > 32768)
     return invalid (r, "width");
@@ -5605,11 +6051,24 @@ resize_canvas (Request *r)
     return invalid (r, "offsetX");
   if (! optional_offset (args, "offsetY", &y))
     return invalid (r, "offsetY");
-  {
-    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_RESIZE, 1, 0, 0, 1, x, y);
-    gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, x, y, NULL);
-    if (grouped) gimp_image_undo_group_end (image);
-  }
+  if ((json_object_has_member (args, "resolutionX") || json_object_has_member (args, "resolutionY")) &&
+      ! read_resolution (r, &xres, &yres, &change_ppi))
+    return FALSE;
+  resize = x || y || w != gimp_image_get_width (image) || h != gimp_image_get_height (image);
+  if (! resize && ! change_ppi) return TRUE;
+
+  if (resize)
+    {
+      CanvasEdit edit = begin_canvas_edit (r->doc, GIMP_UNDO_GROUP_IMAGE_RESIZE, w, h,
+                                            GIMP_INTERPOLATION_NONE, 1, 0, 0, 1, x, y);
+      if (change_ppi && ! edit.grouped)
+        edit.grouped = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_RESIZE, "Canvas Size");
+      gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, x, y, NULL);
+      if (change_ppi) gimp_image_set_resolution (image, xres, yres);
+      end_canvas_edit (image, edit);
+    }
+  else
+    gimp_image_set_resolution (image, xres, yres);
   r->doc->revision++;
   return TRUE;
 }
@@ -6004,9 +6463,25 @@ convert_precision_cmd (Request *r)
                  "precision");
   if (gimp_image_get_precision (image) != target)
     {
+      gboolean convert_previous = can_reselect (r->doc);
+
+      if (convert_previous)
+        gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_CONVERT, NULL);
       gimp_image_convert_precision (image, target,
                                     GEGL_DITHER_NONE, GEGL_DITHER_NONE, GEGL_DITHER_NONE,
                                     NULL);
+      if (convert_previous)
+        {
+          GimpDrawable *previous = GIMP_DRAWABLE (r->doc->last_selection);
+          GeglBuffer *input = gimp_drawable_get_buffer (previous);
+          g_autoptr (GeglBuffer) converted = gegl_buffer_new (gegl_buffer_get_extent (input),
+                                                             gimp_image_get_mask_format (image));
+
+          push_reselect_undo (r->doc);
+          gimp_gegl_buffer_copy (input, NULL, GEGL_ABYSS_NONE, converted, NULL);
+          gimp_drawable_set_buffer (previous, FALSE, NULL, converted);
+          gimp_image_undo_group_end (image);
+        }
       r->doc->revision++;
     }
   return TRUE;
@@ -6379,27 +6854,6 @@ blur_plane_f32 (const gfloat *src,
   g_free (tmp);
 }
 
-#define CLIP_MASK_FILTER_NAME "__neuralchroma_clip_mask__"
-
-static GimpDrawableFilter *
-find_internal_clip_filter (GimpLayer *layer)
-{
-  GimpContainer *filters = gimp_drawable_get_filters (GIMP_DRAWABLE (layer));
-  gint           i;
-
-  if (! filters)
-    return NULL;
-  for (i = 0; i < gimp_container_get_n_children (filters); i++)
-    {
-      GimpObject *obj = gimp_container_get_child_by_index (filters, i);
-      if (GIMP_IS_DRAWABLE_FILTER (obj) &&
-          gimp_drawable_filter_get_temporary (GIMP_DRAWABLE_FILTER (obj)) &&
-          str_eq (gimp_object_get_name (obj), CLIP_MASK_FILTER_NAME))
-        return GIMP_DRAWABLE_FILTER (obj);
-    }
-  return NULL;
-}
-
 #include "gimp_next_effects.inc"
 
 static gboolean
@@ -6428,7 +6882,6 @@ sync_clipping_container (GimpImage     *image,
     {
       GimpObject         *obj = gimp_container_get_child_by_index (container, i);
       GimpLayer          *layer;
-      GimpDrawableFilter *existing;
       gboolean            is_clipped;
       GimpLayer          *base = NULL;
       gint                j;
@@ -6436,8 +6889,6 @@ sync_clipping_container (GimpImage     *image,
       if (! GIMP_IS_LAYER (obj))
         continue;
       layer = GIMP_LAYER (obj);
-      nc_sync_layer (layer);
-      existing = find_internal_clip_filter (layer);
       is_clipped = (gimp_layer_get_composite_mode (layer) == GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP);
 
       if (is_clipped)
@@ -6456,13 +6907,9 @@ sync_clipping_container (GimpImage     *image,
 
       if (! is_clipped || ! base)
         {
-          if (existing)
-            {
-              g_object_ref (existing);
-              gimp_drawable_filter_abort (existing);
-              g_object_unref (existing);
-              changed = TRUE;
-            }
+          if (g_object_get_data (G_OBJECT (layer), "nc-clip-src"))
+            changed = TRUE;
+          nc_sync_layer (layer, NULL);
           continue;
         }
 
@@ -6485,7 +6932,7 @@ sync_clipping_container (GimpImage     *image,
         l_rect.y = 0;
         l_rect.width = lw;
         l_rect.height = lh;
-        clip_buf = gegl_buffer_new (&l_rect, babl_format ("R'G'B'A float"));
+        clip_buf = gegl_buffer_new (&l_rect, babl_format ("Y float"));
 
         if (gimp_item_get_visible (GIMP_ITEM (base)))
           {
@@ -6514,8 +6961,7 @@ sync_clipping_container (GimpImage     *image,
                 GeglBufferIterator *iter;
                 gint           alpha = -1, mask = -1;
 
-                /* dst-in consumes only alpha. Keep its fast RGBA conversion
-                 * path, but bound the scratch space to matching GEGL tiles. */
+                /* Read alpha in tiles and store only layer-local coverage. */
                 iter = gegl_buffer_iterator_new (clip_buf, &dst_rect, 0, NULL,
                                                  GEGL_ACCESS_WRITE, GEGL_ABYSS_NONE, 3);
                 if (gimp_drawable_has_alpha (GIMP_DRAWABLE (base)))
@@ -6540,85 +6986,14 @@ sync_clipping_container (GimpImage     *image,
 
                         if (mvals)
                           a *= mvals[p];
-                        dest[4 * p]     = 0.0f;
-                        dest[4 * p + 1] = 0.0f;
-                        dest[4 * p + 2] = 0.0f;
-                        dest[4 * p + 3] = CLAMP (a, 0.0f, 1.0f);
+                        dest[p] = CLAMP (a, 0.0f, 1.0f);
                       }
                   }
               }
           }
 
-        if (existing)
-          {
-            GeglNode *src_node = g_object_get_data (G_OBJECT (existing), "nc-clip-src");
-            if (src_node)
-              {
-                gegl_node_set (src_node, "buffer", clip_buf, NULL);
-                gimp_drawable_filter_apply (existing, NULL);
-                changed = TRUE;
-                g_object_unref (clip_buf);
-                continue;
-              }
-            g_object_ref (existing);
-            gimp_drawable_filter_abort (existing);
-            g_object_unref (existing);
-          }
-
-        {
-          GeglNode           *graph  = gegl_node_new ();
-          GeglNode           *in     = gegl_node_get_input_proxy (graph, "input");
-          GeglNode           *out    = gegl_node_get_output_proxy (graph, "output");
-          GeglNode           *src    = gegl_node_new_child (graph,
-                                                            "operation", "gegl:buffer-source",
-                                                            "buffer", clip_buf,
-                                                            NULL);
-          GeglNode           *dst_in = gegl_node_new_child (graph,
-                                                            "operation", "gegl:dst-in",
-                                                            NULL);
-          GimpDrawableFilter *filter;
-          GeglColor          *zero_col;
-          GimpChannel        *empty_mask;
-
-          gegl_node_connect (in, "output", dst_in, "input");
-          gegl_node_connect (src, "output", dst_in, "aux");
-          gegl_node_connect (dst_in, "output", out, "input");
-
-          filter = gimp_drawable_filter_new (GIMP_DRAWABLE (layer),
-                                             CLIP_MASK_FILTER_NAME,
-                                             graph, NULL);
-          if (filter)
-            {
-              g_object_set_data (G_OBJECT (filter), "nc-clip-src", src);
-              gimp_drawable_filter_set_temporary (filter, TRUE);
-              gimp_drawable_filter_set_region (filter, GIMP_FILTER_REGION_DRAWABLE);
-              gimp_drawable_filter_set_override_constraints (filter, TRUE);
-              gimp_drawable_filter_set_add_alpha (filter, TRUE);
-              gimp_filter_set_is_last_node (GIMP_FILTER (filter), TRUE);
-
-              /* Attach an empty filter mask so active canvas selections never interfere with clipping. */
-              zero_col = gegl_color_new ("rgba(0,0,0,0)");
-              empty_mask = gimp_channel_new (image,
-                                             gimp_image_get_width (image),
-                                             gimp_image_get_height (image),
-                                             "__nc_clip_nomask__", zero_col);
-              if (empty_mask)
-                {
-                  g_object_set (filter, "mask", empty_mask, NULL);
-                  g_object_unref (empty_mask);
-                }
-              g_object_unref (zero_col);
-
-              gimp_drawable_filter_apply (filter, NULL);
-              /* Applying a filter freezes size notifications until commit.
-               * Keep this filter live and temporary, but let GIMP refresh
-               * its crop on rotation, resampling, and undo/redo. */
-              gimp_drawable_filter_commit (filter, TRUE, NULL, FALSE);
-              g_object_unref (filter);
-              changed = TRUE;
-            }
-          g_object_unref (graph);
-        }
+        nc_sync_layer (layer, clip_buf);
+        changed = TRUE;
         g_object_unref (clip_buf);
       }
     }
@@ -6649,10 +7024,14 @@ set_clipping_cmd (Request   *r,
 
   if (! get_bool (r->args, "clipped", &clipped))
     return invalid (r, "clipped");
-  if (clipped && gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH)
-    return fail (r, "INVALID_TARGET", "Pass-through groups cannot be clipped to backdrop", "layerId");
   add_alpha = clipped && ! GIMP_IS_GROUP_LAYER (layer) &&
               ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer));
+  if (! add_alpha && clipped == (gimp_layer_get_composite_mode (layer) ==
+                                 GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP))
+    return TRUE;
+  if (gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH ||
+      ! gimp_layer_mode_is_composite_mode_mutable (gimp_layer_get_mode (layer)))
+    return fail (r, "INVALID_TARGET", "This blend mode does not support clipping", "layerId");
   if (add_alpha)
     {
       if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
@@ -6673,7 +7052,9 @@ set_clipping_cmd (Request   *r,
 void
 rasterize_layer_content (GimpLayer *layer)
 {
-  if (GIMP_IS_RASTERIZABLE (layer) && ! gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (layer)))
+  if (gimp_item_parasite_find (GIMP_ITEM (layer), SHAPE_PARASITE_NAME))
+    gimp_item_parasite_detach (GIMP_ITEM (layer), SHAPE_PARASITE_NAME, TRUE);
+  if (has_live_source (layer))
     gimp_rasterizable_rasterize (GIMP_RASTERIZABLE (layer), TRUE);
 }
 
@@ -6769,6 +7150,8 @@ replace_layer_pixels_cmd (Request   *r,
                  target_mask ? "component" : "layerId");
   if (json_object_has_member (r->args, "raw") && ! get_bool (r->args, "raw", &raw))
     return invalid (r, "raw");
+  if (! target_mask && is_live_adjustment (layer))
+    return fail (r, "INVALID_TARGET", "Rasterize the adjustment before replacing its pixels", "layerId");
   if (! target_mask && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     return fail (r, "UNSUPPORTED_TARGET", "Cannot replace pixels on a group layer", "layerId");
 
@@ -6839,9 +7222,11 @@ replace_layer_pixels_cmd (Request   *r,
     {
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Update layer pixels");
       if (resize_canvas && (w != gimp_image_get_width (image) || h != gimp_image_get_height (image)))
-        gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, 0, 0, NULL);
-      if (GIMP_IS_TEXT_LAYER (layer))
-        rasterize_layer_content (layer);
+        {
+          resize_previous_selection (r->doc, w, h, 0, 0);
+          gimp_image_resize (image, gimp_get_user_context (image->gimp), w, h, 0, 0, NULL);
+        }
+      rasterize_layer_content (layer);
       if (! gimp_drawable_has_alpha (drawable))
         gimp_layer_add_alpha (layer);
       cur_w = gimp_item_get_width (GIMP_ITEM (layer));
@@ -7706,6 +8091,67 @@ apply_style_cmd (Request   *r,
   return TRUE;
 }
 
+typedef struct
+{
+  gboolean removes_layers;
+  guint64  largest_growth;
+} ScaleRisk;
+
+/* Match the rounded endpoints in gimp_item_scale_by_factors_with_origin().
+ * Groups scale children relative to their own rounded bounds, so checking
+ * every item against just the canvas factors misses nested disappearances. */
+static gboolean
+check_scale_items (GList     *items,
+                   gdouble    sx,
+                   gdouble    sy,
+                   gint       origin_x,
+                   gint       origin_y,
+                   gint       dest_x,
+                   gint       dest_y,
+                   ScaleRisk *risk)
+{
+  for (GList *it = items; it; it = it->next)
+    {
+      GimpItem *item = it->data;
+      GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (item));
+      gint w = gimp_item_get_width (item), h = gimp_item_get_height (item);
+      gint x, y;
+      gdouble left, top, width, height;
+
+      if ((children && gimp_container_is_empty (children)) ||
+          (! gimp_item_get_parent (item) && gimp_item_is_vector_layer (item)))
+        continue;
+
+      gimp_item_get_offset (item, &x, &y);
+      left = RINT (sx * ((gdouble) x - origin_x));
+      top = RINT (sy * ((gdouble) y - origin_y));
+      width = RINT (sx * ((gdouble) x - origin_x + w)) - left;
+      height = RINT (sy * ((gdouble) y - origin_y + h)) - top;
+      if (width < 1 || height < 1)
+        {
+          risk->removes_layers = TRUE;
+          continue;
+        }
+      if (width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE ||
+          fabs (left + dest_x) > GIMP_MAX_IMAGE_SIZE || fabs (top + dest_y) > GIMP_MAX_IMAGE_SIZE)
+        return FALSE;
+
+      if (children)
+        {
+          if (! check_scale_items (gimp_item_stack_get_item_iter (GIMP_ITEM_STACK (children)),
+                                   width / w, height / h, x, y, left + dest_x, top + dest_y, risk))
+            return FALSE;
+        }
+      else if (width * height > (gdouble) w * h)
+        {
+          guint64 bytes = (guint64) width * height *
+                          babl_format_get_bytes_per_pixel (gimp_drawable_get_format (GIMP_DRAWABLE (item)));
+          risk->largest_growth = MAX (risk->largest_growth, bytes);
+        }
+    }
+  return TRUE;
+}
+
 static gboolean
 scale_image (Request *r)
 {
@@ -7714,7 +8160,11 @@ scale_image (Request *r)
   gint64                 w, h;
   const gchar           *interp_name = optional_string (args, "interpolation", "cubic");
   GimpInterpolationType  interp = GIMP_INTERPOLATION_CUBIC;
+  ScaleRisk              risk = { 0 };
+  gboolean               confirmed = FALSE;
 
+  if (json_object_has_member (args, "confirmScale") && ! get_bool (args, "confirmScale", &confirmed))
+    return invalid (r, "confirmScale");
   if (! get_int (args, "width", &w) || w < 1 || w > 32768)
     return invalid (r, "width");
   if (! get_int (args, "height", &h) || h < 1 || h > 32768)
@@ -7732,12 +8182,38 @@ scale_image (Request *r)
   else
     return invalid (r, "interpolation");
 
+  if (w == gimp_image_get_width (image) && h == gimp_image_get_height (image))
+    return TRUE;
+
+  if (! check_scale_items (gimp_image_get_layer_iter (image),
+                           (gdouble) w / gimp_image_get_width (image),
+                           (gdouble) h / gimp_image_get_height (image), 0, 0, 0, 0, &risk))
+    return fail (r, "INVALID_ARGUMENT", "A layer would exceed the size or position limit. "
+                 "Choose a smaller size or trim pixels outside the canvas.", "width");
+
+  /* GIMP's default new-image warning is 128 MiB. Include off-canvas
+   * pixels here, even when the visible canvas alone would be tiny. */
+  if (! confirmed && (risk.removes_layers || risk.largest_growth > 128 * 1024 * 1024))
+    {
+      const gchar *loss = "Resizing will remove layers that round down to zero pixels.";
+      g_autofree gchar *size = g_format_size (risk.largest_growth);
+      g_autofree gchar *warning = risk.largest_growth > 128 * 1024 * 1024
+        ? g_strdup_printf ("%s%sOne layer alone will use about %s, including off-canvas pixels.",
+                           risk.removes_layers ? loss : "", risk.removes_layers ? " " : "", size)
+        : g_strdup (loss);
+      return fail (r, "SCALE_REQUIRES_CONFIRMATION", warning, "confirmScale");
+    }
+
   {
-    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_SCALE,
+    g_autoptr (GArray) sources = source_frames (image);
+    CanvasEdit edit = begin_canvas_edit (r->doc, GIMP_UNDO_GROUP_IMAGE_SCALE, w, h, interp,
                                          (double) w / gimp_image_get_width (image), 0,
                                          0, (double) h / gimp_image_get_height (image), 0, 0);
+    if (sources->len && ! edit.grouped)
+      edit.grouped = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_SCALE, NULL);
     scale_with_boards (image, (gint) w, (gint) h, interp);
-    if (grouped) gimp_image_undo_group_end (image);
+    update_source_frames (image, sources, 0, 0, &interp, NULL);
+    end_canvas_edit (image, edit);
   }
   r->doc->revision++;
   return TRUE;
@@ -7759,12 +8235,18 @@ flip_image (Request *r)
   {
     GimpImage *image = r->doc->image;
     gboolean horizontal = orient == GIMP_ORIENTATION_HORIZONTAL;
-    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_FLIP,
+    CanvasEdit edit = begin_canvas_edit (r->doc, GIMP_UNDO_GROUP_IMAGE_FLIP,
+                                         gimp_image_get_width (image), gimp_image_get_height (image),
+                                         GIMP_INTERPOLATION_NONE,
                                          horizontal ? -1 : 1, 0, 0, horizontal ? 1 : -1,
                                          horizontal ? gimp_image_get_width (image) : 0,
                                          horizontal ? 0 : gimp_image_get_height (image));
-    gimp_image_flip (r->doc->image, gimp_get_user_context (r->doc->image->gimp), orient, NULL);
-    if (grouped) gimp_image_undo_group_end (image);
+    g_autoptr (GPtrArray) sources = orientation_targets (image, NULL);
+    if (sources->len && ! edit.grouped)
+      edit.grouped = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_FLIP, "Flip image");
+    gimp_image_flip (image, gimp_get_user_context (image->gimp), orient, NULL);
+    orient_sources (sources, dir);
+    end_canvas_edit (image, edit);
   }
   r->doc->revision++;
   return TRUE;
@@ -7789,16 +8271,40 @@ rotate90_image (Request *r)
     GimpImage *image = r->doc->image;
     gboolean cw = rot == GIMP_ROTATE_DEGREES90, half = rot == GIMP_ROTATE_DEGREES180;
     gint width = gimp_image_get_width (image), height = gimp_image_get_height (image);
-    gboolean grouped = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_ROTATE,
+    CanvasEdit edit = begin_canvas_edit (r->doc, GIMP_UNDO_GROUP_IMAGE_ROTATE,
+                                         half ? width : height, half ? height : width,
+                                         GIMP_INTERPOLATION_NONE,
                                          half ? -1 : 0, half ? 0 : cw ? -1 : 1,
                                          half ? 0 : cw ? 1 : -1, half ? -1 : 0,
                                          half ? width : cw ? height : 0,
                                          half ? height : cw ? 0 : width);
-    gimp_image_rotate (r->doc->image, gimp_get_user_context (r->doc->image->gimp), rot, NULL);
-    if (grouped) gimp_image_undo_group_end (image);
+    g_autoptr (GPtrArray) sources = orientation_targets (image, NULL);
+    if (sources->len && ! edit.grouped)
+      edit.grouped = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_ROTATE, "Rotate image");
+    gimp_image_rotate (image, gimp_get_user_context (image->gimp), rot, NULL);
+    orient_sources (sources, dir);
+    end_canvas_edit (image, edit);
   }
   r->doc->revision++;
   return TRUE;
+}
+
+/* GIMP inherits the bottom layer's parasites. The merged pixels no
+ * longer represent its editable source. Strip only source-specific data
+ * from the new layer, which the native merge already tracks for undo. */
+static void
+set_merged_layer (Request *r, GimpLayer *layer)
+{
+  static const gchar *keys[] = {
+    SHAPE_PARASITE_NAME, ADJUSTMENT_PARASITE_NAME, SMART_META, SMART_DATA, NC_FILL_META,
+    NC_FILTER_MASK, NC_FILTER_MASK_VERSION, NC_PATH_TYPE, NC_TYPE, NC_BOARD,
+    STYLES_PARASITE_NAME, FX_OWNER_PARASITE_NAME, FX_HOST_PARASITE_NAME, AI_RECIPE_PARASITE_NAME
+  };
+  GimpItem *item = GIMP_ITEM (layer);
+
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    gimp_item_parasite_detach (item, keys[i], FALSE);
+  set_id (r->data, "layerId", "layer", gimp_item_get_id (item));
 }
 
 static gboolean
@@ -7812,7 +8318,7 @@ flatten_image_cmd (Request *r)
   flat = gimp_image_flatten (image, context, NULL, &error);
   if (! flat)
     return native_error (r, error, "document");
-  set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (flat)));
+  set_merged_layer (r, flat);
   r->doc->revision++;
   return TRUE;
 }
@@ -7829,10 +8335,17 @@ merge_visible_cmd (Request *r)
       ! get_bool (r->args, "discardInvisible", &discard_invisible))
     return invalid (r, "discardInvisible");
 
+  for (GList *it = gimp_image_get_layer_iter (image); ; it = it->next)
+    {
+      if (! it)
+        return fail (r, "INVALID_TARGET", "There are no visible layers to merge", "document");
+      if (gimp_item_get_visible (it->data) && ! gimp_layer_is_floating_sel (it->data)) break;
+    }
   merged = gimp_image_merge_visible_layers (image, context, GIMP_EXPAND_AS_NECESSARY,
                                             FALSE, discard_invisible, NULL);
-  if (merged && merged->data)
-    set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (merged->data)));
+  if (! merged || ! merged->data)
+    return fail (r, "FAILED", "Could not merge visible layers", "document");
+  set_merged_layer (r, merged->data);
   r->doc->revision++;
   return TRUE;
 }
@@ -7878,8 +8391,48 @@ merge_down_cmd (Request   *r,
 
   if (GIMP_IS_GROUP_LAYER (layer))
     {
-      GimpLayer *merged = gimp_image_merge_group_layer (image, GIMP_GROUP_LAYER (layer));
+      GimpLayer *merged;
+      gboolean isolate = FALSE;
 
+      /* The native pass-through merge consumes every visible sibling
+       * below the group, even a locked background. A group-only command
+       * can use the isolated mode already computed by the compositor. */
+      if (gimp_layer_get_mode (layer) == GIMP_LAYER_MODE_PASS_THROUGH &&
+          gimp_item_get_visible (GIMP_ITEM (layer)))
+        {
+          GimpLayerMode mode;
+          GimpLayerColorSpace blend, composite;
+          GimpLayerCompositeMode operation;
+
+          gimp_layer_get_effective_mode (layer, &mode, &blend, &composite, &operation);
+          if (mode == GIMP_LAYER_MODE_PASS_THROUGH)
+            {
+              GList *entry = g_list_find (gimp_item_get_container_iter (GIMP_ITEM (layer)), layer);
+
+              for (GList *it = entry ? entry->next : NULL; it; it = it->next)
+                if (gimp_item_get_visible (it->data))
+                  return fail (r, "INVALID_TARGET",
+                               "This Pass Through group depends on the layers below. Switch it to Normal and check its appearance before merging.",
+                               "layerId");
+            }
+          else
+            {
+              isolate = TRUE;
+              gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_LAYERS_MERGE, "Merge layer group");
+              gimp_layer_set_mode (layer, mode, TRUE);
+              if (gimp_layer_mode_is_blend_space_mutable (mode) &&
+                  gimp_layer_get_real_blend_space (layer) != blend)
+                gimp_layer_set_blend_space (layer, blend, TRUE);
+              if (gimp_layer_mode_is_composite_space_mutable (mode) &&
+                  gimp_layer_get_real_composite_space (layer) != composite)
+                gimp_layer_set_composite_space (layer, composite, TRUE);
+              if (gimp_layer_mode_is_composite_mode_mutable (mode) &&
+                  gimp_layer_get_real_composite_mode (layer) != operation)
+                gimp_layer_set_composite_mode (layer, operation, TRUE);
+            }
+        }
+      merged = gimp_image_merge_group_layer (image, GIMP_GROUP_LAYER (layer));
+      if (isolate) gimp_image_undo_group_end (image);
       if (! merged)
         return fail (r, "FAILED", "Could not merge layer group", "layerId");
       set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (merged)));
@@ -7892,8 +8445,12 @@ merge_down_cmd (Request   *r,
       g_list_free (list);
       if (! res)
         return native_error (r, error, "layerId");
-      if (res->data)
-        set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (res->data)));
+      if (! res->data)
+        {
+          g_list_free (res);
+          return fail (r, "FAILED", "Could not merge layers", "layerId");
+        }
+      set_merged_layer (r, res->data);
       g_list_free (res);
     }
   r->doc->revision++;
@@ -7985,20 +8542,93 @@ static gboolean
 rasterize_layer_cmd (Request   *r,
                      GimpLayer *layer)
 {
+  gboolean filters = FALSE, disabled = FALSE;
+  gboolean adjustment = is_live_adjustment (layer);
   GimpImage *image = r->doc->image;
+  GimpContainer *stack = gimp_drawable_get_filters (GIMP_DRAWABLE (layer));
 
   if (GIMP_IS_GROUP_LAYER (layer))
     return merge_down_cmd (r, layer);
 
+  if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
+    return fail (r, "TARGET_LOCKED", "Unlock the layer or use its own rasterize command first", "layerId");
+
+  for (gint i = 0; i < gimp_container_get_n_children (stack); i++)
+    {
+      GimpObject *entry = gimp_container_get_child_by_index (stack, i);
+
+      if (GIMP_IS_DRAWABLE_FILTER (entry) &&
+          ! gimp_drawable_filter_get_temporary (GIMP_DRAWABLE_FILTER (entry)))
+        {
+          if (gimp_filter_get_active (GIMP_FILTER (entry)))
+            filters = TRUE;
+          else
+            disabled = TRUE;
+        }
+    }
+  if (! filters && ! adjustment && ! gimp_item_parasite_find (GIMP_ITEM (layer), SHAPE_PARASITE_NAME) &&
+      ! has_live_source (layer))
+    {
+      set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+      return TRUE;
+    }
+
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Rasterize layer");
   rasterize_layer_content (layer);
-  if (gimp_container_get_n_children (gimp_drawable_get_filters (GIMP_DRAWABLE (layer))) > 0)
-    gimp_drawable_merge_filters (GIMP_DRAWABLE (layer));
+  if (filters || adjustment)
+    {
+      NcGraph *graph = g_object_get_data (G_OBJECT (layer), "nc-effects-graph");
+      GeglNode *mask_output = graph && graph->mask ? graph->mix : NULL;
+      GeglNode *output = mask_output;
+      gboolean hidden = ! gimp_item_get_visible (GIMP_ITEM (layer));
+
+      if (adjustment)
+        {
+          /* Capture the layer-local backdrop before its own mask, clipping
+           * or opacity. Hidden layers are disconnected from their input. */
+          if (hidden) gimp_item_set_visible (GIMP_ITEM (layer), TRUE, FALSE);
+          flush_projection (image);
+          if (! output)
+            output = gimp_filter_stack_get_graph (GIMP_FILTER_STACK (stack));
+        }
+      gimp_drawable_merge_filters_with_output (GIMP_DRAWABLE (layer), output);
+      if (adjustment)
+        {
+          gimp_item_parasite_detach (GIMP_ITEM (layer), ADJUSTMENT_PARASITE_NAME, TRUE);
+          if (hidden) gimp_item_set_visible (GIMP_ITEM (layer), FALSE, FALSE);
+        }
+      if (mask_output && ! disabled)
+        {
+          /* The mask is baked with the last live filter. Retire its version
+           * too, so a stale contents tab cannot overwrite a later mask. */
+          g_autofree gchar *version = g_uuid_string_random ();
+
+          gimp_item_parasite_detach (GIMP_ITEM (layer), NC_FILTER_MASK, TRUE);
+          attach_uid (GIMP_ITEM (layer), NC_FILTER_MASK_VERSION, version, TRUE);
+        }
+    }
   gimp_image_undo_group_end (image);
 
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
   r->doc->revision++;
   return TRUE;
+}
+
+/* A right-angle turn can transform a Smart Object's placement losslessly.
+ * Respect every other content lock in the subtree, including group locks. */
+static gboolean
+orientation_content_locked (GimpItem *item)
+{
+  GimpContainer *children = gimp_viewable_get_children (GIMP_VIEWABLE (item));
+
+  if (gimp_item_get_lock_content (item) && ! gimp_item_parasite_find (item, SMART_META) &&
+      ! gimp_item_parasite_find (item, NC_FILL_META))
+    return TRUE;
+  if (children)
+    for (gint i = 0; i < gimp_container_get_n_children (children); i++)
+      if (orientation_content_locked (GIMP_ITEM (gimp_container_get_child_by_index (children, i))))
+        return TRUE;
+  return FALSE;
 }
 
 static gboolean
@@ -8011,7 +8641,8 @@ flip_layer_cmd (Request   *r,
   gint                 ox = 0, oy = 0, lw, lh;
   gdouble              axis;
 
-  if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
+  if (gimp_item_is_position_locked (target, NULL) ||
+      parent_content_locked (target) || orientation_content_locked (target))
     return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
   gimp_item_get_offset (target, &ox, &oy);
   lw = gimp_item_get_width (target);
@@ -8029,7 +8660,15 @@ flip_layer_cmd (Request   *r,
   else
     return invalid (r, "direction");
 
-  gimp_item_flip (target, gimp_get_user_context (r->doc->image->gimp), orient, axis, FALSE);
+  {
+    GimpImage *image = r->doc->image;
+    g_autoptr (GPtrArray) sources = orientation_targets (image, layer);
+
+    if (sources->len) gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_TRANSFORM, "Flip layer");
+    gimp_item_flip (target, gimp_get_user_context (image->gimp), orient, axis, FALSE);
+    orient_sources (sources, dir);
+    if (sources->len) gimp_image_undo_group_end (image);
+  }
   r->doc->revision++;
   return TRUE;
 }
@@ -8042,8 +8681,10 @@ rotate90_layer_cmd (Request   *r,
   const gchar      *dir = optional_string (r->args, "direction", "cw");
   GimpRotationType  rot;
   gint              ox = 0, oy = 0, lw, lh;
+  g_autoptr (GPtrArray) sources = NULL;
 
-  if (gimp_item_is_content_locked (target, NULL) || gimp_item_is_position_locked (target, NULL))
+  if (gimp_item_is_position_locked (target, NULL) ||
+      parent_content_locked (target) || orientation_content_locked (target))
     return fail (r, "TARGET_LOCKED", "Layer content or position is locked", "layerId");
   if (str_eq (dir, "cw"))
     rot = GIMP_ROTATE_DEGREES90;
@@ -8057,11 +8698,13 @@ rotate90_layer_cmd (Request   *r,
   gimp_item_get_offset (target, &ox, &oy);
   lw = gimp_item_get_width (target);
   lh = gimp_item_get_height (target);
+  sources = orientation_targets (r->doc->image, layer);
   gimp_image_undo_group_start (r->doc->image, GIMP_UNDO_GROUP_TRANSFORM, "Rotate layer");
   if (! GIMP_IS_GROUP_LAYER (layer) && ! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
     gimp_layer_add_alpha (layer);
   gimp_item_rotate (target, gimp_get_user_context (r->doc->image->gimp), rot,
                     ox + lw * 0.5, oy + lh * 0.5, FALSE);
+  orient_sources (sources, dir);
   gimp_image_undo_group_end (r->doc->image);
   r->doc->revision++;
   return TRUE;
@@ -8086,6 +8729,7 @@ static gboolean
 clear_selection_pixels_cmd (Request   *r,
                             GimpLayer *layer)
 {
+  g_autoptr (GeglBuffer) before = NULL;
   GimpImage   *image = r->doc->image;
   GimpContext *context = gimp_get_user_context (image->gimp);
   GimpItem *target = json_object_has_member (r->args, "component")
@@ -8097,19 +8741,26 @@ clear_selection_pixels_cmd (Request   *r,
     {
       if (gimp_next_target_locked (target))
         return fail (r, "TARGET_LOCKED", "Layer mask is locked", "component");
+      if (! selection_hits_target (target, FALSE)) return TRUE;
       clear_mask_pixels (image, target, "Clear mask pixels");
       r->doc->revision++;
       return TRUE;
     }
-  if (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer))
+  if (requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Clearing pixels requires a raster layer", "layerId");
   if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
 
+  if (gimp_layer_is_alpha_locked (layer, NULL))
+    return fail (r, "TARGET_LOCKED", "Unlock transparency before clearing pixels", "layerId");
+  if (! selection_hits_target (target, TRUE)) return TRUE;
+
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Clear pixels");
   if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
     gimp_layer_add_alpha (layer);
+  before = capture_shape_pixels (target);
   gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), context);
+  finish_shape_pixels (target, before);
   gimp_image_undo_group_end (image);
   r->doc->revision++;
   return TRUE;
@@ -8119,6 +8770,7 @@ static gboolean
 fill_layer_cmd (Request   *r,
                 GimpLayer *layer)
 {
+  GeglBuffer *before;
   GimpImage       *image = r->doc->image;
   const gchar     *hex = optional_string (r->args, "colorHex", "#000000");
   gdouble          opacity = 1.0;
@@ -8130,7 +8782,7 @@ fill_layer_cmd (Request   *r,
 
   if (! target)
     return FALSE;
-  if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+  if (target == GIMP_ITEM (layer) && requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Fill requires a raster layer or layer mask", "layerId");
   if (gimp_next_target_locked (target))
     return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
@@ -8139,6 +8791,7 @@ fill_layer_cmd (Request   *r,
   if (json_object_has_member (r->args, "opacity") &&
       (! get_number (r->args, "opacity", &opacity) || opacity < 0.0 || opacity > 1.0))
     return invalid (r, "opacity");
+  if (! opacity || ! selection_hits_target (target, FALSE)) return TRUE;
 
   options = gimp_fill_options_new (image->gimp, NULL, FALSE);
   color = gegl_color_new (hex);
@@ -8146,7 +8799,9 @@ fill_layer_cmd (Request   *r,
   gimp_context_set_opacity (GIMP_CONTEXT (options), opacity);
   g_object_unref (color);
   gimp_fill_options_set_style (options, GIMP_FILL_STYLE_FG_COLOR);
+  before = begin_shape_edit (target, "Fill");
   gimp_drawable_edit_fill (GIMP_DRAWABLE (target), options, "Fill");
+  end_shape_edit (target, before);
   g_object_unref (options);
   r->doc->revision++;
   return TRUE;
@@ -8156,6 +8811,7 @@ static gboolean
 bucket_fill_cmd (Request   *r,
                  GimpLayer *layer)
 {
+  GeglBuffer *before;
   GimpImage       *image = r->doc->image;
   const gchar     *hex = optional_string (r->args, "colorHex", "#000000");
   gdouble          x, y, threshold = 24.0, opacity = 1.0;
@@ -8169,7 +8825,7 @@ bucket_fill_cmd (Request   *r,
 
   if (! target)
     return FALSE;
-  if (target == GIMP_ITEM (layer) && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+  if (target == GIMP_ITEM (layer) && requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Paint Bucket requires a raster layer or layer mask", "layerId");
   if (gimp_next_target_locked (target))
     return fail (r, "TARGET_LOCKED", "Target content is locked", "layerId");
@@ -8208,6 +8864,11 @@ bucket_fill_cmd (Request   *r,
         g_object_unref (options);
         return invalid (r, "gap");
       }
+    if (! opacity || ! selection_hits_target (target, FALSE))
+      {
+        g_object_unref (options);
+        return TRUE;
+      }
     if (gap || grow)
       {
         gboolean ok = fill_line_art (r, GIMP_DRAWABLE (target), options,
@@ -8218,11 +8879,13 @@ bucket_fill_cmd (Request   *r,
         return ok;
       }
   }
+  before = begin_shape_edit (target, "Bucket Fill");
   gimp_drawable_bucket_fill (GIMP_DRAWABLE (target), options,
                              fill_transparent, GIMP_SELECT_CRITERION_COMPOSITE,
                              threshold / 255.0, sample_merged, FALSE,
                              sample_merged ? x : (x - ox),
                              sample_merged ? y : (y - oy));
+  end_shape_edit (target, before);
   g_object_unref (options);
   r->doc->revision++;
   return TRUE;
@@ -8269,7 +8932,7 @@ gradient_cmd (Request   *r,
     return invalid (r, "target");
   to_mask = str_eq (target_str, "mask");
 
-  if (! to_mask && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+  if (! to_mask && requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Gradient requires a raster layer (or target='mask')", "layerId");
   if (to_mask ? gimp_next_mask_locked (layer) : gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
@@ -8423,6 +9086,11 @@ gradient_cmd (Request   *r,
         }
     }
 
+  if (! opacity || ! selection_hits_target (GIMP_ITEM (layer), FALSE))
+    {
+      g_clear_object (&grad);
+      return TRUE;
+    }
   gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
   if (to_mask)
     {
@@ -8453,6 +9121,8 @@ gradient_cmd (Request   *r,
     }
   else
     {
+      g_autoptr (GeglBuffer) before = capture_shape_pixels (GIMP_ITEM (layer));
+
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Gradient");
       if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
         gimp_layer_add_alpha (layer);
@@ -8462,6 +9132,7 @@ gradient_cmd (Request   *r,
                               gtype, opacity, 0.0, GIMP_REPEAT_NONE, reverse,
                               GIMP_GRADIENT_BLEND_RGB_PERCEPTUAL, FALSE, 3, 0.2, TRUE,
                               sx - ox, sy - oy, ex - ox, ey - oy, NULL);
+      finish_shape_pixels (GIMP_ITEM (layer), before);
       gimp_image_undo_group_end (image);
     }
 
@@ -8598,10 +9269,13 @@ layer_via_copy_cmd (Request   *r,
         return fail (r, "NO_SELECTION", "Layer via Cut requires an active selection", "selection");
       return add_layer (r, layer);
     }
-  if (cut && (GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer)))
+  if (cut && requires_rasterization (layer))
     return fail (r, "INVALID_TARGET", "Layer via Cut requires a raster layer", "layerId");
   if (cut && gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
     return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+
+  if (cut && gimp_layer_is_alpha_locked (layer, NULL))
+    return fail (r, "TARGET_LOCKED", "Unlock transparency before cutting pixels", "layerId");
 
   pixels = extract_masked_rgba (image, GIMP_ITEM (layer), &rect, gimp_image_get_layer_format (image, TRUE));
   if (! pixels)
@@ -8627,9 +9301,12 @@ layer_via_copy_cmd (Request   *r,
     }
   if (cut)
     {
+      g_autoptr (GeglBuffer) before = capture_shape_pixels (GIMP_ITEM (layer));
+
       if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
         gimp_layer_add_alpha (layer);
       gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), gimp_get_user_context (image->gimp));
+      finish_shape_pixels (GIMP_ITEM (layer), before);
     }
   gimp_image_undo_group_end (image);
 
@@ -8673,10 +9350,13 @@ copy_to_png_cmd (Request *r)
     }
   else if (json_object_has_member (r->args, "component"))
     return invalid (r, "component");
-  if (cut && (! target || GIMP_IS_GROUP_LAYER (target) || GIMP_IS_RASTERIZABLE (target)))
+  if (cut && (! target || requires_rasterization (target)))
     return fail (r, "INVALID_TARGET", "Cut requires an unlocked raster layer", "layerId");
   if (cut && gimp_next_target_locked (target))
     return fail (r, "TARGET_LOCKED", "Layer or mask content is locked", "layerId");
+
+  if (cut && GIMP_IS_LAYER (target) && gimp_layer_is_alpha_locked (layer, NULL))
+    return fail (r, "TARGET_LOCKED", "Unlock transparency before cutting pixels", "layerId");
 
   /* Match the deep PNG paste path. PNG carries at most 16 bits per
    * channel, even for floating-point or 32-bit documents. */
@@ -8696,10 +9376,13 @@ copy_to_png_cmd (Request *r)
     }
   else if (cut)
     {
+      g_autoptr (GeglBuffer) before = capture_shape_pixels (GIMP_ITEM (layer));
+
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Cut pixels");
       if (! gimp_drawable_has_alpha (GIMP_DRAWABLE (layer)))
         gimp_layer_add_alpha (layer);
       gimp_drawable_edit_clear (GIMP_DRAWABLE (layer), gimp_get_user_context (image->gimp));
+      finish_shape_pixels (GIMP_ITEM (layer), before);
       gimp_image_undo_group_end (image);
       r->doc->revision++;
     }
@@ -8862,8 +9545,7 @@ paste_png_layer_cmd (Request *r)
     }
   if (masked)
     {
-      g_clear_object (&r->doc->last_selection);
-      r->doc->last_selection = gegl_buffer_dup (gimp_drawable_get_buffer (GIMP_DRAWABLE (selection)));
+      remember_selection (r->doc, selection);
       gimp_channel_clear (selection, NULL, TRUE);
       gimp_image_undo_group_end (image);
     }
@@ -8877,15 +9559,15 @@ static gboolean
 set_resolution (Request *r)
 {
   gdouble x, y;
+  gboolean changed;
 
-  if (! get_number (r->args, "resolutionX", &x) || x < 1.0 || x > 2400.0)
-    return invalid (r, "resolutionX");
-  if (! get_number (r->args, "resolutionY", &y) || y < 1.0 || y > 2400.0)
-    return invalid (r, "resolutionY");
-  gimp_image_set_resolution (r->doc->image, x, y);
-  r->doc->revision++;
-  snapshot (r);
-  return TRUE;
+  if (! read_resolution (r, &x, &y, &changed)) return FALSE;
+  if (changed)
+    {
+      gimp_image_set_resolution (r->doc->image, x, y);
+      r->doc->revision++;
+    }
+  return snapshot (r);
 }
 
 static gboolean
@@ -9370,6 +10052,7 @@ run_with_damage (Request           *r,
   guint64  before_revision = r->doc->revision;
   gboolean ok;
   GArray  *damage = gimp_next_damage_start (r->doc->image);
+  GimpNextMaskViews *shown = NULL;
   /* Restore before even the first composite read of an edit or gesture. Include
    * the restoration in the damage regions returned to the renderer. */
   if (restore_preview)
@@ -9377,6 +10060,15 @@ run_with_damage (Request           *r,
       clear_mode_preview_baselines (r->doc, TRUE);
       flush_projection (r->doc->image);
     }
+  /* These operations commit a composite. Never bake an inspection view
+   * into the new pixels, even when a nested group mask is being viewed. */
+  if (spec->run == merge_visible_cmd || spec->run == merge_selected_cmd ||
+      spec->run == flatten_image_cmd || spec->run == stamp_visible_cmd ||
+      spec->run == copy_to_png_cmd || spec->run == smart_convert ||
+      spec->run == add_adjustment_cmd || str_eq (r->command, "layer.applyLut") ||
+      str_eq (r->command, "layer.mergeDown") || str_eq (r->command, "layer.rasterize"))
+    shown = gimp_next_hide_inspected_masks (r->doc->image);
+
   if (str_eq (r->command, "layer.delete") || str_eq (r->command, "layer.mergeDown") ||
       str_eq (r->command, "layer.rasterize") || spec->run == merge_visible_cmd || spec->run == merge_selected_cmd ||
       spec->run == flatten_image_cmd || spec->run == crop_image)
@@ -9388,6 +10080,7 @@ run_with_damage (Request           *r,
     }
   else
     ok = spec->run (r);
+  gimp_next_restore_inspected_masks (shown);
   /* A failed history jump can still have moved through part of the stack. */
   if (spec->mode != RUN_IDLE && spec->run != close_document && r->doc && r->doc->image &&
       (ok || r->doc->revision != before_revision))
@@ -9406,6 +10099,11 @@ run_with_damage (Request           *r,
           details = json_object_new ();
           json_object_set_array_member (details, "dirtyRegions", json_array_ref (rects));
           json_object_set_object_member (r->error, "details", details);
+        }
+      else if (str_eq (r->command, "layer.setMode") && r->doc->revision == before_revision)
+        {
+          /* A click on the original mode can still end a visible hover. */
+          r->doc->revision++;
         }
       json_object_set_boolean_member (details, "restoredPreview", TRUE);
       json_object_set_string_member (details, "document", r->doc->id);

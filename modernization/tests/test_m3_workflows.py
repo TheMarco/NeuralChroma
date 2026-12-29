@@ -87,7 +87,12 @@ class Workflow:
                 for key in ("document", "incarnation", "revision"):
                     assert data[key] == state[key]
             elif not command.startswith("document.") and command not in ("mask.setShow", "opacity.cancel"):
-                assert state["revision"] == self.state["revision"] + 1, command
+                if command == "image.setResolution" and all(
+                    abs(args[key] - self.state[key]) < 1e-5 for key in ("resolutionX", "resolutionY")
+                ):
+                    assert state == self.state
+                else:
+                    assert state["revision"] == self.state["revision"] + 1, command
                 if command != "image.setResolution":
                     assert isinstance(data["dirtyRegions"], list)
             self.state = state

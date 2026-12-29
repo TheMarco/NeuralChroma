@@ -74,6 +74,7 @@ export const MANUAL_WORKDAY: ManualChapter[] = [
         keywords: ["Smart Objects", "edit contents", "replace contents", "perspective", "linked", "relink", "cache", "128 MiB", "embed", "shared source"],
         paragraphs: [
           "XCF keeps one cached payload for identical sources in the document. Each distinct native XCF source can occupy up to 128 MiB, including a linked photo. The cached size can exceed the compressed original. If it is too large, use a smaller source or flatten a copy.",
+          "Each instance keeps its own placement, including flips and quarter turns, when the source changes. If you edit a duplicate project and copy its changed artwork back, the two versions stay independent. Shared instances copied together still update together.",
           "For external artwork, use File → Place Linked Asset or the Asset Library. For a Smart Object, use Linked Smart Object to choose or refresh its source manually. If the original is offline, Embed cached contents for all instances keeps the last stored version and removes the link."
         ],
         steps: [
@@ -88,8 +89,10 @@ export const MANUAL_WORKDAY: ManualChapter[] = [
         title: "Pack linked files for another computer",
         menuPath: "File → Asset Library & Project Package",
         summary: "Collect the artwork and selected originals, then use the manifest to relink files after moving the folder.",
-        keywords: ["asset library", "package project", "project.json", "Links", "fonts", "missing links", "same name"],
+        keywords: ["asset library", "package project", "project.json", "Links", "fonts", "missing links", "same name", "relink", "rasterize", "place linked asset"],
         paragraphs: [
+          "Place Linked Asset keeps a connection to the source file. Flips, quarter turns and scaling keep the link. If the file goes missing, XCF shows the saved pixels. Choose Relink in Properties to restore the connection and keep your placement.",
+          "To edit the pixels directly, choose Rasterize Layer from the layer’s context menu. Later changes to the original file no longer affect that layer. Undo restores the link.",
           "The library remembers up to 256 local image paths. Add Solstice - Blue.png, choose Place linked and check the link in the library. Resolve missing originals before packaging.",
           "Choose the files to collect and a destination folder. The package contains Artwork.xcf, project.json, Read me.txt and the selected files under Links. Numbered prefixes keep matching file names apart. The manifest identifies each source and the layers and groups that use it.",
           "The XCF keeps its original paths. On the destination Mac, install the listed fonts separately and relink from Links as needed. Review file paths and included originals before sharing."

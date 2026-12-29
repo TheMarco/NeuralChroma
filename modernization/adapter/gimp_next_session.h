@@ -70,6 +70,12 @@ GimpImage * gimp_next_create_image       (GimpNextSession  *session,
 GimpImage * gimp_next_open_xcf           (GimpNextSession  *session,
                                           const gchar      *path,
                                           GError          **error);
+/* Temporarily disable grayscale inspection while sampling the artwork. */
+typedef GList GimpNextMaskViews;
+GimpNextMaskViews *gimp_next_hide_inspected_masks    (GimpImage *image);
+void               gimp_next_restore_inspected_masks (GimpNextMaskViews *shown);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (GimpNextMaskViews, gimp_next_restore_inspected_masks)
+
 void        gimp_next_restore_mask_coverage (GimpDrawable   *mask);
 void        gimp_next_restore_colormap     (GimpImage      *image,
                                             const guchar   *colors,
@@ -285,6 +291,8 @@ GimpNextPaint * gimp_next_paint_begin_ex
 void            gimp_next_paint_append (GimpNextPaint     *tx,
                                         const GimpCoords  *coords,
                                         guint32            time_ms);
+gboolean        gimp_next_same_pixels   (GeglBuffer *target, GeglBuffer *source, const GeglRectangle *area);
+gboolean        gimp_next_paint_finish_dabs (GimpNextPaint *tx);
 void            gimp_next_paint_cancel (GimpNextPaint     *tx);
 void            gimp_next_paint_commit (GimpNextPaint     *tx);
 

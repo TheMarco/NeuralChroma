@@ -661,8 +661,8 @@ export function useStudioCommands(workspace: StudioWorkspace) {
         category: "Layer",
         hint: "GIMP: Layer to Image Size",
         synonyms: ["layer to image size", "expand layer", "layer boundaries", "canvas size", "stuck painting"],
-        enabled: !!activeLayer && activeLayer.kind === "layer",
-        disabledReason: "Select a raster layer first",
+        enabled: activeLayer?.kind === "layer" && !activeLayer.lockPosition && !activeLayer.lockContent,
+        disabledReason: "Select a raster layer with unlocked position and content",
         run: () => void handleExpandLayerToCanvas(),
       },
       {
@@ -1126,7 +1126,7 @@ export function useStudioCommands(workspace: StudioWorkspace) {
       },
       {
         id: "layer.rasterize",
-        label: "Rasterize Layer (Bake Type, Shape, or Effects)",
+        label: "Rasterize Layer (Bake Type, Shape, Link, or Effects)",
         category: "Layer",
         synonyms: ["rasterize", "bake", "convert to pixels", "flatten effects"],
         enabled: !!activeLayer,
@@ -1283,7 +1283,8 @@ export function useStudioCommands(workspace: StudioWorkspace) {
         label: "Apply Layer Mask Permanently",
         category: "Layer",
         synonyms: ["apply mask", "bake mask", "commit mask"],
-        enabled: !!activeLayer && activeLayer.hasMask && activeLayer.kind !== "group",
+        enabled: !!activeLayer && activeLayer.hasMask && activeLayer.kind !== "group" &&
+          !activeLayer.smartObject && !activeLayer.fillSource && !activeLayer.adjustment && !activeLayer.maskLockContent && !activeLayer.lockContent,
         run: () => activeLayer && void handleApplyMask(activeLayer.id),
       },
       {
@@ -2271,7 +2272,7 @@ export function useStudioCommands(workspace: StudioWorkspace) {
         id: "ai.inline",
         label: "Generate or Edit Inline on Canvas…",
         category: "AI · MCP",
-        shortcut: "⇧⌘G",
+        shortcut: "⌘/",
         synonyms: [
           "generative fill",
           "inline ai",

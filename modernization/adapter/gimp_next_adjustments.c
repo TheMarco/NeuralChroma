@@ -126,6 +126,23 @@ add_adjustment_cmd (Request *r)
   if (custom_name && ! valid_name (custom_name))
     return invalid (r, "name");
 
+  if ((json_object_has_member (r->args, "parentId") &&
+       ! JSON_NODE_HOLDS_NULL (json_object_get_member (r->args, "parentId"))) ||
+      (! anchor && json_object_has_member (r->args, "position")))
+    {
+      if (! layer_destination (r, NULL, &parent, &pos))
+        return FALSE;
+    }
+  else if (anchor)
+    {
+      GimpItem *pitem = gimp_item_get_parent (GIMP_ITEM (anchor));
+      if (pitem && GIMP_IS_LAYER (pitem))
+        parent = GIMP_LAYER (pitem);
+      pos = gimp_item_get_index (GIMP_ITEM (anchor));
+      if (pos < 0)
+        pos = 0;
+    }
+
   /* Snapshot backdrop pixels (either target layer when clipped, or full projection). */
   if (clip_to_below && anchor && ! gimp_viewable_get_children (GIMP_VIEWABLE (anchor)))
     {
@@ -159,25 +176,6 @@ add_adjustment_cmd (Request *r)
   if (clip_to_below)
     gimp_layer_set_composite_mode (adj_layer, GIMP_LAYER_COMPOSITE_CLIP_TO_BACKDROP, FALSE);
 
-  if (json_object_has_member (r->args, "parentId") &&
-      ! JSON_NODE_HOLDS_NULL (json_object_get_member (r->args, "parentId")))
-    {
-      if (! layer_destination (r, NULL, &parent, &pos))
-        {
-          g_object_unref (adj_layer);
-          gimp_image_undo_group_end (image);
-          return FALSE;
-        }
-    }
-  else if (anchor)
-    {
-      GimpItem *pitem = gimp_item_get_parent (GIMP_ITEM (anchor));
-      if (pitem && GIMP_IS_LAYER (pitem))
-        parent = GIMP_LAYER (pitem);
-      pos = gimp_item_get_index (GIMP_ITEM (anchor));
-      if (pos < 0)
-        pos = 0;
-    }
   if (! gimp_image_add_layer (image, adj_layer, parent, pos, TRUE))
     {
       g_object_unref (adj_layer);
@@ -574,64 +572,111 @@ typedef struct
 {
   gint    size;
   gfloat *table; /* size*size*size*3 RGB floats */
+  gdouble low[3], high[3];
 } CubeLut3D;
+
+static gboolean
+cube_numbers (const gchar *line, gdouble *values, guint n)
+{
+  for (guint i = 0; i < n; i++)
+    {
+      gchar *end;
+
+      while (g_ascii_isspace (*line)) line++;
+      values[i] = g_ascii_strtod (line, &end);
+      if (end == line || (*end && ! g_ascii_isspace (*end)) ||
+          ! isfinite (values[i]) || fabs (values[i]) > G_MAXFLOAT)
+        return FALSE;
+      line = end;
+    }
+  while (g_ascii_isspace (*line)) line++;
+  return ! *line;
+}
 
 static gboolean
 load_cube_lut (const gchar *path,
                CubeLut3D   *out)
 {
-  g_autofree gchar *contents = NULL;
-  gsize             len = 0;
-  gchar           **lines;
-  gint              size = 0;
-  gsize             count = 0, expected = 0;
-  gfloat           *table = NULL;
-  gint              i;
+  g_autoptr (GFile) file = g_file_new_for_path (path);
+  g_autoptr (GFileInputStream) stream = g_file_read (file, NULL, NULL);
+  g_autoptr (GDataInputStream) input = NULL;
+  g_autoptr (GError) error = NULL;
+  g_autofree gfloat *table = NULL;
+  gsize count = 0, expected = 0;
+  gboolean low = FALSE, high = FALSE;
 
-  if (! g_file_get_contents (path, &contents, &len, NULL))
-    return FALSE;
-  lines = g_strsplit (contents, "\n", -1);
-  for (i = 0; lines && lines[i]; i++)
+  if (! stream) return FALSE;
+  input = g_data_input_stream_new (G_INPUT_STREAM (stream));
+  g_data_input_stream_set_newline_type (input, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+  for (gint c = 0; c < 3; c++)
+    out->high[c] = 1.0;
+
+  /* Read one row at a time. A malformed or short row must not shift all
+   * subsequent RGB entries to the wrong point of the cube. */
+  for (;;)
     {
-      gchar *line = g_strstrip (lines[i]);
-      if (! *line || line[0] == '#')
+      gsize len;
+      g_autofree gchar *raw = g_data_input_stream_read_line (input, &len, NULL, &error);
+      gchar *line, *comment;
+      gdouble values[3];
+
+      if (! raw) break;
+      if (memchr (raw, 0, len)) return FALSE;
+      comment = strchr (raw, '#');
+      if (comment) *comment = 0;
+      line = g_strstrip (g_str_has_prefix (raw, "\xef\xbb\xbf") ? raw + 3 : raw);
+      if (! *line) continue;
+      if (g_str_has_prefix (line, "TITLE") && g_ascii_isspace (line[5]) && ! count)
         continue;
-      if (g_str_has_prefix (line, "LUT_3D_SIZE"))
+      if (g_str_has_prefix (line, "LUT_3D_SIZE") && g_ascii_isspace (line[11]))
         {
-          size = atoi (line + 11);
-          if (table || size < 2 || size > 129)
-            {
-              g_strfreev (lines);
-              g_free (table);
-              return FALSE;
-            }
-          expected = (gsize) size * (gsize) size * (gsize) size;
-          table = g_malloc0 (expected * 3u * sizeof (gfloat));
-          continue;
+          if (table || ! cube_numbers (line + 11, values, 1) ||
+              values[0] < 2 || values[0] > 129 || values[0] != floor (values[0]))
+            return FALSE;
+          out->size = (gint) values[0];
+          expected = (gsize) out->size * out->size * out->size;
+          table = g_new (gfloat, expected * 3);
         }
-      if (g_ascii_isalpha ((guchar) line[0]))
-        continue;
-      if (table && count < expected)
+      else if (g_str_has_prefix (line, "DOMAIN_MIN") && g_ascii_isspace (line[10]))
         {
-          gdouble rv = 0, gv = 0, bv = 0;
-          if (sscanf (line, "%lf %lf %lf", &rv, &gv, &bv) == 3)
+          if (count || low || ! cube_numbers (line + 10, out->low, 3)) return FALSE;
+          low = TRUE;
+        }
+      else if (g_str_has_prefix (line, "DOMAIN_MAX") && g_ascii_isspace (line[10]))
+        {
+          if (count || high || ! cube_numbers (line + 10, out->high, 3)) return FALSE;
+          high = TRUE;
+        }
+      else if (g_str_has_prefix (line, "LUT_3D_INPUT_RANGE") && g_ascii_isspace (line[18]))
+        {
+          if (count || low || high || ! cube_numbers (line + 18, values, 2)) return FALSE;
+          for (gint c = 0; c < 3; c++)
             {
-              table[count * 3u + 0] = (gfloat) CLAMP (rv, 0.0, 1.0);
-              table[count * 3u + 1] = (gfloat) CLAMP (gv, 0.0, 1.0);
-              table[count * 3u + 2] = (gfloat) CLAMP (bv, 0.0, 1.0);
-              count++;
+              out->low[c] = values[0];
+              out->high[c] = values[1];
             }
+          low = high = TRUE;
+        }
+      else
+        {
+          if (! table || count >= expected || ! cube_numbers (line, values, 3)) return FALSE;
+          for (gint c = 0; c < 3; c++)
+            table[count * 3 + c] = values[c];
+          count++;
         }
     }
-  g_strfreev (lines);
-  if (! table || count < expected)
-    {
-      g_free (table);
-      return FALSE;
-    }
-  out->size = size;
-  out->table = table;
+  if (error || ! table || count != expected) return FALSE;
+  for (gint c = 0; c < 3; c++)
+    if (out->high[c] <= out->low[c]) return FALSE;
+  out->table = g_steal_pointer (&table);
   return TRUE;
+}
+
+static gdouble
+cube_coordinate (const CubeLut3D *lut, guint c, gdouble value)
+{
+  gdouble t = (value - lut->low[c]) / (lut->high[c] - lut->low[c]);
+  return CLAMP (t, 0., 1.) * (lut->size - 1);
 }
 
 static void
@@ -644,9 +689,9 @@ eval_cube_lut (const CubeLut3D *lut,
                gdouble         *bo)
 {
   gint    n = lut->size;
-  gdouble fr = CLAMP (r, 0.0, 1.0) * (n - 1);
-  gdouble fg = CLAMP (g, 0.0, 1.0) * (n - 1);
-  gdouble fb = CLAMP (b, 0.0, 1.0) * (n - 1);
+  gdouble fr = cube_coordinate (lut, 0, r);
+  gdouble fg = cube_coordinate (lut, 1, g);
+  gdouble fb = cube_coordinate (lut, 2, b);
   gint    r0 = (gint) floor (fr), r1 = MIN (n - 1, r0 + 1);
   gint    g0 = (gint) floor (fg), g1 = MIN (n - 1, g0 + 1);
   gint    b0 = (gint) floor (fb), b1 = MIN (n - 1, b0 + 1);
@@ -754,11 +799,18 @@ apply_lut_cmd (Request   *r,
   CubeLut3D      lut = { 0, NULL };
   gboolean       has_cube = FALSE;
   gint           w, h, ox = 0, oy = 0;
-  gfloat        *rgba;
-  gsize          npix, i;
+  GimpDrawable  *drawable = NULL;
+  GeglBuffer    *input;
+  g_autoptr (GeglBuffer) graded = NULL;
+  GeglBufferIterator *iter;
+  gboolean       changed = FALSE;
+  const Babl    *rgba = babl_format ("R'G'B'A float");
+  g_autofree gchar *cube_label = NULL;
   const gchar   *label = "3D LUT Grade";
 
-  if (! preset && ! cube_path)
+  if (! cube_path && ! (str_eq (preset, "teal-orange") || str_eq (preset, "kodak-portra") ||
+                        str_eq (preset, "fuji-velvia") || str_eq (preset, "matte-film") ||
+                        str_eq (preset, "noir-bw") || str_eq (preset, "bleach-bypass")))
     return invalid (r, "preset");
   if (g_strcmp0 (comp, "mask") == 0)
     {
@@ -775,12 +827,14 @@ apply_lut_cmd (Request   *r,
   if (json_object_has_member (r->args, "asNewLayer") &&
       ! get_bool (r->args, "asNewLayer", &as_new))
     return invalid (r, "asNewLayer");
+  if (! as_new && ! target_mask && is_live_adjustment (layer))
+    return fail (r, "INVALID_TARGET", "Rasterize the adjustment before applying a 3D LUT", "layerId");
   if (! as_new && ! target_mask && gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
     return fail (r, "UNSUPPORTED_TARGET",
                  "Cannot apply a 3D LUT in-place to a layer group; enable 'as new layer' instead",
                  "layerId");
-  if (! as_new && gimp_item_is_content_locked (
-        target_mask ? GIMP_ITEM (target_layer_mask) : GIMP_ITEM (layer), NULL))
+  drawable = target_mask ? GIMP_DRAWABLE (target_layer_mask) : GIMP_DRAWABLE (layer);
+  if (! as_new && gimp_next_target_locked (GIMP_ITEM (drawable)))
     return fail (r, "TARGET_LOCKED",
                  target_mask ? "Layer mask content is locked" : "Layer content is locked",
                  target_mask ? "component" : "layerId");
@@ -790,74 +844,71 @@ apply_lut_cmd (Request   *r,
       if (! g_path_is_absolute (cube_path) || ! load_cube_lut (cube_path, &lut))
         return fail (r, "INVALID_ARGUMENT", "Could not parse .cube 3D LUT file", "cubePath");
       has_cube = TRUE;
-      label = g_path_get_basename (cube_path);
+      label = cube_label = g_path_get_basename (cube_path);
     }
   else
     {
       label = preset;
     }
 
-  if (target_mask && ! as_new)
+  if (! as_new && strength == 0.0)
     {
-      GeglBuffer *mbuf = gimp_drawable_get_buffer (GIMP_DRAWABLE (target_layer_mask));
-      GeglRectangle rect;
-      w = gegl_buffer_get_width (mbuf);
-      h = gegl_buffer_get_height (mbuf);
-      gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
-      rect.x = 0; rect.y = 0; rect.width = w; rect.height = h;
-      rgba = g_new (gfloat, (gsize) w * (gsize) h * 4u);
-      gegl_buffer_get (mbuf, &rect, 1.0, babl_format ("R'G'B'A float"),
-                       rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      g_free (lut.table);
+      set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+      return TRUE;
     }
-  else if (gimp_viewable_get_children (GIMP_VIEWABLE (layer)))
+
+  if (! target_mask && (GIMP_IS_GROUP_LAYER (layer) || is_live_adjustment (layer)))
     {
-      GeglRectangle rect;
+      /* A new grade above a group or adjustment needs rendered pixels,
+       * not the stale backdrop saved when the adjustment was created. */
       w = gimp_image_get_width (image);
       h = gimp_image_get_height (image);
-      rect.x = 0; rect.y = 0; rect.width = w; rect.height = h;
-      rgba = g_new (gfloat, (gsize) w * (gsize) h * 4u);
       flush_projection (image);
-      gegl_buffer_get (gimp_pickable_get_buffer (GIMP_PICKABLE (gimp_image_get_projection (image))),
-                       &rect, 1.0, babl_format ("R'G'B'A float"), rgba,
-                       GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      input = gimp_pickable_get_buffer (GIMP_PICKABLE (gimp_image_get_projection (image)));
     }
   else
     {
-      w = gimp_item_get_width (GIMP_ITEM (layer));
-      h = gimp_item_get_height (GIMP_ITEM (layer));
+      input = gimp_drawable_get_buffer (drawable);
+      w = gegl_buffer_get_width (input);
+      h = gegl_buffer_get_height (input);
       gimp_item_get_offset (GIMP_ITEM (layer), &ox, &oy);
-      rgba = g_new (gfloat, (gsize) w * (gsize) h * 4u);
-      {
-        GeglRectangle rect = { 0, 0, w, h };
-        gegl_buffer_get (gimp_drawable_get_buffer (GIMP_DRAWABLE (layer)),
-                         &rect, 1.0, babl_format ("R'G'B'A float"),
-                         rgba, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
-      }
     }
 
-  npix = (gsize) w * (gsize) h;
-  for (i = 0; i < npix; i++)
+  /* Stage native tiles instead of allocating a full floating-point frame.
+   * Only quantize once, before comparing against the destination samples. */
+  graded = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h),
+                            as_new ? gimp_image_get_layer_format (image, TRUE) : gegl_buffer_get_format (input));
+  iter = gegl_buffer_iterator_new (graded, NULL, 0, rgba, GEGL_ACCESS_WRITE, GEGL_ABYSS_NONE, 2);
+  gegl_buffer_iterator_add (iter, input, GEGL_RECTANGLE (0, 0, w, h), 0, rgba, GEGL_ACCESS_READ, GEGL_ABYSS_NONE);
+  while (gegl_buffer_iterator_next (iter))
     {
-      gfloat *pixel = rgba + i * 4u;
-      gdouble sr, sg, sb, dr, dg, db;
-      gdouble mix = as_new ? 1.0 : strength;
+      gfloat *dst = iter->items[0].data;
+      const gfloat *src = iter->items[1].data;
 
-      if (! isfinite (pixel[0]) || ! isfinite (pixel[1]) || ! isfinite (pixel[2]))
-        continue;
-      /* Apply the LUT's delta at the domain boundary to preserve HDR excursions. */
-      sr = CLAMP (pixel[0], 0.0, 1.0);
-      sg = CLAMP (pixel[1], 0.0, 1.0);
-      sb = CLAMP (pixel[2], 0.0, 1.0);
-      if (has_cube)
-        eval_cube_lut (&lut, sr, sg, sb, &dr, &dg, &db);
-      else
-        eval_preset_lut (preset, sr, sg, sb, &dr, &dg, &db);
+      for (gint i = 0; i < iter->length; i++, dst += 4, src += 4)
+        {
+          gdouble sr, sg, sb, dr, dg, db;
+          gdouble mix = as_new ? 1.0 : strength;
 
-      pixel[0] += (dr - sr) * mix;
-      pixel[1] += (dg - sg) * mix;
-      pixel[2] += (db - sb) * mix;
+          memcpy (dst, src, 4 * sizeof (gfloat));
+          if (! isfinite (src[0]) || ! isfinite (src[1]) || ! isfinite (src[2]))
+            continue;
+          /* Apply the boundary delta to preserve HDR excursions. */
+          sr = CLAMP (src[0], MIN (0.0, lut.low[0]), MAX (1.0, lut.high[0]));
+          sg = CLAMP (src[1], MIN (0.0, lut.low[1]), MAX (1.0, lut.high[1]));
+          sb = CLAMP (src[2], MIN (0.0, lut.low[2]), MAX (1.0, lut.high[2]));
+          if (has_cube)
+            eval_cube_lut (&lut, sr, sg, sb, &dr, &dg, &db);
+          else
+            eval_preset_lut (preset, sr, sg, sb, &dr, &dg, &db);
+
+          dst[0] += (dr - sr) * mix;
+          dst[1] += (dg - sg) * mix;
+          dst[2] += (db - sb) * mix;
+          changed |= dst[0] != src[0] || dst[1] != src[1] || dst[2] != src[2];
+        }
     }
-
   g_free (lut.table);
 
   if (as_new)
@@ -872,11 +923,7 @@ apply_lut_cmd (Request   *r,
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_LAYER_ADD, "Apply 3D LUT");
       out_layer = gimp_layer_new (image, w, h, gimp_image_get_layer_format (image, TRUE),
                                   layer_name, strength, GIMP_LAYER_MODE_NORMAL);
-      {
-        GeglRectangle rect = { 0, 0, w, h };
-        gegl_buffer_set (gimp_drawable_get_buffer (GIMP_DRAWABLE (out_layer)),
-                         &rect, 0, babl_format ("R'G'B'A float"), rgba, GEGL_AUTO_ROWSTRIDE);
-      }
+      gimp_drawable_set_buffer (GIMP_DRAWABLE (out_layer), FALSE, NULL, graded);
       gimp_item_set_offset (GIMP_ITEM (out_layer), ox, oy);
       gimp_image_add_layer (image, out_layer, parent, pos, TRUE);
       mask = gimp_layer_create_mask (out_layer, GIMP_ADD_MASK_WHITE, NULL);
@@ -887,32 +934,29 @@ apply_lut_cmd (Request   *r,
     }
   else
     {
-      GimpDrawable *drawable = target_mask ? GIMP_DRAWABLE (target_layer_mask) : GIMP_DRAWABLE (layer);
-      GeglBuffer   *buffer;
-      gint          stride = w * 4 * sizeof (gfloat);
+      GeglBuffer *buffer;
 
+      if (! changed || gimp_next_same_pixels (input, graded, NULL))
+        {
+          set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
+          return TRUE;
+        }
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD,
                                    target_mask ? "Apply 3D LUT to mask" : "Apply 3D LUT");
-      if (! target_mask && GIMP_IS_TEXT_LAYER (layer))
+      if (! target_mask)
         rasterize_layer_content (layer);
       buffer = gimp_drawable_get_buffer (drawable);
 
       w = MIN (w, MIN (gimp_item_get_width (GIMP_ITEM (drawable)), gegl_buffer_get_width (buffer)));
       h = MIN (h, MIN (gimp_item_get_height (GIMP_ITEM (drawable)), gegl_buffer_get_height (buffer)));
       gimp_drawable_push_undo (drawable, target_mask ? "Apply 3D LUT to mask" : "Apply 3D LUT", NULL, 0, 0, w, h);
-      {
-        GeglRectangle rect = { 0, 0, w, h };
-        gegl_buffer_set (buffer,
-                         &rect, 0, babl_format ("R'G'B'A float"), rgba, stride);
-      }
+      gegl_buffer_copy (graded, GEGL_RECTANGLE (0, 0, w, h), GEGL_ABYSS_NONE, buffer,
+                        GEGL_RECTANGLE (0, 0, w, h));
       gimp_drawable_update (drawable, 0, 0, w, h);
       gimp_image_undo_group_end (image);
       set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
     }
 
-  if (has_cube)
-    g_free ((gchar *) label);
-  g_free (rgba);
   r->doc->revision++;
   return TRUE;
 }

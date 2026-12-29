@@ -29,7 +29,14 @@ def check_solstice_delivery(client: Client, directory: Path) -> None:
         assert client.projection() == original
         call("document.layerComp", action="apply", compId=comp["id"])
         verify_export(path, client.projection())
-        call("history.undo")
+        if i == 0:
+            # The fixture opens on Golden hour. Reapplying it is a no-op,
+            # including when opacity was rounded to a float in the XCF.
+            assert client.state == web
+        else:
+            assert client.state["history"]["undoDepth"] == 1
+            assert client.projection() != original
+            call("history.undo")
         assert client.projection() == original
 
     call("image.crop", x=60, y=30, width=840, height=510)

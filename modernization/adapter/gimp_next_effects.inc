@@ -15,7 +15,7 @@ typedef struct {
 typedef struct {
   GeglOperationPointComposer3 parent;
   NcColorMix color_mix;
-  gboolean gradient, blend, masked;
+  gboolean gradient, blend, masked, clipped;
   gdouble colors[2][3];
   NcBlendRanges ranges;
 } NcComposite;
@@ -68,7 +68,12 @@ nc_composite_process (GeglOperation *operation, gpointer input, gpointer aux, gp
   if (! src) { memset (dst, 0, samples * 4 * sizeof (gfloat)); return TRUE; }
   for (glong i = 0; i < samples; i++, src += 4, dst += 4)
     {
-      if (op->masked && base && mask)
+      if (op->clipped)
+        {
+          memcpy (dst, src, 3 * sizeof (gfloat));
+          dst[3] = mask ? src[3] * mask[i] : 0.f;
+        }
+      else if (op->masked && base && mask)
         {
           gfloat coverage = mask[i];
           for (gint c = 0; c < 4; c++)
@@ -186,8 +191,26 @@ nc_filter_mask (GimpItem *item, guint *width, guint *height)
   return data + 8;
 }
 
+/* The editor and byte export must see the same samples as the live graph. */
+static GeglBuffer *
+nc_filter_mask_buffer (const guint8 *pixels, guint mw, guint mh, gint w, gint h)
+{
+  const Babl *format = babl_format ("Y u8");
+  g_autoptr (GeglBuffer) input = gegl_buffer_new (GEGL_RECTANGLE (0, 0, mw, mh), format);
+  GeglBuffer *resized;
+
+  gegl_buffer_set (input, NULL, 0, format, pixels, GEGL_AUTO_ROWSTRIDE);
+  if (mw == w && mh == h)
+    return g_steal_pointer (&input);
+  resized = gegl_buffer_new (GEGL_RECTANGLE (0, 0, w, h), format);
+  gimp_gegl_apply_scale (input, NULL, NULL, resized, GIMP_INTERPOLATION_LINEAR,
+                         (gdouble) w / mw, (gdouble) h / mh);
+  return resized;
+}
+
 typedef struct {
   GeglNode *original, *translate, *crop, *gradient, *mix, *buffer, *blend;
+  GeglNode *clip, *clip_source;
   gint x, y, w, h;
   NcBlendRanges ranges;
   guint32 colors[2];
@@ -214,7 +237,8 @@ nc_effect_node (GeglNode *parent)
 }
 
 static void
-nc_sync_layer (GimpLayer *layer)
+nc_sync_layer (GimpLayer  *layer,
+               GeglBuffer *coverage)
 {
   GimpItem *item = GIMP_ITEM (layer);
   GimpDrawable *drawable = GIMP_DRAWABLE (layer);
@@ -231,7 +255,7 @@ nc_sync_layer (GimpLayer *layer)
   GeglNode *source, *stack, *out, *before, *after;
   NcComposite *op;
   gint x, y, w, h;
-  if ((! g && ! adj && ! mask && ! blend) || GIMP_IS_GROUP_LAYER (layer)) return;
+  if (! g && ! adj && ! mask && ! blend && ! coverage) return;
   if (gradient)
     for (guint i = 0; i < 2; i++)
       {
@@ -241,7 +265,7 @@ nc_sync_layer (GimpLayer *layer)
   gimp_item_get_offset (item, &x, &y);
   w = gimp_item_get_width (item);
   h = gimp_item_get_height (item);
-  if (g && g->x == x && g->y == y && g->w == w && g->h == h &&
+  if (g && ! coverage && ! g->clip && g->x == x && g->y == y && g->w == w && g->h == h &&
       g->adjusted == !!adj && g->has_blend == blend && g->has_gradient == gradient &&
       ! memcmp (&g->color_mix,&color_mix,sizeof (color_mix)) &&
       ! memcmp (&g->ranges, &ranges, sizeof (ranges)) && ! memcmp (g->colors, colors, sizeof (colors)) &&
@@ -301,24 +325,19 @@ nc_sync_layer (GimpLayer *layer)
       const guint8 *pixels = nc_filter_mask (item, &mw, &mh);
       if (pixels)
         {
-          g_autoptr (GeglBuffer) input = gegl_buffer_new (GEGL_RECTANGLE (0,0,mw,mh), babl_format ("Y u8"));
-          g_autoptr (GeglBuffer) resized = NULL;
-          gegl_buffer_set (input, NULL, 0, babl_format ("Y u8"), pixels, GEGL_AUTO_ROWSTRIDE);
-          if (mw != w || mh != h)
-            {
-              resized = gegl_buffer_new (GEGL_RECTANGLE (0,0,w,h), babl_format ("Y u8"));
-              gimp_gegl_apply_scale (input, NULL, NULL, resized, GIMP_INTERPOLATION_LINEAR,
-                                     (gdouble) w / mw, (gdouble) h / mh);
-            }
+          g_autoptr (GeglBuffer) input = nc_filter_mask_buffer (pixels, mw, mh, w, h);
+
           if (! g->mix)
             {
               g->mix = nc_effect_node (source);
               ((NcComposite *) gegl_node_get_gegl_operation (g->mix))->masked = TRUE;
               g->buffer = gegl_node_new_child (source, "operation", "gegl:buffer-source", NULL);
             }
-          gegl_node_set (g->buffer, "buffer", resized ? resized : input, NULL);
+          gegl_node_set (g->buffer, "buffer", input, NULL);
           gegl_node_connect (stack, "output", g->mix, "input");
-          gegl_node_connect (before, "output", g->mix, "aux");
+          /* A native adjustment (gradient or color mixer) runs before
+           * the GEGL filters. A black mask must bypass that step too. */
+          gegl_node_connect (adj ? g->crop : g->original, "output", g->mix, "aux");
           gegl_node_connect (g->buffer, "output", g->mix, "aux2");
           after = g->mix;
         }
@@ -333,6 +352,30 @@ nc_sync_layer (GimpLayer *layer)
       gegl_node_connect (after, "output", g->blend, "input");
       gegl_node_connect (g->crop, "output", g->blend, "aux");
       after = g->blend;
+    }
+  /* Clipping belongs to the composite, outside the editable stack.
+   * Otherwise a black filter mask can reveal pixels beyond the base, and
+   * a selection can crop a temporary filter when it is re-created. */
+  if (coverage)
+    {
+      if (! g->clip)
+        {
+          g->clip = nc_effect_node (source);
+          ((NcComposite *) gegl_node_get_gegl_operation (g->clip))->clipped = TRUE;
+          g->clip_source = gegl_node_new_child (source, "operation", "gegl:buffer-source", NULL);
+          gegl_node_connect (g->clip_source, "output", g->clip, "aux2");
+          g_object_set_data (G_OBJECT (layer), "nc-clip-src", g->clip_source);
+        }
+      gegl_node_set (g->clip_source, "buffer", coverage, NULL);
+      gegl_node_link (after, g->clip);
+      after = g->clip;
+    }
+  else if (g->clip)
+    {
+      g_object_set_data (G_OBJECT (layer), "nc-clip-src", NULL);
+      gegl_node_remove_child (source, g->clip);
+      gegl_node_remove_child (source, g->clip_source);
+      g->clip = g->clip_source = NULL;
     }
   gegl_node_link (after, out);
   gimp_drawable_update (drawable, 0, 0, -1, -1);

@@ -67,6 +67,88 @@ comp_write (GimpImage *image, JsonArray *list, gboolean undo)
   document_store (image, NC_LAYER_COMPS, list, undo);
 }
 
+/* Save the original offsets before a canvas operation. Rebase each
+ * alternative position on the layer's actual new origin, so that clipping,
+ * odd-size rotations and group rounding match the pixels GIMP produced. */
+typedef struct
+{
+  gint      x, y;
+  GimpItem *current; /* borrowed after the canvas operation */
+} CompOrigin;
+
+static GHashTable *
+comp_origins (GimpImage *image)
+{
+  g_autoptr (GList) layers = NULL;
+  GHashTable *origins;
+
+  if (! gimp_image_parasite_find (image, NC_LAYER_COMPS)) return NULL;
+  origins = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+  layers = gimp_image_get_layer_list (image);
+  for (GList *l = layers; l; l = l->next)
+    {
+      GimpItem *item = l->data;
+      CompOrigin *origin = g_new0 (CompOrigin, 1);
+
+      gimp_item_get_offset (item, &origin->x, &origin->y);
+      g_hash_table_insert (origins, GUINT_TO_POINTER (gimp_item_get_tattoo (item)), origin);
+    }
+  return origins;
+}
+
+static void
+comp_transform_positions (GimpImage *image, GHashTable *origins,
+                          double xx, double xy, double yx, double yy)
+{
+  g_autoptr (JsonArray) list = comp_read (image);
+  g_autoptr (GList) layers = gimp_image_get_layer_list (image);
+  gboolean changed = FALSE;
+
+  /* Index the surviving items once, not one tree walk per comp row. */
+  for (GList *l = layers; l; l = l->next)
+    {
+      CompOrigin *old = g_hash_table_lookup (origins, GUINT_TO_POINTER (gimp_item_get_tattoo (l->data)));
+      if (old) old->current = l->data;
+    }
+  for (guint i = 0; i < json_array_get_length (list); i++)
+    {
+      JsonObject *entry = comp_object (list, i);
+      JsonNode *node = entry ? json_object_get_member (entry, "layers") : NULL;
+      JsonArray *rows;
+      gboolean position;
+
+      if (! node || ! JSON_NODE_HOLDS_ARRAY (node) ||
+          ! get_bool (entry, "position", &position) || ! position)
+        continue;
+      rows = json_node_get_array (node);
+      for (guint j = 0; j < json_array_get_length (rows); j++)
+        {
+          JsonObject *row = comp_object (rows, j);
+          gint64 tattoo, x, y, nx, ny;
+          CompOrigin *old;
+          gint ox, oy;
+
+          if (! row || ! get_int (row, "tattoo", &tattoo) || tattoo <= 0 || tattoo > G_MAXUINT32 ||
+              ! get_int (row, "x", &x) || ! get_int (row, "y", &y) ||
+              x < -GIMP_MAX_IMAGE_SIZE || x > GIMP_MAX_IMAGE_SIZE ||
+              y < -GIMP_MAX_IMAGE_SIZE || y > GIMP_MAX_IMAGE_SIZE)
+            continue;
+          old = g_hash_table_lookup (origins, GUINT_TO_POINTER (tattoo));
+          if (! old || ! old->current) continue;
+          gimp_item_get_offset (old->current, &ox, &oy);
+          nx = CLAMP (ox + RINT (xx*x + xy*y) - RINT (xx*old->x + xy*old->y),
+                      -GIMP_MAX_IMAGE_SIZE, GIMP_MAX_IMAGE_SIZE);
+          ny = CLAMP (oy + RINT (yx*x + yy*y) - RINT (yx*old->x + yy*old->y),
+                      -GIMP_MAX_IMAGE_SIZE, GIMP_MAX_IMAGE_SIZE);
+          if (nx == x && ny == y) continue;
+          json_object_set_int_member (row, "x", nx);
+          json_object_set_int_member (row, "y", ny);
+          changed = TRUE;
+        }
+    }
+  if (changed) comp_write (image, list, TRUE);
+}
+
 /* gimp_image_duplicate assigns fresh tattoos, including reusing values
  * that belonged to a deleted layer in the source document. Match the
  * identical copied layer trees before letting the user edit the copy. */
@@ -149,22 +231,30 @@ comp_enum (JsonObject *row, const gchar *key, GType type, gint *value)
 }
 
 static gboolean
-comp_recall (Request *r, JsonObject *comp)
+comp_recall (Request *r, JsonObject *comp, gboolean compare_only, gboolean *changed_out)
 {
   GimpImage *image = r->doc->image;
   JsonNode *node = json_object_get_member (comp,"layers");
   JsonArray *records;
+  g_autoptr (GList) layers = NULL;
+  g_autoptr (GHashTable) by_tattoo = NULL;
   gboolean visibility, position, appearance;
+  gboolean changed = FALSE;
   guint missing = 0;
 
   if (! node || ! JSON_NODE_HOLDS_ARRAY (node) ||
       ! get_bool (comp,"visibility",&visibility) || ! get_bool (comp,"position",&position) ||
       ! get_bool (comp,"appearance",&appearance)) return invalid (r,"compId");
   records = json_node_get_array (node);
+  layers = gimp_image_get_layer_list (image);
+  by_tattoo = g_hash_table_new (g_direct_hash, g_direct_equal);
+  for (GList *l = layers; l; l = l->next)
+    g_hash_table_insert (by_tattoo, GUINT_TO_POINTER (gimp_item_get_tattoo (l->data)), l->data);
   /* Preflight every affected layer before making any change. Group
    * offsets follow their children, so translate leaf layers only. */
   for (gint pass = 0; pass < 2; pass++)
     {
+      if (pass && (compare_only || ! changed)) break;
       if (pass) gimp_image_undo_group_start (image,GIMP_UNDO_GROUP_ITEM_PROPERTIES,"Apply Layer Comp");
       for (guint i = 0; i < json_array_get_length (records); i++)
         {
@@ -178,7 +268,7 @@ comp_recall (Request *r, JsonObject *comp)
 
           if (! row || ! get_int (row,"tattoo",&tattoo) || tattoo <= 0 || tattoo > G_MAXUINT32)
             return invalid (r,"compId");
-          layer = gimp_image_get_layer_by_tattoo (image,tattoo);
+          layer = g_hash_table_lookup (by_tattoo, GUINT_TO_POINTER (tattoo));
           if (! layer) { if (! pass) missing++; continue; }
           item = GIMP_ITEM (layer);
           gimp_item_get_offset (item,&ox,&oy);
@@ -196,10 +286,30 @@ comp_recall (Request *r, JsonObject *comp)
             return invalid (r,"compId");
           if (! pass)
             {
-              if ((visibility && visible != gimp_item_get_visible (item) && gimp_item_is_visibility_locked (item,NULL)) ||
-                  (position && ! GIMP_IS_GROUP_LAYER (layer) && (x != ox || y != oy) &&
-                   gimp_item_is_position_locked (item,NULL)))
+              gboolean show = visibility && visible != gimp_item_get_visible (item);
+              gboolean move = position && ! GIMP_IS_GROUP_LAYER (layer) && (x != ox || y != oy);
+
+              if (! compare_only &&
+                  ((show && gimp_item_is_visibility_locked (item,NULL)) ||
+                   (move && gimp_item_is_position_locked (item,NULL))))
                 return fail (r,"LOCKED","Unlock layer visibility or position before applying this comp","compId");
+
+              /* XCF stores layer opacity as a float. Loading a project
+               * must not make the matching comp different by rounding. */
+              changed |= show || move ||
+                (appearance &&
+                 ((gfloat) opacity != (gfloat) gimp_layer_get_opacity (layer) ||
+                  (compare_only && json_object_has_member (row,"mask") !=
+                   (gimp_layer_get_mask (layer) != NULL)) ||
+                  mode != (gint) gimp_layer_get_mode (layer) ||
+                  (gimp_layer_mode_is_blend_space_mutable (mode) &&
+                   blend != (gint) gimp_layer_get_blend_space (layer)) ||
+                  (gimp_layer_mode_is_composite_space_mutable (mode) &&
+                   space != (gint) gimp_layer_get_composite_space (layer)) ||
+                  (gimp_layer_mode_is_composite_mode_mutable (mode) &&
+                   composite != (gint) gimp_layer_get_composite_mode (layer)) ||
+                  (gimp_layer_get_mask (layer) && get_bool (row,"mask",&mask) &&
+                   mask != gimp_layer_get_apply_mask (layer))));
               continue;
             }
           if (visibility && visible != gimp_item_get_visible (item)) gimp_item_set_visible (item,visible,TRUE);
@@ -207,7 +317,8 @@ comp_recall (Request *r, JsonObject *comp)
             gimp_item_translate (item,x-ox,y-oy,TRUE);
           if (appearance)
             {
-              gimp_layer_set_opacity (layer,opacity,TRUE);
+              if ((gfloat) opacity != (gfloat) gimp_layer_get_opacity (layer))
+                gimp_layer_set_opacity (layer,opacity,TRUE);
               gimp_layer_set_mode (layer,mode,TRUE);
               if (gimp_layer_mode_is_blend_space_mutable (mode)) gimp_layer_set_blend_space (layer,blend,TRUE);
               if (gimp_layer_mode_is_composite_space_mutable (mode)) gimp_layer_set_composite_space (layer,space,TRUE);
@@ -217,7 +328,15 @@ comp_recall (Request *r, JsonObject *comp)
             }
         }
     }
-  gimp_image_undo_group_end (image);
+  if (compare_only)
+    {
+      /* Updates also record added/deleted layers. Reordering or editing
+       * a property that the comp ignores does not change its meaning. */
+      *changed_out = changed || missing || g_hash_table_size (by_tattoo) != json_array_get_length (records);
+      return TRUE;
+    }
+  if (changed) gimp_image_undo_group_end (image);
+  if (changed_out) *changed_out = changed;
   json_object_set_int_member (r->data,"missingLayers",missing);
   return TRUE;
 }
@@ -256,26 +375,40 @@ layer_comp_command (Request *r)
       json_object_set_string_member (entry,"id",uuid);
       json_array_add_object_element (list,entry);
     }
+  if (! remove) json_object_set_string_member (r->data,"compId",get_string (entry,"id"));
+  if (rename && str_eq (name,get_string (entry,"name"))) return TRUE;
   if (create || rename) json_object_set_string_member (entry,"name",name);
   if (create || update)
     {
       const gchar *options[] = {"visibility","position","appearance"};
-      gboolean any = FALSE;
+      gboolean any = FALSE, options_changed = FALSE;
       for (guint i = 0; i < G_N_ELEMENTS (options); i++)
         {
-          gboolean enabled = TRUE;
-          if (update) get_bool (entry,options[i],&enabled);
+          gboolean enabled, previous = TRUE;
+          if (update) get_bool (entry,options[i],&previous);
+          enabled = previous;
           if (json_object_has_member (r->args,options[i]) && ! get_bool (r->args,options[i],&enabled))
             return invalid (r,options[i]);
           json_object_set_boolean_member (entry,options[i],enabled);
           any |= enabled;
+          options_changed |= enabled != previous;
         }
       if (! any) return invalid (r,"visibility");
+      if (update && ! options_changed)
+        {
+          gboolean changed;
+          if (! comp_recall (r,entry,TRUE,&changed)) return FALSE;
+          if (! changed) return TRUE;
+        }
       comp_capture (image,entry);
     }
-  if (apply && ! comp_recall (r,entry)) return FALSE;
-  if (! remove) json_object_set_string_member (r->data,"compId",get_string (entry,"id"));
-  if (! apply)
+  if (apply)
+    {
+      gboolean applied;
+      if (! comp_recall (r,entry,FALSE,&applied)) return FALSE;
+      if (! applied) return TRUE;
+    }
+  else
     {
       if (remove) json_array_remove_element (list,index);
       gimp_image_undo_group_start (image,GIMP_UNDO_GROUP_ITEM_PROPERTIES,

@@ -51,6 +51,15 @@ it("makes separate file names even on case insensitive filesystems", () => {
     "dir_name.png",
   ]);
 });
+it("keeps layer files distinct when a filesystem equates Unicode spellings", () => {
+  const names = ["Straße", "STRASSE", "σ", "ς", "Σ", "ﬂy", "fly", "e\u0301", "é"];
+  const files = layerFiles(names.map((name) => ({ name }) as LayerNode));
+  expect(files.map(file => file.name)).toEqual([
+    "Straße.png", "STRASSE-2.png", "σ.png", "ς-2.png", "Σ-3.png",
+    "ﬂy.png", "fly-2.png", "é.png", "é-2.png",
+  ]);
+});
+
 it("swaps a conflicting binding, persists it and suppresses a displaced default", () => {
   const commands = ["B", "E"].map((shortcut) => ({
     id: "tool." + shortcut,

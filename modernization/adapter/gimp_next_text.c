@@ -329,13 +329,216 @@ track_title_rotation (GimpText  *text,
 }
 
 
+/* Apply the same single-replacement rule as reflowType in the editor.
+ * Offsets here are bytes in decoded UTF-8, never offsets in escaped markup.
+ * Preserve Pango attributes that the inline style picker cannot express. */
+typedef struct
+{
+  GString     *out;
+  gsize        offset;
+  gsize        start;
+  gsize        end;
+  gsize        inherit;
+  const gchar *replacement;
+} MarkupEdit;
+
+static void
+markup_edit_start (GMarkupParseContext *context,
+                   const gchar         *name,
+                   const gchar        **keys,
+                   const gchar        **values,
+                   gpointer             data,
+                   GError             **error)
+{
+  MarkupEdit *edit = data;
+
+  if (! strcmp (name, "nc-root")) return;
+  g_string_append_printf (edit->out, "<%s", name);
+  for (guint i = 0; keys[i]; i++)
+    {
+      g_autofree gchar *escaped = g_markup_escape_text (values[i], -1);
+      g_string_append_printf (edit->out, " %s=\"%s\"", keys[i], escaped);
+    }
+  g_string_append_c (edit->out, '>');
+}
+
+static void
+markup_edit_end (GMarkupParseContext *context,
+                 const gchar         *name,
+                 gpointer             data,
+                 GError             **error)
+{
+  MarkupEdit *edit = data;
+
+  if (strcmp (name, "nc-root"))
+    g_string_append_printf (edit->out, "</%s>", name);
+}
+
+static void
+markup_edit_text (GMarkupParseContext *context,
+                  const gchar         *str,
+                  gsize                length,
+                  gpointer             data,
+                  GError             **error)
+{
+  MarkupEdit *edit = data;
+  gsize begin = edit->offset, end = begin + length;
+
+  if (begin < edit->start)
+    {
+      g_autofree gchar *part = g_markup_escape_text (str, MIN (length, edit->start - begin));
+      g_string_append (edit->out, part);
+    }
+  if (begin <= edit->inherit && edit->inherit < end)
+    g_string_append (edit->out, edit->replacement);
+  if (end > edit->end)
+    {
+      gsize skip = MAX (begin, edit->end) - begin;
+      g_autofree gchar *part = g_markup_escape_text (str + skip, length - skip);
+      g_string_append (edit->out, part);
+    }
+  edit->offset = end;
+}
+
+static gchar *
+reflow_markup (const gchar *markup, const gchar *content)
+{
+  static const GMarkupParser parser = { markup_edit_start, markup_edit_end, markup_edit_text };
+  g_autoptr (GMarkupParseContext) context = NULL;
+  g_autoptr (GString) out = g_string_new (NULL);
+  g_autofree gchar *plain = NULL, *replacement = NULL, *result = NULL;
+  const gchar *left, *old_end, *new_end;
+  MarkupEdit edit = { 0 };
+
+  if (! content) return g_strdup (markup);
+  if (! pango_parse_markup (markup, -1, 0, NULL, &plain, NULL, NULL)) return NULL;
+  if (! strcmp (plain, content)) return g_strdup (markup);
+  if (! *plain) return g_markup_printf_escaped ("<markup>%s</markup>", content);
+
+  left = plain;
+  while (*left && g_utf8_get_char (left) == g_utf8_get_char (content + (left - plain)))
+    left = g_utf8_next_char (left);
+  old_end = plain + strlen (plain);
+  new_end = content + strlen (content);
+  while (old_end > left && new_end - content > left - plain &&
+         g_utf8_get_char (g_utf8_prev_char (old_end)) == g_utf8_get_char (g_utf8_prev_char (new_end)))
+    {
+      old_end = g_utf8_prev_char (old_end);
+      new_end = g_utf8_prev_char (new_end);
+    }
+
+  edit.out = out;
+  edit.start = left - plain;
+  edit.end = old_end - plain;
+  /* A replacement inherits the first replaced character. A pure insertion
+   * inherits the character to its left, or the first at the beginning. */
+  edit.inherit = edit.start == edit.end && edit.start ? edit.start - 1 : edit.start;
+  replacement = g_markup_escape_text (content + edit.start, new_end - content - edit.start);
+  edit.replacement = replacement;
+
+  context = g_markup_parse_context_new (&parser, G_MARKUP_TREAT_CDATA_AS_TEXT, &edit, NULL);
+  if (! g_markup_parse_context_parse (context, "<nc-root>", -1, NULL) ||
+      ! g_markup_parse_context_parse (context, markup, -1, NULL) ||
+      ! g_markup_parse_context_parse (context, "</nc-root>", -1, NULL) ||
+      ! g_markup_parse_context_end_parse (context, NULL) ||
+      ! pango_parse_markup (out->str, -1, 0, NULL, &result, NULL, NULL) ||
+      strcmp (result, content))
+    return NULL;
+  return g_string_free (g_steal_pointer (&out), FALSE);
+}
+
+gboolean
+text_draft_changed (GimpLayer *layer, GimpText *draft)
+{
+  GimpText *text = gimp_text_layer_get_text (GIMP_TEXT_LAYER (layer));
+  gdouble before[4], after[4];
+
+  gegl_color_get_pixel (text->color, babl_format ("RGBA double"), before);
+  gegl_color_get_pixel (draft->color, babl_format ("RGBA double"), after);
+  return g_strcmp0 (text->markup, draft->markup) || g_strcmp0 (text->text, draft->text) ||
+         text->font != draft->font || text->font_size != draft->font_size ||
+         text->line_spacing != draft->line_spacing || text->letter_spacing != draft->letter_spacing ||
+         text->justify != draft->justify || text->box_mode != draft->box_mode ||
+         text->box_width != draft->box_width || text->box_height != draft->box_height ||
+         memcmp (before, after, sizeof (before)) != 0;
+}
+
+gboolean
+apply_text_draft (Request *r, GimpLayer *layer, GimpText *draft)
+{
+  GimpImage     *image = r->doc->image;
+  Gimp          *gimp = image->gimp;
+  GimpLayerMask *mask = gimp_layer_get_mask (layer);
+  gboolean       apply = FALSE, show = FALSE, edit = FALSE;
+
+  track_title_rotation (gimp_text_layer_get_text (GIMP_TEXT_LAYER (layer)), layer);
+  /* Re-rendering text resizes an attached mask, including during history
+   * replay. A later shrink can therefore discard the very pixels needed
+   * to undo a previous edit. Keep the original on the undo stack and
+   * reattach a resized copy only when the text bounds change. */
+  if (mask)
+    {
+      apply = gimp_layer_get_apply_mask (layer);
+      show = gimp_layer_get_show_mask (layer);
+      edit = gimp_layer_get_edit_mask (layer);
+      if (! gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_TEXT, "Edit text"))
+        {
+          return fail (r, "FAILED", "Cannot protect the text layer mask", "layerId");
+        }
+      g_object_ref (mask);
+      gimp_layer_apply_mask (layer, GIMP_MASK_DISCARD, TRUE);
+    }
+
+  gimp_text_layer_set (GIMP_TEXT_LAYER (layer), "Edit text",
+                       "text", draft->text, "markup", draft->markup,
+                       "font", draft->font, "font-size", draft->font_size,
+                       "color", draft->color, "line-spacing", draft->line_spacing,
+                       "letter-spacing", draft->letter_spacing, "justify", draft->justify,
+                       "box-mode", draft->box_mode, "box-width", draft->box_width,
+                       "box-height", draft->box_height, "box-unit", gimp_unit_pixel (),
+                       NULL);
+  if (mask)
+    {
+      gint           width = gimp_item_get_width (GIMP_ITEM (layer));
+      gint           height = gimp_item_get_height (GIMP_ITEM (layer));
+      GimpLayerMask *original = mask;
+      GError        *error = NULL;
+
+      if (width != gimp_item_get_width (GIMP_ITEM (mask)) ||
+          height != gimp_item_get_height (GIMP_ITEM (mask)))
+        {
+          GimpItem *copy = gimp_item_duplicate (GIMP_ITEM (mask), GIMP_TYPE_LAYER_MASK);
+
+          gimp_item_resize (copy, gimp_get_user_context (gimp), GIMP_FILL_TRANSPARENT,
+                            width, height, 0, 0);
+          mask = GIMP_LAYER_MASK (copy);
+        }
+      if (! gimp_layer_add_mask (layer, mask, edit, TRUE, &error))
+        {
+          if (mask != original)
+            g_object_unref (mask);
+          g_object_unref (original);
+          gimp_image_undo_group_end (image);
+          if (! gimp_image_get_undo_group_count (image)) replay_history_step (image, FALSE);
+          return native_error (r, error, "layerId");
+        }
+      g_object_unref (original);
+      if (! apply)
+        gimp_layer_set_apply_mask (layer, FALSE, TRUE);
+      if (show)
+        gimp_layer_set_show_mask (layer, TRUE, TRUE);
+      gimp_image_undo_group_end (image);
+    }
+  return TRUE;
+}
+
 /* Batch replacement uses the same parser as ordinary edits. A preflight
  * stops before installing hooks, detaching a mask or starting an undo group. */
 static gboolean
 change_text_internal (Request    *r,
                       GimpLayer  *layer,
                       JsonObject *args,
-                      gboolean   *would_change)
+                      GimpText   *draft)
 {
   GimpImage   *image = r->doc->image;
   Gimp        *gimp = image->gimp;
@@ -360,6 +563,7 @@ change_text_internal (Request    *r,
   gint         box_mode = GIMP_TEXT_BOX_DYNAMIC;
   gboolean     clear_markup = TRUE;
   g_autofree gchar *markup = NULL;
+  g_autofree gchar *existing_plain = NULL;
   gboolean     has_typo_arg = FALSE;
   gint         x = 40, y = 40;
   GimpLayer   *parent_group = NULL;
@@ -372,6 +576,7 @@ change_text_internal (Request    *r,
         return fail (r, "INVALID_TARGET", "Expected an editable text layer", "layerId");
       if (gimp_item_is_content_locked (GIMP_ITEM (layer), NULL))
         return fail (r, "TARGET_LOCKED", "Layer content is locked", "layerId");
+      if (draft) text = draft;
       size = text->font_size;
       line_spacing = text->line_spacing;
       letter_spacing = text->letter_spacing;
@@ -454,17 +659,36 @@ change_text_internal (Request    *r,
         return invalid (r, "boxHeight");
       has_typo_arg = TRUE;
     }
-  if (json_object_has_member (args, "styleRuns"))
+  if (box_mode == GIMP_TEXT_BOX_FIXED)
     {
-      JsonNode *runs=json_object_get_member (args,"styleRuns");
-      markup=inline_markup (runs,content);
-      if (! markup) return invalid (r,"styleRuns");
-      if (! json_array_get_length (json_node_get_array (runs))) g_clear_pointer (&markup,g_free);
+      box_width = MAX (20.0, box_width);
+      box_height = MAX (20.0, box_height);
     }
   if (json_object_has_member (args, "clearMarkup") &&
       ! get_bool (args, "clearMarkup", &clear_markup))
     return invalid (r, "clearMarkup");
-  if (layer && ! content && ! family && ! hex && ! json_object_has_member (args, "fontSize") && ! has_typo_arg)
+  if (json_object_has_member (args, "styleRuns"))
+    {
+      JsonNode *runs=json_object_get_member (args,"styleRuns");
+
+      if (! content && text)
+        {
+          if (text->markup && ! pango_parse_markup (text->markup, -1, 0, NULL,
+                                                    &existing_plain, NULL, NULL))
+            return invalid (r, "styleRuns");
+          content = existing_plain ? existing_plain : text->text;
+        }
+      markup=inline_markup (runs,content);
+      if (! markup) return invalid (r,"styleRuns");
+      if (! json_array_get_length (json_node_get_array (runs))) g_clear_pointer (&markup,g_free);
+    }
+  else if (text && text->markup && ! clear_markup)
+    {
+      markup = reflow_markup (text->markup, content);
+      if (! markup) return invalid (r, "content");
+    }
+  if (layer && ! content && ! family && ! hex && ! json_object_has_member (args, "fontSize") &&
+      ! json_object_has_member (args, "clearMarkup") && ! has_typo_arg)
     return invalid (r, "arguments");
 
   if (family)
@@ -481,134 +705,38 @@ change_text_internal (Request    *r,
     return fail (r, "FAILED", "No default font available", "font");
 
   color = text && ! hex ? g_object_ref (text->color) : gegl_color_new (hex ? hex : "#ffffff");
-  if (layer && (would_change || str_eq (r->command, "text.replace")))
-    {
-      gboolean changed = g_strcmp0 (text->markup, markup) != 0 ||
-                         (! markup && g_strcmp0 (text->text, content) != 0) ||
-                         text->font != font || text->font_size != size ||
-                         text->line_spacing != line_spacing || text->letter_spacing != letter_spacing ||
-                         text->justify != justify || text->box_mode != box_mode ||
-                         text->box_width != box_width || text->box_height != box_height;
-
-      if (! changed && hex)
-        {
-          gdouble before[4], after[4];
-          gegl_color_get_pixel (text->color, babl_format ("RGBA double"), before);
-          gegl_color_get_pixel (color, babl_format ("RGBA double"), after);
-          changed = memcmp (before, after, sizeof (before)) != 0;
-        }
-      if (would_change) *would_change = changed;
-      if (would_change || ! changed)
-        {
-          g_object_unref (color);
-          return TRUE;
-        }
-    }
   if (layer)
     {
-      g_autofree gchar *fallback_plain = NULL;
-      const gchar      *next_text = content;
-      GimpLayerMask    *mask = gimp_layer_get_mask (layer);
-      gboolean          apply = FALSE, show = FALSE, edit = FALSE;
+      gboolean single = ! draft;
+      gboolean ok = TRUE;
+      g_autofree gchar *plain = NULL;
 
-      track_title_rotation (text, layer);
-      if (! next_text)
+      if (! content && ! markup)
         {
-          if (text->text)
-            next_text = text->text;
-          else if (text->markup)
+          if (text->markup)
+            plain = gimp_markup_extract_text (text->markup);
+          content = plain ? plain : text->text;
+        }
+      if (single)
+        draft = g_object_new (GIMP_TYPE_TEXT, "gimp", gimp, NULL);
+      g_object_set (draft,
+                    "text", markup ? NULL : content, "markup", markup,
+                    "font", font, "font-size", size, "color", color,
+                    "line-spacing", line_spacing, "letter-spacing", letter_spacing,
+                    "justify", justify, "box-mode", box_mode,
+                    "box-width", box_width, "box-height", box_height,
+                    NULL);
+      g_object_unref (color);
+      if (single)
+        {
+          if (text_draft_changed (layer, draft))
             {
-              fallback_plain = gimp_markup_extract_text (text->markup);
-              next_text = fallback_plain;
+              ok = apply_text_draft (r, layer, draft);
+              if (ok) r->doc->revision++;
             }
+          g_object_unref (draft);
         }
-      /* Re-rendering text resizes an attached mask, including during history
-       * replay. A later shrink can therefore discard the very pixels needed
-       * to undo a previous edit. Keep the original on the undo stack and
-       * reattach a resized copy only when the text bounds change. */
-      if (mask)
-        {
-          apply = gimp_layer_get_apply_mask (layer);
-          show = gimp_layer_get_show_mask (layer);
-          edit = gimp_layer_get_edit_mask (layer);
-          if (! gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_TEXT, "Edit text"))
-            {
-              g_object_unref (color);
-              return fail (r, "FAILED", "Cannot protect the text layer mask", "layerId");
-            }
-          g_object_ref (mask);
-          gimp_layer_apply_mask (layer, GIMP_MASK_DISCARD, TRUE);
-        }
-
-      /* Ensure unified typography edits cleanly clear conflicting local markup
-       * so changing font or color in the inspector always produces visible results.
-       */
-      if (markup || (clear_markup && text->markup))
-        {
-          gimp_text_layer_set (GIMP_TEXT_LAYER (layer), "Edit text",
-                               "text", markup ? NULL : (next_text ? next_text : ""),
-                               "markup", markup,
-                               "font", font,
-                               "font-size", size,
-                               "color", color,
-                               "line-spacing", line_spacing,
-                               "letter-spacing", letter_spacing,
-                               "justify", (GimpTextJustification) justify,
-                               "box-mode", (GimpTextBoxMode) box_mode,
-                               "box-width", box_mode == GIMP_TEXT_BOX_FIXED ? MAX (20.0, box_width) : box_width,
-                               "box-height", box_mode == GIMP_TEXT_BOX_FIXED ? MAX (20.0, box_height) : box_height,
-                               "box-unit", gimp_unit_pixel (),
-                               NULL);
-        }
-      else
-        {
-          gimp_text_layer_set (GIMP_TEXT_LAYER (layer), "Edit text",
-                               "font", font,
-                               "font-size", size,
-                               "color", color,
-                               "text", next_text ? next_text : "",
-                               "line-spacing", line_spacing,
-                               "letter-spacing", letter_spacing,
-                               "justify", (GimpTextJustification) justify,
-                               "box-mode", (GimpTextBoxMode) box_mode,
-                               "box-width", box_mode == GIMP_TEXT_BOX_FIXED ? MAX (20.0, box_width) : box_width,
-                               "box-height", box_mode == GIMP_TEXT_BOX_FIXED ? MAX (20.0, box_height) : box_height,
-                               "box-unit", gimp_unit_pixel (),
-                               NULL);
-        }
-      if (mask)
-        {
-          gint           width = gimp_item_get_width (GIMP_ITEM (layer));
-          gint           height = gimp_item_get_height (GIMP_ITEM (layer));
-          GimpLayerMask *original = mask;
-          GError        *error = NULL;
-
-          if (width != gimp_item_get_width (GIMP_ITEM (mask)) ||
-              height != gimp_item_get_height (GIMP_ITEM (mask)))
-            {
-              GimpItem *copy = gimp_item_duplicate (GIMP_ITEM (mask), GIMP_TYPE_LAYER_MASK);
-
-              gimp_item_resize (copy, gimp_get_user_context (gimp), GIMP_FILL_TRANSPARENT,
-                                width, height, 0, 0);
-              mask = GIMP_LAYER_MASK (copy);
-            }
-          if (! gimp_layer_add_mask (layer, mask, edit, TRUE, &error))
-            {
-              if (mask != original)
-                g_object_unref (mask);
-              g_object_unref (original);
-              g_object_unref (color);
-              gimp_image_undo_group_end (image);
-              replay_history_step (image, FALSE);
-              return native_error (r, error, "layerId");
-            }
-          g_object_unref (original);
-          if (! apply)
-            gimp_layer_set_apply_mask (layer, FALSE, TRUE);
-          if (show)
-            gimp_layer_set_show_mask (layer, TRUE, TRUE);
-          gimp_image_undo_group_end (image);
-        }
+      return ok;
     }
   else
     {
@@ -694,13 +822,10 @@ change_text (Request   *r,
 }
 
 gboolean
-check_text_change (Request    *r,
-                   GimpLayer  *layer,
-                   JsonObject *args,
-                   gboolean   *would_change)
+stage_text_change (Request *r, GimpLayer *layer, JsonObject *args, GimpText *draft)
 {
-  g_return_val_if_fail (layer && would_change, FALSE);
-  return change_text_internal (r, layer, args, would_change);
+  g_return_val_if_fail (layer && draft, FALSE);
+  return change_text_internal (r, layer, args, draft);
 }
 
 static GimpLayerClass            *text_class;

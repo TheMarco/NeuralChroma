@@ -10,7 +10,8 @@ typedef struct
 } BlendInput;
 
 static gboolean
-blend_input (Request *r, const gchar *key, gboolean rgb, BlendInput *out)
+blend_input (Request *r, const gchar *key, gboolean rgb, BlendInput *out,
+             GimpNextMaskViews **views)
 {
   JsonNode *node = json_object_get_member (r->args, key);
   JsonObject *obj = node && JSON_NODE_HOLDS_OBJECT (node) ? json_node_get_object (node) : NULL;
@@ -57,6 +58,7 @@ blend_input (Request *r, const gchar *key, gboolean rgb, BlendInput *out)
     {
       GimpPickable *projection = GIMP_PICKABLE (gimp_image_get_projection (image));
       if (out->component == 6) return invalid (r,key);
+      *views = gimp_next_hide_inspected_masks (image);
       gimp_pickable_flush (projection);
       out->buffer = gimp_pickable_get_buffer (projection);
     }
@@ -138,6 +140,8 @@ channel_blend_command (Request *r)
   gboolean color = ! calc && str_eq (target,"layer");
   gboolean preserve = TRUE;
   BlendInput first = {0}, second = {0};
+  g_autoptr (GimpNextMaskViews) first_views = NULL;
+  g_autoptr (GimpNextMaskViews) second_views = NULL;
   gint width = gimp_image_get_width (image), height = gimp_image_get_height (image);
   gint ox = 0, oy = 0;
   GeglRectangle area = {0,0,width,height};
@@ -163,10 +167,10 @@ channel_blend_command (Request *r)
       (! get_number (r->args,"offset",&offset) || offset < -255 || offset > 255)) return invalid (r,"offset");
   if (json_object_has_member (r->args,"preserveTransparency") &&
       ! get_bool (r->args,"preserveTransparency",&preserve)) return invalid (r,"preserveTransparency");
-  if (! blend_input (r,"source",!calc,&first)) return FALSE;
+  if (! blend_input (r,"source",!calc,&first,&first_views)) return FALSE;
   if (calc)
     {
-      if (! blend_input (r,"second",FALSE,&second)) return FALSE;
+      if (! blend_input (r,"second",FALSE,&second,&second_views)) return FALSE;
       if (create)
         {
           if (! valid_name (name) || str_eq (name,GIMP_IMAGE_QUICK_MASK_NAME) ||
@@ -184,7 +188,7 @@ channel_blend_command (Request *r)
           GeglRectangle bounds;
           if (! layer || (! color && ! gimp_layer_get_mask (layer)) ||
               (color && (gimp_image_get_base_type (image) == GIMP_INDEXED ||
-                         GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer) ||
+                         GIMP_IS_GROUP_LAYER (layer) || has_live_source (layer) ||
                          gimp_item_parasite_find (GIMP_ITEM (layer),ADJUSTMENT_PARASITE_NAME) ||
                          gimp_item_parasite_find (GIMP_ITEM (layer),SHAPE_PARASITE_NAME))))
             return fail (r,"INVALID_TARGET","Choose a pixel layer or an existing mask","layerId");

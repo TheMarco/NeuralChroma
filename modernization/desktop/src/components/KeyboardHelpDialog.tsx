@@ -56,7 +56,7 @@ const TOOL_SHORTCUTS: ShortcutRow[] = [
 const LAYER_SHORTCUTS: ShortcutRow[] = [
   { keys: "⌘E / ⇧⌘E / ⌥⇧⌘E", action: "Merge Down or Selected / Merge Visible / Stamp Visible" },
   { keys: "⌘J / ⇧⌘J", action: "Duplicate or Layer via Copy / Layer via Cut" },
-  { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup Group or Inline Fill / Clipping Mask / New Layer" },
+  { keys: "⌘G / ⇧⌘G / ⌥⌘G / ⇧⌘N", action: "Group Layers / Ungroup (Inline Fill outside groups) / Clipping Mask / New Layer" },
   { keys: "⌘-Click Thumb / ⌥-Click Eye", action: "Load Layer or Mask Selection / Solo Layer" },
   { keys: "⌥-Click / ⇧-Click Mask Thumb", action: "Isolate Mask View / Temporarily Disable Mask" },
   { keys: "Drag / ⌥-Drag Mask Thumb", action: "Move / Copy a pixel mask to another layer" },

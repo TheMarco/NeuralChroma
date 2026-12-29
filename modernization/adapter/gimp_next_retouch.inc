@@ -7,7 +7,7 @@ retouch_target (Request *r)
   GimpLayer *layer = lookup_layer (r, "layerId");
   GimpItem *item = GIMP_ITEM (layer);
   if (! layer || gimp_image_get_base_type (r->doc->image) == GIMP_INDEXED ||
-      GIMP_IS_GROUP_LAYER (layer) || GIMP_IS_RASTERIZABLE (layer) ||
+      GIMP_IS_GROUP_LAYER (layer) || has_live_source (layer) ||
       gimp_item_parasite_find (item, SMART_META) ||
       gimp_item_parasite_find (item, SHAPE_PARASITE_NAME) ||
       gimp_item_parasite_find (item, ADJUSTMENT_PARASITE_NAME) ||
@@ -448,6 +448,7 @@ retarget_command (Request *r)
             nc_web_retarget (old, gimp_image_get_width (image), gimp_image_get_height (image), w, h, map);
           document_store (image, NC_SLICES, slices, TRUE);
         }
+      resize_previous_selection (r->doc, w, h, 0, 0);
       gimp_image_resize (image,gimp_get_user_context (image->gimp),w,h,0,0,NULL);
     }
   gimp_item_resize (item,gimp_get_user_context (image->gimp),

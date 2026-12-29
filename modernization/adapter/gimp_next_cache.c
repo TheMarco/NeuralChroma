@@ -102,6 +102,48 @@ nc_cache_store (GimpImage *image, GBytes *bytes, gboolean undo)
   return hash;
 }
 
+/* A duplicated project can diverge before its layers are copied back.
+ * smart.apply updates every instance of one ID atomically, so that ID
+ * must never refer to two source versions in the same image. Walk from
+ * the bottom: existing layers precede the newly inserted top-level roots.
+ * Only conflicting sources get a new ID, shared by all their instances. */
+static void
+separate_source_versions (GList    *layers,
+                          gboolean  undo)
+{
+  g_autoptr (GHashTable) originals = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+  g_autoptr (GHashTable) replacements = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+
+  for (GList *l = g_list_last (layers); l; l = l->prev)
+    {
+      g_autoptr (JsonObject) meta = snapshot_parasite_json (l->data, SMART_META);
+      const gchar *id = meta ? get_string (meta, "id") : NULL;
+      const gchar *version = meta ? get_string (meta, "version") : NULL;
+      const gchar *hash = meta ? get_string (meta, "sourceHash") : NULL;
+      const gchar *original;
+      g_autofree gchar *source = NULL;
+
+      if (! id || ! version || ! g_uuid_string_is_valid (id) || ! g_uuid_string_is_valid (version))
+        continue;
+      source = g_strconcat (version, ":", hash ? hash : "", NULL);
+      original = g_hash_table_lookup (originals, id);
+      if (! original)
+        g_hash_table_insert (originals, g_strdup (id), g_steal_pointer (&source));
+      else if (! g_str_equal (source, original))
+        {
+          g_autofree gchar *key = g_strconcat (id, ":", source, NULL);
+          gchar *replacement = g_hash_table_lookup (replacements, key);
+          if (! replacement)
+            {
+              replacement = g_uuid_string_random ();
+              g_hash_table_insert (replacements, g_steal_pointer (&key), replacement);
+            }
+          json_object_set_string_member (meta, "id", replacement);
+          attach_parasite_json (l->data, SMART_META, meta, undo);
+        }
+    }
+}
+
 /* Normalize older XCFs on load without dirtying them or adding history. */
 void
 nc_cache_import_legacy (GimpImage *image)
@@ -125,6 +167,7 @@ nc_cache_import_legacy (GimpImage *image)
             }
         }
     }
+  separate_source_versions (layers, FALSE);
 }
 
 static GHashTable *
@@ -144,9 +187,11 @@ references (GimpImage *image)
 void
 nc_cache_copy_referenced (GimpImage *from, GimpImage *to, gboolean undo)
 {
+  g_autoptr (GList) layers = gimp_image_get_layer_list (to);
   g_autoptr (GHashTable) keys = references (to);
   GHashTableIter iter;
   gpointer key;
+  separate_source_versions (layers, undo);
   g_hash_table_iter_init (&iter, keys);
   while (g_hash_table_iter_next (&iter, &key, NULL))
     if (! gimp_image_parasite_find (to, key))

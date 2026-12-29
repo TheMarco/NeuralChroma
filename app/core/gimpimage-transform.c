@@ -184,8 +184,9 @@ gimp_image_transform_sample_points (GimpImage           *image,
 
       gimp_sample_point_get_position (sample_point, &old_x, &old_y);
 
-      vertices[0].x = old_x;
-      vertices[0].y = old_y;
+      /* Transform the pixel center, then select the pixel containing it. */
+      vertices[0].x = old_x + 0.5;
+      vertices[0].y = old_y + 0.5;
 
       gimp_transform_polygon (matrix,
                               vertices, 1, FALSE,
@@ -198,8 +199,8 @@ gimp_image_transform_sample_points (GimpImage           *image,
           continue;
         }
 
-      new_x = SIGNED_ROUND (vertices[0].x);
-      new_y = SIGNED_ROUND (vertices[0].y);
+      new_x = floor (vertices[0].x);
+      new_y = floor (vertices[0].y);
 
       if (new_x < 0 || new_x >= gimp_image_get_width  (image) ||
           new_y < 0 || new_y >= gimp_image_get_height (image))

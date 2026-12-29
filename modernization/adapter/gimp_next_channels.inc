@@ -74,6 +74,40 @@ invert_alpha_channel (GimpChannel *channel,
   gegl_buffer_set_format (buffer, NULL);
 }
 
+/* The cached full flag may be unknown after undo. In that case bounds
+ * alone cannot distinguish Select All from a mask with holes. */
+static gboolean
+selection_is_all (GimpChannel *channel)
+{
+  GeglBuffer         *buffer;
+  GeglBufferIterator *iter;
+
+  if (gimp_channel_is_full (channel))
+    return TRUE;
+  if (gimp_channel_is_empty (channel))
+    return FALSE;
+  buffer = gimp_drawable_get_buffer (GIMP_DRAWABLE (channel));
+  iter = gegl_buffer_iterator_new (buffer, NULL, 0, babl_format ("Y double"),
+                                   GEGL_ACCESS_READ, GEGL_ABYSS_NONE, 1);
+  while (gegl_buffer_iterator_next (iter))
+    {
+      const gdouble *pixels = iter->items[0].data;
+      for (gint i = 0; i < iter->length; i++)
+        if (pixels[i] != 1.0)
+          {
+            gegl_buffer_iterator_stop (iter);
+            return FALSE;
+          }
+    }
+  return TRUE;
+}
+
+static gboolean
+same_coverage (GimpChannel *channel, GeglBuffer *source)
+{
+  return gimp_next_same_pixels (gimp_drawable_get_buffer (GIMP_DRAWABLE (channel)), source, NULL);
+}
+
 static gboolean
 selection_channel_command (Request *r)
 {
@@ -215,6 +249,14 @@ selection_channel_command (Request *r)
           g_object_ref_sink (source);
           invert_alpha_channel (source, FALSE);
         }
+      if (op == GIMP_CHANNEL_OP_REPLACE &&
+          same_coverage (load ? selection : channel, gimp_drawable_get_buffer (GIMP_DRAWABLE (source))))
+        {
+          if (invert)
+            g_object_unref (source);
+          set_id (r->data, "channelId", "channel", gimp_item_get_id (GIMP_ITEM (channel)));
+          return TRUE;
+        }
       gimp_channel_select_channel (load ? selection : channel,
                                    load ? "Load Selection" : "Save Selection",
                                    source, 0, 0, op, FALSE, 0, 0);
@@ -223,6 +265,11 @@ selection_channel_command (Request *r)
     }
   else if (str_eq (action, "rename"))
     {
+      if (str_eq (gimp_object_get_name (channel), name))
+        {
+          set_id (r->data, "channelId", "channel", gimp_item_get_id (GIMP_ITEM (channel)));
+          return TRUE;
+        }
       if (! gimp_item_rename (GIMP_ITEM (channel), name, &error))
         return native_error (r, error, "name");
     }

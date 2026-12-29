@@ -52,6 +52,9 @@ gboolean        gimp_drawable_lower_filter          (GimpDrawable *drawable,
                                                      GimpFilter   *filter);
 
 void            gimp_drawable_merge_filters         (GimpDrawable *drawable);
+void            gimp_drawable_merge_filters_with_output
+                                                    (GimpDrawable *drawable,
+                                                     GeglNode     *stack_output);
 gboolean        gimp_drawable_merge_filter          (GimpDrawable *drawable,
                                                      GimpFilter   *filter,
                                                      GimpProgress *progress,

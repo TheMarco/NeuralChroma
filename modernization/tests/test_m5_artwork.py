@@ -407,6 +407,141 @@ def check_linked(client, directory):
     call("document.close")
 
 
+def check_link_placement(client, directory):
+    call = client.call
+    source, moved = directory / "art.png", directory / "moved-art.png"
+    original, saved = directory / "base.xcf", directory / "turned.xcf"
+    write_rgba_png(source, 38, 14, lambda x, y: (x * 6, y * 12, 0, 255))
+    call("document.create", width=73, height=77, background="transparent")
+    layer = call("layer.placeLinked", path=str(source), name="Art", x=11, y=5)["layerId"]
+    call("mask.add", layerId=layer, init="white")
+    stroke = call("paint.begin", tool="brush", component="mask", layerId=layer,
+                  brushSize=6, hardness=1, pressureToOpacity=False, colorHex="#000000",
+                  coords=dict(x=14, y=10, pressure=1))["strokeId"]
+    call("paint.commit", strokeId=stroke)
+    call("document.save", destPath=str(original))
+
+    def state():
+        l = client.state["layers"][0]
+        return (l["width"], l["height"], l["offsetX"], l["offsetY"], client.projection())
+
+    before = state()
+    call("layer.setTransform", layerId=layer, scaleX=0.5, scaleY=0.5)
+    call("history.undo")
+    assert state() == before
+    unchanged = client.state
+    call("layer.setTransform", layerId=layer, scaleX=1, scaleY=1)
+    assert client.state == unchanged
+    call("history.redo")
+    call("history.undo")
+    call("layer.properties", layerId=layer, property="position", locked=True)
+    call("layer.repairLink", layerId=layer, path=str(source), error="TARGET_LOCKED")
+    call("document.close")
+
+    # A reflected, non-uniform scale stored as XCF floats used to add one
+    # pixel on reopen and prevent the painted mask from attaching.
+    for offline in (False, True):
+        if offline:
+            source.rename(moved)
+        call("document.open", path=str(original))
+        layer = client.state["layers"][0]["id"]
+        assert client.state["layers"][0]["link"]["broken"] == offline
+        assert state() == before
+        call("layer.flip", layerId=layer, direction="horizontal")
+        assert client.pixel(45, 10)[3] == 0 and client.pixel(14, 10)[3] == 255
+        call("image.scale", width=104, height=66)
+        scaled = state()
+        assert scaled[:4] == (54, 12, 16, 4)
+        call("image.rotate90", direction="cw")
+        turned = state()
+        assert turned[:4] == (12, 54, 50, 16)
+        call("history.undo")
+        assert state() == scaled
+        call("history.redo")
+        assert state() == turned
+        call("document.save", destPath=str(saved))
+        call("document.close")
+        call("document.open", path=str(saved))
+        assert state() == turned
+        layer = client.state["layers"][0]["id"]
+        if not offline:
+            reference = turned
+        else:
+            call("layer.repairLink", layerId=layer, path=str(moved))
+            assert state() == reference
+            call("history.undo")
+            assert state() == turned and client.state["layers"][0]["link"]["broken"]
+            call("history.redo")
+            assert state() == reference
+        call("layer.setTransform", layerId=layer, scaleX=1, scaleY=1)
+        assert state()[:4] == (14, 38, 50, 16)
+        assert client.state["layers"][0]["link"]["scaleX"] == 1
+        duplicate = call("layer.duplicate", layerId=layer, dx=-10)["layerId"]
+        raw = directory / "coverage.bin"
+        call("layer.exportPng", layerId=layer, mask=True, raw=True, path=str(raw))
+        coverage = raw.read_bytes()
+        call("layer.exportPng", layerId=duplicate, mask=True, raw=True, path=str(raw))
+        assert len(coverage) == 14 * 38 and raw.read_bytes() == coverage
+        call("document.close")
+
+
+def check_rasterized_sources(client, directory):
+    call = client.call
+    source = directory / "rasterize.png"
+    saved = directory / "rasterize.xcf"
+    write_rgba_png(source, 40, 20, lambda x, y: (x * 6, y * 12, 0, 255))
+    for kind in ("link", "text"):
+        call("document.create", width=128, height=72, background="transparent")
+        if kind == "link":
+            layer = call("layer.placeLinked", path=str(source), x=20, y=15)["layerId"]
+            call("layer.setTransform", layerId=layer, scaleX=0.5, scaleY=0.5, offsetX=18, offsetY=14)
+            call("mask.add", layerId=layer, init="white")
+            stroke = call("paint.begin", tool="brush", component="mask", layerId=layer,
+                          brushSize=8, hardness=1, pressureToOpacity=False, colorHex="#000000",
+                          coords=dict(x=21, y=16, pressure=1))["strokeId"]
+            call("paint.commit", strokeId=stroke)
+        else:
+            layer = call("text.create", content="Title", fontSize=24, x=8, y=8,
+                         colorHex="#441199")["layerId"]
+        call("layer.fill", layerId=layer, colorHex="#bb0033", error="INVALID_TARGET")
+        original = client.projection()
+        call("layer.rasterize", layerId=layer)
+        assert client.state["layers"][0]["kind"] == "layer"
+        assert client.projection() == original
+        call("history.undo")
+        assert client.state["layers"][0]["kind"] == kind
+        assert client.projection() == original
+        call("history.redo")
+        call("layer.setTransform", layerId=layer, scaleX=1.5, scaleY=1.5, allowResample=True)
+        assert client.projection() != original
+        call("history.undo")
+        assert client.projection() == original
+        unchanged = client.state
+        call("layer.rasterize", layerId=layer)
+        assert client.state == unchanged
+        call("layer.fill", layerId=layer, colorHex="#bb0033")
+        pixels = client.projection()
+        assert pixels != original
+        call("document.save", destPath=str(saved))
+        call("document.close")
+
+        # Neither a changed external source nor a missing one can replace
+        # a rasterized link's pixels or reactivate its link controls.
+        for missing in ((False, True) if kind == "link" else (False,)):
+            if kind == "link":
+                if missing:
+                    source.rename(directory / "rasterize-moved.png")
+                else:
+                    write_rgba_png(source, 35, 22, lambda x, y: (0, 255, 255, 255))
+            call("document.open", path=str(saved))
+            reopened = client.state["layers"][0]
+            assert reopened["kind"] == "layer" and kind not in reopened
+            assert client.projection() == pixels
+            call("layer.fill", layerId=reopened["id"], colorHex="#00bb33")
+            assert client.projection() != pixels
+            call("document.close")
+
+
 def check_clone_heal(client, directory):
     call = client.call
     texture = directory / "texture.png"
@@ -605,6 +740,8 @@ def main():
             check_effect_coverage(client, path)
             check_recipe(client, path)
             check_linked(client, path)
+            check_rasterized_sources(client, path)
+            check_link_placement(client, path)
             check_clone_heal(client, path)
             check_paths(client, path)
             process.stdin.close()

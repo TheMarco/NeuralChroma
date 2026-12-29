@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { DocumentSnapshot, PlatformCapabilities } from "../protocol";
-import { isInternalStagingPath } from "../utils/documentEdits";
+import { sourceExportFormat } from "../utils/documentEdits";
 import { PsdCompatibility } from "./PsdCompatibility";
 import { StudioSlider } from "./StudioSlider";
 
@@ -122,22 +122,13 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const inchesW = (doc.width / resX).toFixed(2);
   const inchesH = (doc.height / resY).toFixed(2);
   const sourcePath = doc.importedPath || (doc.imported ? doc.path : "");
-  const canOverwriteSource = Boolean(
-    doc.imported &&
-      sourcePath &&
-      !isInternalStagingPath(sourcePath) &&
-      /\.(png|jpe?g|webp|tiff?|hdr)$/i.test(sourcePath) &&
-      onOverwriteOriginal
-  );
-  // Overwrite Source must match the source file's format capabilities, never the unrelated export dropdown.
-  const overwriteBitDepth: 8 | 16 | 32 = /\.hdr$/i.test(sourcePath)
+  const sourceFormat = doc.imported ? sourceExportFormat(sourcePath) : null;
+  const overwriteBitDepth: 8 | 16 | 32 = sourceFormat === "hdr"
     ? 32
-    : /\.tiff?$/i.test(sourcePath)
+    : sourceFormat === "tiff"
     ? bitDepth
-    : /\.png$/i.test(sourcePath)
-    ? bitDepth === 32
-      ? 16
-      : bitDepth
+    : sourceFormat === "png"
+    ? bitDepth === 32 ? 16 : bitDepth
     : 8;
 
   return (
@@ -311,7 +302,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
-          {canOverwriteSource && (
+          {sourceFormat && onOverwriteOriginal && (
             <button
               type="button"
               className={confirmOverwrite ? "btn btn-danger" : "btn btn-secondary"}
@@ -323,8 +314,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 }
                 setSubmitting(true);
                 try {
-                  const ok = await onOverwriteOriginal?.({
-                    format,
+                  const ok = await onOverwriteOriginal({
+                    format: sourceFormat,
                     quality,
                     matteHex,
                     bitDepth: overwriteBitDepth,

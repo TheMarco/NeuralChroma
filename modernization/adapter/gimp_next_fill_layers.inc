@@ -95,11 +95,61 @@ parse_fill_source (JsonObject *config, FillSource *f)
   return TRUE;
 }
 
+/* A linear gradient's direction is a normal. Apply the transpose of the
+ * inverse placement for the angle shown in the editor, and the transpose
+ * of the forward placement when the user actually changes that angle. */
+static gdouble
+fill_angle (gdouble angle, const GimpMatrix3 *m)
+{
+  gdouble x = cos (angle), y = sin (angle);
+  return atan2 (x * m->coeff[0][1] + y * m->coeff[1][1],
+                x * m->coeff[0][0] + y * m->coeff[1][0]);
+}
+
+static JsonObject *
+snapshot_fill_source (GimpItem *item)
+{
+  JsonObject *config = snapshot_parasite_json (item, NC_FILL_META);
+  GimpMatrix3 inverse;
+  GimpInterpolationType sampling;
+  gdouble angle;
+
+  if (! config || ! json_object_has_member (config, "placement")) return config;
+  read_source_placement (config, &inverse, &sampling);
+  json_object_remove_member (config, "placement");
+  if (str_eq (get_string (config, "kind"), "gradient") &&
+      str_eq (get_string (config, "style"), "linear") && get_number (config, "angle", &angle))
+    {
+      gimp_matrix3_invert (&inverse);
+      angle = fill_angle (angle * G_PI / 180, &inverse) * 180 / G_PI;
+      json_object_set_double_member (config, "angle", round (angle * 1e9) / 1e9);
+    }
+  return config;
+}
+
+static gboolean
+fill_tile_matches (GimpItem *item, FillSource *f)
+{
+  const GimpParasite *tile = gimp_item_parasite_find (item, NC_FILL_TILE);
+  guint32 size;
+  const guint8 *data = tile ? gimp_parasite_get_data (tile, &size) : NULL;
+
+  if (! f->rgba) return ! tile;
+  return data && size == f->tw * f->th * 4 && ! memcmp (f->rgba, data, size);
+}
+
 static void
-render_fill_source (FillSource *f, GeglBuffer *buffer, gint width, gint height)
+render_fill_source (FillSource *f, GeglBuffer *buffer, gint w, gint h, const GimpMatrix3 *inverse)
 {
   const Babl *format = babl_format ("R'G'B'A float");
-  g_autofree gfloat *row = g_new (gfloat,width*4);
+  g_autofree gfloat *row = g_new (gfloat,w*4);
+  /* Content-locked fills can be turned or scaled, but never trimmed.
+   * Recover the recipe frame from the actual layer dimensions. Sample
+   * analytically at pixel centres even after a very large downscale. */
+  gdouble width = CLAMP (round (fabs (inverse->coeff[0][0]) * w + fabs (inverse->coeff[0][1]) * h),
+                         1, GIMP_MAX_IMAGE_SIZE);
+  gdouble height = CLAMP (round (fabs (inverse->coeff[1][0]) * w + fabs (inverse->coeff[1][1]) * h),
+                          1, GIMP_MAX_IMAGE_SIZE);
   gdouble vx = cos (f->angle), vy = sin (f->angle);
   gdouble span = MAX (1,(width-1)*fabs (vx)+(height-1)*fabs (vy)) * f->scale;
   gdouble radius = MAX (1,hypot (width-1,height-1)) * f->scale / 2;
@@ -107,11 +157,15 @@ render_fill_source (FillSource *f, GeglBuffer *buffer, gint width, gint height)
   gboolean stripes = str_eq (f->pattern,"stripes");
   gboolean dots = str_eq (f->pattern,"dots");
 
-  for (gint y = 0; y < height; y++)
+  for (gint j = 0; j < h; j++)
     {
-      for (gint x = 0; x < width; x++)
+      for (gint i = 0; i < w; i++)
         {
-          gfloat *p = row+4*x;
+          gfloat *p = row+4*i;
+          gdouble x, y;
+          gimp_matrix3_transform_point (inverse, i + 0.5, j + 0.5, &x, &y);
+          x = CLAMP (x - 0.5, 0, width - 1);
+          y = CLAMP (y - 0.5, 0, height - 1);
           p[3] = 1;
           if (f->gradient)
             {
@@ -147,8 +201,41 @@ render_fill_source (FillSource *f, GeglBuffer *buffer, gint width, gint height)
               memcpy (p,f->stops[alt ? 1 : 0].color,3*sizeof (gfloat));
             }
         }
-      gegl_buffer_set (buffer,GEGL_RECTANGLE (0,y,width,1),0,format,row,GEGL_AUTO_ROWSTRIDE);
+      gegl_buffer_set (buffer,GEGL_RECTANGLE (0,j,w,1),0,format,row,GEGL_AUTO_ROWSTRIDE);
     }
+}
+
+/* Reuse the image's interpolation for rescaled patterns and gradients.
+ * Paint the turned source before scaling so the scale operation sees the
+ * exact same edge conditions and pixel centres as it does on raster layers.
+ * Never allocate an unbounded intermediate based on an XCF parasite. */
+static void
+render_placed_fill (FillSource *f, GeglBuffer *target, gint w, gint h,
+                    GimpMatrix3 *inverse, GimpInterpolationType sampling)
+{
+  const Babl *format = gegl_buffer_get_format (target);
+  gdouble sw = round (w * (fabs (inverse->coeff[0][0]) + fabs (inverse->coeff[1][0])));
+  gdouble sh = round (h * (fabs (inverse->coeff[0][1]) + fabs (inverse->coeff[1][1])));
+
+  if ((sw != w || sh != h) && sw >= 1 && sh >= 1 &&
+      sw <= GIMP_MAX_IMAGE_SIZE && sh <= GIMP_MAX_IMAGE_SIZE &&
+      sw * sh * babl_format_get_bytes_per_pixel (format) <= 128 * 1024 * 1024)
+    {
+      GeglBuffer *source = gegl_buffer_new (GEGL_RECTANGLE (0, 0, (gint) sw, (gint) sh), format);
+      GimpMatrix3 orientation;
+
+      gimp_matrix3_identity (&orientation);
+      gimp_matrix3_scale (&orientation, w / sw, h / sh);
+      gimp_matrix3_mult (inverse, &orientation);
+      for (gint i = 0; i < 2; i++)
+        for (gint j = 0; j < 3; j++)
+          orientation.coeff[i][j] = round (orientation.coeff[i][j]);
+      render_fill_source (f, source, sw, sh, &orientation);
+      gimp_gegl_apply_scale (source, NULL, NULL, target, sampling, w / sw, h / sh);
+      g_object_unref (source);
+    }
+  else
+    render_fill_source (f, target, w, h, inverse);
 }
 
 static gboolean
@@ -182,6 +269,8 @@ fill_source_command (Request *r)
   JsonNode *node = json_object_get_member (r->args,"config");
   JsonObject *config = node && JSON_NODE_HOLDS_OBJECT (node) ? json_node_get_object (node) : NULL;
   FillSource f = {0};
+  GimpInterpolationType sampling = GIMP_INTERPOLATION_NONE;
+  GimpMatrix3 inverse;
   g_autofree guint8 *tile_bytes = NULL;
   GeglBuffer *buffer;
   const gchar *label = create ? "New Fill Layer" : rasterize ? "Rasterize Fill Layer" : "Edit Fill Layer";
@@ -216,8 +305,42 @@ fill_source_command (Request *r)
       (! get_bool (r->args,"useSelection",&selection) ||
        (selection && (! create || gimp_channel_is_empty (gimp_image_get_mask (image))))))
     return invalid (r,"useSelection");
-  if (! config || ! parse_fill_source (config,&f)) return invalid (r,"config");
+  if (! config || json_object_has_member (config, "placement") ||
+      ! parse_fill_source (config,&f)) return invalid (r,"config");
   tile_bytes = f.rgba;
+  gimp_matrix3_identity (&inverse);
+  if (! create)
+    {
+      g_autoptr (JsonObject) current = snapshot_fill_source (item);
+      g_autoptr (JsonObject) stored = snapshot_parasite_json (item, NC_FILL_META);
+      JsonNode *placement = stored ? json_object_get_member (stored, "placement") : NULL;
+
+      if (current && json_object_equal (current, config) && fill_tile_matches (item, &f))
+        {
+          set_id (r->data, "layerId", "layer", gimp_item_get_id (item));
+          return TRUE;
+        }
+      if (placement)
+        {
+          gdouble visible, original, requested;
+
+          read_source_placement (stored, &inverse, &sampling);
+          if (f.gradient && ! f.radial)
+            {
+              /* Reuse the exact source angle on unrelated edits. */
+              if (current && str_eq (get_string (current, "kind"), "gradient") &&
+                  str_eq (get_string (current, "style"), "linear") &&
+                  get_number (current, "angle", &visible) && get_number (config, "angle", &requested) &&
+                  visible == requested && get_number (stored, "angle", &original))
+                f.angle = original * G_PI / 180;
+              else
+                f.angle = fill_angle (f.angle, &inverse);
+              json_object_set_double_member (config, "angle", f.angle * 180 / G_PI);
+            }
+          gimp_matrix3_invert (&inverse);
+          json_object_set_member (config, "placement", json_node_copy (placement));
+        }
+    }
   w = create ? gimp_image_get_width (image) : gimp_item_get_width (item);
   h = create ? gimp_image_get_height (image) : gimp_item_get_height (item);
   if (create)
@@ -235,7 +358,7 @@ fill_source_command (Request *r)
       return fail (r,"FAILED","Could not add fill layer","layerId");
     }
   if (! create) gimp_drawable_push_undo (GIMP_DRAWABLE (layer),label,NULL,0,0,w,h);
-  render_fill_source (&f,buffer,w,h);
+  render_placed_fill (&f, buffer, w, h, &inverse, sampling);
   attach_parasite_json (item,NC_FILL_META,config,TRUE);
   if (tile_bytes)
     {

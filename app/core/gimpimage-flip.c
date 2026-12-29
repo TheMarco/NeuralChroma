@@ -120,14 +120,15 @@ gimp_image_flip_sample_points (GimpImage           *image,
 
       gimp_sample_point_get_position (sample_point, &x, &y);
 
+      /* Sample points refer to pixel centers, unlike guides on pixel edges. */
       switch (flip_type)
         {
         case GIMP_ORIENTATION_HORIZONTAL:
-          x = SIGNED_ROUND (2.0 * axis - x);
+          x = SIGNED_ROUND (2.0 * axis - x - 1.0);
           break;
 
         case GIMP_ORIENTATION_VERTICAL:
-          y = SIGNED_ROUND (2.0 * axis - y);
+          y = SIGNED_ROUND (2.0 * axis - y - 1.0);
           break;
 
         case GIMP_ORIENTATION_UNKNOWN:

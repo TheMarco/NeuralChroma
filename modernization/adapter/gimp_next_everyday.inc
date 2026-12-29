@@ -192,7 +192,8 @@ straighten_image (Request *r)
   gdouble angle, cx = gimp_image_get_width (image) / 2.0, cy = gimp_image_get_height (image) / 2.0;
   g_autoptr (GList) layers = gimp_image_get_layer_list (image);
   GList *it;
-  gboolean slices;
+  g_autoptr (GArray) sources = NULL;
+  CanvasEdit edit;
 
   if (!get_number (r->args, "angle", &angle) || !isfinite (angle) || fabs (angle) > 45 || fabs (angle) < 0.001)
     return invalid (r, "angle");
@@ -200,7 +201,7 @@ straighten_image (Request *r)
     {
       GimpItem *item = it->data;
       if (gimp_item_is_position_locked (item, NULL) || gimp_item_is_content_locked (item, NULL) ||
-          gimp_item_is_text_layer (item) || GIMP_IS_LINK_LAYER (item) ||
+          has_live_source (item) ||
           gimp_item_parasite_find (item, NC_BOARD) || gimp_item_parasite_find (item, SMART_META) ||
           gimp_item_parasite_find (item, SHAPE_PARASITE_NAME))
         return fail (r, "INVALID_TARGET", "Straighten supports unlocked raster artwork. Use a flattened copy for this project.", "angle");
@@ -209,8 +210,13 @@ straighten_image (Request *r)
   gimp_matrix3_translate (&matrix, -cx, -cy);
   gimp_matrix3_rotate (&matrix, angle * G_PI / 180.0);
   gimp_matrix3_translate (&matrix, cx, cy);
+  for (it = layers; it; it = it->next)
+    if (! filter_transform_fits (r, it->data, &matrix)) return FALSE;
+  sources = source_frames (image);
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_IMAGE_TRANSFORM, "Straighten");
-  slices = begin_slice_edit (image, GIMP_UNDO_GROUP_IMAGE_TRANSFORM,
+  edit = begin_canvas_edit (r->doc, GIMP_UNDO_GROUP_IMAGE_TRANSFORM,
+                            gimp_image_get_width (image), gimp_image_get_height (image),
+                            GIMP_INTERPOLATION_CUBIC,
                             matrix.coeff[0][0], matrix.coeff[0][1], matrix.coeff[1][0], matrix.coeff[1][1],
                             matrix.coeff[0][2], matrix.coeff[1][2]);
   for (it = layers; it; it = it->next)
@@ -218,7 +224,8 @@ straighten_image (Request *r)
       gimp_layer_add_alpha (it->data);
   gimp_image_transform (image, gimp_get_user_context (image->gimp), &matrix, GIMP_TRANSFORM_FORWARD,
                         GIMP_INTERPOLATION_CUBIC, GIMP_TRANSFORM_RESIZE_CLIP, NULL);
-  if (slices) gimp_image_undo_group_end (image);
+  update_source_frames (image, sources, 0, 0, NULL, &matrix);
+  end_canvas_edit (image, edit);
   gimp_image_undo_group_end (image);
   r->doc->revision++;
   return TRUE;
@@ -229,48 +236,67 @@ replace_text_set (Request *r)
 {
   GimpImage *image = r->doc->image;
   JsonNode *node = json_object_get_member (r->args, "edits");
-  JsonObject *original = r->args;
   JsonArray *edits;
-  guint i;
-  guint64 rev = r->doc->revision;
-  gboolean changed = FALSE;
-  if (!node || !JSON_NODE_HOLDS_ARRAY (node)) return invalid (r, "edits");
+  g_autoptr (GHashTable) drafts = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                                        NULL, g_object_unref);
+  g_autoptr (GPtrArray) targets = g_ptr_array_new ();
+  gboolean started = FALSE;
+
+  if (! node || ! JSON_NODE_HOLDS_ARRAY (node)) return invalid (r, "edits");
   edits = json_node_get_array (node);
-  if (!json_array_get_length (edits) || json_array_get_length (edits) > 256) return invalid (r, "edits");
-  for (i = 0; i < json_array_get_length (edits); i++)
+  if (! json_array_get_length (edits) || json_array_get_length (edits) > 256)
+    return invalid (r, "edits");
+
+  /* Validate in request order on detached text, including edits to the
+   * same layer. Intermediate drafts must never shrink the real mask. */
+  for (guint i = 0; i < json_array_get_length (edits); i++)
     {
       JsonNode *entry = json_array_get_element (edits, i);
       JsonObject *edit;
       GimpLayer *layer;
-      gboolean would_change;
-      if (!JSON_NODE_HOLDS_OBJECT (entry)) return invalid (r, "edits");
+      GimpText *draft;
+
+      if (! JSON_NODE_HOLDS_OBJECT (entry)) return invalid (r, "edits");
       edit = json_node_get_object (entry);
       layer = find_layer (image, get_string (edit, "layerId"));
-      if (!layer || !gimp_item_is_text_layer (GIMP_ITEM (layer)) || gimp_item_is_content_locked (GIMP_ITEM (layer), NULL) ||
-          !get_string (edit, "content"))
+      if (! layer || ! gimp_item_is_text_layer (GIMP_ITEM (layer)) ||
+          gimp_item_is_content_locked (GIMP_ITEM (layer), NULL) || ! get_string (edit, "content"))
         return invalid (r, "edits");
-      if (!check_text_change (r, layer, edit, &would_change)) return FALSE;
-      changed |= would_change;
-    }
-  if (!changed) return TRUE;
+      draft = g_hash_table_lookup (drafts, layer);
+      if (! draft)
+        {
+          GimpText *source = gimp_text_layer_get_text (GIMP_TEXT_LAYER (layer));
 
-  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_TEXT, "Replace text");
-  for (i = 0; i < json_array_get_length (edits); i++)
+          draft = GIMP_TEXT (gimp_config_duplicate (GIMP_CONFIG (source)));
+          g_hash_table_insert (drafts, layer, draft);
+          g_ptr_array_add (targets, layer);
+        }
+      if (! stage_text_change (r, layer, edit, draft)) return FALSE;
+    }
+
+  for (guint i = 0; i < targets->len; i++)
     {
-      gboolean ok;
-      r->args = json_array_get_object_element (edits, i);
-      ok = change_text (r, find_layer (image, get_string (r->args, "layerId")));
-      r->args = original;
-      if (!ok)
+      GimpLayer *layer = g_ptr_array_index (targets, i);
+      GimpText *draft = g_hash_table_lookup (drafts, layer);
+
+      if (! text_draft_changed (layer, draft)) continue;
+      if (! started)
+        {
+          started = gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_TEXT, "Replace text");
+          if (! started) return fail (r, "FAILED", "Cannot start a text edit", "edits");
+        }
+      if (! apply_text_draft (r, layer, draft))
         {
           gimp_image_undo_group_end (image);
-          if (i) gimp_image_undo (image);
-          r->doc->revision = rev;
+          replay_history_step (image, FALSE);
           return FALSE;
         }
     }
-  gimp_image_undo_group_end (image);
-  r->doc->revision = rev + 1;
+  if (started)
+    {
+      gimp_image_undo_group_end (image);
+      r->doc->revision++;
+    }
   return TRUE;
 }
 
@@ -280,6 +306,7 @@ transfer_mask (Request *r)
   GimpImage *image = r->doc->image;
   GimpLayer *dst = lookup_layer (r, "layerId"), *src;
   GimpLayerMask *from, *to;
+  GeglBuffer *source, *target;
   gboolean move = FALSE, replace = FALSE, had_mask;
   gint sx, sy, dx, dy;
   GError *error = NULL;
@@ -291,19 +318,39 @@ transfer_mask (Request *r)
   to = gimp_layer_get_mask (dst);
   had_mask = to != NULL;
   if (!from || parasite_string (GIMP_ITEM (from), NC_VECTOR) || (to && !replace) || gimp_next_mask_locked (dst) ||
-      (to && (gimp_item_is_content_locked (GIMP_ITEM (to), NULL) || parasite_string (GIMP_ITEM (to), NC_VECTOR))) ||
-      (move && (gimp_next_mask_locked (src) || gimp_item_is_content_locked (GIMP_ITEM (from), NULL))))
+      (to && parasite_string (GIMP_ITEM (to), NC_VECTOR)) || (move && gimp_next_mask_locked (src)))
     return fail (r, "INVALID_TARGET", "Choose an editable pixel mask and destination", "layerId");
   gimp_item_get_offset (GIMP_ITEM (src), &sx, &sy);
   gimp_item_get_offset (GIMP_ITEM (dst), &dx, &dy);
-  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, move ? "Move mask" : "Copy mask");
-  if (to) gimp_layer_apply_mask (dst, GIMP_MASK_DISCARD, TRUE);
   to = gimp_layer_create_mask (dst, GIMP_ADD_MASK_BLACK, NULL);
-  if (to)
-    gegl_buffer_copy (gimp_drawable_get_buffer (GIMP_DRAWABLE (from)),
-                      GEGL_RECTANGLE (dx-sx, dy-sy, gimp_item_get_width (GIMP_ITEM (dst)), gimp_item_get_height (GIMP_ITEM (dst))),
-                      GEGL_ABYSS_NONE, gimp_drawable_get_buffer (GIMP_DRAWABLE (to)), NULL);
-  if (!to || !gimp_layer_add_mask (dst, to, FALSE, TRUE, &error))
+  if (!to)
+    return fail (r, "FAILED", "Could not create destination mask", "layerId");
+
+  source = gimp_drawable_get_buffer (GIMP_DRAWABLE (from));
+  target = gimp_drawable_get_buffer (GIMP_DRAWABLE (to));
+  gegl_buffer_copy (source,
+                    GEGL_RECTANGLE (dx-sx, dy-sy, gegl_buffer_get_width (target), gegl_buffer_get_height (target)),
+                    GEGL_ABYSS_NONE, target, gegl_buffer_get_extent (target));
+
+  /* Only an unchanged, aligned render can reuse the original channel. A
+   * cropped, padded or painted mask starts from the pixels we just copied. */
+  if (sx == dx && sy == dy &&
+      gegl_rectangle_equal (gegl_buffer_get_extent (source), gegl_buffer_get_extent (target)) &&
+      gegl_buffer_get_format (source) == gegl_buffer_get_format (target))
+    {
+      g_autoptr (JsonObject) settings = current_mask_settings (from);
+
+      if (settings)
+        {
+          gimp_item_parasite_attach (GIMP_ITEM (to),
+                                     gimp_item_parasite_find (GIMP_ITEM (from), "nc-mask-original-v1"), FALSE);
+          attach_parasite_json (GIMP_ITEM (to), "nc-mask-control-v1", settings, FALSE);
+        }
+    }
+
+  gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_MASK, move ? "Move mask" : "Copy mask");
+  if (had_mask) gimp_layer_apply_mask (dst, GIMP_MASK_DISCARD, TRUE);
+  if (!gimp_layer_add_mask (dst, to, FALSE, TRUE, &error))
     {
       g_clear_object (&to);
       gimp_image_undo_group_end (image);
@@ -311,6 +358,7 @@ transfer_mask (Request *r)
       g_clear_error (&error);
       return fail (r, "FAILED", "Could not transfer mask", "layerId");
     }
+  if (!gimp_layer_get_apply_mask (src)) gimp_layer_set_apply_mask (dst, FALSE, TRUE);
   if (move) gimp_layer_apply_mask (src, GIMP_MASK_DISCARD, TRUE);
   gimp_image_undo_group_end (image);
   r->doc->revision++;
@@ -392,6 +440,150 @@ current_mask_settings (GimpLayerMask *mask)
   return g_steal_pointer (&info);
 }
 
+static void orient_smart_placement (GimpItem *item, const gchar *direction);
+
+/* Collect instances and validate mask adjustments before changing pixels.
+ * A mask painted after its last adjustment already has a new base. */
+static GPtrArray *
+orientation_targets (GimpImage *image,
+                     GimpLayer *root)
+{
+  g_autoptr (GList) layers = root && ! GIMP_IS_GROUP_LAYER (root)
+                           ? g_list_prepend (NULL, root)
+                           : gimp_image_get_layer_list (image);
+  GPtrArray *targets = g_ptr_array_new_with_free_func (g_object_unref);
+
+  for (GList *it = layers; it; it = it->next)
+    {
+      GimpLayerMask *mask = gimp_layer_get_mask (it->data);
+      g_autoptr (JsonObject) info = NULL;
+
+      if (root && root != it->data &&
+          ! gimp_viewable_is_ancestor (GIMP_VIEWABLE (root), GIMP_VIEWABLE (it->data)))
+        continue;
+      if (gimp_item_parasite_find (GIMP_ITEM (it->data), SMART_META) ||
+          gimp_item_parasite_find (GIMP_ITEM (it->data), NC_FILL_META) ||
+          gimp_item_parasite_find (GIMP_ITEM (it->data), NC_FILTER_MASK) ||
+          gimp_item_parasite_find (GIMP_ITEM (it->data), SHAPE_PARASITE_NAME))
+        g_ptr_array_add (targets, g_object_ref (it->data));
+      if (mask) info = current_mask_settings (mask);
+      if (info) g_ptr_array_add (targets, g_object_ref (mask));
+    }
+  return targets;
+}
+
+/* Move exact samples so flips and quarter turns never quantize the source. */
+static void
+orient_plane (const guint8 *src, guint8 *dst, gint w, gint h, gint bpp,
+              const gchar *direction)
+{
+  gboolean cw = str_eq (direction, "cw"), ccw = str_eq (direction, "ccw");
+  gboolean swap = cw || ccw;
+  gboolean reverse_x = ccw || str_eq (direction, "horizontal") || str_eq (direction, "180");
+  gboolean reverse_y = cw || str_eq (direction, "vertical") || str_eq (direction, "180");
+
+  for (gint y = 0; y < h; y++)
+    for (gint x = 0; x < w; x++)
+      {
+        gint u = reverse_x ? w - 1 - x : x;
+        gint v = reverse_y ? h - 1 - y : y;
+        gint index = swap ? u * h + v : v * w + u;
+        memcpy (dst + index * bpp, src + (y * w + x) * bpp, bpp);
+      }
+}
+
+static void
+store_filter_mask (GimpItem *item, guint w, guint h, guint8 *data)
+{
+  guint32 dims[2] = { GUINT32_TO_BE (w), GUINT32_TO_BE (h) };
+  g_autofree gchar *version = g_uuid_string_random ();
+  GimpParasite *mask;
+
+  memcpy (data, dims, 8);
+  mask = gimp_parasite_new (NC_FILTER_MASK, GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                            8 + w * h, data);
+  gimp_item_parasite_attach (item, mask, TRUE);
+  gimp_parasite_free (mask);
+  attach_uid (item, NC_FILTER_MASK_VERSION, version, TRUE);
+}
+
+static void
+orient_filter_mask (GimpItem *item, const gchar *direction)
+{
+  guint w, h;
+  const guint8 *src = nc_filter_mask (item, &w, &h);
+  gboolean swap = str_eq (direction, "cw") || str_eq (direction, "ccw");
+  g_autofree guint8 *dst = NULL;
+
+  if (! src || ! gimp_item_is_attached (item))
+    return;
+  dst = g_malloc (8 + w * h);
+  orient_plane (src, dst + 8, w, h, 1, direction);
+  if ((! swap || w == h) && ! memcmp (src, dst + 8, w * h))
+    return;
+  store_filter_mask (item, swap ? h : w, swap ? w : h, dst);
+}
+
+/* GIMP has already oriented the rendered pixels. Preserve the placement
+ * and the original mask in the same undo group, even at zero density. */
+static void
+orient_mask_source (GimpItem    *item,
+                    const gchar *direction)
+{
+  gboolean swap = str_eq (direction, "cw") || str_eq (direction, "ccw");
+  const GimpParasite *original = gimp_item_parasite_find (item, "nc-mask-original-v1");
+  g_autoptr (JsonObject) info = snapshot_parasite_json (item, "nc-mask-control-v1");
+  GeglBuffer *buffer = gimp_drawable_get_buffer (GIMP_DRAWABLE (item));
+  gint w = swap ? gegl_buffer_get_height (buffer) : gegl_buffer_get_width (buffer);
+  gint h = swap ? gegl_buffer_get_width (buffer) : gegl_buffer_get_height (buffer);
+  gint bpp = babl_format_get_bytes_per_pixel (gegl_buffer_get_format (buffer));
+  guint32 bytes = 0;
+  const guint8 *src = original ? gimp_parasite_get_data (original, &bytes) : NULL;
+  g_autofree guint8 *dst = NULL;
+  GimpParasite *turned;
+
+  if (! info || ! src || bytes != (gsize) w * h * bpp || ! gimp_item_is_attached (item))
+    return;
+
+  dst = g_malloc (bytes);
+  orient_plane (src, dst, w, h, bpp, direction);
+  turned = gimp_parasite_new ("nc-mask-original-v1", GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
+                              bytes, dst);
+  gimp_item_parasite_attach (item, turned, TRUE);
+  gimp_parasite_free (turned);
+  json_object_set_string_member (info, "render", mask_render_digest (buffer));
+  attach_parasite_json (item, "nc-mask-control-v1", info, TRUE);
+}
+
+static void
+orient_sources (GPtrArray   *targets,
+                const gchar *direction)
+{
+  for (guint i = 0; i < targets->len; i++)
+    {
+      GimpItem *item = g_ptr_array_index (targets, i);
+      if (gimp_item_parasite_find (item, NC_FILTER_MASK))
+        orient_filter_mask (item, direction);
+      if (GIMP_IS_LAYER_MASK (item))
+        orient_mask_source (item, direction);
+      else if (gimp_item_parasite_find (item, SMART_META))
+        orient_smart_placement (item, direction);
+      else
+        {
+          gint w = gimp_item_get_width (item), h = gimp_item_get_height (item);
+          gboolean cw = str_eq (direction, "cw"), ccw = str_eq (direction, "ccw");
+          gboolean flip_x = str_eq (direction, "horizontal") || str_eq (direction, "180");
+          gboolean flip_y = str_eq (direction, "vertical") || str_eq (direction, "180");
+          GimpMatrix3 change = { {
+            { cw || ccw ? 0 : flip_x ? -1 : 1, cw ? -1 : ccw ? 1 : 0, cw || flip_x ? w : 0 },
+            { cw ? 1 : ccw ? -1 : 0, cw || ccw ? 0 : flip_y ? -1 : 1, ccw || flip_y ? h : 0 },
+            { 0, 0, 1 }
+          } };
+          transform_source_placement (item, &change, NULL);
+        }
+    }
+}
+
 /* Keep the unmodified channel in XCF. If painting changed the rendered result
  * in the meantime, use the newly painted mask as the next base. */
 static gboolean
@@ -413,7 +605,7 @@ mask_properties (Request *r)
   g_autoptr (JsonObject) meta = NULL;
 
   if (!layer) return FALSE;
-  if (!mask || gimp_item_is_content_locked (item, NULL) || gimp_next_mask_locked (layer) || parasite_string (item, NC_VECTOR))
+  if (!mask || gimp_next_mask_locked (layer) || parasite_string (item, NC_VECTOR))
     return fail (r, "INVALID_TARGET", "Select an editable pixel mask", "layerId");
   if (!get_number (r->args, "density", &density) || density < 0 || density > 100 ||
       !get_number (r->args, "feather", &feather) || feather < 0 || feather > 250)
@@ -492,7 +684,7 @@ fill_line_art (Request *r, GimpDrawable *target, GimpFillOptions *options,
                GimpPickable *source, gint sx, gint sy, gint ox, gint oy,
                gboolean transparent, gdouble tolerance, gint gap, gint grow)
 {
-  GeglBuffer *region, *paint;
+  GeglBuffer *region, *paint, *before;
   gint w = gimp_item_get_width (GIMP_ITEM (target));
   gint h = gimp_item_get_height (GIMP_ITEM (target));
   GimpLayerMode mode = gimp_context_get_paint_mode (GIMP_CONTEXT (options));
@@ -524,9 +716,11 @@ fill_line_art (Request *r, GimpDrawable *target, GimpFillOptions *options,
                         radius + grow, radius + grow);
   paint = gimp_fill_options_create_buffer (options, target, &local, 0, 0);
   gimp_gegl_apply_opacity (paint, NULL, NULL, paint, region, -ox, -oy, 1.0);
+  before = begin_shape_edit (GIMP_ITEM (target), "Fill line art");
   gimp_drawable_apply_buffer (target, paint, &local, TRUE, "Fill line art",
       gimp_context_get_opacity (GIMP_CONTEXT (options)), mode, GIMP_LAYER_COLOR_SPACE_AUTO,
       GIMP_LAYER_COLOR_SPACE_AUTO, gimp_layer_mode_get_paint_composite_mode (mode), NULL, 0, 0);
+  end_shape_edit (GIMP_ITEM (target), before);
   gimp_drawable_update (target, 0, 0, w, h);
   g_object_unref (paint);
   g_object_unref (region);

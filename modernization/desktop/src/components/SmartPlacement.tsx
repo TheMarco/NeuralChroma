@@ -10,7 +10,6 @@ export function SmartPlacement({layer,close,busy,edit}:{layer:LayerNode;close:()
   const [angle,rotate]=useState(0);
   const points:Point[]=[0,2,4,6].map(i=>[quad[i],quad[i+1]]);
   const surface=plane(points);
-  const clockwise=(quad[2]-quad[0])*(quad[5]-quad[1])>(quad[3]-quad[1])*(quad[4]-quad[0]);
   const scale=Math.min(600/layer.width,360/layer.height);
   const w=layer.width*scale,h=layer.height*scale;
   function change(i:number,n:number){
@@ -50,10 +49,10 @@ export function SmartPlacement({layer,close,busy,edit}:{layer:LayerNode;close:()
     <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>{points.map((p,i)=><div key={i}>Corner {i+1}
       {p.map((v,j)=><label key={j}> {j?"Y":"X"} <input type="number" className="text-input" style={{width:68}} min={0} max={100} value={Math.round(v*1000)/10} step={0.1}
         onChange={e=>change(2*i+j,+e.target.value/100)}/>%</label>)}</div>)}</div>
-    {(!surface||!clockwise)&&<output>Keep corners clockwise and avoid crossing edges.</output>}
+    {!surface&&<output>Keep corners apart and avoid crossing edges.</output>}
     {error&&<output role="alert">{error}</output>}
     <div><button className="btn btn-secondary" onClick={()=>rotation(0)}>Reset placement</button>
-      <button className="btn btn-primary" disabled={busy||!surface||!clockwise} onClick={()=>void edit("smart.resize",{layerId:layer.id,width:layer.width,height:layer.height,quad}).then(close).catch(e=>tell(String(e)))}>Apply placement</button></div>
+      <button className="btn btn-primary" disabled={busy||!surface} onClick={()=>void edit("smart.resize",{layerId:layer.id,width:layer.width,height:layer.height,quad}).then(close).catch(e=>tell(String(e)))}>Apply placement</button></div>
   </ToolDialog>
 }
 

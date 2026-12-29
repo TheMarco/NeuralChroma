@@ -99,7 +99,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
 
   const [sidebarTab, setSidebarTab] = useState<"toc" | "index">("toc");
   const [activeChapterId, setActiveChapterId] = useState<string>(MANUAL_CHAPTERS[0].id);
-  const [highlightedSectionId, setHighlightedSectionId] = useState<string | null>(null);
+  const [destination, setDestination] = useState<{ id: string } | null>(null);
   const [query, setQuery] = useState("");
   const [activeLetter, setActiveLetter] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<ManualFigure | null>(null);
@@ -108,44 +108,42 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
   const jumpToSection = (chapterId: string, sectionId?: string) => {
     setActiveChapterId(chapterId);
     setQuery("");
-    if (sectionId) {
-      setHighlightedSectionId(sectionId);
-      window.setTimeout(() => {
-        const el = contentRef.current?.querySelector(`[data-manual-section="${sectionId}"]`);
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "start" });
-        } else if (contentRef.current) {
-          contentRef.current.scrollTop = 0;
-        }
-      }, 45);
-      window.setTimeout(() => setHighlightedSectionId(null), 2000);
-    } else if (contentRef.current) {
-      contentRef.current.scrollTop = 0;
-    }
+    setDestination(sectionId ? { id: sectionId } : null);
+    if (!sectionId && contentRef.current) contentRef.current.scrollTop = 0;
   };
 
   useEffect(() => {
-    if (contentRef.current) {
-      contentRef.current.scrollTop = 0;
+    const content = contentRef.current;
+    if (!open || !content) return;
+    if (query || !destination) {
+      if (query) content.scrollTop = 0;
+      return;
     }
-  }, [query]);
+    // The requested chapter has committed. Each jump owns its highlight,
+    // including repeat visits to the same section.
+    const section = content.querySelector<HTMLElement>(`[data-manual-section="${destination.id}"]`);
+    if (section?.scrollIntoView) section.scrollIntoView({ behavior: "smooth", block: "start" });
+    else content.scrollTop = section?.offsetTop ?? 0;
+    const timer = window.setTimeout(() => setDestination(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [open, query, destination]);
 
   useEffect(() => {
+    if (!open) {
+      setLightbox(null);
+      setDestination(null);
+      return;
+    }
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (open) {
-      if (!dlg.open) dlg.showModal();
-      if (initialSectionId) {
-        for (const ch of MANUAL_CHAPTERS) {
-          if (ch.id === initialSectionId || ch.sections.some((s) => s.id === initialSectionId)) {
-            jumpToSection(ch.id, ch.id === initialSectionId ? undefined : initialSectionId);
-            break;
-          }
+    if (!dlg.open) dlg.showModal();
+    if (initialSectionId) {
+      for (const ch of MANUAL_CHAPTERS) {
+        if (ch.id === initialSectionId || ch.sections.some((s) => s.id === initialSectionId)) {
+          jumpToSection(ch.id, ch.id === initialSectionId ? undefined : initialSectionId);
+          break;
         }
       }
-    } else if (dlg.open) {
-      dlg.close();
-      setLightbox(null);
     }
   }, [open, initialSectionId]);
 
@@ -290,7 +288,10 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
             type="search"
             className="manual-search-input"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setDestination(null);
+              setQuery(e.target.value);
+            }}
             placeholder="Search everything: CMYK, PatchMatch, MCP, Blend-If, shortcuts, Photoshop terms…"
             aria-label="Search NeuralChroma Complete Manual"
           />
@@ -513,7 +514,7 @@ export const ManualDialog: React.FC<ManualDialogProps> = ({
                 <section
                   key={sec.id}
                   data-manual-section={sec.id}
-                  className={`manual-section ${highlightedSectionId === sec.id ? "is-highlighted" : ""}`}
+                  className={`manual-section ${destination?.id === sec.id ? "is-highlighted" : ""}`}
                 >
                   <div className="manual-sec-head">
                     <h2 className="manual-sec-h2">{sec.title}</h2>

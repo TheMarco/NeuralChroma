@@ -594,7 +594,7 @@ xcf_load_image_header (Gimp           *gimp,
 
                   file_proc = gimp_plug_in_manager_file_procedure_find (gimp->plug_in_manager,
                                                                         GIMP_FILE_PROCEDURE_GROUP_OPEN,
-                                                                        link_file, error);
+                                                                        link_file, NULL);
                   if (file_proc && gimp_plug_in_procedure_is_xcf_load (file_proc))
                     {
                       GInputStream  *input;
@@ -1456,18 +1456,10 @@ xcf_load_image (Gimp     *gimp,
               g_object_set_data (G_OBJECT (layer), "gimp-layer-transform-data", NULL);
               continue;
             }
-          else if (! gimp_link_layer_is_monitored (GIMP_LINK_LAYER (layer)) ||
-                   gimp_link_is_broken (gimp_link_layer_get_link (GIMP_LINK_LAYER (layer))))
-            {
-              /* The loaded buffer from XCF will already be transformed.
-               * It's not an error.
-               */
-              g_object_set_data (G_OBJECT (layer), "gimp-layer-transform-data", NULL);
-              continue;
-            }
 
-          gimp_item_set_offset (GIMP_ITEM (layer), tdata->offset_x, tdata->offset_y);
-          gimp_link_layer_set_transform (GIMP_LINK_LAYER (layer), &tdata->matrix, tdata->interpolation, FALSE);
+          gimp_link_layer_set_xcf_transform (GIMP_LINK_LAYER (layer), &tdata->matrix,
+                                             tdata->offset_x, tdata->offset_y,
+                                             tdata->interpolation);
           g_object_set_data (G_OBJECT (layer), "gimp-layer-transform-data", NULL);
         }
     }
@@ -1639,8 +1631,8 @@ xcf_load_file_equal (GFile *file1,
                              G_FILE_ATTRIBUTE_ID_FILE,
                              G_FILE_QUERY_INFO_NONE,
                              NULL, NULL);
-  id1 = g_file_info_get_attribute_string (info1, G_FILE_ATTRIBUTE_ID_FILE);
-  id2 = g_file_info_get_attribute_string (info2, G_FILE_ATTRIBUTE_ID_FILE);
+  id1 = info1 ? g_file_info_get_attribute_string (info1, G_FILE_ATTRIBUTE_ID_FILE) : NULL;
+  id2 = info2 ? g_file_info_get_attribute_string (info2, G_FILE_ATTRIBUTE_ID_FILE) : NULL;
 
   /* If hard-linking is supported, this will verify 2 files are the same
    * inode. If we don't have the ID attribute, we just assume these are
@@ -1648,8 +1640,8 @@ xcf_load_file_equal (GFile *file1,
    */
   equal = (id1 && id2 && g_strcmp0 (id1, id2) == 0);
 
-  g_object_unref (info1);
-  g_object_unref (info2);
+  g_clear_object (&info1);
+  g_clear_object (&info2);
 
   return equal;
 }
@@ -1682,10 +1674,21 @@ xcf_load_add_masks (GimpImage *image)
           show_mask = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (layer),
                                                           "gimp-layer-mask-show"));
 
-          gimp_layer_add_mask (layer, mask, edit_mask, FALSE, NULL);
+          /* A linked source may have been replaced by an image of another
+           * size since the project was saved. Preserve the overlapping mask. */
+          if (gimp_item_is_link_layer (GIMP_ITEM (layer)) &&
+              (gimp_item_get_width (GIMP_ITEM (layer)) != gimp_item_get_width (GIMP_ITEM (mask)) ||
+               gimp_item_get_height (GIMP_ITEM (layer)) != gimp_item_get_height (GIMP_ITEM (mask))))
+            gimp_item_resize (GIMP_ITEM (mask), gimp_get_user_context (image->gimp),
+                              GIMP_FILL_TRANSPARENT,
+                              gimp_item_get_width (GIMP_ITEM (layer)),
+                              gimp_item_get_height (GIMP_ITEM (layer)), 0, 0);
 
-          gimp_layer_set_apply_mask (layer, apply_mask, FALSE);
-          gimp_layer_set_show_mask  (layer, show_mask, FALSE);
+          if (gimp_layer_add_mask (layer, mask, edit_mask, FALSE, NULL))
+            {
+              gimp_layer_set_apply_mask (layer, apply_mask, FALSE);
+              gimp_layer_set_show_mask  (layer, show_mask, FALSE);
+            }
 
           g_object_set_data (G_OBJECT (layer), "gimp-layer-mask",       NULL);
           g_object_set_data (G_OBJECT (layer), "gimp-layer-mask-apply", NULL);
@@ -2713,6 +2716,13 @@ xcf_load_layer_props (XcfInfo    *info,
                        * to have a name change if auto-rename is disabled.
                        */
                       gimp_link_layer_set_xcf_flags (GIMP_LINK_LAYER (*layer), flags);
+                      /* A rasterized link must use its stored pixels, even when
+                       * the source exists. Freeze the actual incoming link before
+                       * assigning it, since assignment renders monitored links.
+                       */
+                      if (gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (*layer)) &&
+                          gimp_link_is_monitored (link))
+                        gimp_link_freeze (link);
                       gimp_link_layer_set_link (GIMP_LINK_LAYER (*layer), link, FALSE);
 
                       if (! gimp_link_layer_is_monitored (GIMP_LINK_LAYER (*layer)) ||

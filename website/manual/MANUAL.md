@@ -2,7 +2,7 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Version 1.7.1 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
+> **Version 1.7.2 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
 >
 > Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
@@ -29,7 +29,7 @@
    - [Second View](#second-view)
 3. **[Selection, Marching Ants & Direct Transform](#selection-and-direct-transform)** — *Figma-grade direct manipulation, live Smart Guides, animated marching ants, click-to-deselect, and neural masking*
    - [Universal Move, Direct Transform & Live Smart Guides](#universal-move-and-smart-guides) (`V`)
-   - [Selection Tools, Animated Marching Ants & Click-to-Deselect](#marquees-marching-ants-and-deselect) (`M · L · W · ⇧W · Q · ⌘D · ⇧⌘I`)
+   - [Selection Tools, Animated Marching Ants & Click-to-Deselect](#marquees-marching-ants-and-deselect) (`M · L · W · ⇧W · Q · ⌘D · ⇧⌘D · ⇧⌘I`)
    - [Select Subject, Select Sky, Range Masks & Select and Mask (Refine Edge)](#neural-select-and-refine-edge) (`⌥⌘R`)
    - [Crop ratios and portrait swap](#crop-ratios) (`C`)
    - [Straighten a horizon](#straighten)
@@ -77,7 +77,7 @@
    - [Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix](#portrait-retouch-and-cross-platform-matrix)
 11. **[External AI & MCP Studio + Inline Generative Fill](#external-mcp-and-inline-ai)** — *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
    - [AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI](#connecting-any-mcp-server)
-   - [Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⇧⌘G`)
+   - [Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⌘/`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
    - [Set-of-Mark (SoM) Computer-Use Mode (⇧⌘A)](#set-of-mark-computer-use) (`⇧⌘A`)
    - [Local MCP server, 174 native commands, Macro Skills and C2PA provenance](#built-in-local-mcp-server)
@@ -424,11 +424,13 @@ The bottom contextual pill exposes explicit Move Target Modes: Auto (clicks dire
 > **Multi-Layer Selection & Alignment:** Shift-click or ⌘-click multiple layers in the Layer Tree (or on canvas) to move, align (Left / Center / Right / Top / Middle / Bottom), distribute, group (⌘G), or merge (⌘E) them simultaneously.
 
 <a id="marquees-marching-ants-and-deselect"></a>
-### Selection Tools, Animated Marching Ants & Click-to-Deselect · `M · L · W · ⇧W · Q · ⌘D · ⇧⌘I`
+### Selection Tools, Animated Marching Ants & Click-to-Deselect · `M · L · W · ⇧W · Q · ⌘D · ⇧⌘D · ⇧⌘I`
 
-**Menu:** `Select → All (⌘A) · Deselect (⌘D) · Invert (⇧⌘I) · Lift to Layer`
+**Menu:** `Select → All (⌘A) · Deselect (⌘D) · Reselect (⇧⌘D) · Invert (⇧⌘I) · Lift to Layer`
 
 **Rectangular, Elliptical, Freehand & Polygonal Lasso, Magic Wand, animated marching ants, and Photoshop click-to-deselect.**
+
+After Deselect, press ⇧⌘D to recall the selection. It follows image flips, rotations and resizes. A crop keeps only the part inside the new canvas. Use Save Selection to keep a selection in your XCF after closing the document.
 
 NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with Contiguous or All Matching, Tolerance and Sample Merged).
 
@@ -450,7 +452,7 @@ Choose Select → Alpha Channels to create, duplicate, rename, invert or delete 
 
 Press ⇧⌘D to restore the last deselected area in the current tab. Select → Modify lets you enter pixel amounts for Expand, Contract, Smooth, Feather and Border. Transform Selection scales and rotates the mask around its center, then moves it by the offsets you enter. Layer pixels stay in place.
 
-Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect.
+Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⌘/), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect.
 
 ![NeuralChroma canvas with an active marching-ants selection around the cobalt coupe and the floating Selection Action Bar beneath.](images/03-selection-marching-ants.jpg)
 *Active Selection with Animated Marching Ants — Contextual Selection Bar offering one-click Generative Fill, Mask Background, Feather, Grow, Shrink, and Deselect.*
@@ -478,6 +480,8 @@ For precision tonal grading, open Select → Luminosity / Hue Range Mask to targ
 Choose Original to keep the photograph’s proportions or Custom to enter a pair of values. For a portrait, enter 4 and 5. Use ⇄ to switch to 5 by 4 without retyping. Drag the crop to frame the subject, then apply it.
 
 The ratio controls shape. Use Image Size after cropping if the finished file also needs exact pixel dimensions.
+
+Image Size warns when a layer would shrink to zero pixels or a growing layer would need more than 128 MiB, including pixels outside the canvas. Choose a different size or check Resize anyway to continue. Save a copy first if you need to keep tiny layers.
 
 <a id="straighten"></a>
 ### Straighten a horizon
@@ -537,7 +541,7 @@ Hold Shift to add to an existing selection or Option (Alt) to subtract. Choose F
 
 Open Comps next to Layers. Name the first comp, choose which properties to remember and click Create. Use New comp for each additional version. Apply recalls the saved properties. Choose a name and click Update to replace its settings with the current ones.
 
-Visibility records which layers are shown. Position records layer offsets. Appearance records opacity, blend and compositing settings, clipping and whether a mask is enabled. Comps share the same pixels, masks and effect parameters. Added layers keep their current settings and deleted layers are skipped.
+Visibility records which layers are shown. Position records layer offsets. Cropping, resizing, flipping or rotating the canvas updates saved positions in every comp. Appearance records opacity, blend and compositing settings, clipping and whether a mask is enabled. Comps share the same pixels, masks and effect parameters. Added layers keep their current settings and deleted layers are skipped.
 
 Choose Layer → New Fill Layer to create a solid color, linear or radial gradient, or repeating pattern. An active selection can become the layer mask. Use Customize stops for gradients with up to 32 colors. For pattern tiles choose a built-in design or a PNG or JPEG. The editor fits large images within 512 × 512 pixels.
 
@@ -571,6 +575,8 @@ The right-hand Layers panel supports Raster Layers, Live Editable Text Layers, E
 
 Every core Photoshop muscle-memory action works natively: ⌘J duplicates the active layer (or lifts the active selection as Layer via Copy), ⇧⌘J performs Layer via Cut, ⌘G groups selected layers, ⌘E merges down or merges all multi-selected layers, ⇧⌘E merges all visible layers, and ⌥⇧⌘E stamps a merged composite onto a brand-new top layer while keeping all source layers intact.
 
+Merge Group and Rasterize Layer keep the layers outside a group separate. Some Pass Through groups use the layers below to calculate their colors. If the command stops, switch the group to Normal and check the result. To keep the original blend and all your layers, use Stamp Visible instead.
+
 To eliminate GIMP's infamous cropped-layer boundary confusion, NeuralChroma enables Automatic Layer Expansion by default and offers one-click Expand Layer to Canvas and Enable Transparency (Add Alpha Channel) right inside the Properties panel and Layer menu.
 
 | Action | Shortcut | Behavior |
@@ -581,7 +587,7 @@ To eliminate GIMP's infamous cropped-layer boundary confusion, NeuralChroma enab
 | Merge Down / Selected | ⌘E | Merges multi-selected layers together, or merges down into layer below |
 | Merge Visible | ⇧⌘E | Merges all visible layers into one |
 | Stamp Visible | ⌥⇧⌘E | Creates a new merged composite layer at top without destroying originals |
-| Group / Ungroup | ⌘G / ⇧⌘G | Organizes selected layers into a collapsible pass-through folder |
+| Group / Ungroup | ⌘G / ⇧⌘G | Organizes selected layers into a collapsible folder |
 | Solo Layer Visibility | ⌥Click Eye | Toggles solo visibility on a single layer; ⌥Click again restores |
 
 <a id="masks-clipping-and-blend-modes"></a>
@@ -606,7 +612,11 @@ Change Blend Mode (Normal, Multiply, Screen, Overlay, Soft Light, Hard Light, Co
 
 Choose Layer → New Adjustment Layer to change the visible artwork below. Paint the adjustment’s white mask with black to hide the correction locally. Gradient Map lets you pick shadow and highlight colors, reverse them and apply the new colors. Posterize and Threshold have editable controls in Properties.
 
+To paint directly on an adjustment or apply its mask permanently, choose Layer → Rasterize Layer first. This captures the correction as pixels. Later changes to the layers below no longer update it. Undo restores the live adjustment.
+
 Select a filter under its layer. In Properties, adjust its blend mode and opacity, then choose Apply. Use the arrows to move a filter up or down. Paint Filter Mask opens a separate tab for the entire stack. Paint black to hide, white to reveal or gray to soften. Press ⌘S, then save the parent project. From Selection replaces the filter mask with the current selection.
+
+Rasterize Layer bakes visible filters through their shared filter mask. It keeps the layer mask and clipping separate, so releasing clipping can still reveal hidden pixels. If you keep disabled filters, the shared filter mask stays with them.
 
 Open Levels with ⌘L or choose Layer → New Adjustment Layer → Levels. Set the black and white points from 0 to 255. Gamma changes the midtones. Choose Red, Green or Blue to adjust a single channel. Reset changes only the selected channel. Existing projects using the older Levels filter keep their original controls.
 
@@ -629,7 +639,7 @@ Every GEGL filter applied from the Filter menu or Properties Quick-Effects grid 
 
 **Protect a silhouette while recoloring it, or pin artwork in place while editing its pixels.**
 
-Select one or more layers. Enable Alpha to preserve transparency as you paint. If it is unavailable, check that the selected layers have an alpha channel. Try a broad stroke across an edge to see the effect.
+Select one or more layers. Enable Alpha to preserve transparency as you paint. If it is unavailable, check that the selected layers have an alpha channel. Try a broad stroke across an edge to see the effect. Turn Alpha off before erasing, clearing, cutting, or moving selected pixels. You can still copy pixels or edit an unlocked layer mask.
 
 Enable Position to prevent movement. The locks work independently. Turn Position off before moving the layer again.
 
@@ -666,6 +676,8 @@ Select the source layer and choose Copy Layer Mask. Select the destination and c
 
 You can also drag a mask thumbnail to move it. Option-drag on Mac or Alt-drag on Windows and Linux to copy it. Check the destination before confirming replacement of an existing mask.
 
+Masks stay aligned to the canvas. A disabled mask stays disabled. Layers with the same size and position keep editable Density and Feather settings. When the bounds differ, the visible mask pixels are clipped or padded with black and become the new starting point.
+
 <a id="layers-here"></a>
 ### Layers Here · `Shift+F10`
 
@@ -686,6 +698,8 @@ For keyboard access, press Shift+F10. The menu uses the pointer position or the 
 
 Select a layer with a pixel mask. Lower Density to reveal some of the hidden artwork. Increase Feather to soften the transition in pixels. Apply the settings, then reopen the dialog to fine-tune them.
 
+On a Smart Object or fill layer, edit the mask without unlocking the artwork. Each Smart Object instance can have its own mask. To apply a mask permanently to generated pixels, rasterize the layer first.
+
 XCF retains the unmodified source for editable masks up to 64 MiB. To paint on that original, reset to 100% density and zero feather and apply first. Painting directly on an adjusted mask makes the painted result the new starting point. The controls reopen at 100% and zero so the adjustment is not applied twice.
 
 ---
@@ -703,6 +717,8 @@ XCF retains the unmodified source for editable masks up to 64 MiB. To paint on t
 **Brush, Pencil, Eraser, Clone Stamp, Healing, Dodge/Burn, Smudge, Bucket, Gradient, Shapes, Eyedropper, and Pen.**
 
 NeuralChroma ships a full raster & vector toolkit with standard single-letter shortcuts: Brush (B), Eraser (E), Pencil, Clone Stamp (S — Option-click anywhere to set the clone source reticle), Healing Brush (J), Dodge/Burn (O), Smudge, Paint Bucket (G, with Tolerance & Sample Merged), Gradient (Linear, Radial, Bilinear, Conical), First-Class Editable Shapes (U — Rectangle, Rounded Rectangle, Ellipse, Line, Arrow, Star/Polygon with live fill/stroke/corner radius), Pen/Vector Path (P — convert paths to selections or stroke them cleanly), and Eyedropper (I).
+
+Use the Vector Shape controls to change colors, outlines, and geometry. Painting, cutting, or moving pixels directly on a shape converts it to a raster layer. Undo that edit to restore the shape controls. Paint on a separate layer or edit the mask to keep the shape editable.
 
 Press [ and ] to shrink or grow brush diameter instantly, X to swap Foreground/Background colors, and D to reset colors to pure Black & White. Click the foreground color swatch to open the Studio Color Picker with interactive HSV/HSL wheel, Hex/RGB/CMYK readouts, harmony swatches, and recent color history.
 
@@ -849,7 +865,7 @@ Open Filter → Camera RAW & Develop Studio for a unified Lightroom-style photog
 
 **Load cinema .cube LUTs, grade Lift/Gamma/Gain wheels, browse live look thumbnails, or match any reference photo.**
 
-Load industry-standard 3D .cube LUT files (or choose built-in cinema looks like Portra Warm, Teal & Orange, Fuji Velvia, and Noir Silver) via Filter → 3D LUT Color Grade (.cube)… with adjustable mix intensity.
+Choose Filter → 3D LUT Color Grade (.cube)… to load a 3D .cube file or try a preset. Adjust the strength and use a new layer to keep the original pixels. The reader honors DOMAIN_MIN and DOMAIN_MAX or LUT_3D_INPUT_RANGE. Each table needs exactly one RGB row per grid point.
 
 Colorists coming from DaVinci Resolve will feel right at home in Filter → 3-Way Color Grading Wheels (Lift/Shadows, Gamma/Midtones, Gain/Highlights) and the Visual Look Presets Strip showing live mini-previews of your active layer.
 
@@ -1068,13 +1084,13 @@ Non-Destructive AI Layers: every generated or edited AI layer receives a glowing
 *AI & MCP Studio — Connected Scenario, Magnific, and Hedra servers with automatic schema forms and the Canvas Source Binder (Full Canvas, Active Layer, Selection Crop, Selection Mask).*
 
 <a id="inline-generative-fill-and-live-sketch"></a>
-### Inline Generative Fill (⇧⌘G), Live AI Sketch & Local ComfyUI Repair · `⇧⌘G`
+### Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair · `⌘/`
 
-**Menu:** `Filter → Inline Generative Fill… (⇧⌘G) · Live AI Sketch · Local ComfyUI Repair…`
+**Menu:** `Filter → Inline Generative Fill… (⌘/) · Live AI Sketch · Local ComfyUI Repair…`
 
 **Prompt directly inside any selection on canvas, preview live progress, Keep or discard in one click, or run 100% offline ComfyUI.**
 
-Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⇧⌘G (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.
+Draw a selection around anything you want to change (eyes, jacket, sky, signage) and press ⌘/ (or click Generative Fill on the Selection Action Bar). Type a plain-English edit (e.g. 'turn the sky into golden northern lights' or 'matte emerald racing paint'), pick any connected MCP tool/model, and click Fill.
 
 NeuralChroma automatically exports the cropped context + exact alpha mask, runs the MCP job asynchronously with live step-by-step progress (so you can keep editing or switch tabs), fits the output to the exact selection pixel dimensions, and inserts it live as a masked non-destructive layer with one-click Keep, Open as New Doc, Retry, or Discard buttons.
 
@@ -1252,7 +1268,7 @@ Check the proposed names and choose a destination folder. The export uses 1× sc
 
 Activate the Crop Tool (`C`) and drag any corner or edge handle beyond the existing document boundaries. The crop frame immediately transforms into a luminous violet `✦ EXPAND · W × H px` overlay highlighting the newly added border zone.
 
-The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using NeuralChroma's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⇧⌘G`) so any connected MCP model can paint creative new scenery.
+The bottom contextual Crop Bar presents two one-click expansion engines: (1) Expand Offline (Rust) — resizes the canvas and synthesizes matching texture seamlessly across every newly expanded edge using NeuralChroma's pure-Rust multi-scale PatchMatch engine (100% offline, instant, zero API fees across macOS, Linux, and Windows), or (2) Expand + MCP AI… — resizes the canvas, selects only the expanded border with subtle seam overlap, and opens Inline Generative Fill (`⌘/`) so any connected MCP model can paint creative new scenery.
 
 1. Press C to select the Crop Tool and optionally pick an aspect preset (16:9, 4:3, 1:1).
 2. Drag handles outside the image edges until the luminous violet ✦ EXPAND badge shows your target dimensions.
@@ -1356,7 +1372,7 @@ Open Filter → Brand Kit, Design Tokens & AI Style-Lock… to maintain multiple
 
 Store named color tokens (click any swatch to load it immediately as your active brush/shape color) and author an AI Style Prompt Lock capturing your brand's exact lighting, camera aesthetic, color harmony, and art direction.
 
-When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and NeuralChroma automatically appends your brand style guardrails to every Inline Generative Fill (`⇧⌘G`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns.
+When Style Lock ON is toggled, a golden `🔒 Brand Style Lock ON` indicator stays visible on the studio canvas and NeuralChroma automatically appends your brand style guardrails to every Inline Generative Fill (`⌘/`) and Vision-LLM Art Director (`⇧⌘P`) prompt — guaranteeing cohesive visual campaigns.
 
 ![NeuralChroma Brand Kit dialog showing Nordic Studio Editorial swatches and the AI Style Prompt Lock textarea.](images/24-brand-kit-tokens.jpg)
 *Brand Kit & AI Style-Lock Drawer — Manage brand color tokens and toggle active AI Style Prompt Locking across Generative Fill and Vision Copilot.*
@@ -1551,6 +1567,8 @@ Conversion needs 8-bit non-linear precision and ungrouped layers. Work on a copy
 
 XCF keeps one cached payload for identical sources in the document. Each distinct native XCF source can occupy up to 128 MiB, including a linked photo. The cached size can exceed the compressed original. If it is too large, use a smaller source or flatten a copy.
 
+Each instance keeps its own placement, including flips and quarter turns, when the source changes. If you edit a duplicate project and copy its changed artwork back, the two versions stay independent. Shared instances copied together still update together.
+
 For external artwork, use File → Place Linked Asset or the Asset Library. For a Smart Object, use Linked Smart Object to choose or refresh its source manually. If the original is offline, Embed cached contents for all instances keeps the last stored version and removes the link.
 
 1. Select a layer or adjacent layers in the same group and choose Convert to Smart Object.
@@ -1564,6 +1582,10 @@ For external artwork, use File → Place Linked Asset or the Asset Library. For 
 **Menu:** `File → Asset Library & Project Package`
 
 **Collect the artwork and selected originals, then use the manifest to relink files after moving the folder.**
+
+Place Linked Asset keeps a connection to the source file. Flips, quarter turns and scaling keep the link. If the file goes missing, XCF shows the saved pixels. Choose Relink in Properties to restore the connection and keep your placement.
+
+To edit the pixels directly, choose Rasterize Layer from the layer’s context menu. Later changes to the original file no longer affect that layer. Undo restores the link.
 
 The library remembers up to 256 local image paths. Add Solstice - Blue.png, choose Place linked and check the link in the library. Resolve missing originals before packaging.
 
@@ -1878,7 +1900,7 @@ NeuralChroma deliberately replaces opaque internal GIMP engineering jargon (like
 | — | Camera Raw Filter | Camera RAW & Develop Studio (Filter Menu) |
 | — | Content-Aware Fill (⇧⌫) | Content-Aware Fill — Offline Rust PatchMatch (⇧⌫) |
 | — | Blending Options → Blend If | Channels, CMYK Prepress & Blend-If Studio (Filter Menu) |
-| — | Generative Fill | Inline Generative Fill via ANY MCP Server (⇧⌘G) |
+| — | Generative Fill | Inline Generative Fill via ANY MCP Server (⌘/) |
 
 <a id="never-get-stuck-troubleshooting"></a>
 ### Never Get Stuck: Instant Troubleshooting Matrix
@@ -2074,7 +2096,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 - **[Gaussian Blur, Motion Blur & High Pass](#adjustment-layers-styles-and-live-filters)** — Live non-destructive optical blur and sharpening filters
 - **[GEGL Non-Destructive Filter Stack](#adjustment-layers-styles-and-live-filters)** — Editable filter pills attached to every layer
 - **[Gemini Vision-LLM Art Director](#vision-llm-copilot-variants-and-voice)** (`⇧⌘P`) — Google Gemini 2.5 Pro/Flash multimodal canvas critique and planning
-- **[Generative Fill (Inline Selection AI)](#inline-generative-fill-and-live-sketch)** (`⇧⌘G`) — Prompt any connected MCP model inline inside active selections
+- **[Generative Fill (Inline Selection AI)](#inline-generative-fill-and-live-sketch)** (`⌘/`) — Prompt any connected MCP model inline inside active selections
 - **[GIF89a Pure-Rust Animated Export](#animation-and-motion-timeline)** — Zero-dependency LZW looping animated GIF encoder on all OSes
 - **[GIMP 3.2.8 Core & GPL-3.0-or-later](#about-neuralchroma-origin)** — Full XCF fidelity and GPLv3 licensing compliance
 - **[GPU Safe Mode (Solid Panels)](#studio-ui-anatomy)** — Persisted Workspace toggle disabling glass blur for rock-solid Windows 10/11 & NVIDIA RTX rendering

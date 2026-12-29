@@ -654,6 +654,188 @@ def check_smart_placement(client: Client, td: Path) -> None:
     call("smart.link",objectId=obj["id"],version=obj["version"],path=path,error="STALE_REVISION")
     call("history.undo")
     assert "linkedFile" not in client.state["layers"][0]["smartObject"]
+    call("layer.flip", layerId=layer, direction="vertical")
+    assert client.state["layers"][0]["smartObject"]["quad"] == [0.2, 1, 0.8, 1, 1, 0, 0, 0]
+    call("smart.resize", layerId=layer, width=100, height=80,
+         quad=[0, 0, 1, 1, 1, 0, 0, 1], error="INVALID_ARGUMENT")
+    call("document.close")
+
+
+def check_divergent_smart_copies(client: Client, td: Path) -> None:
+    """A project copied back after independent edits must still allow both saves."""
+    call = client.call
+
+    def recolor(item, color):
+        parent = client.state
+        meta = item["smartObject"]
+        child = call("document.openSmart", layerId=item["id"])["snapshot"]
+        call("layer.fill", layerId=child["layers"][0]["id"], colorHex=color)
+        child = client.state
+        client.state = parent
+        result = call("smart.apply", objectId=meta["id"], version=meta["version"],
+                      sourceDocument=child["document"], sourceRevision=child["revision"],
+                      sourceIncarnation=child["incarnation"])
+        parent = client.state
+        client.state = child
+        call("document.close")
+        client.state = parent
+        return result["instances"]
+
+    base = call("document.create", width=48, height=32, background="white")["snapshot"]["layers"][0]
+    call("smart.convert", layerIds=[base["id"]])
+    original = client.state
+    original_meta = original["layers"][0]["smartObject"]
+    branch = call("document.duplicate")["snapshot"]
+    assert recolor(branch["layers"][0], "#ff0000") == 1
+    first = client.state["layers"][0]["id"]
+    second = call("layer.duplicate", layerId=first)["layerId"]
+    group = call("layer.create", kind="group", name="New design")["layerId"]
+    call("layer.reorder", layerId=second, parentId=group, position=0)
+    branch = client.state
+    client.state = original
+    call("layer.copyFromDocument", sourceDocument=branch["document"], sourceIncarnation=branch["incarnation"],
+         sourceRevision=branch["revision"], layerIds=[group, first])
+    copied = client.state
+    client.state = branch
+    call("document.close")
+    client.state = copied
+    new_id = copied["layers"][0]["children"][0]["smartObject"]["id"]
+    assert new_id != original_meta["id"] and copied["layers"][1]["smartObject"]["id"] == new_id
+    assert copied["layers"][2]["smartObject"] == original_meta
+    call("history.undo")
+    assert client.state["layers"] == original["layers"]
+    call("history.redo")
+    assert client.state["layers"] == copied["layers"]
+    assert recolor(client.state["layers"][1], "#0000ff") == 2
+    assert client.state["layers"][2]["smartObject"] == original_meta
+    assert client.projection()[:4] == bytes.fromhex("0000ffff")
+
+    # Recreate the old on-disk collision by replacing only the two instance IDs.
+    path = td / "divergent-sources.xcf"
+    call("document.save", destPath=str(path))
+    call("document.close")
+    saved = path.read_bytes()
+    assert saved.count(new_id.encode()) == 2
+    path.write_bytes(saved.replace(new_id.encode(), original_meta["id"].encode()))
+    state = call("document.open", path=str(path))["snapshot"]
+    assert not state["dirty"] and not state["history"]["canUndo"]
+    assert recolor(state["layers"][2], "#00ff00") == 1
+    assert recolor(client.state["layers"][1], "#ff00ff") == 2
+    call("document.close")
+
+
+def check_preview_masks(client: Client, td: Path) -> None:
+    """Preview pixels stay locked while their own layer masks remain editable."""
+    call = client.call
+    call("document.create", width=40, height=32, background="white")
+    base = client.state["layers"][0]["id"]
+    smart = call("smart.convert", layerIds=[base])["layerId"]
+    call("mask.add", layerId=smart, init="white")
+    call("layer.fill", layerId=smart, component="mask", colorHex="#000000")
+    assert client.pixel(4, 4)[3] == 0
+    call("mask.properties", layerId=smart, density=60, feather=0)
+    assert client.pixel(4, 4)[3] == 102
+    solid = dict(kind="solid", color="#116633", color2="#ffffff", style="linear",
+                 angle=0, scale=100, pattern="checker")
+    fill = call("layer.fillSource", action="create", config=solid)["layerId"]
+    call("mask.transfer", sourceLayerId=smart, layerId=fill, move=False, replace=False)
+    call("mask.properties", layerId=fill, density=100, feather=0)
+    assert client.pixel(4, 4)[3] == 102
+    for layer in [smart, fill]:
+        before = client.state
+        call("mask.delete", layerId=layer, apply=True, error="TARGET_LOCKED")
+        call("layer.fill", layerId=layer, colorHex="#000000", error="TARGET_LOCKED")
+        assert call("document.snapshot")["snapshot"] == before
+    call("layer.setLockContent", layerId=smart, component="mask", locked=True)
+    transfer = dict(sourceLayerId=fill, layerId=smart, move=True, replace=True)
+    call("mask.transfer", **transfer, error="INVALID_TARGET")
+    call("layer.setLockContent", layerId=smart, component="mask", locked=False)
+    call("mask.transfer", **transfer)
+    assert not client.state["layers"][0]["hasMask"]
+    call("history.undo")
+    path = str(td / "preview-masks.xcf")
+    call("document.save", destPath=path)
+    call("document.close")
+    parent = call("document.open", path=path)["snapshot"]
+    obj = parent["layers"][1]
+    meta = obj["smartObject"]
+    source = call("document.openSmart", layerId=obj["id"])["snapshot"]
+    call("layer.fill", layerId=source["layers"][0]["id"], colorHex="#0022ff")
+    call("mask.add", layerId=source["layers"][0]["id"], init="white")
+    call("mask.setShow", layerId=source["layers"][0]["id"], show=True)
+    assert client.pixel(4, 4) == bytes([255, 255, 255, 255])
+    child = client.state
+    client.state = parent
+    call("smart.apply", objectId=meta["id"], version=meta["version"], sourceDocument=child["document"],
+         sourceRevision=child["revision"], sourceIncarnation=child["incarnation"])
+    assert client.pixel(4, 4) == bytes([0, 34, 255, 102])
+    call("history.undo")
+    assert client.pixel(4, 4) == bytes([255, 255, 255, 102])
+    call("document.close")
+    client.state = child
+    assert call("document.snapshot")["snapshot"]["layers"][0]["showMask"]
+    assert client.pixel(4, 4) == bytes([255, 255, 255, 255])
+    call("document.close")
+
+
+def check_smart_orientation(client: Client, td: Path) -> None:
+    """Turns survive source updates, including a mirrored, scaled instance in a group."""
+    call = client.call
+    call("document.create", width=75, height=50, background="white")
+    base = client.state["layers"][0]["id"]
+    stroke = call("paint.begin", layerId=base, component="layer", tool="brush",
+                  colorHex="#ff0000", brushSize=15, hardness=1, pressureToOpacity=False,
+                  coords=dict(x=11, y=10, pressure=1))["strokeId"]
+    call("paint.commit", strokeId=stroke)
+    layer = call("smart.convert", layerIds=[base])["layerId"]
+    copy = call("layer.duplicate", layerId=layer)["layerId"]
+    group = call("layer.create", kind="group", name="Shared artwork")["layerId"]
+    call("layer.reorder", layerId=copy, parentId=group, position=0)
+    size = dict(layerId=copy, width=36, height=21, offsetX=35, offsetY=21)
+    call("smart.resize", **size)
+    call("layer.setLockContent", layerId=group, component="layer", locked=True)
+    call("layer.flip", layerId=copy, direction="horizontal", error="TARGET_LOCKED")
+    call("smart.resize", layerId=copy, width=30, height=20, error="TARGET_LOCKED")
+    call("layer.setLockContent", layerId=group, component="layer", locked=False)
+    call("layer.properties", layerId=copy, property="position", locked=True)
+    call("layer.rotate90", layerId=group, direction="cw", error="TARGET_LOCKED")
+    call("layer.properties", layerId=copy, property="position", locked=False)
+    initial = client.projection()
+    call("layer.flip", layerId=group, direction="horizontal")
+    mirrored = client.projection()
+    assert mirrored != initial
+    call("history.undo")
+    before = client.state
+    assert client.projection() == initial
+    for args in ({}, {"quad": [0, 0, 1, 0, 1, 1, 0, 1]}):
+        call("smart.resize", **size, **args)
+        assert client.state == before
+    call("history.redo")
+    assert client.projection() == mirrored
+    call("image.rotate90", direction="cw")
+    turned = client.projection()
+    call("history.undo")
+    assert client.projection() == mirrored
+    call("history.redo")
+    path = str(td / "turned-objects.xcf")
+    call("document.save", destPath=path)
+    call("document.close")
+    parent = call("document.open", path=path)["snapshot"]
+    a = parent["layers"][0]["children"][0]
+    b = parent["layers"][1]
+    assert a["smartObject"]["quad"] == [1, 1, 1, 0, 0, 0, 0, 1]
+    assert b["smartObject"]["quad"] == [1, 0, 1, 1, 0, 1, 0, 0]
+    assert client.projection() == turned
+    child = call("document.openSmart", layerId=a["id"])["snapshot"]
+    client.state = parent
+    meta = a["smartObject"]
+    result = call("smart.apply", objectId=meta["id"], version=meta["version"],
+                  sourceDocument=child["document"], sourceRevision=child["revision"],
+                  sourceIncarnation=child["incarnation"])
+    assert result["instances"] == 2
+    assert client.projection() == turned
+    call("document.close")
+    client.state = child
     call("document.close")
 
 
@@ -767,6 +949,33 @@ def check_artboard_parent_lock(client: Client) -> None:
     call("document.close")
 
 
+def check_emoji_layout(client: Client, td: Path) -> None:
+    call = client.call
+    for cluster in ["✈️", "🧑‍🎨", "👍🏽", "🇵🇹", "1️⃣"]:
+        call("document.create", width=240, height=100, background="transparent")
+        text = "A" + cluster + "Z"
+        after = 1 + len(cluster)
+        last = dict(start=after, end=after + 1, colorHex="#009944", underline=True)
+        full = [dict(start=1, end=after, fontSize=32, bold=True), last]
+        split = [dict(start=1, end=2, fontSize=32, bold=True),
+                 dict(start=2, end=after, fontSize=18, italic=True), last]
+        layer = call("text.create", x=4, y=5, content=text, fontSize=27, styleRuns=full)["layerId"]
+        original = client.projection()
+        call("text.update", layerId=layer, content=text, styleRuns=split)
+        assert client.projection() == original, cluster
+        call("history.undo")
+        assert client.state["layers"][0]["text"]["styleRuns"] == full
+        call("history.redo")
+        path = str(td / "emoji.xcf")
+        call("document.save", destPath=path)
+        call("document.close")
+        call("document.open", path=path)
+        info = client.state["layers"][0]["text"]
+        assert info["content"] == text and info["styleRuns"] == split
+        assert client.projection() == original
+        call("document.close")
+
+
 def check_inline_type(client: Client, td: Path) -> None:
     call = client.call
     call("document.create",width=300,height=180,background="white")
@@ -786,6 +995,25 @@ def check_inline_type(client: Client, td: Path) -> None:
     call("document.close")
     call("document.open",path=project)
     assert info()["styleRuns"]==style and info()["content"]==content
+    layer = client.state["layers"][0]["id"]
+    call("text.update", layerId=layer, letterSpacing=1.25, clearMarkup=False)
+    assert info()["styleRuns"] == style
+    call("text.update", layerId=layer, content="Aé!🌤 & Blue", clearMarkup=False)
+    assert info()["styleRuns"] == [dict(style[0], end=3), dict(style[1], start=7, end=11)]
+    call("history.undo")
+    before = client.state
+    call("text.update", layerId=layer, content=content, clearMarkup=False)
+    assert client.state == before
+    call("history.redo")
+    call("text.update", layerId=layer, styleRuns=[])
+    assert not info()["hasMarkup"] and info()["content"] == "Aé!🌤 & Blue"
+    call("text.replace", edits=[
+        dict(layerId=layer, content="Old title", styleRuns=[dict(start=0, end=3, italic=True)]),
+        dict(layerId=layer, content="<New> title", clearMarkup=False),
+    ])
+    assert info()["styleRuns"] == [dict(start=0, end=5, italic=True)]
+    call("history.undo")
+    assert info()["content"] == "Aé!🌤 & Blue" and not info()["hasMarkup"]
     call("document.close")
 
 
@@ -913,6 +1141,7 @@ def check_production_tools(client: Client, td: Path) -> None:
     check_compound_mask(client, td)
     check_stylus(client, td)
     check_inline_type(client, td)
+    check_emoji_layout(client, td)
     check_artboard_parent_lock(client)
     check_dynamic_tips(client)
     check_rgb_paint(client)
@@ -929,6 +1158,8 @@ def check_production_tools(client: Client, td: Path) -> None:
     check_ink_proof(client)
     check_plate_paint(client)
     check_smart_placement(client, td)
+    check_smart_orientation(client, td)
+    check_divergent_smart_copies(client, td)
 
 
 def check_layer_comps(client: Client, td: Path) -> None:
@@ -980,6 +1211,99 @@ def check_layer_comps(client: Client, td: Path) -> None:
     call("document.close")
 
 
+def check_comp_history_and_canvas(client: Client, td: Path) -> None:
+    call = client.call
+    call("document.create", width=100, height=80, background="transparent")
+    layer = call("layer.create", name="Title", fill="white")["layerId"]
+    gesture = call("opacity.begin", layerId=layer)["gestureId"]
+    call("opacity.update", gestureId=gesture, opacity=0.55)
+    call("opacity.commit", gestureId=gesture)
+    call("layer.translate", layerId=layer, dx=10, dy=8)
+    left = call("document.layerComp", action="create", name="Left")["compId"]
+    visibility = call("document.layerComp", action="create", name="Show",
+                      position=False, appearance=False)["compId"]
+    call("layer.translate", layerId=layer, dx=20, dy=0)
+    right = call("document.layerComp", action="create", name="Right")["compId"]
+    call("image.rotate90", direction="cw")
+    turned = client.projection()
+    call("history.undo")
+    before = client.state
+    for comp, action, args in ((right, "apply", {}), (right, "update", {}),
+                               (right, "rename", {"name": "Right"}), (visibility, "update", {})):
+        response = call("document.layerComp", action=action, compId=comp, **args)
+        assert response["compId"] == comp and client.state == before
+    call("history.redo")
+    assert client.projection() == turned
+    call("image.scale", width=160, height=200)
+    call("image.crop", x=5, y=6, width=142, height=180, deletePixels=False)
+    call("image.resizeCanvas", width=166, height=197, offsetX=9, offsetY=8)
+    saved = str(td / "layouts.xcf")
+    call("document.save", destPath=saved)
+    call("document.close")
+    call("document.open", path=saved)
+    before = client.state
+    call("document.layerComp", action="apply", compId=right)
+    call("document.layerComp", action="update", compId=right)
+    assert client.state == before and not before["dirty"]
+    assert before["layers"][0]["offsetY"] == 62
+    call("document.layerComp", action="apply", compId=left)
+    assert client.state["layers"][0]["offsetY"] == 22
+    assert client.state["history"]["undoDepth"] == 1
+    call("history.undo")
+    assert client.state["layers"][0]["offsetY"] == 62
+    call("layer.delete", layerId=before["layers"][0]["id"])
+    before = client.state
+    result = call("document.layerComp", action="apply", compId=left)
+    assert result["missingLayers"] == 1 and client.state == before
+    call("document.close")
+
+
+def check_fill_transforms(client: Client, td: Path) -> None:
+    call = client.call
+    for kind, command, transform in (
+        ("gradient", "image.flip", dict(direction="horizontal")),
+        ("pattern", "layer.rotate90", dict(direction="cw")),
+        ("pattern", "image.scale", dict(width=87, height=32, interpolation="linear")),
+    ):
+        call("document.create", width=56, height=41, background="transparent")
+        config = dict(kind=kind, color="#770099", color2="#f07332", style="linear",
+                      angle=24, scale=100, pattern="stripes")
+        layer = call("layer.fillSource", action="create", config=config)["layerId"]
+        if command.startswith("layer."):
+            transform["layerId"] = layer
+        # A color change before and after a transform must put identical
+        # pixels on the canvas, even after reopening the project.
+        call("layer.fillSource", action="edit", layerId=layer, config=dict(config, color="#aa1199"))
+        call(command, **transform)
+        expected = client.projection()
+        call("history.undo")
+        call("history.undo")
+        call(command, **transform)
+        original = client.projection()
+        path = str(td / "turned-fill.xcf")
+        call("document.save", destPath=path)
+        call("document.close")
+        call("document.open", path=path)
+        info = client.state["layers"][0]
+        current = info["fillSource"]
+        assert "placement" not in current
+        if kind == "gradient":
+            assert current["angle"] == 156
+        call("layer.fillSource", action="edit", layerId=info["id"], config=dict(current, color="#aa1199"))
+        assert client.projection() == expected
+        call("history.undo")
+        before = client.state
+        call("layer.fillSource", action="edit", layerId=info["id"], config=current)
+        assert client.state == before and client.projection() == original
+        call("history.redo")
+        assert client.projection() == expected
+        if kind == "gradient":
+            call("layer.fillSource", action="edit", layerId=info["id"], config=dict(current, angle=90))
+            assert client.state["layers"][0]["fillSource"]["angle"] == 90
+            assert client.pixel(0, 0) == client.pixel(55, 0) != client.pixel(0, 40)
+        call("document.close")
+
+
 def check_editable_fill_layers(client: Client, td: Path) -> None:
     call = client.call
     call("document.create",width=21,height=15,background="transparent")
@@ -1020,6 +1344,11 @@ def check_editable_fill_layers(client: Client, td: Path) -> None:
     layer=l["id"]
     assert "rgba" not in l["fillSource"]["tile"] and l["hasMask"]
     assert call("layer.fillTile",layerId=layer)["rgba"]==raw
+    other = dict(pattern["tile"], rgba=base64.b64encode(bytes([0, 0, 255, 255] * 2)).decode())
+    call("layer.fillSource", action="edit", layerId=layer, config=dict(pattern, tile=other))
+    assert client.pixel(4, 2)[2] == 255
+    call("history.undo")
+    assert call("layer.fillTile", layerId=layer)["rgba"] == raw
     call("layer.fillSource",action="edit",layerId=layer,config=dict(pattern,scale=200))
     assert client.pixel(4,3)[0]==255 and client.pixel(5,3)[0]==255
     assert client.pixel(0,0)[3]==0
@@ -1299,9 +1628,218 @@ def check_rgb_effects(client: Client, td: Path) -> None:
     call("document.close")
 
 
+def check_lut_edits(client: Client, td: Path) -> None:
+    call = client.call
+    base = call("document.create", width=257, height=129, background="#d9004d")["snapshot"]["layers"][0]["id"]
+    original = client.projection()
+    path = td / "colors.cube"
+    cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    args = dict(layerId=base, cubePath=str(path), asNewLayer=False)
+    for domain in ("DOMAIN_MIN 0 0 0\nDOMAIN_MAX 0.5 0.5 0.5", "LUT_3D_INPUT_RANGE 0 0.5"):
+        path.write_text(f'# Test range\nTITLE "Warm"\n{domain} # remap\n{cube}')
+        call("layer.applyLut", **args)
+        assert client.projection() == bytes.fromhex("ff009aff") * (257 * 129)
+        call("history.undo")
+        assert client.projection() == original
+    before = client.state
+    path.write_text(cube)
+    call("layer.applyLut", **args)
+    call("layer.applyLut", layerId=base, preset="noir-bw", strength=0, asNewLayer=False)
+    call("layer.applyLut", layerId=base, preset="unknown", error="INVALID_ARGUMENT")
+    for bad in (cube + "0 1 1\n", cube.replace("1 0 0", "1 nan 0"), cube.replace("SIZE 2", "SIZE 2x"),
+                "DOMAIN_MAX 0 0 0\n" + cube, cube.replace("0 1 0\n", "")):
+        path.write_text(bad)
+        call("layer.applyLut", **args, error="INVALID_ARGUMENT")
+    assert call("document.snapshot")["snapshot"] == before
+    call("history.redo")
+    assert client.pixel(256, 128).hex() == "ff009aff"
+    call("document.close")
+
+
+def check_merge_effects(client: Client, td: Path) -> None:
+    call = client.call
+    for command in ("layer.mergeDown", "layer.mergeVisible", "image.flatten"):
+        base = call("document.create", width=48, height=32, background="white")["snapshot"]["layers"][0]["id"]
+        call("layer.setVisibility", layerId=base, visible=False)
+        before = client.state
+        call("layer.mergeVisible", discardInvisible=True, error="INVALID_TARGET")
+        assert call("document.snapshot")["snapshot"] == before
+        call("history.undo")
+        call("select.rect", x=3, y=4, width=11, height=12)
+        call("filter.mask", layerId=base, action="selection")
+        call("select.clear")
+        call("filter.applyStack", layerId=base, filters=[
+            dict(operation="gegl:invert-gamma", properties={}),
+            dict(operation="gegl:invert-gamma", properties={}, visible=False),
+        ])
+        adjustment = call("layer.addAdjustment", kind="invert", afterLayerId=base)["layerId"]
+        call("select.rect", x=0, y=0, width=8, height=8)
+        original = client.state
+        pixels = client.projection()
+        assert client.pixel(4, 5)[0] == 255 and client.pixel(21, 10)[0] == 0
+        call(command, **({"layerId": adjustment} if command == "layer.mergeDown" else {}))
+        result = client.state["layers"]
+        assert len(result) == 1 and not result[0].get("hasFilterMask") and not result[0]["filters"]
+        assert client.projection() == pixels and client.state["selection"] == original["selection"], command
+        call("history.undo")
+        assert client.state["layers"] == original["layers"] and client.projection() == pixels
+        call("history.redo")
+        assert client.projection() == pixels and client.state["layers"] == result
+        call("history.undo")
+        dest = str(td / f"{command}-undo.xcf")
+        call("document.save", destPath=dest)
+        call("document.close")
+        call("document.open", path=dest)
+        assert client.projection() == pixels and len(client.state["layers"][1]["filters"]) == 2
+        call("document.close")
+
+    call("document.create", width=48, height=32, background="white")
+    group = call("layer.create", name="Folder", kind="group")["layerId"]
+    call("layer.create", name="Child", fill="white", parentId=group)
+    call("filter.applyStack", layerId=group, filters=[
+        dict(operation="gegl:invert-gamma", properties={}, visible=False)])
+    before = client.state
+    call("layer.rasterize", layerId=group)
+    assert not client.state["layers"][0]["filters"]
+    call("history.undo")
+    assert client.state["layers"] == before["layers"]
+    call("document.close")
+
+    # A pass-through group must never absorb unselected visible siblings.
+    base = call("document.create", width=48, height=32, background="#44ff55")["snapshot"]["layers"][0]["id"]
+    call("layer.setLockContent", layerId=base, component="layer", locked=True)
+    hidden = call("layer.create", name="Hidden", fill="white")["layerId"]
+    call("layer.setVisibility", layerId=hidden, visible=False)
+    group = call("layer.create", name="Group", kind="group")["layerId"]
+    child = call("layer.create", name="Child", fill="white", parentId=group)["layerId"]
+    call("layer.fill", layerId=child, colorHex="#ff7722")
+    call("layer.setMode", layerId=child, mode="multiply")
+    call("layer.setMode", layerId=group, mode="pass-through")
+    before, pixels = client.state, client.projection()
+    call("layer.rasterize", layerId=group)
+    assert client.state["layers"][1:] == before["layers"][1:] and client.projection() == pixels
+    call("history.undo")
+    assert client.state["layers"] == before["layers"] and client.projection() == pixels
+    call("layer.create", name="Mixed modes", fill="white", parentId=group)
+    call("layer.rename", layerId=group, name="Keep this redo")
+    call("history.undo")
+    before, pixels = client.state, client.projection()
+    for command in ("layer.mergeDown", "layer.rasterize", "layer.mergeSelected"):
+        args = dict(layerIds=[group]) if command == "layer.mergeSelected" else dict(layerId=group)
+        call(command, **args, error="INVALID_TARGET")
+        assert call("document.snapshot")["snapshot"] == before and client.projection() == pixels
+    call("history.redo")
+    assert client.state["layers"][0]["name"] == "Keep this redo"
+    call("document.close")
+
+
+def check_filter_mask_alignment(client: Client, td: Path) -> None:
+    call = client.call
+    layer = call("document.create", width=24, height=18, background="white")["snapshot"]["layers"][0]["id"]
+    call("select.rect", x=1, y=1, width=6, height=7)
+    call("filter.mask", layerId=layer, action="selection")
+    version = client.state["layers"][0]["filterMaskVersion"]
+    call("select.clear")
+    call("history.undo")
+    before = client.state
+    assert call("filter.mask", layerId=layer, action="selection")["version"] == version
+    assert client.state == before
+    call("history.redo")
+    call("filter.applyStack", layerId=layer, filters=[dict(operation="gegl:invert-gamma", properties={})])
+    original = client.projection()
+    for command, args, x, y, width, height in (
+        ("layer.flip", dict(layerId=layer, direction="horizontal"), 17, 1, 6, 7),
+        ("image.rotate90", dict(direction="cw"), 10, 1, 7, 6),
+        ("image.crop", dict(x=4, y=2, width=17, height=14, deletePixels=True), 0, 0, 3, 6),
+    ):
+        call(command, **args)
+        call("filter.mask", layerId=layer, action="invert", version=version, error="STALE_REVISION")
+        pixels = client.projection()
+        w = client.state["width"]
+        assert {(i % w, i // w) for i, value in enumerate(pixels[::4]) if value == 0} == {
+            (u, v) for v in range(y, y + height) for u in range(x, x + width)
+        }, command
+        call("history.undo")
+        assert client.projection() == original and client.state["layers"][0]["filterMaskVersion"] == version
+        call("history.redo")
+        assert client.projection() == pixels
+        call("history.undo")
+
+    call("image.scale", width=37, height=28, interpolation="linear")
+    pixels = client.projection()
+    parent = client.state
+    source = call("document.openFilterMask", layerId=layer)["snapshot"]
+    assert client.projection()[::4] == bytes(255 - v for v in pixels[::4])
+    client.state = parent
+    call("filter.mask", layerId=layer, action="contents", version=version,
+         sourceDocument=source["document"], sourceIncarnation=source["incarnation"],
+         sourceRevision=source["revision"])
+    assert client.state == parent
+    client.state = source
+    call("document.close")
+    client.state = parent
+
+    call("layer.translate", layerId=layer, dx=6, dy=3)
+    translated = client.projection()
+    call("layer.resizeToImage", layerId=layer)
+    assert client.projection() == translated
+    call("image.straighten", angle=17)
+    turned = client.projection()
+    call("history.undo")
+    assert client.projection() == translated
+    call("history.redo")
+    dest = str(td / "filter-mask.xcf")
+    call("document.save", destPath=dest)
+    call("document.close")
+    call("document.open", path=dest)
+    assert client.projection() == turned
+    call("document.close")
+
+
 def check_live_effects(client: Client, td: Path) -> None:
     """Probe live backdrop pixels, stack edits, mask contents and XCF persistence."""
     call = client.call
+    for kind, options in (
+        ("gradient-map", dict(startColor="#33aa55", endColor="#6688bb")),
+        ("invert", {}),
+        ("selective-color", dict(values=[100] + [0] * 35, relative=False)),
+    ):
+        base = call("document.create", width=32, height=17, background="#ff0044")["snapshot"]["layers"][0]["id"]
+        backdrop = client.projection()
+        adj = call("layer.addAdjustment", kind=kind, afterLayerId=base, **options)["layerId"]
+        pixels = client.projection()
+        assert pixels != backdrop
+        call("filter.mask", layerId=adj, action="invert")
+        assert client.projection() == backdrop
+        call("history.undo")
+        before = client.state
+        for command, params in (
+            ("layer.fill", dict(colorHex="#aa3344")),
+            ("paint.begin", dict(component="layer", tool="brush", brushSize=8, coords=dict(x=6, y=6, pressure=1))),
+            ("mask.delete", dict(apply=True)),
+            ("select.clearPixels", {}),
+            ("layer.applyLut", dict(asNewLayer=False, preset="noir-bw")),
+        ):
+            call(command, layerId=adj, error="INVALID_TARGET", **params)
+        if kind == "gradient-map":
+            call("layer.gradientMap", layerId=adj, startColor="#33AA55", endColor="#6688BB")
+        call("layer.addAdjustment", kind="invert", parentId=base, error="INVALID_TARGET")
+        assert call("document.snapshot")["snapshot"] == before
+        call("layer.fill", layerId=adj, component="mask", colorHex="#000000")
+        assert client.projection() == backdrop
+        call("history.undo")
+        call("layer.setVisibility", layerId=adj, visible=False)
+        call("layer.rasterize", layerId=adj)
+        frozen = client.state["layers"][0]
+        assert not frozen.get("adjustment") and not frozen["visible"] and frozen["hasMask"]
+        call("history.undo")
+        assert client.state["layers"][0]["adjustment"]["kind"] == kind
+        call("history.redo")
+        call("layer.setVisibility", layerId=adj, visible=True)
+        call("layer.fill", layerId=base, colorHex="#ffffaa")
+        assert client.projection() == pixels, kind
+        call("document.close")
+
     def pixel():
         return tuple(client.projection()[:4])
 
@@ -1736,6 +2274,31 @@ def check_masked_text(client: Client, directory: Path) -> None:
         return raw.read_bytes(), client.projection()
 
     previous = capture()
+    # These native transforms rasterize text. On undo, swapping out the
+    # transformed pixels must happen before regenerating the editable glyphs.
+    for command, args in (
+        ("image.flip", dict(direction="vertical")),
+        ("image.rotate90", dict(direction="cw")),
+        ("layer.flip", dict(layerId=layer, direction="horizontal")),
+        ("layer.rotate90", dict(layerId=layer, direction="ccw")),
+    ):
+        call(command, **args)
+        transformed = capture()
+        assert transformed != previous
+        for _ in range(2):
+            call("history.undo")
+            assert client.state["layers"][0]["kind"] == "text" and capture() == previous
+            call("history.redo")
+            assert capture() == transformed, command
+        call("history.undo")
+    call("mask.delete", layerId=layer, apply=True)
+    applied = client.projection()
+    call("history.undo")
+    assert client.state["layers"][0]["kind"] == "text" and capture() == previous
+    call("history.redo")
+    assert client.projection() == applied
+    call("history.undo")
+
     changes = [dict(colorHex="#3fe493"), dict(fontSize=17), dict(content="ÆStudio 42"),
                dict(letterSpacing=4, justify="right")]
     for edit in changes:
@@ -1750,6 +2313,121 @@ def check_masked_text(client: Client, directory: Path) -> None:
     assert capture() == previous
     call("history.jump", direction="redo", steps=len(changes))
     assert capture() == after
+    call("document.close")
+
+
+def check_shape_pixel_edits(client: Client, directory: Path) -> None:
+    call = client.call
+    call("document.create", width=116, height=90, background="transparent")
+    layer = call("shape.create", kind="rect", x=10, y=10, width=90, height=70,
+                 fillEnabled=True, fillHex="#2244aa", strokeEnabled=False)["layerId"]
+    call("select.rect", x=30, y=25, width=50, height=40)
+    call("layer.create", name="Return on redo")
+    call("history.undo")
+    before, original = client.state, client.projection()
+
+    def stroke(x, component="layer", replicas=None, cancel=False):
+        sid = call("paint.begin", layerId=layer, component=component, tool="brush",
+                   colorHex="#ff0000", brushSize=10, hardness=1, pressureToOpacity=False,
+                   coords=dict(x=x, y=40, pressure=1))["strokeId"]
+        if cancel:
+            call("paint.cancel", strokeId=sid)
+        else:
+            call("paint.commit", strokeId=sid, replicas=replicas or [])
+
+    stroke(50, cancel=True)
+    stroke(15)
+    stroke(15, replicas=[[dict(x=90, y=40, pressure=1)]])
+    assert client.state == before and client.projection() == original
+    stroke(15, replicas=[[dict(x=50, y=40, pressure=1)]])
+    painted = client.projection()
+    assert client.pixel(50, 40) == bytes([255, 0, 0, 255])
+    assert "shape" not in client.state["layers"][0]
+    call("shape.update", layerId=layer, strokeEnabled=True, error="INVALID_TARGET")
+    assert client.projection() == painted
+    call("history.undo")
+    assert client.state["layers"] == before["layers"] and client.projection() == original
+    call("history.redo")
+    assert "shape" not in client.state["layers"][0] and client.projection() == painted
+    call("history.undo")
+
+    call("mask.add", layerId=layer, init="white")
+    stroke(50, component="mask")
+    assert client.state["layers"][0]["shape"] == before["layers"][0]["shape"]
+    masked = client.projection()
+    call("mask.delete", layerId=layer, apply=True)
+    assert "shape" not in client.state["layers"][0] and client.projection() == masked
+    call("history.undo")
+    assert client.state["layers"][0]["hasMask"] and "shape" in client.state["layers"][0]
+    call("layer.rasterize", layerId=layer)
+    assert "shape" not in client.state["layers"][0] and client.projection() == masked
+    path = str(directory / "rasterized.xcf")
+    call("document.save", destPath=path)
+    call("document.close")
+    call("document.open", path=path)
+    assert "shape" not in client.state["layers"][0] and client.projection() == masked
+    call("document.close")
+
+
+def check_shape_transforms(client: Client, directory: Path) -> None:
+    """Changing only color must commute with shape placement, even after reopening."""
+    call = client.call
+    arrow = dict(kind="arrow", x1=24, y1=42, x2=186, y2=123, strokeEnabled=True, strokeWidth=6)
+    path = dict(kind="path", svgPath="M 22 19 C 42 111 89 10 128 98 L 80 130 Z")
+    box = dict(kind="rect", x=60, y=40, width=96, height=55)
+    recolor = dict(fillHex="#cc5577", strokeHex="#0044aa")
+    for geometry, command, options in [
+        (arrow, "image.rotate90", dict(direction="cw")),
+        (path, "layer.flip", dict(direction="vertical")),
+        (arrow, "layer.rotate", dict(angleDeg=19)),
+        (box, "image.scale", dict(width=120, height=96)),
+        (path, "layer.setTransform", dict(scaleX=1.2, scaleY=0.75, allowResample=True)),
+        (box, "layer.resizeToImage", {}),
+        (arrow, "image.crop", dict(x=26, y=20, width=92, height=94, deletePixels=True)),
+    ]:
+        call("document.create", width=240, height=192, background="white")
+        layer = call("shape.create", **geometry)["layerId"]
+        if command == "image.rotate90":
+            call("mask.add", layerId=layer, init="alpha")
+        if command.startswith("layer."):
+            options["layerId"] = layer
+        call("shape.update", layerId=layer, **recolor)
+        call(command, **options)
+        expected = client.projection()
+        call("history.undo")
+        call("history.undo")
+        call(command, **options)
+        before = client.projection()
+        assert before != expected, command
+        project = str(directory / "shape-placement.xcf")
+        call("document.save", destPath=project)
+        call("document.close")
+        layer = call("document.open", path=project)["snapshot"]["layers"][0]["id"]
+        call("shape.update", layerId=layer, **recolor)
+        assert client.projection() == expected, command
+        call("history.undo")
+        assert client.projection() == before
+        unchanged = client.state
+        call("shape.update", layerId=layer, fillHex=unchanged["layers"][0]["shape"]["fillHex"])
+        assert client.state == unchanged
+        call("history.redo")
+        assert client.projection() == expected
+        call("document.close")
+
+    call("document.create", width=240, height=192, background="white")
+    layer = call("shape.create", **box, fillHex="#ff0000")["layerId"]
+    call("image.flip", direction="horizontal")
+    call("shape.update", layerId=layer, strokeEnabled=True, strokeWidth=24, strokeHex="#0000ff")
+    assert client.pixel(76, 60) == bytes.fromhex("0000ffff")
+    call("shape.update", layerId=layer, x=13, y=19, width=44, height=37, strokeEnabled=False)
+    assert client.pixel(13, 19) == bytes.fromhex("ff0000ff")
+    assert client.pixel(57, 56) == bytes.fromhex("ffffffff")
+    call("layer.properties", layerId=layer, property="position", locked=True)
+    call("shape.update", layerId=layer, x=110, error="TARGET_LOCKED")
+    call("layer.setTransform", layerId=layer, scaleX=0.75, scaleY=0.75,
+         offsetX=5, allowResample=True, error="TARGET_LOCKED")
+    call("shape.update", layerId=layer, fillHex="#336699")
+    assert client.pixel(13, 19) == bytes.fromhex("336699ff")
     call("document.close")
 
 
@@ -2017,7 +2695,65 @@ def check_offset_transforms(client: Client) -> None:
 
 
 def check_clip_geometry(client: Client, directory: Path) -> None:
-    """The internal clip filter must follow size changes and their undo entries."""
+    call = client.call
+    call("document.create", width=48, height=32, background="white")
+    base = client.state["layers"][0]["id"]
+    call("layer.translate", layerId=base, dx=12, dy=0)
+    top = call("layer.create", name="Tint", fill="white")["layerId"]
+    call("layer.fill", layerId=top, colorHex="#ff2200")
+    call("layer.setMode", layerId=top, mode="normal-legacy")
+    before = client.state
+    call("layer.setClipping", layerId=top, clipped=True, error="INVALID_TARGET")
+    assert call("document.snapshot")["snapshot"] == before
+    call("layer.setMode", layerId=top, mode="normal")
+    call("layer.setClipping", layerId=top, clipped=True)
+    call("layer.setMode", layerId=top, mode="multiply")
+    call("history.undo")
+    before, pixels = client.state, client.projection()
+    assert client.pixel(4, 4)[3] == 0
+    call("layer.setClipping", layerId=top, clipped=True)
+    for preview in (True, False):
+        call("layer.setMode", layerId=base, layerIds=[base, top], mode="normal-legacy",
+             preview=preview, error="INVALID_ARGUMENT")
+        assert call("document.snapshot")["snapshot"] == before
+        assert client.projection() == pixels
+    call("history.redo")
+    assert client.state["layers"][0]["clipped"] and client.pixel(4, 4)[3] == 0
+    call("layer.setMode", layerId=top, mode="normal")
+    before = client.state
+    call("layer.rasterize", layerId=top)
+    assert client.state == before
+    call("layer.setClipping", layerId=top, clipped=False)
+    assert client.pixel(4, 4).hex() == "ff2200ff"
+    call("document.close")
+
+    # The filter mask controls which pixels are inverted. Clipping limits
+    # the resulting composite, even over a fully opaque background.
+    call("document.create", width=48, height=32, background="white")
+    base = call("layer.create", name="Base", fill="white")["layerId"]
+    call("layer.translate", layerId=base, dx=12, dy=0)
+    top = call("layer.create", name="Tint", fill="white")["layerId"]
+    call("layer.fill", layerId=top, colorHex="#ff2200")
+    call("layer.setClipping", layerId=top, clipped=True)
+    call("select.rect", x=3, y=4, width=20, height=21)
+    call("filter.mask", layerId=top, action="selection")
+    call("select.clear")
+    call("filter.applyStack", layerId=top, filters=[dict(operation="gegl:invert-gamma", properties={})])
+    call("select.rect", x=1, y=1, width=3, height=4)
+    selection, pixels = client.state["selection"], client.projection()
+    assert client.pixel(1, 2).hex() == client.pixel(5, 8).hex() == "ffffffff"
+    assert client.pixel(15, 8).hex() == "00ddffff" and client.pixel(33, 8).hex() == "ff2200ff"
+    for command in ("layer.rasterize", "history.undo", "history.redo"):
+        call(command, **({"layerId": top} if command == "layer.rasterize" else {}))
+        layer = client.state["layers"][0]
+        assert layer["clipped"] and bool(layer.get("hasFilterMask")) == (command == "history.undo")
+        assert bool(layer["filters"]) == (command == "history.undo")
+        assert client.state["selection"] == selection and client.projection() == pixels, command
+    call("layer.setClipping", layerId=top, clipped=False)
+    assert client.pixel(1, 2).hex() == "ff2200ff" and client.pixel(5, 8).hex() == "00ddffff"
+    call("document.close")
+
+    # Clipping must follow size changes and their undo entries.
     call = client.call
     base = call("document.create", width=64, height=255)["snapshot"]["layers"][0]["id"]
     call("layer.fill", layerId=base, colorHex="#0000ff")
@@ -2081,19 +2817,27 @@ def main() -> None:
                 client = Client(proc)
                 check_channel_blending(client, tmp_dir)
                 check_layer_comps(client, tmp_dir)
+                check_comp_history_and_canvas(client, tmp_dir)
                 check_production_tools(client, tmp_dir)
                 check_editable_fill_layers(client, tmp_dir)
+                check_fill_transforms(client, tmp_dir)
                 check_retouch(client, tmp_dir)
                 check_guided_selections(client, tmp_dir)
                 check_selection_channels(client, tmp_dir)
                 check_rgb_effects(client, tmp_dir)
+                check_lut_edits(client, tmp_dir)
+                check_merge_effects(client, tmp_dir)
+                check_filter_mask_alignment(client, tmp_dir)
                 check_live_effects(client, tmp_dir)
                 check_smart_objects(client, tmp_dir)
+                check_preview_masks(client, tmp_dir)
                 check_sampled_brush(client)
                 check_cancel_selected_paint(client)
                 check_offset_transforms(client)
                 check_clip_geometry(client, tmp_dir)
                 check_shape_edits(client, tmp_dir)
+                check_shape_transforms(client, tmp_dir)
+                check_shape_pixel_edits(client, tmp_dir)
                 check_masked_text(client, tmp_dir)
                 check_rotated_text(client, tmp_dir)
                 check_color_modes(client, tmp_dir)

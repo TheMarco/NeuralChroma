@@ -2,9 +2,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ExportLayers, type ToolsProps } from "../components/EverydayDialogs";
 import { SaveForWebDialog } from "../components/SaveForWebDialog";
 import { ColorTableDialog } from "../components/ColorTableDialog";
 import { SelectionOptionsDialog } from "../components/SelectionOptionsDialog";
+import { CanvasSizeDialog } from "../components/CanvasSizeDialog";
+import { ImageSizeDialog } from "../components/ImageSizeDialog";
+import type { DocumentSnapshot } from "../protocol";
 import { WorkflowDialog } from "../components/WorkflowDialog";
 import { ArtboardsDialog } from "../components/ArtboardsDialog";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -46,6 +50,78 @@ async function change(selector: string, value: string) {
 const click = (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
 const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(300); });
 const primary = () => container.querySelector<HTMLButtonElement>("button.btn-primary")!;
+
+it("keeps separate print resolutions until explicitly edited and preserves rejected canvas drafts", async () => {
+  const doc = { width: 1200, height: 900, resolutionX: 300, resolutionY: 150 } as DocumentSnapshot;
+  const resize = vi.fn().mockResolvedValueOnce("Document changed").mockResolvedValue(undefined);
+  await act(async () => root.render(<CanvasSizeDialog open doc={doc} onClose={close} onApply={resize} />));
+  expect(container.textContent).toContain("4.00 × 6.00 inches");
+  await change("#cs-w", "1300.5");
+  expect(primary().disabled).toBe(true);
+  await change("#cs-w", "1.3e3");
+  await click("button.btn-primary");
+  expect(resize).toHaveBeenCalledWith({
+    canvas: { width: 1300, height: 900, offsetX: 50, offsetY: 0 }, ppi: undefined,
+  });
+  expect(close).not.toHaveBeenCalled();
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Document changed");
+  await change("#cs-ppi", "150.25");
+  await click("button.btn-primary");
+  expect(resize).toHaveBeenLastCalledWith({
+    canvas: { width: 1300, height: 900, offsetX: 50, offsetY: 0 }, ppi: 150.25,
+  });
+  expect(close).toHaveBeenCalledTimes(1);
+});
+
+it("uses vertical resolution for physical image height, even on a square canvas", async () => {
+  const doc = { width: 1200, height: 1200, resolutionX: 300, resolutionY: 150 } as DocumentSnapshot;
+  const scale = vi.fn().mockResolvedValue(undefined);
+  await act(async () => root.render(<ImageSizeDialog open doc={doc} busy={false} onClose={close} onApply={scale} />));
+  await change('[aria-label="Image size unit"]', "in");
+  const sizes = container.querySelectorAll<HTMLInputElement>('input[type="number"]');
+  expect([...sizes].map(el => Number(el.value))).toEqual([4, 8]);
+  await click('[aria-label="Unlock aspect ratio"]');
+  await change('button[aria-label="Lock aspect ratio"] + label input', "6");
+  await click("button.btn-primary");
+  expect(scale).toHaveBeenCalledWith(1200, 900, "nohalo", false);
+});
+
+it("never submits a stale size or silently breaks a locked aspect ratio", async () => {
+  const doc = { width: 1000, height: 2000 } as DocumentSnapshot;
+  await act(async () => root.render(<ImageSizeDialog open doc={doc} busy={false} onClose={close} onApply={apply} />));
+  await change('input[type="number"]', "900");
+  expect(primary().disabled).toBe(false);
+  await change('input[type="number"]', "");
+  expect(primary().disabled).toBe(true);
+  await change('input[type="number"]', "20000");
+  expect(primary().disabled).toBe(true);
+  expect(container.textContent).toContain("32768");
+  await change('input[type="number"]', "16000");
+  expect(primary().disabled).toBe(false);
+  await click("button.btn-primary");
+  expect(apply).toHaveBeenCalledWith(16000, 32000, "nohalo", false);
+});
+
+it("keeps a rejected resize open and limits confirmation to the requested dimensions", async () => {
+  const scale = vi.fn().mockResolvedValue({ message: "Resizing will remove layers.", confirm: true });
+  const doc = { document: "img", revision: 5, width: 100, height: 60 } as DocumentSnapshot;
+  await act(async () => root.render(<ImageSizeDialog open doc={doc} busy={false} onClose={close} onApply={scale} />));
+  await change('input[type="number"]', "10");
+  await click("button.btn-primary");
+  expect(scale).toHaveBeenCalledWith(10, 6, "nohalo", false);
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("remove layers");
+  expect(close).not.toHaveBeenCalled();
+  expect(primary().disabled).toBe(true);
+  await click('input[type="checkbox"]');
+  await change('input[type="number"]', "15");
+  await click("button.btn-primary");
+  expect(scale).toHaveBeenLastCalledWith(15, 9, "nohalo", false);
+  await click('input[type="checkbox"]');
+  scale.mockResolvedValueOnce(undefined);
+  await click("button.btn-primary");
+  expect(scale).toHaveBeenLastCalledWith(15, 9, "nohalo", true);
+  expect(close).toHaveBeenCalledTimes(1);
+});
 
 it("adds unique artboard names after deletion and rejects invalid dimensions", async () => {
   const boards = [1, 3].map(n => ({ id: String(n), name: "Artboard " + n, x: 100 * n, y: 0, width: 80, height: 80 }));
@@ -178,4 +254,28 @@ it("keeps revert explicit and leaves the current document open on a read failure
   await click(".btn-primary");
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not reload");
   expect(close).not.toHaveBeenCalled();
+});
+
+it("reports completed layer exports when the worker stops responding mid-batch", async () => {
+  const layers = ["Art", "Caption", "Logo"].map(name => ({ name, id: name, kind: "layer" }));
+  const setBusyCmd = vi.fn();
+  const workspace = {
+    selectedLayers: layers, setBusyCmd,
+    doc: { document: "doc", incarnation: 1, session: "worker", revision: 7, layers },
+  } as unknown as ToolsProps["w"];
+  vi.mocked(open).mockResolvedValueOnce("/outputs");
+  const invoke = vi.fn()
+    .mockResolvedValueOnce("/outputs/Layers 2")
+    .mockResolvedValueOnce({ ok: true, data: {} })
+    .mockRejectedValueOnce(new Error("Worker disconnected"));
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  await act(async () => root.render(<ExportLayers w={workspace} b={{} as ToolsProps["b"]} close={close} />));
+  await click("button.btn-primary");
+  const report = container.querySelector('[role="status"]')!.textContent;
+  expect(report).toContain("1 of 3");
+  expect(report).toContain("/outputs/Layers 2");
+  expect(report).toContain("Caption.png");
+  expect(report).toContain("Worker disconnected");
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(setBusyCmd).toHaveBeenLastCalledWith(false);
 });

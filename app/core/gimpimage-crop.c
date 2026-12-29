@@ -151,15 +151,12 @@ gimp_image_crop (GimpImage    *image,
           ly2 = CLAMP (gimp_item_get_height (item) + off_y,
                        0, gimp_image_get_height (image));
 
-          width  = lx2 - lx1;
-          height = ly2 - ly1;
-
           gimp_drawable_enable_resize_undo (GIMP_DRAWABLE (item));
 
-          if (width > 0 && height > 0)
+          if (lx2 > lx1 && ly2 > ly1)
             {
               gimp_item_resize (item, context, fill_type,
-                                width, height,
+                                lx2 - lx1, ly2 - ly1,
                                 -(lx1 - off_x),
                                 -(ly1 - off_y));
             }
@@ -225,11 +222,11 @@ gimp_image_crop (GimpImage    *image,
       new_y = old_y;
 
       new_y -= y;
-      if ((new_y < 0) || (new_y > height))
-       remove_sample_point = TRUE;
+      if ((new_y < 0) || (new_y >= height))
+        remove_sample_point = TRUE;
 
       new_x -= x;
-      if ((new_x < 0) || (new_x > width))
+      if ((new_x < 0) || (new_x >= width))
         remove_sample_point = TRUE;
 
       if (remove_sample_point)

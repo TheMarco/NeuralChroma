@@ -180,10 +180,11 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         id: "marquees-marching-ants-and-deselect",
         title: "Selection Tools, Animated Marching Ants & Click-to-Deselect",
         summary: "Rectangular, Elliptical, Freehand & Polygonal Lasso, Magic Wand, animated marching ants, and Photoshop click-to-deselect.",
-        menuPath: "Select → All (⌘A) · Deselect (⌘D) · Invert (⇧⌘I) · Lift to Layer",
-        shortcut: "M · L · W · ⇧W · Q · ⌘D · ⇧⌘I",
-        keywords: ["selection", "quick selection", "object selection", "magnetic lasso", "refine hair", "refine edge brush", "quick mask", "alpha channels", "save selection", "load selection", "marquee", "marching ants", "lasso", "polygonal lasso", "magic wand", "fuzzy select", "deselect", "reselect", "transform selection", "feather", "grow", "shrink", "border", "smooth"],
+        menuPath: "Select → All (⌘A) · Deselect (⌘D) · Reselect (⇧⌘D) · Invert (⇧⌘I) · Lift to Layer",
+        shortcut: "M · L · W · ⇧W · Q · ⌘D · ⇧⌘D · ⇧⌘I",
+        keywords: ["selection", "quick selection", "object selection", "magnetic lasso", "refine hair", "refine edge brush", "quick mask", "alpha channels", "save selection", "load selection", "reselect", "marquee", "marching ants", "lasso", "polygonal lasso", "magic wand", "fuzzy select", "deselect", "reselect", "transform selection", "feather", "grow", "shrink", "border", "smooth"],
         paragraphs: [
+          "After Deselect, press ⇧⌘D to recall the selection. It follows image flips, rotations and resizes. A crop keeps only the part inside the new canvas. Use Save Selection to keep a selection in your XCF after closing the document.",
           "NeuralChroma includes Rectangular Marquee (M), Elliptical Marquee, Freehand Lasso (L), Polygonal Lasso (click vertices, Backspace pops the last vertex, Enter or double-click closes), and Magic Wand (W, with Contiguous or All Matching, Tolerance and Sample Merged).",
           "Every active selection renders with classic dual-contrast animated Marching Ants that smoothly march along exact rectangular, elliptical, or polygonal contours. Just like Photoshop, clicking once inside or outside an active selection without dragging immediately deselects it (you can also press ⌘D or Esc).",
           "Press W for the Magic Wand. Shift+W cycles through Quick Selection, Object Selection and the wand. Brush across visible details with Quick Selection. A higher tolerance accepts more color variation. Hold Shift to add or Option to subtract when a selection exists.",
@@ -194,7 +195,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
           "Use Select → Save Selection to store a named alpha channel. Select → Load Selection restores it, with optional inversion. Choose Replace, Add, Subtract or Intersect when loading or saving into an existing channel. XCF and layered PSD and PSB exports retain saved channels. The temporary Quick Mask display is excluded from exports.",
           "Choose Select → Alpha Channels to create, duplicate, rename, invert or delete a mask. Edit on Canvas opens its grayscale view. An active selection limits painting on a named channel, so press ⌘D to work across the whole channel.",
           "Press ⇧⌘D to restore the last deselected area in the current tab. Select → Modify lets you enter pixel amounts for Expand, Contract, Smooth, Feather and Border. Transform Selection scales and rotates the mask around its center, then moves it by the offsets you enter. Layer pixels stay in place.",
-          "Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⇧⌘G), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect."
+          "Hold Shift while drawing to Add to selection, Option/Alt to Subtract, and Shift+Option/Alt to Intersect — with true multi-contour marching ants (disjoint islands and inner holes), live `+`/`−`/`×` cursor badges, and cached selection contours so complex masks never stall subsequent edits. Whenever a selection is active, the floating Selection Action Bar stacks cleanly above your active Tool Options HUD with one-click Generative Fill (⌘/), Mask Background, Feather, Grow, Shrink, Invert, Lift Selected Pixels to Layer, Outline Selection, and Deselect."
         ],
         figure: {
           image: "03-selection-marching-ants",
@@ -232,7 +233,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         keywords: ["comps", "variants", "fill layer", "gradient", "solid color", "pattern", "tile", "stops"],
         paragraphs: [
           "Open Comps next to Layers. Name the first comp, choose which properties to remember and click Create. Use New comp for each additional version. Apply recalls the saved properties. Choose a name and click Update to replace its settings with the current ones.",
-          "Visibility records which layers are shown. Position records layer offsets. Appearance records opacity, blend and compositing settings, clipping and whether a mask is enabled. Comps share the same pixels, masks and effect parameters. Added layers keep their current settings and deleted layers are skipped.",
+          "Visibility records which layers are shown. Position records layer offsets. Cropping, resizing, flipping or rotating the canvas updates saved positions in every comp. Appearance records opacity, blend and compositing settings, clipping and whether a mask is enabled. Comps share the same pixels, masks and effect parameters. Added layers keep their current settings and deleted layers are skipped.",
           "Choose Layer → New Fill Layer to create a solid color, linear or radial gradient, or repeating pattern. An active selection can become the layer mask. Use Customize stops for gradients with up to 32 colors. For pattern tiles choose a built-in design or a PNG or JPEG. The editor fits large images within 512 × 512 pixels.",
           "Click Fill beside the layer name to reopen its settings. To paint directly on the pixels, choose Layer → Rasterize Fill Layer. Save as XCF to preserve editable fills and layer comps. PSD and PSB exports contain the current arrangement and rendered fill pixels."
         ]
@@ -261,6 +262,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
           "Duplicate Shared Instance keeps a common source. New Smart Object via Copy makes an independent source. In Properties, use Replace Contents to embed a copy of another open document. Apply Scale sizes the instance from its native source. Imported objects use their preview until you save their contents. Rasterize turns only the selected instance into pixels.",
           "The right-hand Layers panel supports Raster Layers, Live Editable Text Layers, Editable Vector Shape Layers, Retained Linked Smart Assets, Live Adjustment Layers, and nested Layer Groups. Filter pills at the top of the panel (All, Type, FX, Mask, Lock) plus instant name search let you tame 100-layer compositions effortlessly.",
           "Every core Photoshop muscle-memory action works natively: ⌘J duplicates the active layer (or lifts the active selection as Layer via Copy), ⇧⌘J performs Layer via Cut, ⌘G groups selected layers, ⌘E merges down or merges all multi-selected layers, ⇧⌘E merges all visible layers, and ⌥⇧⌘E stamps a merged composite onto a brand-new top layer while keeping all source layers intact.",
+          "Merge Group and Rasterize Layer keep the layers outside a group separate. Some Pass Through groups use the layers below to calculate their colors. If the command stops, switch the group to Normal and check the result. To keep the original blend and all your layers, use Stamp Visible instead.",
           "To eliminate GIMP's infamous cropped-layer boundary confusion, NeuralChroma enables Automatic Layer Expansion by default and offers one-click Expand Layer to Canvas and Enable Transparency (Add Alpha Channel) right inside the Properties panel and Layer menu."
         ],
         table: {
@@ -272,7 +274,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
             ["Merge Down / Selected", "⌘E", "Merges multi-selected layers together, or merges down into layer below"],
             ["Merge Visible", "⇧⌘E", "Merges all visible layers into one"],
             ["Stamp Visible", "⌥⇧⌘E", "Creates a new merged composite layer at top without destroying originals"],
-            ["Group / Ungroup", "⌘G / ⇧⌘G", "Organizes selected layers into a collapsible pass-through folder"],
+            ["Group / Ungroup", "⌘G / ⇧⌘G", "Organizes selected layers into a collapsible folder"],
             ["Solo Layer Visibility", "⌥Click Eye", "Toggles solo visibility on a single layer; ⌥Click again restores"]
           ]
         }
@@ -298,7 +300,9 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         keywords: ["adjustment layer", "layer styles", "fx", "drop shadow", "stroke", "glow", "bevel", "gradient overlay", "gegl", "live filter", "history", "smart filters", "filter mask", "blend if", "RGB levels", "gamma", "minimum", "maximum", "mosaic", "gradient map", "posterize", "threshold"],
         paragraphs: [
           "Choose Layer → New Adjustment Layer to change the visible artwork below. Paint the adjustment’s white mask with black to hide the correction locally. Gradient Map lets you pick shadow and highlight colors, reverse them and apply the new colors. Posterize and Threshold have editable controls in Properties.",
+          "To paint directly on an adjustment or apply its mask permanently, choose Layer → Rasterize Layer first. This captures the correction as pixels. Later changes to the layers below no longer update it. Undo restores the live adjustment.",
           "Select a filter under its layer. In Properties, adjust its blend mode and opacity, then choose Apply. Use the arrows to move a filter up or down. Paint Filter Mask opens a separate tab for the entire stack. Paint black to hide, white to reveal or gray to soften. Press ⌘S, then save the parent project. From Selection replaces the filter mask with the current selection.",
+          "Rasterize Layer bakes visible filters through their shared filter mask. It keeps the layer mask and clipping separate, so releasing clipping can still reveal hidden pixels. If you keep disabled filters, the shared filter mask stays with them.",
           "Open Levels with ⌘L or choose Layer → New Adjustment Layer → Levels. Set the black and white points from 0 to 255. Gamma changes the midtones. Choose Red, Green or Blue to adjust a single channel. Reset changes only the selected channel. Existing projects using the older Levels filter keep their original controls.",
           "In Layer Styles, Blend If can use Gray, Red, Green and Blue together. Drag the split handles or enter values for This Layer and Underlying Layer. The inner handles bound the fully visible range. The outer handles set where the layer disappears. Reset clears the current channel. Reset all clears all four. Save Current as Preset stores the settings locally.",
           "Use Minimum to expand dark areas, Maximum to expand light areas or Median to reduce speckling. The three share the Radius control. A custom percentile exports as Median in a layered Photoshop file.",
@@ -326,6 +330,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         keywords: ["brush", "eraser", "pencil", "clone", "heal", "dodge", "burn", "smudge", "bucket", "gradient", "eyedropper", "shape", "pen", "path"],
         paragraphs: [
           "NeuralChroma ships a full raster & vector toolkit with standard single-letter shortcuts: Brush (B), Eraser (E), Pencil, Clone Stamp (S — Option-click anywhere to set the clone source reticle), Healing Brush (J), Dodge/Burn (O), Smudge, Paint Bucket (G, with Tolerance & Sample Merged), Gradient (Linear, Radial, Bilinear, Conical), First-Class Editable Shapes (U — Rectangle, Rounded Rectangle, Ellipse, Line, Arrow, Star/Polygon with live fill/stroke/corner radius), Pen/Vector Path (P — convert paths to selections or stroke them cleanly), and Eyedropper (I).",
+          "Use the Vector Shape controls to change colors, outlines, and geometry. Painting, cutting, or moving pixels directly on a shape converts it to a raster layer. Undo that edit to restore the shape controls. Paint on a separate layer or edit the mask to keep the shape editable.",
           "Press [ and ] to shrink or grow brush diameter instantly, X to swap Foreground/Background colors, and D to reset colors to pure Black & White. Click the foreground color swatch to open the Studio Color Picker with interactive HSV/HSL wheel, Hex/RGB/CMYK readouts, harmony swatches, and recent color history."
         ]
       },
@@ -433,7 +438,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         menuPath: "Filter → 3D LUT Color Grade (.cube)… · 3-Way Color Grading Wheels… · Visual Look Presets Strip… · Super Resolution & Match Color…",
         keywords: ["lut", "cube", "3d lut", "color wheels", "lift gamma gain", "presets", "match color", "reinhard", "film"],
         paragraphs: [
-          "Load industry-standard 3D .cube LUT files (or choose built-in cinema looks like Portra Warm, Teal & Orange, Fuji Velvia, and Noir Silver) via Filter → 3D LUT Color Grade (.cube)… with adjustable mix intensity.",
+          "Choose Filter → 3D LUT Color Grade (.cube)… to load a 3D .cube file or try a preset. Adjust the strength and use a new layer to keep the original pixels. The reader honors DOMAIN_MIN and DOMAIN_MAX or LUT_3D_INPUT_RANGE. Each table needs exactly one RGB row per grid point.",
           "Colorists coming from DaVinci Resolve will feel right at home in Filter → 3-Way Color Grading Wheels (Lift/Shadows, Gamma/Midtones, Gain/Highlights) and the Visual Look Presets Strip showing live mini-previews of your active layer.",
           "Want to steal the exact color palette and mood of a movie still or reference photograph? Open Filter → Super Resolution & Match Color, pick any reference image, and dial in the Reinhard LAB Color Transfer strength slider."
         ]

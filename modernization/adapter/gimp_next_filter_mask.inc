@@ -12,6 +12,7 @@ filter_mask_command (Request *r)
   const gchar *version;
   const guint8 *current;
   g_autofree guint8 *data = NULL;
+  g_autofree guint8 *scaled = NULL;
   g_autofree gchar *next = NULL;
   GimpParasite *p;
   guint32 header[2];
@@ -29,6 +30,9 @@ filter_mask_command (Request *r)
       const gchar *b = get_string (r->args, "endColor");
       if (! adj || ! str_eq (get_string (adj, "kind"), "gradient-map")) return invalid (r, "layerId");
       if (! valid_hex (a) || ! valid_hex (b)) return invalid (r, "startColor");
+      if (! g_ascii_strcasecmp (a, optional_string (adj, "startColor", "#000000")) &&
+          ! g_ascii_strcasecmp (b, optional_string (adj, "endColor", "#ffffff")))
+        return TRUE;
       json_object_set_string_member (adj, "startColor", a);
       json_object_set_string_member (adj, "endColor", b);
       attach_parasite_json (item, ADJUSTMENT_PARASITE_NAME, adj, TRUE);
@@ -48,15 +52,17 @@ filter_mask_command (Request *r)
   data = g_malloc (count + 8);
   memcpy (data, header, 8);
   current = nc_filter_mask (item, &mw, &mh);
-  if (! current)
-    memset (data + 8, 255, count);
-  else if (mw == w && mh == h)
+  if (current && (mw != w || mh != h))
+    {
+      g_autoptr (GeglBuffer) buffer = nc_filter_mask_buffer (current, mw, mh, w, h);
+      scaled = g_malloc (count);
+      gegl_buffer_get (buffer, NULL, 1.0, babl_format ("Y u8"), scaled, GEGL_AUTO_ROWSTRIDE, GEGL_ABYSS_NONE);
+      current = scaled;
+    }
+  if (current)
     memcpy (data + 8, current, count);
   else
-    for (gint row = 0; row < h; row++)
-      for (gint col = 0; col < w; col++)
-        data[8 + (gsize) row * w + col] =
-          current[((gsize) row * mh / h) * mw + (gsize) col * mw / w];
+    memset (data + 8, 255, count);
 
   if (str_eq (r->command, "filter.maskBytes"))
     {
@@ -85,6 +91,7 @@ filter_mask_command (Request *r)
       const gchar *doc_id = get_string (r->args, "sourceDocument");
       gint64 inc, rev;
       GimpPickable *pick;
+      g_autoptr (GimpNextMaskViews) views = NULL;
       source = doc_id ? g_hash_table_lookup (r->worker->documents, doc_id) : NULL;
       if (! source || source == r->doc || source->interaction || source->protected_open ||
           g_object_get_data (G_OBJECT (source->image), "nc-filter-mask-tab") != GINT_TO_POINTER (1) ||
@@ -93,6 +100,7 @@ filter_mask_command (Request *r)
         return fail (r, "STALE_REVISION", "The mask contents changed during save", "sourceDocument");
       if (gimp_image_get_width (source->image) != w || gimp_image_get_height (source->image) != h)
         return fail (r, "INVALID_TARGET", "The filter mask and layer must have the same dimensions", "layerId");
+      views = gimp_next_hide_inspected_masks (source->image);
       pick = GIMP_PICKABLE (gimp_image_get_projection (source->image));
       gimp_pickable_flush (pick);
       gegl_buffer_get (gimp_pickable_get_buffer (pick), GEGL_RECTANGLE (0,0,w,h), 1.0,
@@ -118,6 +126,17 @@ filter_mask_command (Request *r)
       for (gsize i = 0; i < count; i++) data[8+i] = 255 - data[8+i];
     }
   else if (! str_eq (action, "remove")) return invalid (r, "action");
+
+  if (str_eq (action, "remove") ? ! current : current && ! memcmp (current, data + 8, count))
+    {
+      if (source)
+        {
+          gimp_image_clean_all (source->image);
+          source->metadata_dirty = FALSE;
+        }
+      json_object_set_string_member (r->data, "version", version ? version : "none");
+      return TRUE;
+    }
 
   next = g_uuid_string_random ();
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Edit Smart Filter mask");

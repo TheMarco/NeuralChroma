@@ -76,7 +76,7 @@
       alt: 'NeuralChroma selection marquee with animated marching ants and contextual Generative Fill and Mask Background action bar.',
       title: 'Animated Marching Ants & Contextual Selection Bar',
       caption:
-        'Photoshop-style multi-contour Shift/Option boolean marching ants with cached contours (zero edit stalls), live modifier cursors, and a floating bar for Generative Fill (⇧⌘G), Mask Background, and Feather.',
+        'Photoshop-style multi-contour Shift/Option boolean marching ants with cached contours (zero edit stalls), live modifier cursors, and a floating bar for Generative Fill (⌘/), Mask Background, and Feather.',
     },
     palette: {
       src: 'manual/images/04-command-palette.jpg',

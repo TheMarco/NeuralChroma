@@ -50,6 +50,7 @@ export function useEveryday(w: StudioWorkspace, edit: Edit, error: (e: unknown) 
     replace: boolean;
   }>();
   const [pinSets, setPins] = useState<Record<string, Pin[]>>({});
+  const [previousViews, setPreviousViews] = useState<Record<string, ViewportSnapshot>>({});
   useEffect(() => {
     const open = new Set(w.tabs.map((t) => checkpointKey(t.snapshot)));
     function retain<T>(map: Record<string, T>) {
@@ -60,13 +61,14 @@ export function useEveryday(w: StudioWorkspace, edit: Edit, error: (e: unknown) 
     }
     update(retain);
     setPins(retain);
+    setPreviousViews(retain);
   }, [w.tabs]);
   const pins = pinSets[key];
   const updatePins = useCallback((list: Pin[]) => setPins((old) => ({ ...old, [key]: list })), [key]);
-  const previous = useRef<{ key: string; view: ViewportSnapshot } | null>(null);
+  const previous = previousViews[key];
   const repeat = doc ? w.exportRecords[exportRecordKey(doc)] : undefined;
-  const current = useRef({ edit, error });
-  current.current = { edit, error };
+  const current = useRef({ edit, error, doc });
+  current.current = { edit, error, doc };
   useEffect(() => {
     const ctrl = controllerRef.current;
     if (!ctrl || !doc) return;
@@ -80,7 +82,12 @@ export function useEveryday(w: StudioWorkspace, edit: Edit, error: (e: unknown) 
         return;
       }
       void current.current.edit("image.guides", { guides }).catch((e) => {
-        ctrl.syncGuides(doc.guides ?? []);
+        // The controller can already be displaying another tab by the time
+        // the worker rejects this edit. Restore only the latest saved guides.
+        const active = current.current.doc;
+        if (ctrl === controllerRef.current && active && checkpointKey(active) === key) {
+          ctrl.syncGuides(active.guides ?? []);
+        }
         current.current.error(e);
       });
     };
@@ -123,7 +130,8 @@ export function useEveryday(w: StudioWorkspace, edit: Edit, error: (e: unknown) 
         ? doc.selection
         : target && { x: target.offsetX, y: target.offsetY, width: target.width, height: target.height };
     if (!ctrl || !bounds) return;
-    previous.current = { key, view: ctrl.getViewportSnapshot() };
+    const before = ctrl.getViewportSnapshot();
+    setPreviousViews((old) => ({ ...old, [key]: before }));
     ctrl.fitRegion(bounds);
   }
   function maskAvailable(id: string) {
@@ -171,18 +179,18 @@ export function useEveryday(w: StudioWorkspace, edit: Edit, error: (e: unknown) 
     "Return to Previous Zoom",
     () => {
       const ctrl = controllerRef.current;
-      if (ctrl && previous.current?.key === key) {
+      if (ctrl && previous) {
         const before = ctrl.getViewportSnapshot();
         ctrl.setViewportSnapshot({
           ...before,
-          zoom: previous.current.view.zoom,
-          panX: previous.current.view.panX,
-          panY: previous.current.view.panY,
+          zoom: previous.zoom,
+          panX: previous.panX,
+          panY: previous.panY,
         });
-        previous.current = { key, view: before };
+        setPreviousViews((old) => ({ ...old, [key]: before }));
       }
     },
-    previous.current?.key === key,
+    !!previous,
     "Zoom to a layer or selection first",
   );
   add("view.grid", "Grid, Guides & Snapping…", () => setUtility("grid"));

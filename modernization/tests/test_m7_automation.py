@@ -192,6 +192,41 @@ def check_mask_inspection(client, directory):
     assert call("document.snapshot")["snapshot"] == before and client.projection() == inspected
     call("document.close")
 
+    # Inspection is a display choice. Composite commands must read the
+    # artwork, even when the displayed mask belongs to a nested layer.
+    base = call("document.create", width=48, height=32, background="white")["snapshot"]["layers"][0]["id"]
+    folder = call("layer.create", kind="group", name="Group")["layerId"]
+    child = call("layer.create", parentId=folder, name="Red", fill="white")["layerId"]
+    call("layer.fill", layerId=child, colorHex="#ff2200")
+    call("select.rect", x=5, y=4, width=23, height=21)
+    call("mask.add", layerId=child, init="selection")
+    call("select.clear")
+    composite = client.projection()
+    call("mask.setShow", layerId=child, show=True)
+    inspected, original = client.projection(), client.state["layers"]
+    assert inspected != composite
+    call("edit.copyToPng", merged=True, path=str(output))
+    assert decode_png(output)[2] == composite and client.projection() == inspected
+    for command, args in [
+        ("layer.stampVisible", {}), ("layer.mergeVisible", {}), ("image.flatten", {}),
+        ("layer.mergeDown", dict(layerId=folder)), ("layer.mergeSelected", dict(layerIds=[folder, base])),
+        ("smart.convert", dict(layerIds=[folder, base])),
+    ]:
+        call(command, **args)
+        assert client.projection() == composite, command
+        call("history.undo")
+        assert client.projection() == inspected and client.state["layers"] == original, command
+    source = client.state
+    ref = {k: source[k] for k in ("document", "incarnation", "revision")}
+    client.state = {}
+    target = call("document.create", width=48, height=32, background="white")["snapshot"]["layers"][0]["id"]
+    call("image.applyImage", layerId=target, source=dict(ref, channel="rgb"), target="layer", blend="normal")
+    assert client.projection() == composite
+    call("document.close")
+    client.state = source
+    assert client.projection() == inspected
+    call("document.close")
+
 
 def check_options(client, directory):
     """Exercise the same entry point without a current document."""
@@ -251,7 +286,16 @@ def check_ux_studio_commands(client):
     snap3 = call("document.snapshot")["snapshot"]
     assert not snap3["selection"]["empty"]
     assert snap3["selection"]["x"] == 125 and snap3["selection"]["y"] == 45
+    assert "shape" not in next(l for l in snap3["layers"] if l["id"] == rect_id)
     call("select.stroke", layerId=rect_id, colorHex="#ff00aa", lineWidth=3)
+    moved_pixels = client.projection()
+    # A stale recipe used to redraw the whole rectangle, erasing the move
+    # and stroke. Undo the pixel edits to get the editable shape back.
+    call("shape.update", layerId=rect_id, fillHex="#22c55e", error="INVALID_TARGET")
+    assert client.projection() == moved_pixels
+    call("history.undo")
+    call("history.undo")
+    assert next(l for l in client.state["layers"] if l["id"] == rect_id)["shape"] == rect_expanded["shape"]
     call("select.clear")
 
     # Drop shadow live filter + rich text typography

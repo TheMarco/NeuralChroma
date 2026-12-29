@@ -884,7 +884,15 @@ render_shape_spec_cairo (const ShapeSpec *s,
   if (fabs (s->rotation) >= 1e-4)
     {
       cairo_translate (cr, piv_x, piv_y);
-      cairo_rotate (cr, rot_rad);
+      if (fmod (s->rotation, 90.0) == 0.0)
+        {
+          /* Match the exact matrix used to measure the path above. */
+          gdouble c = round (cos (rot_rad)), sn = round (sin (rot_rad));
+          cairo_matrix_t turn = { c, sn, -sn, c, 0, 0 };
+          cairo_transform (cr, &turn);
+        }
+      else
+        cairo_rotate (cr, rot_rad);
       cairo_translate (cr, -piv_x, -piv_y);
     }
 
@@ -948,18 +956,81 @@ render_shape_spec_cairo (const ShapeSpec *s,
   return surface;
 }
 
-static void
-attach_shape_spec_parasite (GimpLayer       *layer,
-                            const ShapeSpec *s,
-                            gint             ox,
-                            gint             oy,
-                            gboolean         push_undo)
+/* The shape or fill description is stored in its original layer coordinates.
+ * This affine map takes those coordinates to the current layer buffer.
+ * Composing it with edits lets a style change redraw paths, arrowheads,
+ * patterns and gradients in the same place after raster transforms. */
+void
+read_source_placement (JsonObject *shape, GimpMatrix3 *m, GimpInterpolationType *interp)
 {
-  JsonObject            *obj = json_object_new ();
-  g_autoptr (JsonGenerator) gen = json_generator_new ();
-  JsonNode              *root = json_node_new (JSON_NODE_OBJECT);
-  g_autofree gchar      *json = NULL;
-  GimpParasite          *parasite;
+  JsonNode *node = json_object_get_member (shape, "placement");
+  JsonObject *obj;
+  GimpMatrix3 matrix = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+  gint64 sampling;
+
+  gimp_matrix3_identity (m);
+  *interp = GIMP_INTERPOLATION_NONE;
+  if (! node || ! JSON_NODE_HOLDS_OBJECT (node)) return;
+  obj = json_node_get_object (node);
+  if (! get_number (obj, "xx", &matrix.coeff[0][0]) ||
+      ! get_number (obj, "xy", &matrix.coeff[0][1]) ||
+      ! get_number (obj, "tx", &matrix.coeff[0][2]) ||
+      ! get_number (obj, "yx", &matrix.coeff[1][0]) ||
+      ! get_number (obj, "yy", &matrix.coeff[1][1]) ||
+      ! get_number (obj, "ty", &matrix.coeff[1][2]) ||
+      ! get_int (obj, "sampling", &sampling) ||
+      sampling < GIMP_INTERPOLATION_NONE || sampling > GIMP_INTERPOLATION_LOHALO)
+    return;
+  for (gint i = 0; i < 2; i++)
+    for (gint j = 0; j < 3; j++)
+      if (! isfinite (matrix.coeff[i][j]) || fabs (matrix.coeff[i][j]) > GIMP_MAX_IMAGE_SIZE * 4)
+        return;
+  if (fabs (gimp_matrix3_determinant (&matrix)) < 1e-12) return;
+  *m = matrix;
+  *interp = sampling;
+}
+
+static void
+write_source_placement (JsonObject *shape, const GimpMatrix3 *m, GimpInterpolationType interp)
+{
+  JsonObject *obj;
+  if (gimp_matrix3_is_identity (m))
+    {
+      json_object_remove_member (shape, "placement");
+      return;
+    }
+  obj = json_object_new ();
+  json_object_set_double_member (obj, "xx", m->coeff[0][0]);
+  json_object_set_double_member (obj, "xy", m->coeff[0][1]);
+  json_object_set_double_member (obj, "tx", m->coeff[0][2]);
+  json_object_set_double_member (obj, "yx", m->coeff[1][0]);
+  json_object_set_double_member (obj, "yy", m->coeff[1][1]);
+  json_object_set_double_member (obj, "ty", m->coeff[1][2]);
+  json_object_set_int_member (obj, "sampling", interp);
+  json_object_set_object_member (shape, "placement", obj);
+}
+
+void
+transform_source_placement (GimpItem *item, const GimpMatrix3 *change,
+                           const GimpInterpolationType *resample)
+{
+  const gchar *key = gimp_item_parasite_find (item, NC_FILL_META) ? NC_FILL_META : SHAPE_PARASITE_NAME;
+  g_autoptr (JsonObject) source = snapshot_parasite_json (item, key);
+  GimpMatrix3 placement;
+  GimpInterpolationType interp;
+
+  if (! source || ! gimp_item_is_attached (item) || gimp_matrix3_is_identity (change))
+    return;
+  read_source_placement (source, &placement, &interp);
+  gimp_matrix3_mult (change, &placement);
+  write_source_placement (source, &placement, resample ? *resample : interp);
+  attach_parasite_json (item, key, source, TRUE);
+}
+
+static JsonObject *
+shape_metadata (const ShapeSpec *s, gint ox, gint oy)
+{
+  JsonObject *obj = json_object_new ();
 
   json_object_set_string_member (obj, "kind", s->kind);
   json_object_set_double_member (obj, "x", s->x - ox);
@@ -1035,15 +1106,7 @@ attach_shape_spec_parasite (GimpLayer       *layer,
       json_node_unref (pn);
     }
 
-  json_node_take_object (root, obj);
-  json_generator_set_root (gen, root);
-  json = json_generator_to_data (gen, NULL);
-  json_node_unref (root);
-  parasite = gimp_parasite_new (SHAPE_PARASITE_NAME,
-                                GIMP_PARASITE_PERSISTENT | GIMP_PARASITE_UNDOABLE,
-                                (guint32) strlen (json) + 1, json);
-  gimp_item_parasite_attach (GIMP_ITEM (layer), parasite, push_undo);
-  gimp_parasite_free (parasite);
+  return obj;
 }
 
 static gboolean
@@ -1246,7 +1309,10 @@ create_shape (Request *r)
                        cairo_image_surface_get_data (surface),
                        cairo_image_surface_get_stride (surface));
       gimp_item_set_offset (GIMP_ITEM (layer), ox, oy);
-      attach_shape_spec_parasite (layer, &spec, ox, oy, FALSE);
+      {
+        g_autoptr (JsonObject) shape = shape_metadata (&spec, ox, oy);
+        attach_parasite_json (GIMP_ITEM (layer), SHAPE_PARASITE_NAME, shape, FALSE);
+      }
       if (! gimp_image_add_layer (image, layer, parent_group, insert_pos, TRUE))
         g_clear_object (&layer);
     }
@@ -1257,6 +1323,116 @@ create_shape (Request *r)
   set_id (r->data, "layerId", "layer", gimp_item_get_id (GIMP_ITEM (layer)));
   r->doc->revision++;
   return TRUE;
+}
+
+/* Bounds in the destination plane, before the layer offset. */
+static void
+shape_bounds (const GimpMatrix3 *m, gdouble x, gdouble y, gdouble w, gdouble h,
+              gdouble *left, gdouble *top, gdouble *right, gdouble *bottom)
+{
+  *left = *top = G_MAXDOUBLE;
+  *right = *bottom = -G_MAXDOUBLE;
+  for (gint i = 0; i < 4; i++)
+    {
+      gdouble u, v;
+      gimp_matrix3_transform_point (m, x + ((i & 1) ? w : 0), y + ((i & 2) ? h : 0), &u, &v);
+      *left = MIN (*left, u);
+      *top = MIN (*top, v);
+      *right = MAX (*right, u);
+      *bottom = MAX (*bottom, v);
+    }
+}
+
+/* Patches name document coordinates, including when only one endpoint
+ * coordinate was supplied. Keep the untouched axis in display space. */
+static void
+patch_shape_point (JsonObject *existing, JsonObject *args,
+                   const gchar *x_key, const gchar *y_key, gint ox, gint oy,
+                   const GimpMatrix3 *m, const GimpMatrix3 *inverse, gdouble *x, gdouble *y)
+{
+  gdouble u, v;
+
+  if (! json_object_has_member (args, x_key) && ! json_object_has_member (args, y_key)) return;
+  if (! get_number (existing, x_key, &u) || ! get_number (existing, y_key, &v))
+    u = v = 0;
+  gimp_matrix3_transform_point (m, u, v, &u, &v);
+  if (json_object_has_member (args, x_key)) u = *x - ox;
+  if (json_object_has_member (args, y_key)) v = *y - oy;
+  gimp_matrix3_transform_point (inverse, u, v, x, y);
+  *x += ox;
+  *y += oy;
+}
+
+static void
+map_shape_patch (JsonObject *existing, JsonObject *args, const GimpMatrix3 *m,
+                 gint ox, gint oy, ShapeSpec *s)
+{
+  GimpMatrix3 inverse = *m;
+
+  if (gimp_matrix3_is_identity (m)) return;
+  gimp_matrix3_invert (&inverse);
+  patch_shape_point (existing, args, "x1", "y1", ox, oy, m, &inverse, &s->x1, &s->y1);
+  patch_shape_point (existing, args, "x2", "y2", ox, oy, m, &inverse, &s->x2, &s->y2);
+  patch_shape_point (existing, args, "pivotX", "pivotY", ox, oy, m, &inverse,
+                     &s->pivot_x, &s->pivot_y);
+  if (json_object_has_member (args, "points"))
+    for (gint i = 0; i < s->n_points; i++)
+      {
+        ShapePoint *p = &s->points[i];
+        gimp_matrix3_transform_point (&inverse, p->x - ox, p->y - oy, &p->x, &p->y);
+        p->x += ox;
+        p->y += oy;
+      }
+
+  if (json_object_has_member (args, "x") || json_object_has_member (args, "y") ||
+      json_object_has_member (args, "width") || json_object_has_member (args, "height"))
+    {
+      gdouble x = 0, y = 0, w = 0, h = 0, left, top, right, bottom, u, v;
+      gdouble sx = hypot (m->coeff[0][0], m->coeff[1][0]);
+      gdouble sy = hypot (m->coeff[0][1], m->coeff[1][1]);
+      gboolean swapped = fabs (m->coeff[0][0]) < 1e-10 && fabs (m->coeff[1][1]) < 1e-10;
+
+      get_number (existing, "x", &x);
+      get_number (existing, "y", &y);
+      get_number (existing, "width", &w);
+      get_number (existing, "height", &h);
+      shape_bounds (m, x, y, w, h, &left, &top, &right, &bottom);
+      if (json_object_has_member (args, "x")) left = s->x - ox;
+      if (json_object_has_member (args, "y")) top = s->y - oy;
+      if (json_object_has_member (args, "width"))
+        {
+          if (swapped) h = s->w / sy;
+          else         w = s->w / sx;
+        }
+      if (json_object_has_member (args, "height"))
+        {
+          if (swapped) w = s->h / sx;
+          else         h = s->h / sy;
+        }
+      shape_bounds (m, 0, 0, w, h, &u, &v, &right, &bottom);
+      gimp_matrix3_transform_point (&inverse, left - u + m->coeff[0][2],
+                                    top - v + m->coeff[1][2], &s->x, &s->y);
+      s->x += ox;
+      s->y += oy;
+      s->w = w;
+      s->h = h;
+    }
+}
+
+static gboolean
+shape_reframes (JsonObject *before, JsonObject *after)
+{
+  static const gchar *fields[] = {
+    "kind", "x", "y", "width", "height", "x1", "y1", "x2", "y2", "rotation",
+    "pivotX", "pivotY", "points", "svgPath", "closed", "strokeEnabled", "strokeWidth"
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (fields); i++)
+    {
+      JsonNode *a = json_object_get_member (before, fields[i]);
+      JsonNode *b = json_object_get_member (after, fields[i]);
+      if (a != b && (! a || ! b || ! json_node_equal (a, b))) return TRUE;
+    }
+  return FALSE;
 }
 
 gboolean
@@ -1270,6 +1446,10 @@ update_shape (Request *r)
   cairo_surface_t *surface;
   GeglBuffer      *new_buf;
   GeglRectangle    rect, bounds;
+  GimpMatrix3      placement;
+  GimpInterpolationType sampling;
+  g_autoptr (JsonObject) updated = NULL;
+  gboolean reframe;
 
   if (! layer)
     return FALSE;
@@ -1279,6 +1459,7 @@ update_shape (Request *r)
   if (! existing)
     return fail (r, "INVALID_TARGET", "Layer is not an editable parametric shape", "layerId");
 
+  read_source_placement (existing, &placement, &sampling);
   memset (&spec, 0, sizeof (spec));
   gimp_item_get_offset (GIMP_ITEM (layer), &cur_ox, &cur_oy);
   spec.kind = optional_string (r->args, "kind", optional_string (existing, "kind", "rounded-rect"));
@@ -1401,6 +1582,25 @@ update_shape (Request *r)
   if ((str_eq (spec.kind, "polygon") || str_eq (spec.kind, "polyline")) && ! spec.n_points)
     { g_free (spec.points); json_object_unref (existing); return invalid (r, "points"); }
 
+  if (json_object_has_member (r->args, "svgPath"))
+    gimp_matrix3_identity (&placement);
+  map_shape_patch (existing, r->args, &placement, cur_ox, cur_oy, &spec);
+  updated = shape_metadata (&spec, cur_ox, cur_oy);
+  write_source_placement (updated, &placement, sampling);
+  if (json_object_equal (existing, updated))
+    {
+      g_free (spec.points);
+      json_object_unref (existing);
+      return TRUE;
+    }
+  reframe = shape_reframes (existing, updated);
+  if (reframe && gimp_item_is_position_locked (GIMP_ITEM (layer), NULL))
+    {
+      g_free (spec.points);
+      json_object_unref (existing);
+      return fail (r, "TARGET_LOCKED", "Layer position is locked", "layerId");
+    }
+  g_clear_pointer (&updated, json_object_unref);
   surface = render_shape_spec_cairo (&spec, &new_ox, &new_oy, &bw, &bh);
   if (! surface)
     {
@@ -1416,6 +1616,62 @@ update_shape (Request *r)
                    cairo_image_surface_get_data (surface),
                    cairo_image_surface_get_stride (surface));
   cairo_surface_destroy (surface);
+
+  updated = shape_metadata (&spec, new_ox, new_oy);
+  if (! gimp_matrix3_is_identity (&placement) ||
+      (! reframe && (new_ox != cur_ox || new_oy != cur_oy ||
+                     bw != gimp_item_get_width (GIMP_ITEM (layer)) ||
+                     bh != gimp_item_get_height (GIMP_ITEM (layer)))))
+    {
+      GimpMatrix3 mapping;
+      GeglBuffer *placed;
+
+      gimp_matrix3_identity (&mapping);
+      gimp_matrix3_translate (&mapping, new_ox - cur_ox, new_oy - cur_oy);
+      gimp_matrix3_mult (&placement, &mapping);
+      if (reframe)
+        {
+          gdouble left, top, right, bottom;
+          shape_bounds (&mapping, 0, 0, bw, bh, &left, &top, &right, &bottom);
+          left = floor (left + 1e-8);
+          top = floor (top + 1e-8);
+          right = ceil (right - 1e-8);
+          bottom = ceil (bottom - 1e-8);
+          if (fabs (cur_ox + left) > GIMP_MAX_IMAGE_SIZE || fabs (cur_oy + top) > GIMP_MAX_IMAGE_SIZE ||
+              right - left > GIMP_MAX_IMAGE_SIZE || bottom - top > GIMP_MAX_IMAGE_SIZE)
+            {
+              g_free (spec.points);
+              json_object_unref (existing);
+              g_object_unref (new_buf);
+              return invalid (r, "bounds");
+            }
+          new_ox = cur_ox + (gint) left;
+          new_oy = cur_oy + (gint) top;
+          bw = MAX (1, (gint) (right - left));
+          bh = MAX (1, (gint) (bottom - top));
+          gimp_matrix3_translate (&mapping, -left, -top);
+        }
+      else
+        {
+          bw = gimp_item_get_width (GIMP_ITEM (layer));
+          bh = gimp_item_get_height (GIMP_ITEM (layer));
+          new_ox = cur_ox;
+          new_oy = cur_oy;
+        }
+      bounds = (GeglRectangle) { new_ox, new_oy, bw, bh };
+      placed = gegl_buffer_new (GEGL_RECTANGLE (0, 0, bw, bh), gegl_buffer_get_format (new_buf));
+      if (mapping.coeff[0][1] == 0 && mapping.coeff[1][0] == 0 &&
+          mapping.coeff[0][2] == 0 && mapping.coeff[1][2] == 0 &&
+          mapping.coeff[0][0] == (gdouble) bw / rect.width &&
+          mapping.coeff[1][1] == (gdouble) bh / rect.height)
+        gimp_gegl_apply_scale (new_buf, NULL, NULL, placed, sampling,
+                               mapping.coeff[0][0], mapping.coeff[1][1]);
+      else
+        gimp_gegl_apply_transform (new_buf, NULL, NULL, placed, sampling, &mapping);
+      g_object_unref (new_buf);
+      new_buf = placed;
+      write_source_placement (updated, &mapping, sampling);
+    }
 
   gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_DRAWABLE_MOD, "Edit shape");
   /* Replacing a drawable buffer directly bypasses gimp_layer_resize().
@@ -1433,7 +1689,7 @@ update_shape (Request *r)
         gimp_item_translate (item, new_ox - cur_ox, new_oy - cur_oy, TRUE);
     }
   gimp_drawable_set_buffer_full (GIMP_DRAWABLE (layer), TRUE, "Edit shape", new_buf, &bounds, TRUE);
-  attach_shape_spec_parasite (layer, &spec, new_ox, new_oy, TRUE);
+  attach_parasite_json (GIMP_ITEM (layer), SHAPE_PARASITE_NAME, updated, TRUE);
   g_free (spec.points);
   json_object_unref (existing);
   gimp_image_undo_group_end (image);

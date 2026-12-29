@@ -147,7 +147,7 @@ typedef struct
   gboolean            protected_open;
   gboolean            faithful;
   gboolean            metadata_dirty;
-  GeglBuffer         *last_selection;
+  GimpChannel        *last_selection;  /* detached, session-only Reselect mask */
   GPtrArray          *history_sources;
 
   /* At most one transaction may be active in a document. */
@@ -208,15 +208,47 @@ void start_interaction (Request *r, const gchar *key, const gchar *prefix);
 gboolean check_interaction (Request *r, const gchar *key, gboolean active);
 GimpLevelsConfig *new_levels (void);
 void blur_plane_f32 (const gfloat *src, gfloat *dst, gint w, gint h, gint radius);
+/* Text and link objects retain their native type after rasterization so
+ * undo can restore their source. Only a live source restricts pixel edits. */
+static inline gboolean
+has_live_source (gpointer item)
+{
+  if (GIMP_IS_LINK_LAYER (item))
+    return gimp_link_layer_is_monitored (GIMP_LINK_LAYER (item));
+
+  return GIMP_IS_RASTERIZABLE (item) &&
+         ! gimp_rasterizable_is_rasterized (GIMP_RASTERIZABLE (item));
+}
+
+/* An adjustment reads its backdrop on every render. Writing to its
+ * cached layer buffer is invisible and loses the edit on the next render. */
+static inline gboolean
+is_live_adjustment (gpointer item)
+{
+  return GIMP_IS_LAYER (item) &&
+         gimp_item_parasite_find (GIMP_ITEM (item), ADJUSTMENT_PARASITE_NAME);
+}
+
+static inline gboolean
+requires_rasterization (gpointer item)
+{
+  return GIMP_IS_GROUP_LAYER (item) || has_live_source (item) || is_live_adjustment (item);
+}
+
 void rasterize_layer_content (GimpLayer *layer);
 void parse_hex_rgb (const gchar *hex, gdouble *r, gdouble *g, gdouble *b);
 gdouble smoothstep_d (gdouble edge0, gdouble edge1, gdouble x);
 gboolean create_shape (Request *r);
 gboolean update_shape (Request *r);
+void read_source_placement (JsonObject *source, GimpMatrix3 *matrix, GimpInterpolationType *sampling);
+void transform_source_placement (GimpItem *item, const GimpMatrix3 *change,
+                                const GimpInterpolationType *resample);
 gboolean paint_begin (Request *r, GimpLayer *layer);
 gboolean paint_command (Request *r);
 gboolean change_text (Request *r, GimpLayer *layer);
-gboolean check_text_change (Request *r, GimpLayer *layer, JsonObject *args, gboolean *would_change);
+gboolean stage_text_change (Request *r, GimpLayer *layer, JsonObject *args, GimpText *draft);
+gboolean text_draft_changed (GimpLayer *layer, GimpText *draft);
+gboolean apply_text_draft (Request *r, GimpLayer *layer, GimpText *draft);
 gboolean has_text_rotation (GimpText *text);
 gboolean list_fonts (Request *r);
 gboolean add_adjustment_cmd (Request *r);

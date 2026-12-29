@@ -141,7 +141,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "smart.resize", "layer", true, true, true,
             "Resize or project an embedded instance while retaining its source.",
-            json!({"layerId": "string", "width": "int", "height": "int", "offsetX": "int?", "offsetY": "int?", "quad":"optional 8 normalized clockwise corner coordinates"}),
+            json!({"layerId": "string", "width": "int", "height": "int", "offsetX": "int?", "offsetY": "int?", "quad":"optional 8 normalized coordinates for source corners TL, TR, BR, BL"}),
             "{ layerId, snapshot, dirtyRegions }", json!({"layerId": "layer-1", "width": 200, "height": 100}),
         ),
         cmd_entry(
@@ -590,7 +590,9 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                 "width": "int (1..32768, required)",
                 "height": "int (1..32768, required)",
                 "offsetX": "int? (default centered)",
-                "offsetY": "int? (default centered)"
+                "offsetY": "int? (default centered)",
+                "resolutionX": "number? (1..2400 ppi, supply both axes)",
+                "resolutionY": "number? (1..2400 ppi, supply both axes)"
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "width": 2048, "height": 2048 }),
@@ -601,7 +603,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
             json!({
                 "width": "int (1..32768, required)",
                 "height": "int (1..32768, required)",
-                "interpolation": "'none'|'linear'|'cubic'|'nohalo'|'lohalo' (default 'cubic')"
+                "interpolation": "'none'|'linear'|'cubic'|'nohalo'|'lohalo' (default 'cubic')",
+                "confirmScale": "bool? (acknowledge a SCALE_REQUIRES_CONFIRMATION warning about layer loss or memory use)"
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "width": 1280, "height": 720, "interpolation": "nohalo" }),
@@ -693,7 +696,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.mergeDown", "layer", true, true, true,
-            "Merge a layer down into the next visible layer, or merge a group into one layer.",
+            "Merge into the next visible layer, or collapse a group without consuming its siblings. A Pass Through group that needs the backdrop must be isolated first.",
             json!({ "layerId": "string" }),
             "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
@@ -738,7 +741,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.rasterize", "layer", true, true, true,
-            "Rasterize a live text or parametric shape layer into an editable raster pixel layer.",
+            "Bake live type, a shape, a linked layer, an adjustment or visible filters into pixels. A group can be rasterized if it does not depend on its backdrop. Smart Objects and fill layers have separate rasterize commands.",
             json!({ "layerId": "string" }),
             "{ layerId, dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
@@ -818,7 +821,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         cmd_entry(
             "text.replace", "text", true, true, true,
             "Apply text edits in one undo group.",
-            json!({"edits":"array of text.update arguments"}),
+            json!({"edits":"1..256 text.update objects, each with layerId and content. Edits to the same layer are combined in order."}),
             "{ dirtyRegions, snapshot }", json!({"edits":[{"layerId":"layer-1","content":"Hello"}]}),
         ),
         cmd_entry(
@@ -903,8 +906,8 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
         ),
         cmd_entry(
             "layer.resizeToImage", "layer", true, true, true,
-            "Expand or crop a layer's boundary to exactly match the full document canvas.",
-            json!({ "layerId": "string" }),
+            "Match the layer boundary to the canvas. Use preserveOutside to expand without cropping off-canvas pixels.",
+            json!({ "layerId": "string", "preserveOutside": "bool? (default false)" }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer" }),
         ),
@@ -1198,7 +1201,7 @@ pub fn all_protocol_command_schemas() -> Vec<Value> {
                  "styleRuns":"up to 256 ordered ranges, Unicode scalar start..end, optional font, fontSize, colorHex, bold, italic, underline, strike",
                 "content": "string? (1..8192 UTF-8 bytes)", "font": "string?", "fontSize": "number? (4..1000)", "colorHex": "'#rrggbb'?",
                 "justify": "'left'|'center'|'right'|'fill'?", "letterSpacing": "number? (-200..500 px)", "lineSpacing": "number? (-500..500 px)",
-                "boxMode": "'dynamic'|'fixed'?", "boxWidth": "number?", "boxHeight": "number?", "clearMarkup": "bool? (default true)"
+                "boxMode": "'dynamic'|'fixed'?", "boxWidth": "number?", "boxHeight": "number?", "clearMarkup": "bool? (default true). Set false to keep inline formatting as text changes. Explicit styleRuns take precedence and may be supplied without content."
             }),
             "{ dirtyRegions, snapshot }",
             json!({ "layerId": "$activeLayer", "content": "Updated Callout", "colorHex": "#38bdf8" }),

@@ -92,6 +92,7 @@ smart_render (GimpImage *source, GimpImage *parent, const gchar *name)
   gint height = gimp_image_get_height (source);
   GeglRectangle rect = { 0, 0, width, height };
   g_autoptr (GeglBuffer) crop = NULL;
+  g_autoptr (GimpNextMaskViews) views = gimp_next_hide_inspected_masks (source);
 
   sync_clipping_masks (source);
   gimp_pickable_flush (pick);
@@ -222,11 +223,34 @@ smart_refresh (GimpLayer *target, GimpLayer *render)
   if (smart_quad (meta,q))
     {
       GimpMatrix3 matrix;
+      g_autoptr (GeglBuffer) scaled = NULL;
+      gboolean exact_turn = TRUE;
+
+      /* The eight rectangular orientations are pixel permutations. Scaling
+       * in source orientation first also keeps a resized preview identical
+       * when the user saves its unchanged contents after a turn. */
+      for (gint i = 0; i < 8; i++)
+        if (q[i] != 0 && q[i] != 1) exact_turn = FALSE;
+      if (exact_turn)
+        {
+          gboolean swapped = q[0] == q[2];
+          GeglRectangle size = { 0, 0, swapped ? rect.height : rect.width,
+                                       swapped ? rect.width : rect.height };
+          if (size.width != gegl_buffer_get_width (input) || size.height != gegl_buffer_get_height (input))
+            {
+              scaled = gegl_buffer_new (&size, gegl_buffer_get_format (output));
+              gimp_gegl_apply_scale (input, NULL, NULL, scaled, GIMP_INTERPOLATION_CUBIC,
+                                     (gdouble) size.width / gegl_buffer_get_width (input),
+                                     (gdouble) size.height / gegl_buffer_get_height (input));
+              input = scaled;
+            }
+        }
       gimp_matrix3_identity (&matrix);
       for (gint i=0;i<8;i++) q[i]*=(i%2?rect.height:rect.width);
       gimp_transform_matrix_perspective (&matrix,0,0,gegl_buffer_get_width (input),gegl_buffer_get_height (input),
                                           q[0],q[1],q[2],q[3],q[6],q[7],q[4],q[5]);
-      gimp_gegl_apply_transform (input,NULL,NULL,output,GIMP_INTERPOLATION_CUBIC,&matrix);
+      gimp_gegl_apply_transform (input, NULL, NULL, output,
+                                 exact_turn ? GIMP_INTERPOLATION_NONE : GIMP_INTERPOLATION_CUBIC, &matrix);
     }
   else if (rect.width == gegl_buffer_get_width (input) && rect.height == gegl_buffer_get_height (input))
     gegl_buffer_copy (input, NULL, GEGL_ABYSS_NONE, output, NULL);
@@ -446,17 +470,21 @@ smart_command (Request *r)
     {
       gint64 width, height, offset;
       gboolean placing=json_object_has_member (r->args,"quad");
-      gint x, y;
+      gint x, y, old_x, old_y;
+      gdouble requested[8], current[8];
+      gboolean same_quad = ! placing;
       g_autoptr (GimpImage) source = NULL;
       GimpLayer *render = NULL;
       if (! get_int (r->args, "width", &width) || ! get_int (r->args, "height", &height) ||
           width < 1 || height < 1 || width > GIMP_MAX_IMAGE_SIZE || height > GIMP_MAX_IMAGE_SIZE ||
           width * height > 100000000) return invalid (r, "width");
-      if (placing && (! str_eq (get_string (meta,"format"),"xcf") || ! smart_quad (r->args,(gdouble[8]){0})))
+      if (placing && (! str_eq (get_string (meta,"format"),"xcf") || ! smart_quad (r->args, requested)))
         return invalid (r,"quad");
       if (layer_structure_locked (layer) || gimp_item_is_position_locked (item, NULL))
         return fail (r, "TARGET_LOCKED", "Position or parent group locked", "layerId");
       gimp_item_get_offset (item, &x, &y);
+      old_x = x;
+      old_y = y;
       if (json_object_has_member (r->args, "offsetX"))
         {
           if (! get_int (r->args, "offsetX", &offset) || offset < -32768 || offset > 32768)
@@ -469,6 +497,19 @@ smart_command (Request *r)
             return invalid (r, "offsetY");
           y = (gint) offset;
         }
+      if (placing)
+        {
+          if (! smart_quad (meta, current)) memcpy (current, smart_identity, sizeof current);
+          same_quad = TRUE;
+          for (gint i = 0; i < 8; i++)
+            if (current[i] != requested[i]) same_quad = FALSE;
+        }
+      if (same_quad && x == old_x && y == old_y &&
+          width == gimp_item_get_width (item) && height == gimp_item_get_height (item))
+        {
+          set_id (r->data, "layerId", "layer", gimp_item_get_id (item));
+          return TRUE;
+        }
       if (str_eq (get_string (meta, "format"), "xcf"))
         {
           source = smart_decode (r, item);
@@ -477,9 +518,9 @@ smart_command (Request *r)
           if (! render) return fail (r, "FAILED", "Cannot resize Smart Object", "layerId");
         }
       gimp_image_undo_group_start (image, GIMP_UNDO_GROUP_ITEM_SCALE, "Resize Smart Object");
-      if (placing) smart_set_quad (item,r->args);
+      if (! same_quad) smart_set_quad (item,r->args);
       if (width!=gimp_item_get_width (item) || height!=gimp_item_get_height (item) ||
-          json_object_has_member (r->args,"offsetX") || json_object_has_member (r->args,"offsetY"))
+          x != old_x || y != old_y)
         gimp_item_scale (item, width, height, x, y, GIMP_INTERPOLATION_CUBIC, NULL);
       if (render)
         {
