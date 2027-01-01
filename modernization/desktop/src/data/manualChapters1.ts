@@ -56,7 +56,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
       },
       {
         id: "ask-neuralchroma",
-        title: "Ask NeuralChroma in the shared Help preview",
+        title: "Ask NeuralChroma",
         summary: "Follow an offline lesson beside the controls in the 1.8.0 development build.",
         menuPath: "Ask on the top bar",
         keywords: ["guide", "lesson", "show me", "ask neuralchroma", "local ai", "lfm3", "help", "beginner"],

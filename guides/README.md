@@ -1,6 +1,6 @@
 # Ask NeuralChroma
 
-In the shared Help preview, click **Ask** at the top or choose **Help → Ask NeuralChroma** on Mac. Type “My photo looks too yellow” or browse **Guides**. **Show me** points to the next control and waits if you need to open a picture, choose a layer or pick a tool. A newly opened picture starts a fresh conversation. Click **Ask about this** for a follow-up, **Why?** for more detail or **Done** to close. If the tip covers the part of the canvas you need, click **Move tip** to move it to the opposite corner.
+Click **Ask** at the top or choose **Help → Ask NeuralChroma** on Mac. Type “My photo looks too yellow” or browse **Guides**. **Show me** points to the next control and waits if you need to open a picture, choose a layer or pick a tool. A newly opened picture starts a fresh conversation. Click **Ask about this** for a follow-up, **Why?** for more detail or **Done** to close. If the tip covers the part of the canvas you need, click **Move tip** to move it to the opposite corner.
 
 Try “How do I make a black and white photo?” or “How can I hide the background?” Choose **Show me** to follow a walkthrough. To go straight to a particular step, click **Show** beside it on Mac or **Show step** with its number in the portable editor. **Stuck?** gives you a check to try. Choose **Ask about this** and type “That didn’t work” to ask about the same step. You decide which changes to make.
 

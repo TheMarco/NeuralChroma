@@ -11,7 +11,7 @@
 1. **[Welcome to NeuralChroma & Architecture](#welcome-and-architecture)** — *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
    - [What Is NeuralChroma? (Origin Story & License)](#about-neuralchroma-origin)
    - [Welcome Studio, Opening Files & OS File Associations](#welcome-and-opening-files) (`⌘N / ⌘O`)
-   - [Ask NeuralChroma in the shared Help preview](#ask-neuralchroma)
+   - [Ask NeuralChroma](#ask-neuralchroma)
    - [Drag-and-Drop Workflows, Protected Open & Crash Recovery](#drag-and-drop-and-recovery) (`⌥⇧⌘S`)
    - [Save As and Save Copy](#save-as-and-save-copy) (`⇧⌘S · ⌥⇧⌘S`)
    - [Open Recent](#open-recent)
@@ -192,7 +192,7 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 *Welcome Studio — Recent projects, quick canvas presets, and instant access to studio workflows.*
 
 <a id="ask-neuralchroma"></a>
-### Ask NeuralChroma in the shared Help preview
+### Ask NeuralChroma
 
 **Menu:** `Ask on the top bar`
 
@@ -2023,7 +2023,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 - **[AppImage / .deb / .msi / .dmg CI Releases](#cross-platform-ci-and-homebrew)** — Automated cross-platform GitHub Actions release matrix
 - **[Apply Image](#channel-blending)** — Blend a source into pixels, a layer mask or a saved channel.
 - **[Artboards (Multi-Artboard Export)](#recipes-artboards-window-capture-and-ai-batch)** — Multiple named export frames on one canvas
-- **[Ask NeuralChroma](#ask-neuralchroma)** — Find an offline guide and follow the highlighted controls in the shared Help preview.
+- **[Ask NeuralChroma](#ask-neuralchroma)** — Find an offline guide and follow the highlighted controls in the editor.
 - **[Asset Library and Project Package](#package-project)** — Collect files and relink artwork using project.json
 - **[Auto Panorama Stitch](#photo-merge-hdr-focus-panorama)** — Overlap-aligned multi-photo horizontal panorama blending
 - **[Auto-Expand Layer Boundaries](#layer-types-and-photoshop-operations)** — Eliminates clipped layer painting boundaries automatically

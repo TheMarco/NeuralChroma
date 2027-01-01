@@ -4,7 +4,7 @@
 
 The Mac version includes [Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
 
-The [shared Help preview](../../guides/README.md) adds 18 offline guides. Click **Ask** and try “Why is my photo too yellow?” Choose **Show me** to find the white balance control in your edition. Neural Hub can optionally highlight a step with its local model. Choose **Stuck?** for a check you can try at the current step.
+The [shared guide system](../../guides/README.md) adds 18 offline guides. Click **Ask** and try “Why is my photo too yellow?” Choose **Show me** to find the white balance control in your edition. Neural Hub can optionally highlight a step with its local model. Choose **Stuck?** for a check you can try at the current step.
 
 The public 1.7.3 downloads keep their current setup. Existing generation accounts stay in their editor. Keep a backup of your project when opening it in this version.
 
