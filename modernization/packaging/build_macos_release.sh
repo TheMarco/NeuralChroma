@@ -368,6 +368,8 @@ from pathlib import Path
 import plistlib, sys
 path = Path(sys.argv[1])
 info = plistlib.loads(path.read_bytes())
+if info["CFBundleShortVersionString"] == "1.8.0":
+    info["CFBundleVersion"] = "1.8.1"
 info["CFBundleDocumentTypes"][1:] = [{
     "CFBundleTypeName": "Raster Image", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Alternate",
     "LSItemContentTypes": ["public.png", "public.jpeg", "public.tiff", "org.webmproject.webp"],

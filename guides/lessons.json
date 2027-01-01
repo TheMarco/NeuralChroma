@@ -72,6 +72,11 @@
         "target": "lasso",
         "instruction": "The selection is gone. Redraw the loop around the subject, then invert it once to select the outside before masking.",
         "recovery": "If you see neither a mask nor an outline, go back and circle the subject again. Invert the selection once to select the area to hide."
+      },
+      "gradient": {
+        "target": "gradient",
+        "instruction": "Choose Gradient in the left toolbar or press G.",
+        "recovery": "Find the Gradient type controls before you drag. A single click with Bucket Fill can cover an area with solid color."
       }
     },
     "portable": {
@@ -161,6 +166,11 @@
         "target": "lasso",
         "instruction": "The selection is gone. Redraw the loop around the subject, then invert it once to select the outside before masking.",
         "recovery": "If you see neither a mask nor an outline, go back and circle the subject again. Invert the selection once to select the area to hide."
+      },
+      "gradient": {
+        "target": "gradient",
+        "instruction": "Press Shift+G for Gradient. It shares a button with Paint Bucket.",
+        "recovery": "Find the Gradient type controls before you drag. A single click with Bucket Fill can cover an area with solid color."
       }
     }
   },
@@ -743,6 +753,95 @@
       ]
     },
     {
+      "id": "rotate",
+      "title": "Rotate or flip the whole image",
+      "phrases": [
+        "rotate",
+        "rotate image",
+        "rotate photo",
+        "rotate picture",
+        "rotate canvas",
+        "rotation",
+        "quarter turn",
+        "turn image",
+        "turn photo",
+        "photo sideways",
+        "picture sideways",
+        "sideways image",
+        "upside down",
+        "turn picture around",
+        "turn it right side up",
+        "flip image",
+        "flip canvas",
+        "mirror photo",
+        "flip horizontally",
+        "flip vertically",
+        "rotate clockwise",
+        "rotate left",
+        "rotate right",
+        "rotate the image 90 degrees",
+        "rotate a layer or image",
+        "change image orientation"
+      ],
+      "summary": "Turn a sideways picture by 90 degrees, or mirror it across the whole canvas. All layers turn together.",
+      "glossary": {
+        "rotate": "Turn the image around its center.",
+        "flip": "Mirror the image from left to right or top to bottom."
+      },
+      "steps": [
+        {
+          "label": "Choose the rotation",
+          "target": {
+            "mac": "canvas",
+            "portable": "commands"
+          },
+          "instruction": {
+            "mac": "With the photo open, use Image in the menu bar at the top of your screen. Choose Rotate Right for clockwise or Rotate Left for counterclockwise.",
+            "portable": "Open the command search, type Rotate Canvas and choose Rotate Canvas 90° Clockwise or Counter-Clockwise."
+          },
+          "detail": "For an upside-down photo, turn it twice in the same direction. A quarter turn swaps the width and height.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Check the active document. Undo a turn in the wrong direction and try the other command.",
+          "highlights": [
+            "90 degrees",
+            "clockwise",
+            "upside down"
+          ]
+        },
+        {
+          "label": "Check the orientation",
+          "target": "canvas",
+          "instruction": {
+            "mac": "For a mirror image instead, undo any rotation, then choose Image → Flip Horizontally. Use Flip Vertically to exchange top and bottom.",
+            "portable": "For a mirror image instead, undo any rotation, then search for Flip Canvas Horizontal or Flip Canvas Vertical."
+          },
+          "detail": "Look at a word or a face to tell if left and right are reversed. Skip flipping if the picture is already correct.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If text reads backward, undo the flip. Rotate to turn a photo without mirroring its lettering.",
+          "highlights": [
+            "mirror",
+            "flip",
+            "horizontally",
+            "vertically"
+          ]
+        },
+        {
+          "label": "Keep the original",
+          "target": "export",
+          "instruction": "Use Export and choose a different name for a finished copy.",
+          "detail": "Save an editable copy separately if you want to keep the layers.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Check the name and folder before confirming. Cancel to return to the picture."
+        }
+      ]
+    },
+    {
       "id": "layers",
       "title": "Work with layers",
       "phrases": [
@@ -1006,6 +1105,85 @@
             "check picture",
             "hide paint"
           ]
+        }
+      ]
+    },
+    {
+      "id": "gradient",
+      "title": "Paint a gradient",
+      "phrases": [
+        "gradient",
+        "paint gradient",
+        "gradient tool",
+        "gradient fill",
+        "fill with a gradient",
+        "linear gradient",
+        "radial gradient",
+        "blend colors",
+        "blend two colors",
+        "fade one color into another",
+        "add a gradient layer",
+        "gradient background",
+        "apply gradient",
+        "two color background",
+        "change gradient colors",
+        "paint a gradient on a layer"
+      ],
+      "summary": "A gradient blends two colors along a line you drag. Try it on an empty layer so the original pixels stay intact.",
+      "glossary": {
+        "gradient": "A smooth transition between colors."
+      },
+      "steps": [
+        {
+          "label": "Prepare a layer",
+          "target": "new-layer",
+          "instruction": "Add a transparent layer above your picture and select it.",
+          "detail": "A new layer lets you hide the gradient later without changing the image underneath.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If the layer is locked or is a group, select a new pixel layer."
+        },
+        {
+          "label": "Pick the two colors",
+          "target": "foreground",
+          "instruction": "Choose your foreground and background colors using their color swatches.",
+          "detail": "Choose contrasting colors for the first try so the change is easy to see.",
+          "requires": [
+            "image",
+            "paint"
+          ],
+          "recovery": "Click the foreground swatch, choose a color, then do the same for the background."
+        },
+        {
+          "label": "Choose Gradient",
+          "target": "gradient",
+          "instruction": {
+            "mac": "Press G and choose Linear or Radial in the Gradient type control above the canvas.",
+            "portable": "Press Shift+G. In the gradient controls, choose Linear or Radial, then FG→BG."
+          },
+          "detail": "Linear blends across the layer. Radial starts at the center and spreads out.",
+          "requires": [
+            "image",
+            "paint"
+          ],
+          "recovery": "If you see a solid fill, undo and switch from Paint Bucket to Gradient.",
+          "highlights": [
+            "radial gradient",
+            "linear gradient"
+          ]
+        },
+        {
+          "label": "Drag to blend",
+          "target": "canvas",
+          "instruction": "Press where the first color should start. Drag to where the second color should appear and release.",
+          "detail": "A longer drag spreads out the transition. Reverse the drag to switch the two ends.",
+          "requires": [
+            "image",
+            "paint",
+            "gradient"
+          ],
+          "recovery": "Make sure the layer is visible. Clear an unwanted selection if only part of the picture changes."
         }
       ]
     },

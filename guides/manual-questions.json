@@ -1,0 +1,73 @@
+{
+  "mac": {
+    "manual.mac-magic-wand-and-tolerance": [
+      "magic wand"
+    ],
+    "manual.mac-eraser-and-transparent-pixels": [
+      "how do I use the eraser"
+    ],
+    "manual.mac-merge-layers-and-flatten-the-image": [
+      "how to merge layers"
+    ],
+    "manual.mac-layer-blend-modes-and-opacity": [
+      "how do I lock a layer",
+      "what is a blend mode"
+    ],
+    "manual.mac-draw-shapes-and-arrows": [
+      "how do i draw an arrow",
+      "how do i draw a circle"
+    ],
+    "manual.mac-paint-on-a-layer-mask": [
+      "paint layer mask"
+    ],
+    "manual.mac-clone-stamp-healing-curves-and-levels": [
+      "clone tool",
+      "apply curves"
+    ],
+    "manual.mac-restore-missing-panels": [
+      "where are my panels"
+    ],
+    "manual.mac-psd-psb-and-the-cross-platform-editor": [
+      "how to open a PSD"
+    ],
+    "manual.mac-adjust-saturation-hue-and-contrast": [
+      "how do i adjust saturation"
+    ],
+    "manual.mac-straighten-a-photo": [
+      "straighten a photo"
+    ],
+    "manual.mac-fill-an-area-with-color": [
+      "paint bucket"
+    ],
+    "manual.mac-canvas-size-and-transparent-edges": [
+      "how do i change the canvas size"
+    ],
+    "manual.mac-recover-unsaved-work": [
+      "recover unsaved work"
+    ],
+    "manual.mac-choose-or-swap-colors": [
+      "how do I sample a color"
+    ],
+    "manual.mac-blur-sharpen-and-drop-shadow": [
+      "how do I blur a layer"
+    ],
+    "manual.mac-brush-size-and-hardness": [
+      "increase brush hardness"
+    ]
+  },
+  "portable": {
+    "manual.straighten": [
+      "straighten a photo"
+    ],
+    "manual.adjustment-layers-styles-and-live-filters": [
+      "how to use curves",
+      "adjustment layers"
+    ],
+    "manual.liquify-mesh-warp-and-depth-studio": [
+      "how to use liquify"
+    ],
+    "manual.marquees-marching-ants-and-deselect": [
+      "how do I use the magic wand"
+    ]
+  }
+}

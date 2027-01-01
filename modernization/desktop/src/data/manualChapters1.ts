@@ -61,7 +61,7 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         menuPath: "Ask on the top bar",
         keywords: ["guide", "lesson", "show me", "ask neuralchroma", "local ai", "lfm3", "help", "beginner"],
         paragraphs: [
-          "Click Ask in the editor. Use Guides to browse 18 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.",
+          "Click Ask in the editor. Use Guides to browse 20 lessons or ask a question in your own words. Ask searches the manual and walkthroughs offline. Try “How do I rotate an image?” or “How do I paint a gradient?” Ask also finds instructions for tools such as the Magic Wand. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.",
           "Try asking how to hide a background or turn a photo black and white. Choose Show me to follow the guide. To jump to one step, click Show beside it on Mac or Show step with its number in the portable editor. Choose Stuck? for a check you can try, or Ask about this to say “That didn’t work” without losing your place.",
           "Local AI is optional. If enabled for NeuralChroma, Neural Hub uses LFM3-1.7B on this computer to highlight one step. It receives your question and matching instructions. Leave private information out of questions. It can choose the wrong step, so the full lesson stays available.",
           "Review the separate terms and install the shared model in Hub, then enable Local AI in this editor. Allow about 1.1 GB for the model, plus memory and power while in use. The guide works without it."

@@ -45,7 +45,8 @@
     {
       "mac": "invert",
       "portable": null
-    }
+    },
+    "gradient"
   ],
   "flags": [
     "image",
@@ -71,6 +72,7 @@
     "lasso",
     "unmasked",
     "outline",
-    "maskOrOutline"
+    "maskOrOutline",
+    "gradient"
   ]
 }

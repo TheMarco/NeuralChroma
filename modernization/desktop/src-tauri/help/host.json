@@ -28,7 +28,8 @@
     "effect-options",
     "effect-preview",
     "help",
-    "lasso"
+    "lasso",
+    "gradient"
   ],
   "flags": [
     "image",
@@ -45,6 +46,7 @@
     "lasso",
     "unmasked",
     "outline",
-    "maskOrOutline"
+    "maskOrOutline",
+    "gradient"
   ]
 }

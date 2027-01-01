@@ -34,7 +34,8 @@ enum EditorGuide {
     "help",
     "saturation",
     "lasso",
-    "invert"
+    "invert",
+    "gradient"
   ],
   "flags": [
     "image",
@@ -48,7 +49,8 @@ enum EditorGuide {
     "lasso",
     "unmasked",
     "outline",
-    "maskOrOutline"
+    "maskOrOutline",
+    "gradient"
   ]
 }
 """##
@@ -59,7 +61,7 @@ enum EditorGuide {
   "locale": "en",
   "version": "1.8.0",
   "schema": 1,
-  "revision": "88af8fb1bc99011dad03",
+  "revision": "008d267032018ed44441",
   "requirements": {
     "image": {
       "target": "open",
@@ -120,6 +122,11 @@ enum EditorGuide {
       "target": "lasso",
       "instruction": "The selection is gone. Redraw the loop around the subject, then invert it once to select the outside before masking.",
       "recovery": "If you see neither a mask nor an outline, go back and circle the subject again. Invert the selection once to select the area to hide."
+    },
+    "gradient": {
+      "target": "gradient",
+      "instruction": "Choose Gradient in the left toolbar or press G.",
+      "recovery": "Find the Gradient type controls before you drag. A single click with Bucket Fill can cover an area with solid color."
     }
   },
   "topics": [
@@ -550,6 +557,86 @@ enum EditorGuide {
       ]
     },
     {
+      "id": "rotate",
+      "title": "Rotate or flip the whole image",
+      "phrases": [
+        "rotate",
+        "rotate image",
+        "rotate photo",
+        "rotate picture",
+        "rotate canvas",
+        "rotation",
+        "quarter turn",
+        "turn image",
+        "turn photo",
+        "photo sideways",
+        "picture sideways",
+        "sideways image",
+        "upside down",
+        "turn picture around",
+        "turn it right side up",
+        "flip image",
+        "flip canvas",
+        "mirror photo",
+        "flip horizontally",
+        "flip vertically",
+        "rotate clockwise",
+        "rotate left",
+        "rotate right",
+        "rotate the image 90 degrees",
+        "rotate a layer or image",
+        "change image orientation"
+      ],
+      "summary": "Turn a sideways picture by 90 degrees, or mirror it across the whole canvas. All layers turn together.",
+      "glossary": {
+        "rotate": "Turn the image around its center.",
+        "flip": "Mirror the image from left to right or top to bottom."
+      },
+      "steps": [
+        {
+          "label": "Choose the rotation",
+          "target": "canvas",
+          "instruction": "With the photo open, use Image in the menu bar at the top of your screen. Choose Rotate Right for clockwise or Rotate Left for counterclockwise.",
+          "detail": "For an upside-down photo, turn it twice in the same direction. A quarter turn swaps the width and height.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Check the active document. Undo a turn in the wrong direction and try the other command.",
+          "highlights": [
+            "90 degrees",
+            "clockwise",
+            "upside down"
+          ]
+        },
+        {
+          "label": "Check the orientation",
+          "target": "canvas",
+          "instruction": "For a mirror image instead, undo any rotation, then choose Image → Flip Horizontally. Use Flip Vertically to exchange top and bottom.",
+          "detail": "Look at a word or a face to tell if left and right are reversed. Skip flipping if the picture is already correct.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If text reads backward, undo the flip. Rotate to turn a photo without mirroring its lettering.",
+          "highlights": [
+            "mirror",
+            "flip",
+            "horizontally",
+            "vertically"
+          ]
+        },
+        {
+          "label": "Keep the original",
+          "target": "export",
+          "instruction": "Use Export and choose a different name for a finished copy.",
+          "detail": "Save an editable copy separately if you want to keep the layers.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Check the name and folder before confirming. Cancel to return to the picture."
+        }
+      ]
+    },
+    {
       "id": "layers",
       "title": "Work with layers",
       "phrases": [
@@ -804,6 +891,82 @@ enum EditorGuide {
             "check picture",
             "hide paint"
           ]
+        }
+      ]
+    },
+    {
+      "id": "gradient",
+      "title": "Paint a gradient",
+      "phrases": [
+        "gradient",
+        "paint gradient",
+        "gradient tool",
+        "gradient fill",
+        "fill with a gradient",
+        "linear gradient",
+        "radial gradient",
+        "blend colors",
+        "blend two colors",
+        "fade one color into another",
+        "add a gradient layer",
+        "gradient background",
+        "apply gradient",
+        "two color background",
+        "change gradient colors",
+        "paint a gradient on a layer"
+      ],
+      "summary": "A gradient blends two colors along a line you drag. Try it on an empty layer so the original pixels stay intact.",
+      "glossary": {
+        "gradient": "A smooth transition between colors."
+      },
+      "steps": [
+        {
+          "label": "Prepare a layer",
+          "target": "new-layer",
+          "instruction": "Add a transparent layer above your picture and select it.",
+          "detail": "A new layer lets you hide the gradient later without changing the image underneath.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If the layer is locked or is a group, select a new pixel layer."
+        },
+        {
+          "label": "Pick the two colors",
+          "target": "foreground",
+          "instruction": "Choose your foreground and background colors using their color swatches.",
+          "detail": "Choose contrasting colors for the first try so the change is easy to see.",
+          "requires": [
+            "image",
+            "paint"
+          ],
+          "recovery": "Click the foreground swatch, choose a color, then do the same for the background."
+        },
+        {
+          "label": "Choose Gradient",
+          "target": "gradient",
+          "instruction": "Press G and choose Linear or Radial in the Gradient type control above the canvas.",
+          "detail": "Linear blends across the layer. Radial starts at the center and spreads out.",
+          "requires": [
+            "image",
+            "paint"
+          ],
+          "recovery": "If you see a solid fill, undo and switch from Paint Bucket to Gradient.",
+          "highlights": [
+            "radial gradient",
+            "linear gradient"
+          ]
+        },
+        {
+          "label": "Drag to blend",
+          "target": "canvas",
+          "instruction": "Press where the first color should start. Drag to where the second color should appear and release.",
+          "detail": "A longer drag spreads out the transition. Reverse the drag to switch the two ends.",
+          "requires": [
+            "image",
+            "paint",
+            "gradient"
+          ],
+          "recovery": "Make sure the layer is visible. Clear an unwanted selection if only part of the picture changes."
         }
       ]
     },
@@ -1367,6 +1530,279 @@ enum EditorGuide {
           "detail": "The shared copy uses about 1.1 GB plus memory while working. Hub receives the question and matching instructions on this computer. Leave private information out of your question. Each editor asks separately.",
           "recovery": "You can ask questions immediately without a download. If local highlights are unavailable, check the model and this app’s access in Neural Hub."
         }
+      ]
+    }
+  ],
+  "references": [
+    {
+      "id": "manual.mac-find-tools-and-commands",
+      "title": "Find tools and commands",
+      "keywords": [],
+      "passages": [
+        "Press ⌘K and type the name of a command. You can also open the ellipsis at the bottom of the toolbox to see the tools. Hover over a tool to learn its shortcut. The controls above the image change with the active tool."
+      ]
+    },
+    {
+      "id": "manual.mac-make-a-selection",
+      "title": "Make a selection",
+      "keywords": [
+        "deselect",
+        "clear selection",
+        "select everything",
+        "reverse selection"
+      ],
+      "passages": [
+        "Drag with Rectangle Select (M) or Ellipse Select (O). For a freehand selection, press L for Lasso and draw around the area. Choose Add, Subtract or Intersect above the canvas to combine selections.",
+        "Press ⌘D to deselect. Use ⇧⌘D to reselect. To select everything outside the current selection, choose Select → Invert Selection (⇧⌘I)."
+      ]
+    },
+    {
+      "id": "manual.mac-magic-wand-and-tolerance",
+      "title": "Magic Wand and tolerance",
+      "keywords": [],
+      "passages": [
+        "Press W for the Magic Wand and click an area of similar color. The wand selects connected pixels using the visible image. Raise Tolerance above the canvas to include a wider range of colors, or lower it for a tighter selection. Use Add or Subtract to refine the selection."
+      ]
+    },
+    {
+      "id": "manual.mac-remove-a-background-with-a-mask",
+      "title": "Remove a background with a mask",
+      "keywords": [],
+      "passages": [
+        "Select the picture layer in Layers. Select the subject you want to keep using the Lasso (L) or the Magic Wand (W). If you selected the background instead, choose Select → Invert Selection. Choose Select → Mask Background.",
+        "To keep transparency when sharing the result, hide any solid layers underneath and export a PNG. Save an XCF as well to keep the editable mask."
+      ]
+    },
+    {
+      "id": "manual.mac-paint-on-a-layer-mask",
+      "title": "Paint on a layer mask",
+      "keywords": [],
+      "passages": [
+        "Select the layer, click Add white mask below Layers and click Edit mask. Press D for black and white, then B for Brush. Paint in black to hide part of the layer. Press X to switch to white and paint to reveal it again.",
+        "Click Edit layer to return to the actual pixels. Disable lets you compare the layer without the mask. Invert reverses the masked area. Remove Mask discards the mask, while Apply Mask makes its effect permanent on the layer."
+      ]
+    },
+    {
+      "id": "manual.mac-eraser-and-transparent-pixels",
+      "title": "Eraser and transparent pixels",
+      "keywords": [],
+      "passages": [
+        "Select the picture layer. If it lacks transparency, choose Layer → Add Alpha Channel. Press E for Eraser. Adjust the size, hardness and opacity above the canvas and drag over the pixels to erase. If nothing changes, check Lock pixels, make sure you are editing the layer and press ⌘D to clear any selection.",
+        "To clear a selected area in one go, choose Select → Clear Selected Pixels. Hide any layers below it to check the transparent area."
+      ]
+    },
+    {
+      "id": "manual.mac-choose-or-swap-colors",
+      "title": "Choose or swap colors",
+      "keywords": [],
+      "passages": [
+        "Click either of the overlapping color wells near the bottom of the toolbox to choose a foreground or background color. Press X to swap the two colors. Press D to reset them to black and white.",
+        "To pick a color from the picture, press I for Eyedropper and click the image. The sampled color becomes the foreground. The color code appears above the canvas."
+      ]
+    },
+    {
+      "id": "manual.mac-fill-an-area-with-color",
+      "title": "Fill an area with color",
+      "keywords": [
+        "paint bucket",
+        "bucket tool",
+        "fill layer",
+        "flood fill",
+        "bucket fill"
+      ],
+      "passages": [
+        "Choose a foreground color and select the layer to change. Press F for Bucket Fill and click inside the area. Adjust Tolerance above the image to control which connected colors the fill reaches. To cover the layer, clear any selection with ⌘D and choose Layer → Fill with Foreground."
+      ]
+    },
+    {
+      "id": "manual.mac-brush-size-and-hardness",
+      "title": "Brush size and hardness",
+      "keywords": [],
+      "passages": [
+        "Press B for Brush and use the left and right bracket keys to decrease or increase the brush size. The bar above the canvas also has Size, Hardness and Opacity. Lower hardness for a softer edge. Use N for Pencil."
+      ]
+    },
+    {
+      "id": "manual.mac-move-a-layer",
+      "title": "Move a layer",
+      "keywords": [],
+      "passages": [
+        "Press V for Move. Click the image to pick a layer or choose the layer in Layers. Drag on the canvas to move it. To change stacking order, select the layer and click the up or down arrow in Layers."
+      ]
+    },
+    {
+      "id": "manual.mac-group-and-organize-layers",
+      "title": "Group and organize layers",
+      "keywords": [],
+      "passages": [
+        "Choose Layer → New Group. Select the group and click Add Layer Inside Group. Right-click a layer to rename it or move it up or down. Use the eye beside a layer to hide or show it."
+      ]
+    },
+    {
+      "id": "manual.mac-merge-layers-and-flatten-the-image",
+      "title": "Merge layers and flatten the image",
+      "keywords": [],
+      "passages": [
+        "Select the upper layer and choose Layer → Merge Down (⌘E) to combine it with the one below. Image → Flatten Image combines the whole image. Save an editable XCF copy first if you need the original layers."
+      ]
+    },
+    {
+      "id": "manual.mac-layer-blend-modes-and-opacity",
+      "title": "Layer blend modes and opacity",
+      "keywords": [
+        "lock pixels",
+        "lock a layer",
+        "unlock a layer",
+        "layer locked",
+        "blend modes"
+      ],
+      "passages": [
+        "Click the layer in Layers. Use the Blend menu above the list to change how its colors combine with the layers below. Drag Opacity to the left to make the layer more transparent. Release to commit the change. The padlock beside Blend locks or unlocks the layer pixels."
+      ]
+    },
+    {
+      "id": "manual.mac-copy-a-selection-to-a-new-layer",
+      "title": "Copy a selection to a new layer",
+      "keywords": [],
+      "passages": [
+        "Select the source layer and draw a selection. Choose Layer → Layer via Copy. The copied pixels appear on a new layer. To copy an entire layer instead, select it and press ⌘J."
+      ]
+    },
+    {
+      "id": "manual.mac-add-and-edit-text",
+      "title": "Add and edit text",
+      "keywords": [],
+      "passages": [
+        "Press T and click the canvas to start a text layer. To change existing lettering, select its text layer in Layers and click Edit Text above the image. A flattened picture contains pixels and has no editable text layer."
+      ]
+    },
+    {
+      "id": "manual.mac-draw-shapes-and-arrows",
+      "title": "Draw shapes and arrows",
+      "keywords": [
+        "draw a circle",
+        "circle",
+        "draw a box",
+        "draw an ellipse",
+        "draw a rectangle",
+        "draw an arrow",
+        "draw a square",
+        "shape tool"
+      ],
+      "passages": [
+        "Press U and choose Rectangle, Rounded, Ellipse, Line or Arrow in the bar above the image. Choose the foreground color and drag on the canvas to draw. For a circle, choose Ellipse and drag a box of equal width and height. For a line or arrow, drag from its start to its end."
+      ]
+    },
+    {
+      "id": "manual.mac-canvas-size-and-transparent-edges",
+      "title": "Canvas size and transparent edges",
+      "keywords": [
+        "canvas size",
+        "change canvas size",
+        "resize canvas",
+        "trim transparency"
+      ],
+      "passages": [
+        "Choose Image → Canvas Size to change the space around your artwork. To resize the picture itself, choose Image → Scale Image instead. Image → Trim Transparent Edges removes unused transparent borders."
+      ]
+    },
+    {
+      "id": "manual.mac-zoom-and-pan-the-image",
+      "title": "Zoom and pan the image",
+      "keywords": [],
+      "passages": [
+        "Press ⌘0 to fit the image in the window, or ⌘1 for actual size. Pinch or Option-scroll to zoom around the pointer. With Zoom (Z), click to zoom in, Option-click to zoom out or drag a box around the area to magnify.",
+        "Hold Space and drag to pan, then release Space to return to the previous tool. H selects Hand. Two-finger scrolling also pans the canvas. To use the mouse wheel for zoom, enable Zoom with mouse wheel in Settings."
+      ]
+    },
+    {
+      "id": "manual.mac-restore-missing-panels",
+      "title": "Restore missing panels",
+      "keywords": [
+        "panels",
+        "missing toolbar",
+        "show toolbar",
+        "reset workspace"
+      ],
+      "passages": [
+        "Press ⌥⌘I to show or hide the panels. Click a panel title to expand it. Use the icon beside the title to move it across the canvas. Choose View → Panels → Reset Panel Layout to restore the default arrangement."
+      ]
+    },
+    {
+      "id": "manual.mac-live-effects-and-adjustments",
+      "title": "Live effects and adjustments",
+      "keywords": [],
+      "passages": [
+        "Select the picture layer and drag a slider in Adjustments. Release it to apply the change. Expand the effect under its layer to adjust it again. Use the eye beside the effect to compare or the remove button to discard it. In History, click an earlier entry to return to that point."
+      ]
+    },
+    {
+      "id": "manual.mac-compare-with-the-original",
+      "title": "Compare with the original",
+      "keywords": [],
+      "passages": [
+        "Choose View → Compare with Original or press the backslash key. The left side shows the image when opened and the right side shows the current composite. Use the same command to return to normal editing."
+      ]
+    },
+    {
+      "id": "manual.mac-recover-unsaved-work",
+      "title": "Recover unsaved work",
+      "keywords": [],
+      "passages": [
+        "After an interruption, choose Recover Interrupted Work on the welcome screen. Save the recovered image as a new XCF. The editor checks for changes every 30 seconds between operations, so the most recent changes may be missing."
+      ]
+    },
+    {
+      "id": "manual.mac-psd-psb-and-the-cross-platform-editor",
+      "title": "PSD, PSB and the cross-platform editor",
+      "keywords": [],
+      "passages": [
+        "For layered Photoshop files, use File → Open Cross-Platform Editor and open the PSD or PSB there. That edition also has AI Studio, Agent Hub, advanced color and print tools, automation, video and additional filters.",
+        "To continue a Mac document in the installed cross-platform editor, choose File → Save a Copy in Cross-Platform Editor. This creates a separate XCF. Open that copy again in NeuralChroma Mac to keep editing it here."
+      ]
+    },
+    {
+      "id": "manual.mac-adjust-saturation-hue-and-contrast",
+      "title": "Adjust saturation, hue and contrast",
+      "keywords": [
+        "adjust saturation",
+        "color intensity",
+        "increase saturation",
+        "boost colors",
+        "color saturation"
+      ],
+      "passages": [
+        "In Layers, select the picture itself and leave mask editing. Under Adjustments, drag Saturation right for stronger colors or left for more muted colors. The middle position keeps the original saturation. Move Hue to shift the colors or Contrast to change the difference between light and dark areas. Release each slider to apply it."
+      ]
+    },
+    {
+      "id": "manual.mac-blur-sharpen-and-drop-shadow",
+      "title": "Blur, sharpen and drop shadow",
+      "keywords": [],
+      "passages": [
+        "Select the picture layer and open Adjustments. Click Blur to soften details or Sharpen to bring out edges. Drop shadow, Motion blur, Shadows and Vignette are also available. Expand the new effect under the layer to change it. Use the eye beside it to compare before and after."
+      ]
+    },
+    {
+      "id": "manual.mac-clone-stamp-healing-curves-and-levels",
+      "title": "Clone Stamp, Healing, Curves and Levels",
+      "keywords": [
+        "clone tool",
+        "curves",
+        "clone",
+        "healing brush",
+        "levels"
+      ],
+      "passages": [
+        "These tools are in the cross-platform editor. On Mac, choose File → Save a Copy in Cross-Platform Editor to send it an editable XCF. Open the copy in that edition to use Clone Stamp or Healing, or look under Filter for Curves and Levels. Changes to that copy are separate from the original."
+      ]
+    },
+    {
+      "id": "manual.mac-straighten-a-photo",
+      "title": "Straighten a photo",
+      "keywords": [],
+      "passages": [
+        "The Mac Image menu rotates in 90° steps. For a tilted horizon, choose File → Save a Copy in Cross-Platform Editor. In that edition, choose Image → Straighten and draw a line along an edge that should be level. Check the angle before applying the change."
       ]
     }
   ]

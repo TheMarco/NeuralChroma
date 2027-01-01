@@ -198,7 +198,7 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 
 **Follow an offline lesson beside the controls in the 1.8.0 development build.**
 
-Click Ask in the editor. Use Guides to browse 18 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.
+Click Ask in the editor. Use Guides to browse 20 lessons or ask a question in your own words. Ask searches the manual and walkthroughs offline. Try “How do I rotate an image?” or “How do I paint a gradient?” Ask also finds instructions for tools such as the Magic Wand. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.
 
 Try asking how to hide a background or turn a photo black and white. Choose Show me to follow the guide. To jump to one step, click Show beside it on Mac or Show step with its number in the portable editor. Choose Stuck? for a check you can try, or Ask about this to say “That didn’t work” without losing your place.
 

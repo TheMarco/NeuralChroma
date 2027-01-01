@@ -1,6 +1,6 @@
 # NeuralChroma Mac 1.8.0 · Neural Creative Suite
 
-The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-hub) adds a shared Neural Hub menu and an offline guide. The [published 1.7.3 installers](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.3) keep their independent setup. [Download the Mac installer](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.0/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) or open **Neural Hub → Apps** to install NeuralChroma Mac.
+The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-hub) adds a shared Neural Hub menu and an offline guide. The [published 1.7.3 installers](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.3) keep their independent setup. [Download the Mac installer](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.1/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) or open **Neural Hub → Apps** to install NeuralChroma Mac.
 
 [Neural Creative Suite](https://themarco.github.io/NeuralCreativeSuite/) · [All five manuals](https://themarco.github.io/NeuralCreativeSuite/#guides)
 
@@ -14,6 +14,8 @@ The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural
 In the color dock, choose **Create in Neural Hub…**. Select a palette role for your foreground color or review a 512 × 512 sRGB PNG in a new tab. The original image stays open.
 
 ## Ask and walkthroughs
+
+Try “How do I rotate an image?” or “How do I paint a gradient?” Ask also finds instructions for tools such as the Magic Wand. Ask searches the manual and walkthroughs offline. Choose **Show me** to follow a walkthrough. A manual answer shows the relevant passage directly.
 
 This version adds **Ask NeuralChroma** to the linked Mac and portable builds. Choose **Help → Ask NeuralChroma** on Mac or **Ask** beside the app icon in the portable build. **Show me** reveals the relevant controls for tasks such as adjusting exposure, working with layers and exporting. The built-in book works before Hub model setup. Each editor has a separate Local AI switch. [Guide basics, privacy and build checks](guides/README.md) Choose **Stuck?** for a check you can try at the current step.
 

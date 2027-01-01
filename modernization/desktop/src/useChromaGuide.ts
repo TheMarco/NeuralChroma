@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useEditorGuide } from "./neuralHelp/useEditorGuide";
 import type { StudioWorkspace } from "./useStudioWorkspace";
 
-const toolbox = new Set(["crop", "text", "brush", "zoom", "hand", "foreground", "lasso"]);
+const toolbox = new Set(["crop", "text", "brush", "zoom", "hand", "foreground", "lasso", "gradient"]);
 const layers = new Set(["layers", "opacity", "new-layer", "duplicate"]);
 const effects = new Set(["color", "balance", "exposure", "effect-options", "effect-preview"]);
 
@@ -33,7 +33,7 @@ export function useChromaGuide(workspace: StudioWorkspace) {
             !layer.adjustment && !layer.text) flags.push("paint");
       }
     }
-    if (!maskEditor && ["crop", "text", "brush", "zoom", "lasso"].includes(tool)) flags.push(tool);
+    if (!maskEditor && ["crop", "text", "brush", "zoom", "lasso", "gradient"].includes(tool)) flags.push(tool);
   }
   const ask = useEditorGuide({
     editor: "NeuralChroma",

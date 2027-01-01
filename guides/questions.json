@@ -194,5 +194,23 @@
     "I undid too much. Can I get the last change back?",
     "I went back one step too many, can I get my last change again?",
     "I hit Undo one step too many, can I redo?"
+  ],
+  "rotate": [
+    "how do I rotate an image?",
+    "how to rotate pictures",
+    "How do I rotate the canvas?",
+    "flip an image horizontally",
+    "my photo is sideways",
+    "How do I mirror a photo?",
+    "turn my picture right side up",
+    "rotate a photo 90 degrees"
+  ],
+  "gradient": [
+    "how do I do a gradient",
+    "How do I paint gradients?",
+    "add a radial gradient",
+    "how do I blend two colours",
+    "make a gradient background",
+    "How do I apply a gradient on a layer?"
   ]
 }

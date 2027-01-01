@@ -108,6 +108,7 @@ extension Tool {
         case .lasso: return "lasso"
         case .text: return "text"
         case .brush: return "brush"
+        case .gradient: return "gradient"
         case .zoom: return "zoom"
         default: return nil
         }

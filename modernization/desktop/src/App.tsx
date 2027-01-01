@@ -1306,6 +1306,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     data-som="T14"
+                    data-guide="gradient"
                     className={`tool-btn ${tool === "bucket" || tool === "gradient" ? "is-active" : ""}`}
                     aria-label="Paint Bucket & Gradient tool (G)"
                     aria-pressed={tool === "bucket" || tool === "gradient"}
