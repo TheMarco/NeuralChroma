@@ -1,5 +1,13 @@
 # NeuralChroma — The AI-Age Image Studio
 
+## Neural Creative Suite preview · 1.8.0
+
+The Mac preview includes [Neural Hub](https://github.com/TheMarco/Neural-Hub). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
+
+The public 1.7.3 downloads below keep their current setup. Existing generation accounts stay in their editor. Keep a backup of your project when trying the preview.
+
+[Preview release notes, Mac setup and rollback](NEURAL-HUB-PREVIEW.md)
+
 **The AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8.**
 
 Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Application icon by **Synthetic Beef** ([xp9.com](https://xp9.com/)) · Licensed under **GNU GPL-3.0-or-later**.

@@ -203,6 +203,23 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
     badge: "Generative AI",
     sections: [
       {
+        id: "neural-hub",
+        title: "Neural Hub in the Mac preview",
+        summary: "Open the shared provider list or bring a color into the current project.",
+        menuPath: "NeuralChroma → Manage Hub Connections…",
+        keywords: ["neural hub", "creative suite", "shared connections", "palette", "color card", "mcp"],
+        paragraphs: [
+          "The 1.8.0 SwiftUI preview installer includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.",
+          "To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. The preview keeps sign-ins only while Hub is open. Existing accounts and generation workflows stay in the editor.",
+          "A color card opens separately from your image. You can also send a reviewed card to OVP Studio from Hub Activity. Opening the provider list grants no agent permission."
+        ],
+        steps: [
+          "Open a project and look below the foreground and background colors in the Mac color dock.",
+          "Click Create in Neural Hub… and choose a compatible palette or color card.",
+          "Click Create for Review. Back in NeuralChroma, select a swatch or choose Open in New Tab."
+        ]
+      },
+      {
         id: "connecting-any-mcp-server",
         title: "AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI",
         summary: "Discover compatible MCP studios, get canvas-aware tool suggestions, chain multiple providers, inspect estimated costs, and edit/re-roll AI layers non-destructively.",

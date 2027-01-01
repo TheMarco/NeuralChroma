@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke as invokeHub } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowClockwise,
@@ -528,6 +529,7 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
   const [tab, setTab] = useState<"connect" | "run" | "chains" | "jobs">(
     hasReadyServer ? "run" : "connect"
   );
+  const [hubReport, setHubReport] = useState("");
   const [marketCategory, setMarketCategory] = useState<MarketplaceCategory>("all");
   const [marketSearch, setMarketSearch] = useState("");
   const [sessionSpend, setSessionSpend] = useState(() => getSessionSpend());
@@ -1900,6 +1902,17 @@ export const McpStudioDialog: React.FC<McpStudioDialogProps> = ({
             <div className="mcp-rail-head">
               <span>Curated MCP Provider Marketplace ({filteredMarketplace.length})</span>
               <span className="meta-dim">Verified creative AI studios — 1-click OAuth, API key, or Free Local GPU</span>
+            </div>
+            <div className="mcp-market-toolbar">
+              <button type="button" className="btn btn-xs" onClick={async () => {
+                try {
+                  const report = await invokeHub<{state:string;summary?:Record<string,number>}>("hub_inventory");
+                  setHubReport(report.state === "valid"
+                    ? Object.entries(report.summary ?? {}).map(([k,v]) => v+" "+k).join(" · ") || "No saved connections."
+                    : "Source file " + report.state + ". No changes made.");
+                } catch (error) { setHubReport(String(error)); }
+              }}>Check Neural Hub compatibility</button>
+              <span role="status">{hubReport}</span>
             </div>
             <div className="mcp-market-toolbar">
               <div className="mcp-market-pills" role="tablist" aria-label="Filter marketplace by capability">

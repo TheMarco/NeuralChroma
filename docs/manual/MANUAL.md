@@ -2,7 +2,7 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Version 1.7.3 · 21 Chapters · 27 Real High-Resolution Screenshots · 282 A–Z Master Index Entries**
+> **Version 1.8.0 · 21 Chapters · 27 Real High-Resolution Screenshots · 283 A–Z Master Index Entries**
 >
 > Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
@@ -76,6 +76,7 @@
    - [OCR De-Rasterize Text & 1-Click Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)
    - [Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix](#portrait-retouch-and-cross-platform-matrix)
 11. **[External AI & MCP Studio + Inline Generative Fill](#external-mcp-and-inline-ai)** — *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
+   - [Neural Hub in the Mac preview](#neural-hub)
    - [AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI](#connecting-any-mcp-server)
    - [Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⌘/`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
@@ -133,7 +134,7 @@
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
    - [Customize keyboard shortcuts](#customize-shortcuts) (`?`)
-22. **[A–Z Master Index (282 Entries)](#a-z-master-index)**
+22. **[A–Z Master Index (283 Entries)](#a-z-master-index)**
 
 ---
 
@@ -1065,6 +1066,23 @@ Every local AI feature in NeuralChroma is engineered with clean cross-platform g
 
 *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
 
+<a id="neural-hub"></a>
+### Neural Hub in the Mac preview
+
+**Menu:** `NeuralChroma → Manage Hub Connections…`
+
+**Open the shared provider list or bring a color into the current project.**
+
+The 1.8.0 SwiftUI preview installer includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.
+
+To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. The preview keeps sign-ins only while Hub is open. Existing accounts and generation workflows stay in the editor.
+
+A color card opens separately from your image. You can also send a reviewed card to OVP Studio from Hub Activity. Opening the provider list grants no agent permission.
+
+1. Open a project and look below the foreground and background colors in the Mac color dock.
+2. Click Create in Neural Hub… and choose a compatible palette or color card.
+3. Click Create for Review. Back in NeuralChroma, select a swatch or choose Open in New Tab.
+
 <a id="connecting-any-mcp-server"></a>
 ### AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI
 
@@ -1952,7 +1970,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (282 Entries)
+## A–Z Master Index (283 Entries)
 
 ### #
 
@@ -2176,6 +2194,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 ### N
 
 - **[Navigator](#navigator)** — Move around a large canvas while keeping the main view zoomed in.
+- **[Neural Hub](#neural-hub)** — Connect services or review a palette in the SwiftUI preview.
 - **[NeuralChroma plug-in packs](#workspace-and-packs)** — Review a local .ncpack.json file before installing it
 - **[Never Get Stuck (Canvas Unstuck Banners)](#never-get-stuck-troubleshooting)** — Actionable on-canvas explanations and 1-click fixes for blocked edits
 - **[New Document presets](#new-document-presets)** (`⌘N`) — Save the starting settings for a recurring job, such as a product image or print layout.

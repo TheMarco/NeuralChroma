@@ -9135,6 +9135,8 @@ pub fn run() {
             assist_cancel_job,
             assist_discard_job,
             assist_read_image,
+            hub_palette,
+            hub_inventory,
             mcp_list_servers,
             mcp_upsert_server,
             mcp_delete_server,
@@ -9286,3 +9288,41 @@ mod unit_tests;
 
 #[cfg(test)]
 mod real_worker_tests;
+
+mod neural_hub;
+
+#[tauri::command]
+async fn hub_palette(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    neural_hub::check(&window)?;
+    if cfg!(feature = "workday") { return Err("A managed Hub profile is required.".into()); }
+    let delivery = neural_hub::compose("paletteRoles.v1", false).await?;
+    let output = &delivery["output"];
+    if output["kind"] != "paletteRoles.v1" { return Err("This result is not a palette.".into()) }
+    Ok(output["roles"].clone())
+}
+
+#[tauri::command]
+async fn hub_inventory(window: tauri::WebviewWindow, app: AppHandle) -> Result<serde_json::Value, String> {
+    neural_hub::check(&window)?;
+    if cfg!(feature = "workday") || app.path().app_config_dir().is_err() {
+        return Err("This profile is not eligible for migration.".into());
+    }
+    let file = resolve_config_dir(&app).join("mcp_servers.json");
+    #[cfg(not(neural_hub))]
+    { let _ = file; Err("A Neural Hub enabled build is required.".into()) }
+    #[cfg(neural_hub)]
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        match file.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({"state":"missing"})),
+            Ok(m) if m.is_file() && m.len() <= 8 << 20 => (),
+            _ => return Err("Check the connection file and its permissions.".to_string()),
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(file).and_then(|f| f.take((8 << 20) + 1).read_to_end(&mut bytes))
+            .map_err(|_| "Unable to read the connection file.".to_string())?;
+        let summary = neural_hub::inventory(&bytes);
+        bytes.fill(0);
+        summary
+    }).await.map_err(|_| "Inventory is unavailable.".to_string())?
+}

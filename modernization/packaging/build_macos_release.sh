@@ -8,6 +8,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SWIFTUI=0
+if [[ "${1:-}" == --swiftui ]]; then
+  SWIFTUI=1
+  shift
+  [[ $# -le 1 ]] || { echo "Usage: $0 --swiftui [build-directory]" >&2; exit 2; }
+fi
 BUILD_DIR="$(cd "${1:-${REPO_ROOT}/_build-ref}" && pwd)"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 VERSION="$(node -p 'require(process.argv[1]).version' "$REPO_ROOT/modernization/desktop/src-tauri/tauri.conf.json")"
@@ -21,7 +27,12 @@ RUNTIME_ARCHIVE="${WORKDAY_RUNTIME:-${NC_MAC_RUNTIME_ARCHIVE:-}}"
 ARCH="$(uname -m)"
 DIST_NAME="NeuralChroma-${VERSION}-macos-${ARCH}"
 OUT_DIR="${BUILD_DIR}/release/${DIST_NAME}"
-if [[ -n "$WORKDAY_RUNTIME" ]]; then
+if (( SWIFTUI )); then
+  DISPLAY_NAME="NeuralChroma Mac"
+  BUNDLE_ID=org.neuralchroma.studio.swiftui
+  XCF_RANK=Alternate
+  OUT_DIR="$BUILD_DIR/swiftui"
+elif [[ -n "$WORKDAY_RUNTIME" ]]; then
   [[ -f "$WORKDAY_RUNTIME" && "$ARCH" == arm64 ]] || { echo "Expected a macOS arm64 Workday runtime archive" >&2; exit 1; }
   REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
   [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || { echo "Workday requires a clean checkout" >&2; exit 1; }
@@ -45,8 +56,16 @@ if otool -L "${WORKER_SRC}" | grep -iE 'lib(gtk|gdk)-'; then
 fi
 echo "    Verified zero GTK/GDK3 linkage in ${WORKER_SRC}"
 
-echo "==> [2/6] Building optimized release Tauri 2 desktop binary"
-if [[ -n "$WORKDAY_RUNTIME" ]]; then
+echo "==> [2/6] Building desktop binary"
+if (( SWIFTUI )); then
+  DESKTOP_SRC="$BUILD_DIR/modernization/NeuralChromaMac"
+  hub_flags=()
+  if [[ -n "${NEURAL_HUB_SDK:-}" ]]; then
+    hub_flags=(-I "$NEURAL_HUB_SDK" -L "$NEURAL_HUB_SDK" -lNeuralHub -lhub_client -framework Security)
+  fi
+  swiftc ${hub_flags[@]+"${hub_flags[@]}"} -parse-as-library -O -target "$ARCH-apple-macosx15.0" \
+    "$REPO_ROOT"/modernization/macos/*.swift -o "$DESKTOP_SRC"
+elif [[ -n "$WORKDAY_RUNTIME" ]]; then
   (cd "$DESKTOP_DIR" && pnpm build && cd src-tauri && cargo build --locked --profile workday --features tauri/custom-protocol,workday --bin gimp-next-desktop)
   DESKTOP_SRC="$DESKTOP_DIR/src-tauri/target/workday/gimp-next-desktop"
 else
@@ -59,7 +78,11 @@ if [[ ! -f "${DESKTOP_SRC}" ]]; then
 fi
 
 echo "==> [3/6] Assembling self-contained ${APP_DIR}"
-if [[ -z "$WORKDAY_RUNTIME" ]]; then rm -rf "${OUT_DIR}"; fi
+if (( SWIFTUI )); then
+  rm -rf "$APP_DIR"
+elif [[ -z "$WORKDAY_RUNTIME" ]]; then
+  rm -rf "$OUT_DIR"
+fi
 mkdir -p \
   "${APP_DIR}/Contents/MacOS" \
   "${APP_DIR}/Contents/Frameworks" \
@@ -70,7 +93,13 @@ ln -sf gimp-next-desktop "${APP_DIR}/Contents/MacOS/neuralchroma"
 cp "${WORKER_SRC}" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 chmod 755 "${APP_DIR}/Contents/MacOS/gimp-next-desktop" "${APP_DIR}/Contents/MacOS/gimp-next-worker"
 
-if [[ -f "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" ]]; then
+if (( SWIFTUI )); then
+  cp "$REPO_ROOT/modernization/fixtures/workday/Solstice.xcf" "$APP_DIR/Contents/Resources/"
+  cp "$REPO_ROOT/website/assets/solstice-gold.png" "$APP_DIR/Contents/Resources/Solstice.png"
+if [[ -n "${NEURAL_HUB_SDK:-}" ]]; then
+    cp "$NEURAL_HUB_SDK/NeuralHubHelp.html" "$APP_DIR/Contents/Resources/"
+fi
+elif [[ -f "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" ]]; then
   echo "==> Compiling native Apple Vision / Metal helper (neuralchroma-macos-helper)"
   swiftc -target "$ARCH-apple-macosx15.0" -O -framework Vision -framework CoreImage -framework CoreGraphics -framework ImageIO -framework AppKit \
     "${REPO_ROOT}/modernization/macos-helper/neuralchroma_macos_helper.swift" \
@@ -331,7 +360,23 @@ SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 ENTITLEMENTS="${REPO_ROOT}/modernization/packaging/entitlements.plist"
 NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
 
-if [[ -n "$WORKDAY_RUNTIME" ]]; then
+if (( SWIFTUI )); then
+  # The native editor accepts only the worker's direct import formats. Keep the
+  # stable app's Finder associations, updater and signing channel independent.
+  python3 - "$APP_DIR/Contents/Info.plist" <<'PYPLIST'
+from pathlib import Path
+import plistlib, sys
+path = Path(sys.argv[1])
+info = plistlib.loads(path.read_bytes())
+info["CFBundleDocumentTypes"][1:] = [{
+    "CFBundleTypeName": "Raster Image", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Alternate",
+    "LSItemContentTypes": ["public.png", "public.jpeg", "public.tiff", "org.webmproject.webp"],
+}]
+path.write_bytes(plistlib.dumps(info))
+PYPLIST
+  SIGNING_IDENTITY=-
+  NOTARY_PROFILE=""
+elif [[ -n "$WORKDAY_RUNTIME" ]]; then
   SIGNING_IDENTITY=-
   NOTARY_PROFILE=""
   export NC_VERIFY_WORKDAY=1
@@ -382,6 +427,25 @@ env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH \
   python3 "${REPO_ROOT}/modernization/tests/test_m4_smoke_a15.py" \
   "${APP_DIR}/Contents/MacOS/gimp-next-worker" \
   "${APP_DIR}/Contents/MacOS/gimp-next-desktop"
+
+if (( SWIFTUI )); then
+  echo "==> [6/6] Checking SwiftUI bundle and native XCF round trip"
+  codesign --verify --deep --strict "$APP_DIR"
+  if [[ -n "$RUNTIME_ARCHIVE" ]]; then
+    PYTHONPATH="$REPO_ROOT/modernization/packaging" python3 - "$APP_DIR" "$BUILD_DIR" <<'PYCHECK'
+from pathlib import Path
+import sys
+from workday_runtime import verify_runtime
+verify_runtime(Path(sys.argv[1]), Path(sys.argv[2]))
+PYCHECK
+  fi
+  swiftc "$REPO_ROOT/modernization/macos/CanvasNavigation.swift" "$REPO_ROOT/modernization/macos/Engine.swift" "$REPO_ROOT/modernization/macos/Recovery.swift" \
+    "$REPO_ROOT/modernization/macos/Tests/Smoke.swift" \
+    -o "$BUILD_DIR/modernization/swift-worker-check"
+  "$BUILD_DIR/modernization/swift-worker-check" "$APP_DIR/Contents" "$REPO_ROOT/modernization/fixtures/f0/f0.xcf"
+  echo "Native Mac app ready at $APP_DIR"
+  exit 0
+fi
 
 if [[ -n "$WORKDAY_RUNTIME" ]]; then
   codesign --verify --deep --strict "$APP_DIR"

@@ -113,6 +113,7 @@ export const MANUAL_INDEX: ManualIndexEntry[] = [
   { term: "Adjustment Layers", chapterId: "layers-masks-and-nondestructive-stack", sectionId: "adjustment-layers-styles-and-live-filters", description: "Non-destructive Curves, Levels, Hue/Sat, B&W, and Color Balance layers" },
   { term: "Adobe RGB (1998) Profile", chapterId: "color-modes-cmyk-and-hdr", sectionId: "color-modes-bit-depths-and-profiles", description: "Wide-gamut print & photography working color space" },
   { term: "Agent Hub (Local MCP Server & Skills)", chapterId: "agent-native-copilot-and-voice", sectionId: "built-in-local-mcp-server", description: "Start 127.0.0.1:47321/mcp, manage Macro Skills & C2PA Provenance" },
+  { term: "Neural Hub", chapterId: "external-mcp-and-inline-ai", sectionId: "neural-hub", description: "Connect services or review a palette in the SwiftUI preview." },
   { term: "AI & MCP Studio", chapterId: "external-mcp-and-inline-ai", sectionId: "connecting-any-mcp-server", description: "Connect Scenario, Magnific, Hedra, Higgsfield, Replicate, or any MCP" },
   { term: "AI Batch Folder Studio", chapterId: "export-batch-artboards-and-print", sectionId: "recipes-artboards-window-capture-and-ai-batch", description: "Batch-process up to 200 images with AI presets or Macro Skills" },
   { term: "Apply Image", chapterId: "layers-masks-and-nondestructive-stack", sectionId: "channel-blending", description: "Blend a source into pixels, a layer mask or a saved channel." },

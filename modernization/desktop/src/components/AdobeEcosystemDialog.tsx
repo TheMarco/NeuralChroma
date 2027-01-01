@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle,
@@ -73,6 +74,19 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
   const [status, setStatus] = useState<{ tone: "info" | "ok" | "err"; text: string } | null>(null);
   const [working, setWorking] = useState(false);
 
+  const [hubRoles, setHubRoles] = useState<[string, string][]>([]);
+  async function createPalette() {
+    setWorking(true);
+    try {
+      const roles = Object.entries(await invoke<Record<string, string>>("hub_palette"));
+      if (!roles.length || roles.length > 128 || !roles.every(([k, v]) =>
+        /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(k) && /^#[0-9a-f]{6}$/i.test(v)))
+        throw new Error("Invalid palette returned by Neural Hub.");
+      setHubRoles(roles);
+      setStatus({tone: "info", text: "Review the colors before adding them to the picker."});
+    } catch (err) { setStatus({tone: "err", text: String(err)}); }
+    finally { setWorking(false); }
+  }
   const [palettes, setPalettes] = useState<ImportedSwatchPalette[]>([]);
   const [xmpPresets, setXmpPresets] = useState<ImportedXmpPreset[]>([]);
   const [brushes, setBrushes] = useState<AbrBrushTip[]>([]);
@@ -316,6 +330,18 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
         )}
 
         <div style={{ minHeight: 300, maxHeight: 420, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
+          {tab === "swatches" && <div className="enhance-card">
+            <button type="button" className="btn btn-xs" disabled={working || busy}
+              onClick={() => void createPalette()}>Create palette in Neural Hub…</button>
+            {hubRoles.map(([role, color]) => <span key={role} style={{marginInline: 6}}>
+              <span style={{background:color, display:"inline-block", width:16, height:16}} /> {role} {color}
+            </span>)}
+            {hubRoles.length > 0 && <button className="btn btn-primary btn-xs" type="button" onClick={() => {
+              onAddSwatchesToPicker(hubRoles.map(([, v]) => v), "Neural Hub");
+              setHubRoles([]);
+              setStatus({tone:"ok", text:"Added Neural Hub swatches to the Color Picker."});
+            }}>Add to Color Picker</button>}
+          </div>}
           {tab === "swatches" && (
             palettes.length === 0 ? (
               <div className="enhance-card" style={{ textAlign: "center", padding: 28 }}>
