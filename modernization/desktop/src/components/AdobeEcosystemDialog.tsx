@@ -333,6 +333,10 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
           {tab === "swatches" && <div className="enhance-card">
             <button type="button" className="btn btn-xs" disabled={working || busy}
               onClick={() => void createPalette()}>Create palette in Neural Hub…</button>
+            <button type="button" className="btn btn-xs" disabled={working || busy}
+              onClick={() => void invoke("hub_connections").catch(error => setStatus({tone:"err", text:String(error)}))}>
+              Manage Hub Connections…
+            </button>
             {hubRoles.map(([role, color]) => <span key={role} style={{marginInline: 6}}>
               <span style={{background:color, display:"inline-block", width:16, height:16}} /> {role} {color}
             </span>)}

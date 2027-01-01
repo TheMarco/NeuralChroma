@@ -9001,6 +9001,7 @@ async fn create_layer_export_folder(parent: String) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    neural_hub::check_connection_argument();
     let cli_paths: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| !arg.starts_with('-'))
@@ -9137,6 +9138,7 @@ pub fn run() {
             assist_cancel_job,
             assist_discard_job,
             assist_read_image,
+            neural_hub::hub_connections,
             hub_palette,
             hub_inventory,
             mcp_list_servers,
