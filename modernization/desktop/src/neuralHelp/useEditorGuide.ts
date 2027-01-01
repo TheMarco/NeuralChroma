@@ -6,7 +6,7 @@ import { createGuide, type Guide } from "./guide.js";
 // A native app menu can dispatch commands without any DOM key event.
 // The help dialog lives inside a shadow root, outside ordinary modal queries.
 export function helpDialogOpen() {
-  return !!document.querySelector("[data-neural-guide]")?.shadowRoot?.querySelector("dialog[open]");
+  return typeof document !== "undefined" && !!document.querySelector("[data-neural-guide]")?.shadowRoot?.querySelector("dialog[open]");
 }
 
 type Options = {
@@ -26,7 +26,7 @@ export function useEditorGuide({ editor, documentKey, flags, reveal, resolve, re
   const custom = !!resolve;
   useLayoutEffect(() => { controls.current = { reveal, resolve }; });
   useLayoutEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     const instance = createGuide({
       editor,
       manual: request => invoke("guide_query", { request }),
@@ -44,5 +44,5 @@ export function useEditorGuide({ editor, documentKey, flags, reveal, resolve, re
   // and only refreshes when a relevant flag or the document changes.
   useLayoutEffect(() => { guide.current?.update(documentKey, flags); });
   const open = useCallback(() => guide.current?.open(), [guide]);
-  return "__TAURI_INTERNALS__" in window ? open : undefined;
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window ? open : undefined;
 }

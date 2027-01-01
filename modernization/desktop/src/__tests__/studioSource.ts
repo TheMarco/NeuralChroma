@@ -7,4 +7,4 @@ import shortcuts from "../useStudioShortcuts.ts?raw";
 import view from "../App.tsx?raw";
 import dialogs from "../StudioDialogHost.tsx?raw";
 
-export default [documents, tools, workspace, commands, shortcuts, view, dialogs].join("\n");
+export default [documents, tools, workspace, commands, shortcuts, view, dialogs].join("\n").replaceAll("\r\n", "\n");
