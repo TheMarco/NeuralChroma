@@ -36,7 +36,16 @@
       "mac": "compare",
       "portable": null
     },
-    "help"
+    "help",
+    {
+      "mac": "saturation",
+      "portable": null
+    },
+    "lasso",
+    {
+      "mac": "invert",
+      "portable": null
+    }
   ],
   "flags": [
     "image",
@@ -58,6 +67,10 @@
     {
       "mac": null,
       "portable": "balance"
-    }
+    },
+    "lasso",
+    "unmasked",
+    "outline",
+    "maskOrOutline"
   ]
 }

@@ -198,7 +198,9 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 
 **Follow an offline lesson beside the controls in the 1.8.0 development build.**
 
-Click Ask in the editor. Use Guides to browse 15 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.
+Click Ask in the editor. Use Guides to browse 18 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.
+
+Try asking how to hide a background or turn a photo black and white. Choose Show me to follow the guide. To jump to one step, click Show beside it on Mac or Show step with its number in the portable editor. Choose Stuck? for a check you can try, or Ask about this to say “That didn’t work” without losing your place.
 
 Local AI is optional. If enabled for NeuralChroma, Neural Hub uses LFM3-1.7B on this computer to highlight one step. It receives your question and matching instructions. Leave private information out of questions. It can choose the wrong step, so the full lesson stays available.
 

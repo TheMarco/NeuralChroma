@@ -2,9 +2,11 @@
 
 In the shared Help preview, click **Ask** at the top or choose **Help → Ask NeuralChroma** on Mac. Type “My photo looks too yellow” or browse **Guides**. **Show me** points to the next control and waits if you need to open a picture, choose a layer or pick a tool. A newly opened picture starts a fresh conversation. Click **Ask about this** for a follow-up, **Why?** for more detail or **Done** to close. If the tip covers the part of the canvas you need, click **Move tip** to move it to the opposite corner.
 
+Try “How do I make a black and white photo?” or “How can I hide the background?” Choose **Show me** to follow a walkthrough. To go straight to a particular step, click **Show** beside it on Mac or **Show step** with its number in the portable editor. **Stuck?** gives you a check to try. Choose **Ask about this** and type “That didn’t work” to ask about the same step. You decide which changes to make.
+
 For white balance on Mac, choose the picture layer, find **White balance** in **Adjustments** and move it a little. Check an object you know should be gray. In the portable interface choose **Color & Effects → Color → Temp**, adjust **Temperature**, then preview and apply or cancel. Selecting a lesson can uncover a panel. You decide which edits to make.
 
-The complete portable manual remains on F1. All 15 guided tasks use an offline book that matches this build. **Local AI** can ask LFM3-1.7B to highlight a useful step from the book. It can pick the wrong step, so the whole lesson stays visible. The shared model takes about 1.1 GB plus memory and power while running. Neural Hub manages the model, its terms and removal. Each editor has a separate switch. Only your question and matching instructions go to the local model. Keep private information out of questions.
+The complete portable manual remains on F1. All 18 guided tasks use an offline book that matches this build. **Local AI** can ask LFM3-1.7B to highlight a useful step from the book. It can pick the wrong step, so the whole lesson stays visible. The shared model takes about 1.1 GB plus memory and power while running. Neural Hub manages the model, its terms and removal. Each editor has a separate switch. Only your question and matching instructions go to the local model. Keep private information out of questions.
 
 ## Contributing
 

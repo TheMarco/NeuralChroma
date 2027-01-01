@@ -31,7 +31,10 @@ enum EditorGuide {
     "exposure",
     "balance",
     "compare",
-    "help"
+    "help",
+    "saturation",
+    "lasso",
+    "invert"
   ],
   "flags": [
     "image",
@@ -41,7 +44,11 @@ enum EditorGuide {
     "crop",
     "brush",
     "text",
-    "zoom"
+    "zoom",
+    "lasso",
+    "unmasked",
+    "outline",
+    "maskOrOutline"
   ]
 }
 """##
@@ -52,39 +59,67 @@ enum EditorGuide {
   "locale": "en",
   "version": "1.8.0",
   "schema": 1,
-  "revision": "e4b8a6a9dbda85468bd6",
+  "revision": "88af8fb1bc99011dad03",
   "requirements": {
     "image": {
       "target": "open",
-      "instruction": "Click the folder at the top left and choose a photo. When it opens, ask the same question in that image."
+      "instruction": "Click the folder at the top left and choose a photo. When it opens, ask the same question in that image.",
+      "recovery": "Open a local photo and wait for the picture and a row in Layers to appear. A file picker may still be waiting for your choice."
     },
     "layer": {
       "target": "layers",
-      "instruction": "In Layers, select one row. Click the picture thumbnail or layer name. The selected row is the one you’ll change."
+      "instruction": "In Layers, select one row. Click the picture thumbnail or layer name. The selected row is the one you’ll change.",
+      "recovery": "Click one picture row in Layers. Check that only that row is selected."
     },
     "editable": {
       "target": "layers",
-      "instruction": "Choose a visible photo layer in Layers. If its button says Edit layer, click that to leave the mask. Unlock the layer only if you intend to change it."
+      "instruction": "Choose a visible photo layer in Layers. If its button says Edit layer, click that to leave the mask. Unlock the layer only if you intend to change it.",
+      "recovery": "Pick a single visible, unlocked photo layer. If you are editing a mask, return to the picture first."
     },
     "paint": {
       "target": "new-layer",
-      "instruction": "Click New layer to paint on a separate empty layer. Make sure this layer is visible, unlocked and selected."
+      "instruction": "Click New layer to paint on a separate empty layer. Make sure this layer is visible, unlocked and selected.",
+      "recovery": "Use a new empty layer above the photo. Make sure its eye is on and its pixels are unlocked."
     },
     "crop": {
       "target": "crop",
-      "instruction": "Click Crop on the left. Look for the icon with two crossing corners."
+      "instruction": "Click Crop on the left. Look for the icon with two crossing corners.",
+      "recovery": "Choose Crop on the left. Move the pointer back inside the picture before dragging."
     },
     "brush": {
       "target": "brush",
-      "instruction": "Click Brush in the left toolbox."
+      "instruction": "Click Brush in the left toolbox.",
+      "recovery": "Choose the brush again, then test with a color that stands out against the photo."
     },
     "text": {
       "target": "text",
-      "instruction": "Click the T in the left toolbox to choose Text."
+      "instruction": "Click the T in the left toolbox to choose Text.",
+      "recovery": "Choose the T and click in an empty part of the picture before typing."
     },
     "zoom": {
       "target": "zoom",
-      "instruction": "Click the magnifying glass in the toolbox on the left."
+      "instruction": "Click the magnifying glass in the toolbox on the left.",
+      "recovery": "Choose the magnifying glass. Zoom changes your view without resizing the file."
+    },
+    "unmasked": {
+      "target": "layers",
+      "instruction": "In Layers, choose a visible photo with no mask yet. If you see a half-filled circle on its row, leave that mask intact. Pick another photo to practice on.",
+      "recovery": "Keep an existing mask intact. For practice, open a fresh copy of the photo and select the picture in Layers."
+    },
+    "lasso": {
+      "target": "lasso",
+      "instruction": "Choose Lasso in the left toolbox. Use the freehand version so you can draw one continuous loop. If you are comparing images or editing a mask, finish that first.",
+      "recovery": "Choose the freehand Lasso in the toolbox. Other selection tools can make rectangles or straight segments."
+    },
+    "outline": {
+      "target": "canvas",
+      "instruction": "Before you can hide the background, draw a loop around the part to keep. Release the pointer and check for a moving outline.",
+      "recovery": "Release the pointer near where you started. If there is no outline, select the photo and try drawing a smaller loop inside it."
+    },
+    "maskOrOutline": {
+      "target": "lasso",
+      "instruction": "The selection is gone. Redraw the loop around the subject, then invert it once to select the outside before masking.",
+      "recovery": "If you see neither a mask nor an outline, go back and circle the subject again. Invert the selection once to select the area to hide."
     }
   },
   "topics": [
@@ -107,7 +142,19 @@ enum EditorGuide {
         "beginner",
         "get started",
         "bring in a photo",
-        "new here"
+        "new here",
+        "load a photo",
+        "open my picture",
+        "photo on computer",
+        "start with photo",
+        "existing image",
+        "jpg desktop",
+        "open jpeg",
+        "first start",
+        "begin editing",
+        "open picture",
+        "open image again",
+        "reopen photo"
       ],
       "summary": "Open a photo for practice. Keep the original and save your work separately as an XCF project.",
       "steps": [
@@ -115,7 +162,8 @@ enum EditorGuide {
           "label": "Choose a photo",
           "target": "open",
           "instruction": "Click the folder at the top left. Pick a JPEG or PNG and choose Open. Once the picture appears, reopen Ask and try “How do I crop?”",
-          "detail": "The picture appears in the center, on the canvas. Each document gets its own fresh conversation."
+          "detail": "The picture appears in the center, on the canvas. Each document gets its own fresh conversation.",
+          "recovery": "If the file won’t open, try a local PNG or JPEG first. Keep the original file and check that another viewer can open it."
         }
       ]
     },
@@ -126,14 +174,22 @@ enum EditorGuide {
         "new image",
         "create document",
         "blank canvas",
-        "start from scratch",
         "empty document",
         "create a canvas",
         "blank image",
         "new project",
         "empty page",
         "new canvas",
-        "plain background"
+        "plain background",
+        "start drawing",
+        "start on white",
+        "white canvas",
+        "blank picture",
+        "blank page",
+        "empty picture",
+        "no picture yet",
+        "plain white",
+        "from scratch"
       ],
       "summary": "Start with an empty picture. Width runs across the page and height runs from top to bottom.",
       "steps": [
@@ -141,7 +197,8 @@ enum EditorGuide {
           "label": "Set a size",
           "target": "new",
           "instruction": "Click New at the top. Try Width 1200 and Height 800. Choose White for Background and click Create. Open Ask in the new image to continue.",
-          "detail": "This creates a landscape picture. Swap the numbers for portrait. A pixel is one dot of the image."
+          "detail": "This creates a landscape picture. Swap the numbers for portrait. A pixel is one dot of the image.",
+          "recovery": "For a small test, choose pixels and use 800 wide by 600 high. Use equal numbers if you want a square."
         }
       ]
     },
@@ -159,7 +216,31 @@ enum EditorGuide {
         "trim picture",
         "crop tool",
         "remove border",
-        "keep part of image"
+        "keep part of image",
+        "cut edges",
+        "chop edges",
+        "trim off",
+        "keep the middle",
+        "cut off sides",
+        "trim border",
+        "crop edges",
+        "crop without stretching",
+        "keep the center",
+        "remove corner",
+        "square picture",
+        "square crop",
+        "without squashing",
+        "crop to a square",
+        "cut to shape",
+        "keep square area",
+        "without stretching picture",
+        "square photo",
+        "crop actually happen",
+        "apply crop",
+        "cropping finish",
+        "crop happens",
+        "undo crop",
+        "cut off wrong part"
       ],
       "summary": "Cropping keeps the part inside a rectangle. To keep the entire picture and reduce its file dimensions, ask about resizing instead.",
       "steps": [
@@ -170,6 +251,12 @@ enum EditorGuide {
           "detail": "If this is your only copy, save a separate XCF project before you start.",
           "requires": [
             "image"
+          ],
+          "recovery": "If dragging paints a line, Undo that stroke. Select Crop on the left, then bring the pointer back over the photo.",
+          "highlights": [
+            "crop icon",
+            "icon crop",
+            "choose crop"
           ]
         },
         {
@@ -180,6 +267,13 @@ enum EditorGuide {
           "requires": [
             "image",
             "crop"
+          ],
+          "recovery": "Start inside the picture and drag diagonally. Draw around the part to keep. Check the edges before you release.",
+          "highlights": [
+            "crop actually",
+            "apply crop",
+            "crop happens",
+            "drag"
           ]
         },
         {
@@ -189,6 +283,12 @@ enum EditorGuide {
           "detail": "Check the result at a comfortable zoom. Tiny changes can be enough.",
           "requires": [
             "image"
+          ],
+          "recovery": "If part of the subject is gone, Undo the crop once. Draw a slightly larger box so there’s room around it.",
+          "highlights": [
+            "undo",
+            "wrong part",
+            "cropped too much"
           ]
         }
       ]
@@ -202,7 +302,7 @@ enum EditorGuide {
         "temperature",
         "temp",
         "tint",
-        "photos too yellow",
+        "too yellow",
         "too blue",
         "wrong colors",
         "too orange",
@@ -212,7 +312,39 @@ enum EditorGuide {
         "warmer",
         "picture looks yellow",
         "colour grading",
-        "color grading"
+        "color grading",
+        "color tint",
+        "warm",
+        "cool",
+        "skin looks orange",
+        "looks green",
+        "too green",
+        "white looks blue",
+        "looks pink",
+        "yellow tint",
+        "green tint",
+        "bluish",
+        "orange faces",
+        "fix lighting color",
+        "neutral grey",
+        "neutral gray",
+        "too warm",
+        "too cold",
+        "sickly green",
+        "weird skin color",
+        "looks yellow",
+        "odd colors",
+        "white shirt looks blue",
+        "look orange",
+        "look blue",
+        "skin color",
+        "color too warm",
+        "compare result",
+        "compare original",
+        "compare photo",
+        "before after",
+        "look at original",
+        "white balance slider"
       ],
       "summary": "White balance makes gray or white objects look neutral again. Use a wall, shirt or sheet of paper as a reference.",
       "glossary": {
@@ -226,6 +358,10 @@ enum EditorGuide {
           "detail": "If the entire picture vanishes, that row may be the only visible sheet.",
           "requires": [
             "image"
+          ],
+          "recovery": "Hide and show the photo with its eye to confirm you chose the right row. A layer above it can cover your changes.",
+          "highlights": [
+            "pick layer"
           ]
         },
         {
@@ -237,6 +373,14 @@ enum EditorGuide {
             "image",
             "layer",
             "editable"
+          ],
+          "recovery": "Look at something that should be gray or white. If it looks blue, warm the photo a little. If it looks yellow, cool it. Avoid using a bright reflection as your reference.",
+          "highlights": [
+            "white balance slider",
+            "temperature",
+            "color cast",
+            "looks blue",
+            "yellow"
           ]
         },
         {
@@ -246,6 +390,12 @@ enum EditorGuide {
           "detail": "The original is the starting picture. Use Undo for only the most recent edit.",
           "requires": [
             "image"
+          ],
+          "recovery": "If Compare hides the controls, click Compare again to return to editing. Look at the same part of the picture before and after.",
+          "highlights": [
+            "compare",
+            "original",
+            "before after"
           ]
         }
       ]
@@ -268,7 +418,26 @@ enum EditorGuide {
         "too dark",
         "darker photo",
         "dark shadows",
-        "overexposed"
+        "overexposed",
+        "less bright",
+        "too light",
+        "too dim",
+        "blown out",
+        "brighter",
+        "washed out highlights",
+        "looks dark",
+        "dark faces",
+        "way too dark",
+        "over exposed",
+        "under exposed",
+        "too dark to see",
+        "dark picture",
+        "dark image",
+        "hard to see",
+        "brighten a face",
+        "picture dark",
+        "barely see",
+        "too much light"
       ],
       "summary": "Exposure changes how light the picture looks. Lift it a little while watching bright areas so they keep their detail.",
       "steps": [
@@ -279,7 +448,8 @@ enum EditorGuide {
           "detail": "If the entire picture vanishes, that row may be the only visible sheet.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "Hide and show the photo with its eye to confirm you chose the right row. A layer above it can cover your changes."
         },
         {
           "label": "Check the lightest areas",
@@ -290,7 +460,8 @@ enum EditorGuide {
             "image",
             "layer",
             "editable"
-          ]
+          ],
+          "recovery": "If bright clouds have turned into a flat patch of white, reduce Exposure until you can see their edges again."
         },
         {
           "label": "Compare with the original",
@@ -299,7 +470,8 @@ enum EditorGuide {
           "detail": "The original is the starting picture. Use Undo for only the most recent edit.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If Compare hides the controls, click Compare again to return to editing. Look at the same part of the picture before and after."
         }
       ]
     },
@@ -318,7 +490,40 @@ enum EditorGuide {
         "resize image",
         "shrink photo",
         "smaller picture",
-        "reduce dimensions"
+        "reduce dimensions",
+        "pixels wide",
+        "scale down",
+        "smaller version",
+        "make the image smaller",
+        "shrink the whole image",
+        "without cropping",
+        "without cutting",
+        "pixel size",
+        "image dimensions",
+        "shrink image",
+        "smaller photo",
+        "width and height",
+        "looks stretched",
+        "picture stretched",
+        "stretched",
+        "squashed",
+        "aspect ratio",
+        "keep proportions",
+        "wrong proportions",
+        "resize proportionally",
+        "scale proportionally",
+        "pixel width",
+        "resize without stretching",
+        "wider than",
+        "picture width",
+        "max width",
+        "website pixels",
+        "pixels website",
+        "width limit",
+        "change pixel width",
+        "smaller dimensions",
+        "too wide",
+        "limit the width"
       ],
       "summary": "Resize to change how many pixels the image has while keeping the whole scene. Zoom only changes the view.",
       "steps": [
@@ -329,7 +534,8 @@ enum EditorGuide {
           "detail": "Keeping the same ratio stops faces looking stretched. Doubling the pixel count cannot restore missing detail.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If your subject is getting cut off, check that you are resizing the image itself. Crop keeps just part of the picture."
         },
         {
           "label": "Keep a separate copy",
@@ -338,7 +544,8 @@ enum EditorGuide {
           "detail": "Check the exported dimensions before sending the file. Keep your original for future changes.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "Export with a different name. Open the copy to check its dimensions before sharing it."
         }
       ]
     },
@@ -357,7 +564,34 @@ enum EditorGuide {
         "layer panel",
         "show layers",
         "layer stack",
-        "missing layers"
+        "missing layers",
+        "stack of pictures",
+        "separate sheet",
+        "duplicate background",
+        "copy of layer",
+        "make a copy of the picture",
+        "stack images",
+        "add another layer",
+        "wrong layer",
+        "wrong part",
+        "separate pieces",
+        "separate parts of a picture",
+        "separate sheets",
+        "on another sheet",
+        "only affect one part",
+        "work separately",
+        "edit parts independently",
+        "select a layer",
+        "find a layer",
+        "wrong thing changes",
+        "which layer",
+        "layer order",
+        "in front",
+        "bring forward",
+        "stack pictures",
+        "reorder",
+        "move up",
+        "layer to adjust"
       ],
       "summary": "Each layer is a sheet in the picture. New artwork can sit above the original photo so you can change it independently.",
       "glossary": {
@@ -371,26 +605,52 @@ enum EditorGuide {
           "detail": "If the entire picture vanishes, that row may be the only visible sheet.",
           "requires": [
             "image"
+          ],
+          "recovery": "Hide and show the photo with its eye to confirm you chose the right row. A layer above it can cover your changes.",
+          "highlights": [
+            "pick layer",
+            "choose layer",
+            "layers panel",
+            "layer to adjust"
           ]
         },
         {
-          "label": "Add a blank sheet",
+          "label": "Move an existing layer in front",
+          "target": "layers",
+          "instruction": "To bring an existing layer forward, click its row. Use Move layer up in Layers until its row sits above the other picture.",
+          "detail": "Higher rows cover lower ones. If the order is now right, stop here. Make a new layer only if you need one.",
+          "requires": [
+            "image",
+            "layer"
+          ],
+          "recovery": "If the wrong layer moved, Undo once. Check which row is highlighted and try one step at a time.",
+          "highlights": [
+            "stacking order",
+            "in front",
+            "move up",
+            "reorder"
+          ]
+        },
+        {
+          "label": "Optional · Add a blank sheet",
           "target": "new-layer",
           "instruction": "For a separate drawing, click the plus button for New Layer. A new row appears. You might see no change on the canvas yet.",
           "detail": "A blank transparent layer lets everything below it show through. Skip this step if you want a copy of an existing layer.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If the picture looks unchanged, that’s normal. Look for a new empty row above the photo. Paint a short mark there to test it."
         },
         {
-          "label": "Or make a copy",
+          "label": "Optional · Or make a copy",
           "target": "duplicate",
           "instruction": "To copy a layer, select the original row again and click Duplicate layer. Check for a second row above it.",
           "detail": "To undo only the duplication, use Undo immediately. Save as XCF so the layers stay editable.",
           "requires": [
             "image",
             "layer"
-          ]
+          ],
+          "recovery": "A duplicate starts out identical. Check for two rows, then hide one briefly to confirm the other is still there."
         }
       ]
     },
@@ -407,7 +667,25 @@ enum EditorGuide {
         "see through",
         "watermark",
         "layer opacity",
-        "fade a layer"
+        "fade a layer",
+        "half transparent",
+        "see underneath",
+        "fade the top",
+        "transparent layer",
+        "half visible",
+        "partly transparent",
+        "see the bottom layer",
+        "see the lower layer",
+        "see through layer",
+        "make more transparent",
+        "partially visible",
+        "faint",
+        "faint picture",
+        "faint top layer",
+        "show through",
+        "underneath shows through",
+        "see another picture underneath",
+        "make the top picture faint"
       ],
       "summary": "Opacity controls how much of a layer you see. Decrease it to let the picture underneath show through.",
       "steps": [
@@ -418,7 +696,8 @@ enum EditorGuide {
           "detail": "If there is nothing underneath, transparent areas may appear as a checkerboard.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "Put two different visible layers on top of each other. If they’re identical, fading the top one may look like nothing changed."
         },
         {
           "label": "Let the lower layer show",
@@ -428,7 +707,8 @@ enum EditorGuide {
           "requires": [
             "image",
             "layer"
-          ]
+          ],
+          "recovery": "Try halfway. If you see a checkerboard, there may be no visible picture underneath. Turn on the eye for the lower row."
         }
       ]
     },
@@ -448,10 +728,17 @@ enum EditorGuide {
         "paint color",
         "brush size",
         "draw",
-        "drawing",
         "draw on a picture",
         "sketch",
-        "scribble"
+        "scribble",
+        "doodle",
+        "draw line",
+        "draw on my picture",
+        "draw on top",
+        "brush color",
+        "draw a mark",
+        "ink",
+        "draw over a photo"
       ],
       "summary": "Make a separate layer, choose a color and try a short stroke. This keeps your original photo intact underneath.",
       "steps": [
@@ -462,6 +749,11 @@ enum EditorGuide {
           "detail": "Choose the picture thumbnail rather than a mask. A mask changes visibility instead of adding colored strokes.",
           "requires": [
             "image"
+          ],
+          "recovery": "If the new row is below the picture, the picture may cover your strokes. Select the photo and add a new layer above it.",
+          "highlights": [
+            "original",
+            "new layer"
           ]
         },
         {
@@ -471,6 +763,11 @@ enum EditorGuide {
           "detail": "If the stroke is hard to see, check the brush opacity and choose a color that stands out.",
           "requires": [
             "image"
+          ],
+          "recovery": "Make a test mark with a larger brush. If the pointer draws an outline instead, reselect the brush.",
+          "highlights": [
+            "brush size",
+            "larger brush"
           ]
         },
         {
@@ -481,6 +778,12 @@ enum EditorGuide {
           "requires": [
             "image",
             "brush"
+          ],
+          "recovery": "Check that you changed the foreground color. Pick a light color over a dark photo or a dark color over a light photo.",
+          "highlights": [
+            "brush color",
+            "foreground",
+            "paint color"
           ]
         },
         {
@@ -493,6 +796,13 @@ enum EditorGuide {
             "layer",
             "paint",
             "brush"
+          ],
+          "recovery": "If nothing appears, check the selected layer’s eye and opacity. An active selection can also limit where a stroke appears.",
+          "highlights": [
+            "under",
+            "brush strokes",
+            "check picture",
+            "hide paint"
           ]
         }
       ]
@@ -512,7 +822,14 @@ enum EditorGuide {
         "put words on photo",
         "add a title",
         "lettering",
-        "text tool"
+        "text tool",
+        "write",
+        "add a caption",
+        "words on the image",
+        "put a title",
+        "write on a photo",
+        "type on photo",
+        "birthday card"
       ],
       "summary": "Add words on a separate text layer. You can keep the lettering editable by saving as XCF.",
       "steps": [
@@ -523,7 +840,8 @@ enum EditorGuide {
           "detail": "Pick an area of your photo with enough empty space to read the words.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If you are still painting, choose the T before clicking in the picture."
         },
         {
           "label": "Type a short title",
@@ -533,7 +851,8 @@ enum EditorGuide {
           "requires": [
             "image",
             "text"
-          ]
+          ],
+          "recovery": "If the words are invisible, try a contrasting text color and a larger size. Check that the text sits above the photo."
         }
       ]
     },
@@ -552,55 +871,89 @@ enum EditorGuide {
         "too zoomed in",
         "zoom out",
         "100 percent",
-        "actual pixels"
+        "actual pixels",
+        "find picture",
+        "see whole photo",
+        "whole picture",
+        "lost canvas",
+        "without changing size",
+        "on screen",
+        "zoomed too far",
+        "get closer",
+        "closer look",
+        "too close",
+        "see everything again",
+        "get back on screen",
+        "see the details",
+        "up close",
+        "zoomed in",
+        "zoomed out",
+        "zooming",
+        "find everything",
+        "view the whole thing"
       ],
-      "summary": "Zoom changes the view. The saved picture keeps its original dimensions.",
+      "summary": "Lost in a close-up? Double-click the Hand button to fit the whole picture. Stop there if that solves it. Zoom changes your view without changing the saved image.",
       "steps": [
         {
-          "label": "Pick Zoom",
+          "label": "Return to the whole picture",
+          "target": "hand",
+          "instruction": "Double-click the Hand button to fit the whole image in the window. To move around while zoomed in, choose the Hand and drag the picture.",
+          "detail": "Fit is a quick way to find an image if it seems to have disappeared.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If only one corner is visible, zoom out before moving around. The whole image is still there."
+        },
+        {
+          "label": "Optional · look closer",
           "target": "zoom",
-          "instruction": "Click the magnifying glass in the toolbox on the left.",
+          "instruction": "Only if you want to zoom in, click the magnifying glass in the toolbox on the left.",
           "detail": "Zoom is useful for checking small details such as a hairline edge or a brush stroke.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If dragging moves artwork, Undo the move. Choose the magnifying glass before returning to the canvas."
         },
         {
           "label": "Look closer",
           "target": "canvas",
-          "instruction": "Click on the part of the picture you want to see more closely.",
+          "instruction": "To magnify a detail, click it with Zoom. If you already have the view you wanted, choose Done.",
           "detail": "A large zoom makes individual pixels visible. The picture itself stays the same.",
           "requires": [
             "image",
             "zoom"
-          ]
-        },
-        {
-          "label": "Return to the whole picture",
-          "target": "hand",
-          "instruction": "Click the Hand and drag the picture to move around. Double-click the Hand button to fit the image in the window.",
-          "detail": "Fit is a quick way to find an image if it seems to have disappeared.",
-          "requires": [
-            "image"
-          ]
+          ],
+          "recovery": "Zoom changes your view only. If you need a smaller file, ask how to resize an image."
         }
       ]
     },
     {
       "id": "undo",
-      "title": "Undo and redo an edit",
+      "title": "Undo your last change",
       "phrases": [
         "undo",
-        "redo",
         "made a mistake",
         "go back",
         "restore last change",
         "reverse change",
         "undo last step",
         "revert last edit",
-        "cancel an edit"
+        "cancel an edit",
+        "oops",
+        "by accident",
+        "accidentally",
+        "take that back",
+        "put it back",
+        "reverse what I did",
+        "go back one edit",
+        "recover after a mistake",
+        "wrong end",
+        "last action",
+        "go back to before",
+        "back to before the last edit",
+        "undo my last action"
       ],
-      "summary": "Undo goes back one edit in the active picture. Redo returns to the newer edit.",
+      "summary": "Undo takes back your most recent edit. If you already went back too far, use Redo instead.",
       "steps": [
         {
           "label": "Go back one step",
@@ -609,16 +962,8 @@ enum EditorGuide {
           "detail": "A dim arrow means there is no earlier edit available in the active image.",
           "requires": [
             "image"
-          ]
-        },
-        {
-          "label": "Bring the change back",
-          "target": "redo",
-          "instruction": "Click the right curved arrow to restore an edit you undid. Do this before making another edit.",
-          "detail": "After a new edit the previous redo may no longer be available.",
-          "requires": [
-            "image"
-          ]
+          ],
+          "recovery": "If Undo is unavailable, check that you are looking at the document you edited. A new document has its own history."
         }
       ]
     },
@@ -636,7 +981,38 @@ enum EditorGuide {
         "editable layers",
         "save a project",
         "save changes",
-        "save layers"
+        "save layers",
+        "keep layers",
+        "keep layers separate",
+        "preserve layers",
+        "keep editable text",
+        "editable xcf",
+        "keep the different layers",
+        "still edit",
+        "save for later",
+        "which format keeps layers",
+        "keep layers apart",
+        "save separate layers",
+        "come back",
+        "come back later",
+        "separate pieces",
+        "keep pieces separate",
+        "still move",
+        "still edit later",
+        "close now",
+        "keep layers editable",
+        "keep working",
+        "continue later",
+        "finish later",
+        "work tomorrow",
+        "come back tomorrow",
+        "carry on editing",
+        "keep things separate",
+        "keep it editable",
+        "editable project",
+        "working file",
+        "work next week",
+        "return to my project"
       ],
       "summary": "Save an XCF to preserve layers and editable effects. Export a separate picture to share with other people.",
       "steps": [
@@ -647,7 +1023,8 @@ enum EditorGuide {
           "detail": "Save can replace an existing project. A new name protects the earlier version.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "Use a new local filename. An editable XCF is a working copy, so keep it even if you also export a PNG."
         },
         {
           "label": "Find it again",
@@ -656,7 +1033,8 @@ enum EditorGuide {
           "detail": "A JPEG or PNG is a flat copy. Choose the XCF when you want to move a layer again.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If you only see a PNG or JPEG, check the folder where you saved the XCF. A picture exported for sharing can have just one layer."
         }
       ]
     },
@@ -677,7 +1055,40 @@ enum EditorGuide {
         "image file",
         "send image",
         "export transparent background",
-        "save for web"
+        "save for web",
+        "email photo",
+        "send picture",
+        "share my image",
+        "upload a picture",
+        "image for website",
+        "finished picture",
+        "png for web",
+        "for a website",
+        "transparent on website",
+        "see through on website",
+        "keep transparency",
+        "image format",
+        "file format for web",
+        "website file",
+        "preserve transparency",
+        "transparent logo for web",
+        "save transparent image",
+        "keep transparent background",
+        "save with transparent background",
+        "transparent PNG",
+        "keep see through on website",
+        "preserve transparent background",
+        "transparent file for website",
+        "send a copy",
+        "share with a friend",
+        "send to someone",
+        "finished file",
+        "file to share",
+        "send instead",
+        "send the finished result",
+        "email",
+        "for the web",
+        "post online"
       ],
       "summary": "Export makes a picture that other apps can open. Save an XCF as well if you need to edit the layers later.",
       "steps": [
@@ -688,7 +1099,8 @@ enum EditorGuide {
           "detail": "PNG can preserve transparent pixels. JPEG produces an opaque photo and usually a smaller file.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "Check hidden rows, especially any solid background behind the subject. What looks clear over white can be a white layer."
         },
         {
           "label": "Choose the file type",
@@ -697,7 +1109,207 @@ enum EditorGuide {
           "detail": "Open the new file to check the edges and colors. Keep the XCF project for later edits.",
           "requires": [
             "image"
-          ]
+          ],
+          "recovery": "If clear areas turn solid, use PNG and check again over a colored layer. JPEG cannot preserve transparency."
+        }
+      ]
+    },
+    {
+      "id": "monochrome",
+      "title": "Make a photo black and white",
+      "phrases": [
+        "black and white",
+        "monochrome",
+        "desaturate",
+        "grayscale",
+        "greyscale",
+        "remove the color",
+        "gray photo",
+        "black white image",
+        "no color",
+        "take all color out",
+        "b&w",
+        "b and w",
+        "rid of all the color",
+        "rid of color",
+        "remove all color",
+        "all the color",
+        "old fashioned look",
+        "take out colors",
+        "strip color"
+      ],
+      "summary": "Remove the color from one photo layer. You can still see the light and dark parts. Save an editable copy before exporting a picture.",
+      "glossary": {
+        "saturation": "Saturation is the strength of the colors. At zero, a color photo becomes shades of gray.",
+        "monochrome": "A monochrome picture uses one color or shades of gray."
+      },
+      "steps": [
+        {
+          "label": "Choose the photo",
+          "target": "layers",
+          "instruction": "In Layers, click the photo thumbnail. Check that its eye is on and the row is selected.",
+          "detail": "If several photos overlap, hide the upper one briefly with its eye to find the right row. Turn it back on afterward.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Hide and show the photo with its eye to confirm you chose the right row. A layer above it can cover your changes."
+        },
+        {
+          "label": "Remove the color",
+          "target": "saturation",
+          "instruction": "In Adjustments, drag Saturation all the way left to 0. Release and check the result.",
+          "detail": "Look for gray tones in a part of the photo that was colorful. Other visible layers can still show color. If you changed the wrong row, use Undo once.",
+          "requires": [
+            "image",
+            "layer",
+            "editable"
+          ],
+          "recovery": "If one area still has color, look for a selection limiting the effect or a second visible color layer above the one you changed."
+        }
+      ]
+    },
+    {
+      "id": "mask-background",
+      "title": "Make a background transparent",
+      "phrases": [
+        "remove background",
+        "transparent background",
+        "hide the background",
+        "clear the background",
+        "cut someone out",
+        "cut out a person",
+        "isolate a subject",
+        "background see through",
+        "mask background",
+        "make the background disappear",
+        "hide outside selection",
+        "hide the rest",
+        "background transparent",
+        "mask out background",
+        "nothing behind",
+        "nothing behind it",
+        "only the subject",
+        "just the subject",
+        "background gone",
+        "put on another background",
+        "different color background",
+        "any color page",
+        "no background"
+      ],
+      "summary": "For a background on its own layer, click its eye to hide it. For a single photo, outline the subject, invert the selection once, then hide the selected background with a mask. The mask keeps the original pixels.",
+      "glossary": {
+        "mask": "A mask hides parts of a layer. The hidden pixels are still there.",
+        "invert selection": "Inverting a selection swaps what is inside and outside the outline."
+      },
+      "steps": [
+        {
+          "label": "Choose a practice photo",
+          "target": "layers",
+          "instruction": "In Layers, click the photo you want to use. Choose a visible, unlocked picture without an existing mask.",
+          "detail": "Start with a simple shape against a plain wall. If another layer covers the photo, hide that layer with its eye for now.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "Hide and show the photo with its eye to confirm you chose the right row. A layer above it can cover your changes."
+        },
+        {
+          "label": "Choose Lasso",
+          "target": "lasso",
+          "instruction": "Click Lasso on the left and choose Replace in the selection controls above the picture.",
+          "detail": "The lasso draws a temporary outline. It does not erase anything.",
+          "requires": [
+            "image",
+            "layer",
+            "editable",
+            "unmasked"
+          ],
+          "recovery": "If each click adds a straight segment, choose freehand Lasso. Draw by holding down the pointer as you move."
+        },
+        {
+          "label": "Outline the part to keep",
+          "target": "canvas",
+          "instruction": "Drag a loop around your subject and release near where you started. Check the outline before continuing.",
+          "detail": "If the loop misses an edge, deselect and try again. Stay on the photo layer.",
+          "requires": [
+            "image",
+            "layer",
+            "editable",
+            "unmasked",
+            "lasso"
+          ],
+          "recovery": "If the outline is around the wrong part, deselect and start again. Keep the lasso inside the picture until you reach the starting point."
+        },
+        {
+          "label": "Select the outside once",
+          "target": "invert",
+          "instruction": "Click Invert above the picture once. Look for an outline around the outside of the picture as well as the subject.",
+          "detail": "Mask Background hides what is selected. Inverting once switches the selection from your subject to the background. If the outside was already selected, skip this step.",
+          "requires": [
+            "image",
+            "layer",
+            "editable",
+            "unmasked",
+            "outline"
+          ],
+          "recovery": "If you lost count of inversions, deselect and outline the subject again. Invert that selection once. Leave any existing layer mask alone."
+        },
+        {
+          "label": "Hide the selected background",
+          "target": "canvas",
+          "instruction": "Does the layer already have a mask? Choose Next. Otherwise, check that the outside is selected, then use Select → Mask Background in the Mac menu bar.",
+          "detail": "The mask hides those pixels. If the subject disappears, immediately Undo once. Check the selection before trying again.",
+          "requires": [
+            "image",
+            "layer",
+            "maskOrOutline"
+          ],
+          "recovery": "If the subject disappears, Undo the mask you just added. Select the outside of the subject before making the mask again."
+        },
+        {
+          "label": "Keep the clear area",
+          "target": "export",
+          "instruction": "Look for a half-filled circle on the photo row in Layers. Hide any solid layer underneath. Check for a checkerboard around the subject. Export as PNG when ready to share.",
+          "detail": "PNG keeps transparency. JPEG fills clear areas. Save an XCF separately to keep the mask editable.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If you see a solid background, hide lower layers one at a time. Export a PNG and check it over a different color."
+        }
+      ]
+    },
+    {
+      "id": "redo",
+      "title": "Bring back an edit with Redo",
+      "phrases": [
+        "redo",
+        "redo change",
+        "get the last change back",
+        "bring edit back",
+        "put it back after undo",
+        "redo it",
+        "undid",
+        "went back too far",
+        "redid",
+        "undo too much",
+        "bring back my change",
+        "undo by accident",
+        "undo accidentally",
+        "went back one step too many",
+        "one step too far",
+        "bring back what I undid"
+      ],
+      "summary": "If you went back too far, use Redo before making any new edits. Each Redo brings back one change.",
+      "glossary": {},
+      "steps": [
+        {
+          "label": "Redo the change you wanted to keep",
+          "target": "redo",
+          "instruction": "Click the right curved arrow to restore an edit you undid. Do this before making another edit.",
+          "detail": "After a new edit the previous redo may no longer be available.",
+          "requires": [
+            "image"
+          ],
+          "recovery": "If you made another edit after Undo, Redo may be unavailable. Check the result before making any more changes."
         }
       ]
     },
@@ -718,7 +1330,33 @@ enum EditorGuide {
         "offline",
         "help offline",
         "AI guide",
-        "how does help work"
+        "how does help work",
+        "language model",
+        "download AI",
+        "download the model",
+        "enable AI",
+        "turn off AI",
+        "disable AI",
+        "AI download",
+        "LLM",
+        "AI assistant",
+        "without internet",
+        "no internet",
+        "without wifi",
+        "does ask work offline",
+        "local model",
+        "help chat",
+        "questions online",
+        "does my question leave",
+        "ask privately",
+        "without sending questions",
+        "help assistant",
+        "offline answers",
+        "set up the assistant",
+        "cloud service",
+        "AI on my own device",
+        "questions internet",
+        "are questions sent"
       ],
       "summary": "The built-in manual answers even when offline. With your permission the local model can highlight a relevant step in an answer. It can choose the wrong step.",
       "steps": [
@@ -726,7 +1364,8 @@ enum EditorGuide {
           "label": "Find the setting",
           "target": "help",
           "instruction": "Click Ask about this, then Local AI at the top of Help. If needed, set up the model in Neural Hub. Come back to Local AI and turn it on for NeuralChroma.",
-          "detail": "The shared copy uses about 1.1 GB plus memory while working. Hub receives the question and matching instructions on this computer. Leave private information out of your question. Each editor asks separately."
+          "detail": "The shared copy uses about 1.1 GB plus memory while working. Hub receives the question and matching instructions on this computer. Leave private information out of your question. Each editor asks separately.",
+          "recovery": "You can ask questions immediately without a download. If local highlights are unavailable, check the model and this app’s access in Neural Hub."
         }
       ]
     }

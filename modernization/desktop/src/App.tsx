@@ -1199,7 +1199,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T5"
                     className={`tool-btn ${tool === "lasso" || tool === "poly-lasso" || tool === "magnetic-lasso" ? "is-active" : ""}`}
-                    aria-label="Lasso Select — Freehand / Polygonal (L)"
+                    data-guide="lasso" aria-label="Lasso Select — Freehand / Polygonal (L)"
                     aria-pressed={tool === "lasso" || tool === "poly-lasso" || tool === "magnetic-lasso"}
                     onClick={() =>
                       setTool(cur => cur === "lasso" ? "poly-lasso" : cur === "poly-lasso" ? "magnetic-lasso" : "lasso")

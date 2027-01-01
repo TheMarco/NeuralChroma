@@ -214,6 +214,10 @@ final class Studio {
         var flags = ["image"]
         if let layer = tab.layer {
             flags.append("layer")
+            let outlined = tab.state?.selection.empty == false
+            if !layer.hasMask { flags.append("unmasked") }
+            if !tab.comparison, outlined { flags.append("outline") }
+            if layer.hasMask || outlined { flags.append("maskOrOutline") }
             if layer.kind != "group", layer.visible, !layer.lockContent, !tab.mask {
                 flags.append("editable")
                 if layer.kind == "layer", layer.text == nil { flags.append("paint") }
@@ -226,7 +230,7 @@ final class Studio {
     static func guidePanel(for name: String?) -> StudioPanel? {
         switch name {
         case "layers", "new-layer", "duplicate", "opacity": return .layers
-        case "exposure", "balance": return .adjustments
+        case "exposure", "balance", "saturation": return .adjustments
         default: return nil
         }
     }

@@ -27,7 +27,8 @@
     "color",
     "effect-options",
     "effect-preview",
-    "help"
+    "help",
+    "lasso"
   ],
   "flags": [
     "image",
@@ -40,6 +41,10 @@
     "zoom",
     "color",
     "exposure",
-    "balance"
+    "balance",
+    "lasso",
+    "unmasked",
+    "outline",
+    "maskOrOutline"
   ]
 }

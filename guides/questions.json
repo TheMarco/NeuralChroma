@@ -2,87 +2,197 @@
   "-": [
     "how do i edit a spreadsheet",
     "grow tomatoes",
-    "zzxyzz"
+    "zzxyzz",
+    "How do I remove vocals from a photo?",
+    "Can you animate a cartoon?",
+    "Where can I find a restaurant?",
+    "Fix the exposure on my video track",
+    "How do I remove a scratch?",
+    "How do I fix a scratch on a photo?",
+    "How do I remove a scratch from my picture?",
+    "How can I fix a scratch on my drawing?"
   ],
   "open": [
     "How do I import a photo?",
     "I am new here where do I start?",
     "How do I open a PNG?",
-    "Can I open an XCF file?"
+    "Can I open an XCF file?",
+    "I have a jpg on my desktop and don't know where to begin",
+    "How do I load a photo I took?",
+    "Can I open an existing image here?",
+    "how do i get a photo from my computer into this thing",
+    "How do I open my picture after I save it?"
   ],
   "new": [
     "How do I make a new image?",
     "I want a blank canvas",
-    "Can I create a document from scratch?"
+    "Can I create a document from scratch?",
+    "I don't have a picture. Can I just start drawing on white?",
+    "How do I make an empty document from scratch?",
+    "Where do I start a blank picture?",
+    "i want to make something from scratch, where do i get an empty page",
+    "I don't have a photo, I just want an empty page to make a banner on"
   ],
   "crop": [
     "How do I crop an image?",
     "Can I trim the edges of my picture?",
-    "How do I remove a border?"
+    "How do I remove a border?",
+    "How do I chop the edges off?",
+    "My thumb is at the edge of the photo. Can I trim it off?",
+    "I only want to keep the middle of this picture",
+    "Crop left and right without stretching",
+    "there's a stranger at the edge of my photo, how do i trim that side off",
+    "how do i make my picture square without squashing it",
+    "How do I chop the stranger off the left edge of my holiday snap?"
   ],
   "balance": [
     "Where is white balance?",
     "My photo looks too yellow",
     "How do I correct a blue color cast?",
-    "How do I do color grading?"
+    "How do I do color grading?",
+    "Everyone looks orange in this shot",
+    "How do I get rid of the blue tint on a white shirt?",
+    "The photo looks way too warm",
+    "Why does this white wall look green?",
+    "everyone looks orange in my indoor photo",
+    "my snow came out blue, how do i make it look white",
+    "Everyone looks orange because of the lamps indoors"
   ],
   "exposure": [
     "How do I brighten a photo?",
     "My image is too dark",
     "Where is exposure?",
-    "How do I make the picture lighter?"
+    "How do I make the picture lighter?",
+    "My picture came out too dark to see faces",
+    "Snow looks blown out. What should I adjust?",
+    "How can I make this less bright?",
+    "my picture is so dark you can hardly see anyone's face",
+    "You can barely see our faces, the whole shot came out too dim"
   ],
   "resize": [
     "How do I resize my photo?",
     "How can I make this image smaller?",
-    "How do I change the width in pixels?"
+    "How do I change the width in pixels?",
+    "I need a smaller version, but keep everything in the photo",
+    "How can I make this 800 pixels wide?",
+    "Shrink the whole thing without cutting anything off",
+    "Can I change the dimensions?",
+    "the website says my picture can be at most 1200 pixels wide",
+    "i made the photo smaller but now it looks stretched",
+    "The website says my picture can't be wider than 1200 pixels"
   ],
   "layers": [
     "What is a layer?",
     "How do I add another layer?",
     "Can I duplicate a layer?",
-    "Where is the layers panel?"
+    "Where is the layers panel?",
+    "What's that stack of little pictures at the side?",
+    "I need a copy of this layer",
+    "I'd like to work on a separate sheet over the photo",
+    "How do I duplicate the background?",
+    "how do i keep the different parts of my picture separate so i can change one without the others",
+    "i'm trying to change something but it keeps changing the wrong part of the picture, is it on another sheet or something",
+    "What is that stack of little pictures at the side, and how do I put one thing in front of another?"
   ],
   "opacity": [
     "How do I lower opacity?",
     "Can I make this layer see through?",
-    "How do I fade my watermark?"
+    "How do I fade my watermark?",
+    "Can I see what's underneath the top image?",
+    "How can I fade the top layer a bit?",
+    "I want this logo half transparent",
+    "how do i make the top picture faint so the one underneath shows through",
+    "How can I make the top picture faint so the one below shows through?"
   ],
   "paint": [
     "How do I draw on a picture?",
     "Where is the paintbrush?",
     "My brush is not working",
-    "How do I paint a line?"
+    "How do I paint a line?",
+    "How can I doodle on a photo and leave the original intact?",
+    "Can I draw a red line on my picture?",
+    "Where is the brush color?",
+    "i want to doodle on my photo without ruining the original",
+    "I want to doodle on my photo without ruining the original underneath"
   ],
   "text": [
     "How do I add text?",
     "Can I put words on my photo?",
-    "Where is the type tool?"
+    "Where is the type tool?",
+    "How do I put a caption over the image?",
+    "Can I write Happy Birthday on this?",
+    "I want a title across my photo",
+    "how do i write happy birthday on my photo",
+    "where do I type a caption on my photo"
   ],
   "zoom": [
     "How do I zoom in?",
     "How do I fit the picture on my screen?",
-    "How can I pan around the image?"
+    "How can I pan around the image?",
+    "I zoomed way in and now I'm lost",
+    "I'm too close, how do I see everything again?",
+    "Find the whole picture without changing its size",
+    "i got in way too close and now i can't see the whole picture",
+    "I've gone in way too close and now I can't see the whole picture anymore"
   ],
   "undo": [
     "How do I undo?",
     "I made a mistake can I go back?",
-    "How do I redo?"
+    "How do I get back to before I did that?",
+    "I accidentally drew a line",
+    "i messed up the last thing i did, how do i go back a step"
   ],
   "save": [
     "How do I save my project?",
     "How can I keep my layers editable?",
-    "Where is Save As?"
+    "Where is Save As?",
+    "I want to work on this again tomorrow and keep my layers",
+    "Which format keeps the different layers apart?",
+    "How do I save the project so I can still edit the text?",
+    "i want to close this and still be able to change all the separate pieces next week",
+    "If I close this now, can I come back and still move the separate pieces around?"
   ],
   "export": [
     "How do I export?",
     "Can I save as a PNG?",
     "How do I make a JPEG?",
-    "I want to share my picture"
+    "I want to share my picture",
+    "How can I email the finished picture?",
+    "My friend can't open an XCF. What can I send instead?",
+    "How do I make a jpeg for a website?",
+    "I need a PNG that I can post",
+    "how do i turn this into a normal picture i can email to my mum",
+    "i need the background to stay see-through when i put it on my website, what kind of file do i make",
+    "How can I export a transparent background?",
+    "How do I keep an image transparent when I send it?",
+    "How do I get a normal picture file I can attach to an email?"
   ],
   "local-help": [
     "What is local AI?",
     "How do I install the help model?",
-    "Can I use help offline?"
+    "Can I use help offline?",
+    "Can I ask for help with no internet?",
+    "Where do I get the model for Ask?",
+    "How can I switch off AI help?",
+    "can the help assistant run on my own computer instead of online"
+  ],
+  "monochrome": [
+    "How do I make it black and white?",
+    "Can I get a grayscale version of the photo?",
+    "Where is Desaturate?",
+    "How do I get rid of all the color for an old-fashioned look?"
+  ],
+  "mask-background": [
+    "How do I make a transparent background?",
+    "Can I hide the background around my subject?",
+    "How do I cut someone out of a photo?",
+    "What is Mask Background?",
+    "I want just the mug, with nothing behind it, so I can put it on any color page"
+  ],
+  "redo": [
+    "How do I redo?",
+    "I undid too much. Can I get the last change back?",
+    "I went back one step too many, can I get my last change again?",
+    "I hit Undo one step too many, can I redo?"
   ]
 }

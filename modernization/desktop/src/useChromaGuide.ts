@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useEditorGuide } from "./neuralHelp/useEditorGuide";
 import type { StudioWorkspace } from "./useStudioWorkspace";
 
-const toolbox = new Set(["crop", "text", "brush", "zoom", "hand", "foreground"]);
+const toolbox = new Set(["crop", "text", "brush", "zoom", "hand", "foreground", "lasso"]);
 const layers = new Set(["layers", "opacity", "new-layer", "duplicate"]);
 const effects = new Set(["color", "balance", "exposure", "effect-options", "effect-preview"]);
 
@@ -22,6 +22,10 @@ export function useChromaGuide(workspace: StudioWorkspace) {
     if (effect === "gegl:color-temperature") flags.push("balance");
     if (layer && !isMultiSelect) {
       flags.push("layer");
+      const outlined = doc.selection?.empty === false;
+      if (!layer.hasMask) flags.push("unmasked");
+      if (outlined) flags.push("outline");
+      if (layer.hasMask || outlined) flags.push("maskOrOutline");
       if (layer.kind !== "group" && layer.visible && !layer.lockContent &&
           activeTarget?.component !== "mask" && !maskEditor) {
         flags.push("editable");
@@ -29,7 +33,7 @@ export function useChromaGuide(workspace: StudioWorkspace) {
             !layer.adjustment && !layer.text) flags.push("paint");
       }
     }
-    if (!maskEditor && ["crop", "text", "brush", "zoom"].includes(tool)) flags.push(tool);
+    if (!maskEditor && ["crop", "text", "brush", "zoom", "lasso"].includes(tool)) flags.push(tool);
   }
   const ask = useEditorGuide({
     editor: "NeuralChroma",

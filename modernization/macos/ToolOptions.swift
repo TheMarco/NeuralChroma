@@ -50,7 +50,7 @@ struct ToolOptions: View {
                 controls
                 Spacer(minLength: 2)
                 if !doc.selection.empty {
-                    Button("Invert") { app.edit("select.invert") }
+                    Button("Invert") { app.edit("select.invert") }.guideTarget("invert")
                     Button("Deselect") { app.edit("select.clear") }
                     divider
                 }

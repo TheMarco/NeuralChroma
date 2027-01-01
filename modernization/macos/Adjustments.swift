@@ -65,7 +65,8 @@ struct Adjustments: View {
                 let filter = tab.layer?.filters.first { $0.operation == setting.id && $0.visible }
                 AmountSlider(app: app, setting: setting, effect: filter)
                     .guideTarget(setting.id == "gegl:exposure" ? "exposure" :
-                                 setting.id == "gegl:color-temperature" ? "balance" : "")
+                                 setting.id == "gegl:color-temperature" ? "balance" :
+                                 setting.id == "gegl:saturation" ? "saturation" : "")
                     .frame(height: compact ? 20 : 23)
             }
             Divider().padding(.vertical, 3)

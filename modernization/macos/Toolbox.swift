@@ -105,6 +105,7 @@ extension Tool {
     var guideName: String? {
         switch self {
         case .crop: return "crop"
+        case .lasso: return "lasso"
         case .text: return "text"
         case .brush: return "brush"
         case .zoom: return "zoom"

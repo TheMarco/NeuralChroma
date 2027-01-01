@@ -15,7 +15,7 @@ In the color dock, choose **Create in Neural Hub…**. Select a palette role for
 
 ## Shared Help development build
 
-This worktree adds **Ask NeuralChroma** to the linked Mac and portable builds. Choose **Help → Ask NeuralChroma** on Mac or **Ask** beside the app icon in the portable build. **Show me** reveals the relevant controls for tasks such as adjusting exposure, working with layers and exporting. The built-in book works before Hub model setup. Each editor has a separate Local AI switch. [Guide basics, privacy and build checks](guides/README.md)
+This worktree adds **Ask NeuralChroma** to the linked Mac and portable builds. Choose **Help → Ask NeuralChroma** on Mac or **Ask** beside the app icon in the portable build. **Show me** reveals the relevant controls for tasks such as adjusting exposure, working with layers and exporting. The built-in book works before Hub model setup. Each editor has a separate Local AI switch. [Guide basics, privacy and build checks](guides/README.md) Choose **Stuck?** for a check you can try at the current step.
 
 ## Compatibility and rollback
 
