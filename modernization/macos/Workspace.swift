@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 import Combine
 
 struct Glyph: View {
@@ -58,7 +61,7 @@ struct Workspace: View {
                         Toolbox(app: app)
                         Divider()
                         VStack(spacing: 0) {
-                            Viewport(app: app, tab: tab, doc: doc, image: image).id(tab.id)
+                            Viewport(app: app, tab: tab, doc: doc, image: image).id(tab.id).guideTarget("canvas")
                             Divider()
                             footer(tab, doc)
                         }
@@ -80,6 +83,14 @@ struct Workspace: View {
         .sheet(item: $app.panel, onDismiss: { app.openNext() }) { panel in
             StudioSheet(app: app, panel: panel)
         }
+        #if canImport(NeuralHub)
+        .guidedHelp(app.help, document: app.active?.id.uuidString, flags: app.helpFlags) {
+            app.revealGuideControl($0)
+        }
+        .onChange(of: app.help.presented) { _, open in
+            if !open { app.openNext() }
+        }
+        #endif
     }
 
     private var header: some View {
@@ -91,14 +102,14 @@ struct Workspace: View {
                     Text("NeuralChroma").font(.system(size: 15, weight: .semibold)).tracking(-0.4)
                 }.padding(.trailing, 6)
                 Divider().frame(height: 20)
-                StudioButton("plus.square", "New", label: wide, help: "New Image (⌘N)") { app.panel = .create }
-                StudioButton("folder", "Open", label: wide, help: "Open (⌘O)") { app.chooseFiles() }
+                StudioButton("plus.square", "New", label: wide, help: "New Image (⌘N)") { app.panel = .create }.guideTarget("new")
+                StudioButton("folder", "Open", label: wide, help: "Open (⌘O)") { app.chooseFiles() }.guideTarget("open")
                 if let tab = app.active {
                     StudioButton("square.and.arrow.down", "Save", label: wide, help: "Save (⌘S)") { app.save() }
-                    StudioButton("doc.on.doc", "Save As", label: wide, help: "Save As (⇧⌘S)") { app.save(as: true) }
+                    StudioButton("doc.on.doc", "Save As", label: wide, help: "Save As (⇧⌘S)") { app.save(as: true) }.guideTarget("save")
                     Divider().frame(height: 20)
-                    Glyph("arrow.uturn.backward", "Undo (⌘Z)") { app.edit("history.undo") }.disabled(tab.state?.history.canUndo != true)
-                    Glyph("arrow.uturn.forward", "Redo (⇧⌘Z)") { app.edit("history.redo") }.disabled(tab.state?.history.canRedo != true)
+                    Glyph("arrow.uturn.backward", "Undo (⌘Z)") { app.edit("history.undo") }.disabled(tab.state?.history.canUndo != true).guideTarget("undo")
+                    Glyph("arrow.uturn.forward", "Redo (⇧⌘Z)") { app.edit("history.redo") }.disabled(tab.state?.history.canRedo != true).guideTarget("redo")
                     Spacer(minLength: 4)
                     Image(systemName: "doc").foregroundStyle(.secondary)
                     Text(tab.title + (tab.dirty ? "  •" : "")).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
@@ -106,10 +117,16 @@ struct Workspace: View {
                 }
                 Spacer(minLength: 4)
                 if app.busy { ProgressView().controlSize(.small) }
+                #if canImport(NeuralHub)
+                StudioButton("questionmark.circle", "Ask", label: wide, help: "Ask NeuralChroma") {
+                    app.help.open()
+                }.guideTarget("help")
+                #endif
                 StudioButton("magnifyingglass", "Commands", label: wide, help: "Find Commands (⌘K)") { app.panel = .commands }
+                    .guideTarget("commands")
                 if let tab = app.active {
                     StudioButton("rectangle.split.2x1", "Compare", selected: tab.comparison,
-                                 help: "Compare with original") { tab.comparison.toggle() }
+                                 help: "Compare with original") { tab.comparison.toggle() }.guideTarget("compare")
                     Divider().frame(height: 20)
                     HStack(spacing: 0) {
                         StudioButton("sidebar.right", "Panels", label: wide, selected: app.inspector, help: "Show or hide panels (⌥⌘I)") {
@@ -125,7 +142,7 @@ struct Workspace: View {
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(.black)
                             .frame(width: 94, height: 30)
                             .background(Color(red: 0.72, green: 0.65, blue: 1), in: RoundedRectangle(cornerRadius: 7))
-                    }.buttonStyle(.plain).padding(.leading, 5)
+                    }.buttonStyle(.plain).padding(.leading, 5).guideTarget("export")
                 }
             }.padding(.horizontal, 14).frame(height: 45)
         }.frame(height: 45)

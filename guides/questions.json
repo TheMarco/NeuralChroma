@@ -1,0 +1,88 @@
+{
+  "-": [
+    "how do i edit a spreadsheet",
+    "grow tomatoes",
+    "zzxyzz"
+  ],
+  "open": [
+    "How do I import a photo?",
+    "I am new here where do I start?",
+    "How do I open a PNG?",
+    "Can I open an XCF file?"
+  ],
+  "new": [
+    "How do I make a new image?",
+    "I want a blank canvas",
+    "Can I create a document from scratch?"
+  ],
+  "crop": [
+    "How do I crop an image?",
+    "Can I trim the edges of my picture?",
+    "How do I remove a border?"
+  ],
+  "balance": [
+    "Where is white balance?",
+    "My photo looks too yellow",
+    "How do I correct a blue color cast?",
+    "How do I do color grading?"
+  ],
+  "exposure": [
+    "How do I brighten a photo?",
+    "My image is too dark",
+    "Where is exposure?",
+    "How do I make the picture lighter?"
+  ],
+  "resize": [
+    "How do I resize my photo?",
+    "How can I make this image smaller?",
+    "How do I change the width in pixels?"
+  ],
+  "layers": [
+    "What is a layer?",
+    "How do I add another layer?",
+    "Can I duplicate a layer?",
+    "Where is the layers panel?"
+  ],
+  "opacity": [
+    "How do I lower opacity?",
+    "Can I make this layer see through?",
+    "How do I fade my watermark?"
+  ],
+  "paint": [
+    "How do I draw on a picture?",
+    "Where is the paintbrush?",
+    "My brush is not working",
+    "How do I paint a line?"
+  ],
+  "text": [
+    "How do I add text?",
+    "Can I put words on my photo?",
+    "Where is the type tool?"
+  ],
+  "zoom": [
+    "How do I zoom in?",
+    "How do I fit the picture on my screen?",
+    "How can I pan around the image?"
+  ],
+  "undo": [
+    "How do I undo?",
+    "I made a mistake can I go back?",
+    "How do I redo?"
+  ],
+  "save": [
+    "How do I save my project?",
+    "How can I keep my layers editable?",
+    "Where is Save As?"
+  ],
+  "export": [
+    "How do I export?",
+    "Can I save as a PNG?",
+    "How do I make a JPEG?",
+    "I want to share my picture"
+  ],
+  "local-help": [
+    "What is local AI?",
+    "How do I install the help model?",
+    "Can I use help offline?"
+  ]
+}

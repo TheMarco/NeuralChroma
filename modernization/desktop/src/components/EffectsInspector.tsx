@@ -12,6 +12,7 @@ import {
 import { StudioSlider } from "./StudioSlider";
 
 interface EffectsInspectorProps {
+  onGuideEffect?: (op: string) => void;
   layer: LayerNode | null;
   selectedFilter: FilterNode | null;
   activePreviewId: string | null;
@@ -624,6 +625,7 @@ function buildMonotoneSplinePath(
 }
 
 export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
+  onGuideEffect,
   layer,
   selectedFilter,
   activePreviewId,
@@ -721,6 +723,13 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
       }
     }
   }, [selectedFilter, activePreviewId]);
+
+  // Only report which control is available. This keeps a skipped tile
+  // from pointing a Temperature lesson at an Exposure slider.
+  React.useLayoutEffect(() => {
+    onGuideEffect?.(category === "color" ? op : "");
+    return () => onGuideEffect?.("");
+  }, [category, op, onGuideEffect]);
 
   const isPreviewing = activePreviewId !== null;
   const canEditLayer = layer !== null && layer.kind !== "group";
@@ -855,7 +864,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={category === "color"}
+            data-guide="color" aria-selected={category === "color"}
             className={`fx-cat-btn ${category === "color" ? "is-active" : ""}`}
             disabled={isPreviewing}
             onClick={() => {
@@ -910,6 +919,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
                 key={id}
                 type="button"
                 className={`effect-card ${op === id ? "is-active" : ""}`}
+                data-guide={id === "gegl:exposure" ? "exposure" : id === "gegl:color-temperature" ? "balance" : undefined}
                 aria-pressed={op === id}
                 disabled={busy || isPreviewing}
                 onClick={() => handleOpSelect(id)}
@@ -2066,7 +2076,7 @@ export const EffectsInspector: React.FC<EffectsInspectorProps> = ({
             </div>
           )}
 
-          <div className="blur-actions" style={{ marginTop: 8 }}>
+          <div data-guide="effect-preview" className="blur-actions" style={{ marginTop: 8 }}>
             {isPreviewing ? (
               <>
                 <div className="btn-group">

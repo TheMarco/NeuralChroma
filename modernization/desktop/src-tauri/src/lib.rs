@@ -9092,6 +9092,8 @@ pub fn run() {
             _instance_lock: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
+            guide_commands::guide_query,
+            guide_commands::hub_help,
             create_layer_export_folder,
             refresh_shortcut_menu,
             worker_active_request,
@@ -9289,6 +9291,7 @@ mod unit_tests;
 #[cfg(test)]
 mod real_worker_tests;
 
+mod guide_commands;
 mod neural_hub;
 
 #[tauri::command]

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 struct Layers: View {
     @Bindable var app: Studio
@@ -19,7 +22,7 @@ struct Layers: View {
                 ScrollView {
                     LazyVStack(spacing: 0) { rows(doc.layers, parent: nil, depth: 0) }
                 }
-                .frame(minHeight: 64, idealHeight: 64)
+                .frame(minHeight: 64, idealHeight: 64).guideTarget("layers")
                 .background(.black.opacity(0.075))
                 .onChange(of: tab.selected) {
                     if let id = tab.selected { proxy.scrollTo(id) }
@@ -49,7 +52,7 @@ struct Layers: View {
                     if !dragging, let opacity { app.opacity(opacity); self.opacity = nil }
                 }
                 Text(opacity ?? layer.opacity, format: .percent.precision(.fractionLength(0))).monospacedDigit().frame(width: 42)
-            }
+            }.guideTarget("opacity")
             if layer.hasMask {
                 HStack(spacing: 5) {
                     Button(tab.mask ? "Edit layer" : "Edit mask") { tab.mask.toggle() }
@@ -137,9 +140,9 @@ struct Layers: View {
     private var controls: some View {
         let position = doc.layers.position(of: tab.selected)
         return HStack(spacing: 2) {
-            Glyph("plus.square", "New layer (⇧⌘N)") { app.edit("layer.create", ["name": "Layer"]) }
+            Glyph("plus.square", "New layer (⇧⌘N)") { app.edit("layer.create", ["name": "Layer"]) }.guideTarget("new-layer")
             Glyph("folder.badge.plus", "New group") { app.edit("layer.create", ["kind": "group", "name": "Group"]) }
-            Glyph("square.on.square", "Duplicate layer") { app.editLayer("layer.duplicate") }.disabled(tab.layer == nil)
+            Glyph("square.on.square", "Duplicate layer") { app.editLayer("layer.duplicate") }.disabled(tab.layer == nil).guideTarget("duplicate")
             Glyph("rectangle.inset.filled", "Add white mask") { app.editLayer("mask.add") }.disabled(tab.layer?.hasMask != false)
             Divider().frame(height: 15).padding(.horizontal, 3)
             Glyph("arrow.up", "Move layer up") {

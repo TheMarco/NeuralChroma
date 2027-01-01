@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 enum StudioPanel: String, CaseIterable, Identifiable {
     case color = "Color", adjustments = "Adjustments", layers = "Layers", history = "History"
@@ -53,7 +56,21 @@ struct StudioDock: View {
             // overflow fallback scrolls the dock itself.
             ViewThatFits(in: .vertical) {
                 stack
+                #if canImport(NeuralHub)
+                ScrollViewReader { proxy in
+                    ScrollView { stack.fixedSize(horizontal: false, vertical: true) }
+                        .task(id: app.help.currentTarget) {
+                            guard let group = Studio.guidePanel(for: app.help.currentTarget),
+                                  panels.contains(group) else { return }
+                            // Expansion can itself switch the dock into overflow.
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            proxy.scrollTo(group, anchor: .top)
+                        }
+                }
+                #else
                 ScrollView { stack.fixedSize(horizontal: false, vertical: true) }
+                #endif
             }
             .frame(width: width, height: available.height, alignment: .top)
             .background(Color.studioPanel)
@@ -64,7 +81,7 @@ struct StudioDock: View {
         VStack(spacing: 0) {
             ForEach(panels) { panel in
                 if panel != panels.first { Divider() }
-                header(panel)
+                header(panel).id(panel)
                 if app.layout.expanded(panel) {
                     switch panel {
                     case .color: PaintColors(app: app, compact: compact)

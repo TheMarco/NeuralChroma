@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 // Match the studio family’s dark chrome while respecting Light and System.
 extension Color {
@@ -98,6 +101,18 @@ struct Toolbox: View {
     private func shape(_ shape: ShapeTool) -> some View { ToolSlot(app: app, tool: .shape, shape: shape) }
 }
 
+extension Tool {
+    var guideName: String? {
+        switch self {
+        case .crop: return "crop"
+        case .text: return "text"
+        case .brush: return "brush"
+        case .zoom: return "zoom"
+        default: return nil
+        }
+    }
+}
+
 private extension Tool {
     var hint: String { "\(rawValue) (\(glyph.key.uppercased()))" }
 }
@@ -146,6 +161,7 @@ private struct ToolSlot: View {
                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(selected ? Color.white.opacity(0.24) : .clear))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover = $0 }.help(help).accessibilityLabel(help)
+            .guideTarget(tool == .hand ? "hand" : tool.guideName ?? "")
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { if tool == .gradient { gradientTypes } }
             .simultaneousGesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in

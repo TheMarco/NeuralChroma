@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 // One drag commits one undoable edit. A numeric update to an existing filter
 // keeps its other GEGL properties, its blend settings and its stack position.
@@ -61,6 +64,8 @@ struct Adjustments: View {
             ForEach(Adjustment.basic) { setting in
                 let filter = tab.layer?.filters.first { $0.operation == setting.id && $0.visible }
                 AmountSlider(app: app, setting: setting, effect: filter)
+                    .guideTarget(setting.id == "gegl:exposure" ? "exposure" :
+                                 setting.id == "gegl:color-temperature" ? "balance" : "")
                     .frame(height: compact ? 20 : 23)
             }
             Divider().padding(.vertical, 3)

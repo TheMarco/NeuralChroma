@@ -1,0 +1,63 @@
+{
+  "targets": [
+    "open",
+    "new",
+    "save",
+    "undo",
+    "redo",
+    "export",
+    "commands",
+    "canvas",
+    "layers",
+    "new-layer",
+    "duplicate",
+    "opacity",
+    "crop",
+    "brush",
+    "text",
+    "zoom",
+    "hand",
+    "foreground",
+    "exposure",
+    "balance",
+    {
+      "mac": null,
+      "portable": "color"
+    },
+    {
+      "mac": null,
+      "portable": "effect-options"
+    },
+    {
+      "mac": null,
+      "portable": "effect-preview"
+    },
+    {
+      "mac": "compare",
+      "portable": null
+    },
+    "help"
+  ],
+  "flags": [
+    "image",
+    "layer",
+    "editable",
+    "paint",
+    "crop",
+    "brush",
+    "text",
+    "zoom",
+    {
+      "mac": null,
+      "portable": "color"
+    },
+    {
+      "mac": null,
+      "portable": "exposure"
+    },
+    {
+      "mac": null,
+      "portable": "balance"
+    }
+  ]
+}

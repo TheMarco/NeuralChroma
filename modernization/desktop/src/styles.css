@@ -11608,3 +11608,11 @@ html[data-reduced-glass="1"] .inline-ai-bar {
 .quick-keys-section .cmd-label, .quick-keys-section .assigned-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-keys-section .cmd-cat { font-size: 11px; color: var(--ink-secondary); margin-left: 8px; }
 @media (max-width: 590px) { .quick-keys-slots { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+
+/* Keep Ask reachable when document tabs have to scroll. */
+.island-tl .ask-chroma {
+  flex: none;
+  color: var(--text-primary);
+  padding-inline: 8px;
+  font-weight: 600;
+}

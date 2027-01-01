@@ -1,3 +1,4 @@
+import { useChromaGuide } from "./useChromaGuide";
 import { CanvasViews } from "./components/CanvasViews";
 import { CropRatio, EverydayTools } from "./components/EverydayTools";
 import React, { useMemo } from "react";
@@ -123,6 +124,7 @@ import { StudioDialogHost } from "./StudioDialogHost";
 
 export const App: React.FC = () => {
   const workspace = useStudioWorkspace();
+  const { ask, setEffect: setGuideEffect } = useChromaGuide(workspace);
   const commands = useStudioCommands(workspace);
   useStudioShortcuts(workspace, commands);
   const {
@@ -253,7 +255,7 @@ export const App: React.FC = () => {
           className="canvas-column"
           aria-label="Document workspace"
         >
-          <div className="canvas-stage" ref={canvasHostRef} tabIndex={-1}>
+          <div data-guide="canvas" className="canvas-stage" ref={canvasHostRef} tabIndex={-1}>
             <canvas
               ref={glCanvasRef}
               className="gl-canvas"
@@ -448,6 +450,10 @@ export const App: React.FC = () => {
                   {tabs.length === 0 && <span className="brand-mark">NeuralChroma</span>}
                 </button>
 
+                {ask && (
+                  <button type="button" className="studio-pill-btn ask-chroma" data-guide="help"
+                    title="Ask NeuralChroma" aria-label="Ask NeuralChroma" onClick={ask}>Ask</button>
+                )}
                 {updateResult?.updateAvailable &&
                   updateResult.latestVersion !== (prefs.skippedUpdateVersion ?? "") && (
                     <button
@@ -548,6 +554,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="icon-btn header-icon-btn"
+                    data-guide={doc ? "new" : undefined}
                     aria-label="New Document"
                     title="New Document (⌘N)"
                     onClick={() => setDialogs({ newDocOpen: true })}
@@ -573,7 +580,7 @@ export const App: React.FC = () => {
                           ? `Undo ${doc.history.undoLabel} (⌘Z)`
                           : "Nothing to undo"
                       }
-                      onClick={() => void handleUndo()}
+                      data-guide="undo" onClick={() => void handleUndo()}
                     >
                       <ArrowUUpLeft size={16} weight="regular" aria-hidden="true" />
                     </button>
@@ -589,7 +596,7 @@ export const App: React.FC = () => {
                           ? `Redo ${doc.history.redoLabel} (⇧⌘Z)`
                           : "Nothing to redo"
                       }
-                      onClick={() => void handleRedo()}
+                      data-guide="redo" onClick={() => void handleRedo()}
                     >
                       <ArrowUUpRight size={16} weight="regular" aria-hidden="true" />
                     </button>
@@ -617,7 +624,7 @@ export const App: React.FC = () => {
                       type="button"
                       className="icon-btn header-icon-btn"
                       disabled={busyCmd}
-                      aria-label={t(activeLocale, "app.save")}
+                      data-guide="save" aria-label={t(activeLocale, "app.save")}
                       onClick={() => void handleSaveProject()}
                       title={
                         doc.compatibility?.protectedOpen
@@ -633,7 +640,7 @@ export const App: React.FC = () => {
                       className="studio-pill-btn is-accent"
                       disabled={busyCmd}
                       onClick={() => setDialogs({ exportOpen: true })}
-                      title="Export PNG, TIFF, JPEG, or WebP (⌥⇧⌘W)"
+                      data-guide="export" title="Export PNG, TIFF, JPEG, or WebP (⌥⇧⌘W)"
                     >
                       <Export size={14} weight="bold" aria-hidden="true" />
                       <span>{t(activeLocale, "app.export")}</span>
@@ -800,7 +807,7 @@ export const App: React.FC = () => {
 
                 <button
                   type="button"
-                  className="search-pill-btn"
+                  data-guide="commands" className="search-pill-btn"
                   onClick={() => setPaletteOpen(true)}
                   title="Find any command, tool, or effect (⌘K)"
                 >
@@ -1159,7 +1166,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T3"
                     className={`tool-btn ${tool === "crop" ? "is-active" : ""}`}
-                    aria-label="Crop tool (C)"
+                    data-guide="crop" aria-label="Crop tool (C)"
                     aria-pressed={tool === "crop"}
                     onClick={() => setTool("crop")}
                     {...hoverToolProps("crop")}
@@ -1221,7 +1228,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T7"
                     className={`tool-btn ${tool === "brush" ? "is-active" : ""}`}
-                    aria-label="Paintbrush tool (B)"
+                    data-guide="brush" aria-label="Paintbrush tool (B)"
                     aria-pressed={tool === "brush"}
                     onClick={() => setTool("brush")}
                     {...hoverToolProps("brush")}
@@ -1333,7 +1340,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T16"
                     className={`tool-btn ${tool === "text" ? "is-active" : ""}`}
-                    aria-label="Live Type tool (T)"
+                    data-guide="text" aria-label="Live Type tool (T)"
                     aria-pressed={tool === "text"}
                     onClick={() => setTool("text")}
                     {...hoverToolProps("text")}
@@ -1360,7 +1367,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T18"
                     className={`tool-btn ${tool === "hand" ? "is-active" : ""}`}
-                    aria-label="Hand pan tool (H) — double-click to Fit canvas"
+                    data-guide="hand" aria-label="Hand pan tool (H) — double-click to Fit canvas"
                     aria-pressed={tool === "hand"}
                     onClick={() => setTool("hand")}
                     onDoubleClick={() => {
@@ -1375,7 +1382,7 @@ export const App: React.FC = () => {
                     type="button"
                     data-som="T19"
                     className={`tool-btn ${tool === "zoom" ? "is-active" : ""}`}
-                    aria-label="Zoom tool (Z) — double-click for 100% actual pixels"
+                    data-guide="zoom" aria-label="Zoom tool (Z) — double-click for 100% actual pixels"
                     aria-pressed={tool === "zoom"}
                     onClick={() => setTool("zoom")}
                     onDoubleClick={() => {
@@ -1405,7 +1412,7 @@ export const App: React.FC = () => {
                     type="button"
                     className="rail-fg-swatch"
                     style={{ backgroundColor: brushColor }}
-                    aria-label={`Open Color Studio (foreground ${brushColor})`}
+                    data-guide="foreground" aria-label={`Open Color Studio (foreground ${brushColor})`}
                     title={`Foreground ${brushColor} · Click for Color Studio`}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
@@ -3177,6 +3184,7 @@ export const App: React.FC = () => {
                       />
                     )}
                     <EffectsInspector
+                      onGuideEffect={setGuideEffect}
                       layer={activeLayer}
                       selectedFilter={selectedFilter}
                       activePreviewId={blurPreview?.previewId ?? null}
@@ -3248,7 +3256,7 @@ export const App: React.FC = () => {
                       regionRefs.current[4] = el;
                     }}
                     tabIndex={-1}
-                    className="inspector-bottom"
+                    data-guide="layers" className="inspector-bottom"
                   >
                     <div className="layers-header">
                       <div className="segmented-mini" role="tablist" aria-label="Inspector bottom panels">
@@ -3502,7 +3510,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="icon-btn footer-icon-btn"
-                        aria-label="New Layer (⇧⌘N)"
+                        data-guide="new-layer" aria-label="New Layer (⇧⌘N)"
                         title="New Layer (⇧⌘N)"
                         disabled={busyCmd}
                         onClick={() => void handleCreateLayer("layer")}
@@ -3602,7 +3610,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="icon-btn footer-icon-btn"
-                        aria-label="Duplicate active layer (⌘J)"
+                        data-guide="duplicate" aria-label="Duplicate active layer (⌘J)"
                         title="Duplicate Layer (⌘J)"
                         disabled={!activeLayer || busyCmd}
                         onClick={() => activeLayer && void handleDuplicateLayer(activeLayer.id)}

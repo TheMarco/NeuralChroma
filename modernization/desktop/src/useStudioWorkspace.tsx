@@ -3260,6 +3260,7 @@ export function useStudioWorkspace() {
       setAdjMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.hasAttribute("data-neural-guide")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

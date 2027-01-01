@@ -34,6 +34,10 @@ struct NeuralChroma: App {
         .commands {
             #if canImport(NeuralHub)
             HubConnectionCommands()
+            CommandGroup(before: .help) {
+                Button("Ask NeuralChroma…") { delegate.studio.help.open() }
+                    .disabled(!delegate.studio.ready)
+            }
             #endif
             StudioCommands(app: delegate.studio)
         }

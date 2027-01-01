@@ -2,7 +2,7 @@
 
 **The AI-Age Image Studio** · Created by **Marco van Hylckama Vlieg** ([@AIandDesign](https://x.com/aianddesign) · [ai-created.com](https://ai-created.com)) · Licensed under **GNU GPL-3.0-or-later**.
 
-> **Version 1.8.0 · 21 Chapters · 27 Real High-Resolution Screenshots · 283 A–Z Master Index Entries**
+> **Version 1.8.0 · 21 Chapters · 27 Real High-Resolution Screenshots · 284 A–Z Master Index Entries**
 >
 > Open the [searchable manual](index.html) offline or press **F1** inside NeuralChroma. Explore [what’s new in 1.7](#everyday), [1.6 projects](#workday) and [37 Photoshop workflows](#photoshop-compatibility).
 
@@ -11,6 +11,7 @@
 1. **[Welcome to NeuralChroma & Architecture](#welcome-and-architecture)** — *Origin story, zero-GTK core engineering, file lifecycle, drag-and-drop, and crash recovery*
    - [What Is NeuralChroma? (Origin Story & License)](#about-neuralchroma-origin)
    - [Welcome Studio, Opening Files & OS File Associations](#welcome-and-opening-files) (`⌘N / ⌘O`)
+   - [Ask NeuralChroma in the shared Help preview](#ask-neuralchroma)
    - [Drag-and-Drop Workflows, Protected Open & Crash Recovery](#drag-and-drop-and-recovery) (`⌥⇧⌘S`)
    - [Save As and Save Copy](#save-as-and-save-copy) (`⇧⌘S · ⌥⇧⌘S`)
    - [Open Recent](#open-recent)
@@ -134,7 +135,7 @@
    - [Photoshop & Classic GIMP → NeuralChroma Terminology Rosetta Stone](#photoshop-and-gimp-rosetta-stone)
    - [Never Get Stuck: Instant Troubleshooting Matrix](#never-get-stuck-troubleshooting)
    - [Customize keyboard shortcuts](#customize-shortcuts) (`?`)
-22. **[A–Z Master Index (283 Entries)](#a-z-master-index)**
+22. **[A–Z Master Index (284 Entries)](#a-z-master-index)**
 
 ---
 
@@ -189,6 +190,23 @@ Multi-layer Photoshop .psd and 64-bit Large Document .psb files preserve discret
 
 ![NeuralChroma Welcome Studio home screen showing recent files and new document presets.](images/01-welcome-studio.jpg)
 *Welcome Studio — Recent projects, quick canvas presets, and instant access to studio workflows.*
+
+<a id="ask-neuralchroma"></a>
+### Ask NeuralChroma in the shared Help preview
+
+**Menu:** `Ask on the top bar`
+
+**Follow an offline lesson beside the controls in the 1.8.0 development build.**
+
+Click Ask in the editor. Use Guides to browse 15 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.
+
+Local AI is optional. If enabled for NeuralChroma, Neural Hub uses LFM3-1.7B on this computer to highlight one step. It receives your question and matching instructions. Leave private information out of questions. It can choose the wrong step, so the full lesson stays available.
+
+Review the separate terms and install the shared model in Hub, then enable Local AI in this editor. Allow about 1.1 GB for the model, plus memory and power while in use. The guide works without it.
+
+1. Open a photo, click Ask and type “My photo looks too yellow”. Choose Show me. In Layers select the picture thumbnail.
+2. On Mac, move White balance in Adjustments a little. In the portable edition choose Color & Effects, Color and Temp. Adjust Temperature, then click Preview White Balance. Choose Apply or Cancel.
+3. Check an object that should look gray or white. If the color cast gets stronger, try the other direction. Click Why? for an explanation, Ask about this for a follow-up, or Done to stop.
 
 <a id="drag-and-drop-and-recovery"></a>
 ### Drag-and-Drop Workflows, Protected Open & Crash Recovery · `⌥⇧⌘S`
@@ -1970,7 +1988,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 ---
 
 <a id="a-z-master-index"></a>
-## A–Z Master Index (283 Entries)
+## A–Z Master Index (284 Entries)
 
 ### #
 
@@ -2003,6 +2021,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 - **[AppImage / .deb / .msi / .dmg CI Releases](#cross-platform-ci-and-homebrew)** — Automated cross-platform GitHub Actions release matrix
 - **[Apply Image](#channel-blending)** — Blend a source into pixels, a layer mask or a saved channel.
 - **[Artboards (Multi-Artboard Export)](#recipes-artboards-window-capture-and-ai-batch)** — Multiple named export frames on one canvas
+- **[Ask NeuralChroma](#ask-neuralchroma)** — Find an offline guide and follow the highlighted controls in the shared Help preview.
 - **[Asset Library and Project Package](#package-project)** — Collect files and relink artwork using project.json
 - **[Auto Panorama Stitch](#photo-merge-hdr-focus-panorama)** — Overlap-aligned multi-photo horizontal panorama blending
 - **[Auto-Expand Layer Boundaries](#layer-types-and-photoshop-operations)** — Eliminates clipped layer painting boundaries automatically

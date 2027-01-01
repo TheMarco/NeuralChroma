@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 extension Tool {
     static let gradients = ["linear", "radial", "bilinear", "conical"]
@@ -40,7 +43,7 @@ struct ToolOptions: View {
                 Button("Done") { tab.comparison = false }
             } else {
                 HStack(spacing: 6) {
-                    PaintWell(name: "Foreground", color: $app.foreground, size: 19)
+                    PaintWell(name: "Foreground", color: $app.foreground, size: 19).guideTarget("foreground")
                     PaintWell(name: "Background", color: $app.background, size: 19)
                 }
                 divider

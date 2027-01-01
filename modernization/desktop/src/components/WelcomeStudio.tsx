@@ -186,7 +186,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               type="button"
               className="studio-cta-primary"
               disabled={busy}
-              onClick={onOpenNewDialog}
+              data-guide="new" onClick={onOpenNewDialog}
             >
               <Plus size={15} weight="bold" />
               <span>New Document</span>
@@ -196,7 +196,7 @@ export const WelcomeStudio: React.FC<WelcomeStudioProps> = ({
               type="button"
               className="studio-cta-secondary"
               disabled={busy}
-              onClick={onBrowseOpen}
+              data-guide="open" onClick={onBrowseOpen}
             >
               <FolderOpen size={15} weight="regular" />
               <span>Open or Import</span>

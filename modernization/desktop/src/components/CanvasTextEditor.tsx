@@ -52,7 +52,7 @@ export const CanvasTextEditor: React.FC<CanvasTextEditorProps> = ({
       const target = e.target as Node | null;
       if (wrapRef.current && target && wrapRef.current.contains(target)) return;
       // Let clicks inside the Typography Inspector adjust font/size/color without closing.
-      if (target instanceof Element && target.closest(".floating-inspector-island, .color-picker-popover")) {
+      if (target instanceof Element && target.closest(".floating-inspector-island, .color-picker-popover, [data-neural-guide], [data-guide=help]")) {
         return;
       }
       e.preventDefault();

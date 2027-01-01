@@ -1,3 +1,4 @@
+import { helpDialogOpen } from "./neuralHelp/useEditorGuide";
 import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -68,7 +69,7 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
       canvasSizeOpen ||
       keyboardHelpOpen ||
       aboutOpen ||
-      mcpOpen ||
+      mcpOpen || helpDialogOpen() ||
       Boolean(document.querySelector("dialog[open]"));
 
     const startEraser=(e:KeyboardEvent)=>{
@@ -1189,6 +1190,12 @@ export function useStudioShortcuts(workspace: StudioWorkspace, commands: StudioC
     void listen<string>("menu-action", (event) => {
       if (disposed) return;
       const id = event.payload;
+      if (helpDialogOpen()) {
+        if (id === "edit.copy" || id === "edit.cut") {
+          void clipboardTextAction(id === "edit.cut").catch(() => {});
+        }
+        return;
+      }
       // Native menu accelerators can consume the key before WebKit dispatches
       // keydown. Keep text selections (including those in dialogs) in WebKit.
       if ((id === "edit.copy" || id === "edit.cut") &&

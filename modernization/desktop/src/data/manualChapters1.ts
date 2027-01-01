@@ -55,6 +55,23 @@ export const MANUAL_CHAPTERS_PART_1: ManualChapter[] = [
         }
       },
       {
+        id: "ask-neuralchroma",
+        title: "Ask NeuralChroma in the shared Help preview",
+        summary: "Follow an offline lesson beside the controls in the 1.8.0 development build.",
+        menuPath: "Ask on the top bar",
+        keywords: ["guide", "lesson", "show me", "ask neuralchroma", "local ai", "lfm3", "help", "beginner"],
+        paragraphs: [
+          "Click Ask in the editor. Use Guides to browse 15 lessons or ask a question in your own words. The portable edition also keeps this reference manual on F1. Closing Help or switching documents clears your conversation.",
+          "Local AI is optional. If enabled for NeuralChroma, Neural Hub uses LFM3-1.7B on this computer to highlight one step. It receives your question and matching instructions. Leave private information out of questions. It can choose the wrong step, so the full lesson stays available.",
+          "Review the separate terms and install the shared model in Hub, then enable Local AI in this editor. Allow about 1.1 GB for the model, plus memory and power while in use. The guide works without it."
+        ],
+        steps: [
+          "Open a photo, click Ask and type “My photo looks too yellow”. Choose Show me. In Layers select the picture thumbnail.",
+          "On Mac, move White balance in Adjustments a little. In the portable edition choose Color & Effects, Color and Temp. Adjust Temperature, then click Preview White Balance. Choose Apply or Cancel.",
+          "Check an object that should look gray or white. If the color cast gets stronger, try the other direction. Click Why? for an explanation, Ask about this for a follow-up, or Done to stop."
+        ]
+      },
+      {
         id: "drag-and-drop-and-recovery",
         title: "Drag-and-Drop Workflows, Protected Open & Crash Recovery",
         summary: "Drop images as Smart Linked Layers or New Tabs, protect legacy files, and survive crashes without data loss.",

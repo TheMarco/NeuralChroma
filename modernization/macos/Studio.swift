@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 import UniformTypeIdentifiers
 
 private extension URL {
@@ -203,7 +206,44 @@ final class Studio {
     private var pending: [URL] = []
     static let formats = ["xcf", "png", "jpg", "jpeg", "webp", "tif", "tiff"]
     static let sample = Bundle.main.url(forResource: "Solstice", withExtension: "xcf")
-    var ready: Bool { !busy && panel == nil }
+    #if canImport(NeuralHub)
+    let help = GuideSession(editor: "NeuralChroma", registry: EditorGuide.registry, book: EditorGuide.book)
+
+    var helpFlags: [String] {
+        guard let tab = active, tab.image != nil, tab.state != nil else { return [] }
+        var flags = ["image"]
+        if let layer = tab.layer {
+            flags.append("layer")
+            if layer.kind != "group", layer.visible, !layer.lockContent, !tab.mask {
+                flags.append("editable")
+                if layer.kind == "layer", layer.text == nil { flags.append("paint") }
+            }
+        }
+        if !tab.comparison, let name = tool.guideName { flags.append(name) }
+        return flags
+    }
+
+    static func guidePanel(for name: String?) -> StudioPanel? {
+        switch name {
+        case "layers", "new-layer", "duplicate", "opacity": return .layers
+        case "exposure", "balance": return .adjustments
+        default: return nil
+        }
+    }
+
+    func revealGuideControl(_ name: String) {
+        guard let group = Self.guidePanel(for: name) else { return }
+        inspector = true
+        if !layout.expanded(group) { layout.toggle(group) }
+    }
+    #endif
+
+    var ready: Bool {
+        #if canImport(NeuralHub)
+        if help.presented { return false }
+        #endif
+        return !busy && panel == nil
+    }
     var editing: Bool { ready && active != nil }
     var layer: Layer? { active?.layer }
     var doc: Snapshot? { active?.state }

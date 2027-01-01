@@ -10,6 +10,10 @@ The [preview source](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-
 
 In the color dock, choose **Create in Neural Hub…**. Select a palette role for your foreground color or review a 512 × 512 sRGB PNG in a new tab. The original image stays open.
 
+## Shared Help development build
+
+This worktree adds **Ask NeuralChroma** on top of the pilot. Choose **Help → Ask NeuralChroma** on Mac or **Ask** beside the app icon in the portable build. **Show me** reveals the relevant controls for tasks such as adjusting exposure, working with layers and exporting. The built-in book works before Hub model setup. Each editor has a separate Local AI switch. [Guide basics, privacy and build checks](guides/README.md)
+
 ## Compatibility and rollback
 
 The Hub keeps sign-ins for the current session. Connecting lets you inspect a provider’s tools. Only compatible actions appear in the editor. Existing accounts and paid actions remain in their original apps. To return to the published version, quit the pilot, open the regular editor and use your project backup. Leave Hub in place if another pilot editor uses it. Rerun setup to repair a missing Hub.
