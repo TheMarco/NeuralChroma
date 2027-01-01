@@ -1,6 +1,6 @@
 # Ask NeuralChroma
 
-In the shared Help preview, click **Ask** at the top or choose **Help → Ask NeuralChroma** on Mac. Type “My photo looks too yellow” or browse **Guides**. **Show me** points to the next control and waits if you need to open a picture, choose a layer or pick a tool. A newly opened picture starts a fresh conversation. Click **Ask about this** for a follow-up, **Why?** for more detail or **Done** to close.
+In the shared Help preview, click **Ask** at the top or choose **Help → Ask NeuralChroma** on Mac. Type “My photo looks too yellow” or browse **Guides**. **Show me** points to the next control and waits if you need to open a picture, choose a layer or pick a tool. A newly opened picture starts a fresh conversation. Click **Ask about this** for a follow-up, **Why?** for more detail or **Done** to close. If the tip covers the part of the canvas you need, click **Move tip** to move it to the opposite corner.
 
 For white balance on Mac, choose the picture layer, find **White balance** in **Adjustments** and move it a little. Check an object you know should be gray. In the portable interface choose **Color & Effects → Color → Temp**, adjust **Temperature**, then preview and apply or cancel. Selecting a lesson can uncover a panel. You decide which edits to make.
 
