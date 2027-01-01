@@ -1,0 +1,26 @@
+# NeuralChroma Mac 1.8.0 · Neural Creative Suite
+
+The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-hub) adds a shared Neural Hub menu and an offline guide. The [published 1.7.3 installers](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.3) keep their independent setup. The installers for this version are local only.
+
+[Neural Creative Suite](https://themarco.github.io/NeuralCreativeSuite/) · [All five manuals](https://themarco.github.io/NeuralCreativeSuite/#guides)
+
+## Set up on Mac
+
+1. Back up your project and quit earlier versions. Use an Apple silicon Mac with macOS 15 or later for this local package. It has a development signature. Keep your regular installation.
+2. Open **Install NeuralChroma Mac**. Choose **Install Both** if Neural Hub is missing. Setup verifies and reuses a compatible Hub. Canceling the required step cancels the editor installation. The apps go in **Home → Applications → Neural Creative Suite**.
+3. In the application menu next to the Apple logo, choose **Manage Hub Connections…**. Pick **Connect…** beside any listed provider or **Add MCP Server** for your own endpoint. Hub starts offline and asks before going online. **Help → Neural Hub Help** opens the connection guide.
+4. Choose **Help → NeuralChroma Help** for the editor manual. In the complete Mac kit, **All guides** opens any of the five manuals offline.
+
+In the color dock, choose **Create in Neural Hub…**. Select a palette role for your foreground color or review a 512 × 512 sRGB PNG in a new tab. The original image stays open.
+
+## Shared Help development build
+
+This worktree adds **Ask NeuralChroma** to the linked Mac and portable builds. Choose **Help → Ask NeuralChroma** on Mac or **Ask** beside the app icon in the portable build. **Show me** reveals the relevant controls for tasks such as adjusting exposure, working with layers and exporting. The built-in book works before Hub model setup. Each editor has a separate Local AI switch. [Guide basics, privacy and build checks](guides/README.md)
+
+## Compatibility and rollback
+
+The Hub keeps sign-ins for the current session. Connecting lets you inspect a provider’s tools. Only compatible actions appear in the editor. Existing accounts and paid actions remain in their original apps. To return to the published version, quit this version, open the regular editor and use your project backup. Leave Hub in place if another editor uses it. Rerun setup to repair a missing Hub.
+
+The desktop source includes a compatibility check for the existing catalog. It leaves provider accounts and recipes in place. Windows and Linux require separate native builds. This kit contains Mac installers only.
+
+Build from the [Hub 0.2.0 instructions](https://github.com/TheMarco/NeuralCreativeSuite/blob/main/docs/HANDOFF.md) with the matching SDK and editor branches. See [Using Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite/blob/main/docs/Using%20Neural%20Hub.md) for instructions on sharing results between apps.
