@@ -215,7 +215,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               </div>
               <div className="about-creator-subcredit">
                 <span className="about-creator-subcredit-label">
-                  Application icon by{" "}
+                  Original icon by{" "}
                   <a
                     href={ICON_CREATOR_URL}
                     className="about-inline-link"
@@ -332,7 +332,7 @@ export const AboutDialog: React.FC<AboutDialogProps> = ({
               WebGL2 engine, Universal MCP Studio, Local MCP Server, and Vision-LLM Art
               Director).
               <br />
-              Application icon by{" "}
+              Original icon by{" "}
               <a
                 href={ICON_CREATOR_URL}
                 className="about-inline-link"

@@ -1,10 +1,10 @@
 # NeuralChroma Mac
 
-## Neural Creative Suite preview · 1.8.0
+## Neural Creative Suite · 1.8.0
 
-The Mac preview includes [Neural Hub](https://github.com/TheMarco/Neural-Hub). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
+The Mac version includes [Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
 
-The public 1.7.3 downloads keep their current setup. Existing generation accounts stay in their editor. Keep a backup of your project when trying the preview.
+The public 1.7.3 downloads keep their current setup. Existing generation accounts stay in their editor. Keep a backup of your project when opening it in this version.
 
 The native editor uses SwiftUI for the workspace and menus, AppKit for file panels and the clipboard, and Core Image on Metal for the canvas. Each tab owns a GIMP worker. [Engine.swift](Engine.swift) speaks the same [Protocol v1](../protocol/protocol-v1.md) used by the cross-platform host. No web view, JavaScript runtime or Rust host runs inside this app.
 

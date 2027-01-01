@@ -33,7 +33,7 @@ struct NeuralChroma: App {
         .defaultSize(width: 1370, height: 890)
         .commands {
             #if canImport(NeuralHub)
-            HubConnectionCommands()
+            HubConnectionCommands(manual: .chroma)
             #endif
             StudioCommands(app: delegate.studio)
         }

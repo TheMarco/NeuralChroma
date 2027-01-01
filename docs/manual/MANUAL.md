@@ -76,7 +76,7 @@
    - [OCR De-Rasterize Text & 1-Click Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)
    - [Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix](#portrait-retouch-and-cross-platform-matrix)
 11. **[External AI & MCP Studio + Inline Generative Fill](#external-mcp-and-inline-ai)** — *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
-   - [Neural Hub in the Mac preview](#neural-hub)
+   - [Set up Neural Hub on Mac](#neural-hub)
    - [AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI](#connecting-any-mcp-server)
    - [Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⌘/`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
@@ -154,7 +154,7 @@ Start with chapter 20 for 30 everyday workflows in NeuralChroma 1.7. Chapter 18 
 
 NeuralChroma pairs decades of proven GNU GIMP 3.2.8, GEGL, and Babl color-managed pixel engineering with a completely reimagined, hardware-accelerated WebGL2 + Tauri 2 + React/TypeScript + Rust studio interface.
 
-Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up. Application icon artwork by Synthetic Beef (https://xp9.com/).
+Created by Marco van Hylckama Vlieg (@AIandDesign · https://x.com/aianddesign · https://ai-created.com) in direct response to GIMP commit 75be47e8, NeuralChroma was built to rival Photoshop, Lightroom, Affinity Photo, Pixelmator Pro, Krita, and Acorn while being unapologetically AI-first and agent-native from the ground up. Original icon artwork by Synthetic Beef (https://xp9.com/).
 
 NeuralChroma is free and open-source software licensed under GNU GPL-3.0-or-later in full compliance with upstream GNU GIMP 3.2.8. Every release bundle ships COPYING, LICENSE, THIRD_PARTY_NOTICES.md, and RECOVERY_AND_COMPATIBILITY_GUIDE.md inside the application resources. Hit an issue? Open Help → Report a Bug… (or click Report… on any error banner) to generate a pre-filled, privacy-redacted GitHub bug report.
 
@@ -1067,15 +1067,15 @@ Every local AI feature in NeuralChroma is engineered with clean cross-platform g
 *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
 
 <a id="neural-hub"></a>
-### Neural Hub in the Mac preview
+### Set up Neural Hub on Mac
 
 **Menu:** `NeuralChroma → Manage Hub Connections…`
 
 **Open the shared provider list or bring a color into the current project.**
 
-The 1.8.0 SwiftUI preview installer includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.
+The NeuralChroma 1.8.0 installer for Mac includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.
 
-To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. The preview keeps sign-ins only while Hub is open. Existing accounts and generation workflows stay in the editor.
+To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. Neural Hub keeps sign-ins only while Hub is open. Existing accounts and generation workflows stay in the editor.
 
 A color card opens separately from your image. You can also send a reviewed card to OVP Studio from Hub Activity. Opening the provider list grants no agent permission.
 
@@ -2194,7 +2194,7 @@ Review a conflict before choosing Reassign. System, editing and special keys can
 ### N
 
 - **[Navigator](#navigator)** — Move around a large canvas while keeping the main view zoomed in.
-- **[Neural Hub](#neural-hub)** — Connect services or review a palette in the SwiftUI preview.
+- **[Neural Hub](#neural-hub)** — Connect services or review a palette in NeuralChroma for Mac.
 - **[NeuralChroma plug-in packs](#workspace-and-packs)** — Review a local .ncpack.json file before installing it
 - **[Never Get Stuck (Canvas Unstuck Banners)](#never-get-stuck-troubleshooting)** — Actionable on-canvas explanations and 1-click fixes for blocked edits
 - **[New Document presets](#new-document-presets)** (`⌘N`) — Save the starting settings for a recurring job, such as a product image or print layout.
