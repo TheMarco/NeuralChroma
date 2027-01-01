@@ -35,6 +35,10 @@ This program is distributed in the hope that it will be useful, but **WITHOUT AN
 | **Bundled GIMP Brushes & Default Data** | GIMP `3.2.8` `data/` | `CC0-1.0` (per upstream `LICENSE`) | Default brushes, dynamics, gradients, palettes |
 | **Optional Local AI Models** | **None bundled** | User-supplied | Zero model weights are shipped or downloaded by NeuralChroma. Optional local AI assistance is disabled by default (`enabled: false`). |
 
+## Windows and Linux suite packages
+
+The suite includes this notice, GIMP attribution, GPL and LGPL terms in the worker’s **Notices** directory. **Sources.txt** identifies the exact NeuralChroma revision. On Ubuntu, the same directory includes the system packages’ copyright files and the source versions for bundled libraries. The separate Windows build keeps the UCRT64 license archive, package inventory and source references. The Homebrew versions above describe the Mac build.
+
 ## Distribution Notes
 
 - The standalone macOS bundle (`NeuralChroma.app`) includes copies of `COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `RECOVERY_AND_COMPATIBILITY_GUIDE.md` inside `Contents/Resources/`.

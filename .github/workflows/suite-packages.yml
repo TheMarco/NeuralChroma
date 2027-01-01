@@ -109,6 +109,7 @@ jobs:
             -Dheadless-tests=disabled
           ninja -C _build-linux modernization/adapter/gimp-next-worker
           bash modernization/packaging/stage_linux_worker.sh _build-linux modernization/desktop/src-tauri/resources/worker /opt/neuralchroma-deps
+          bash modernization/packaging/suite_notices.sh
 
       - name: Check out the pinned suite SDK source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -198,6 +199,7 @@ jobs:
             bison:
             flex:
             perl:
+            tar:
 
       - name: Build zero-GTK Windows gimp-next-worker.exe & stage standalone DLLs
         shell: msys2 {0}
@@ -216,6 +218,7 @@ jobs:
             -Dwindows-installer=false
           ninja -C _build-win modernization/adapter/gimp-next-worker.exe
           bash modernization/packaging/stage_windows_worker.sh _build-win modernization/desktop/src-tauri/resources/worker
+          bash modernization/packaging/suite_notices.sh
 
       - uses: pnpm/action-setup@v4
         with:
