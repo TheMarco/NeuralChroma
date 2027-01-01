@@ -2,7 +2,9 @@
 
 ## Neural Creative Suite · 1.8.0
 
-[Download for Apple silicon](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.0/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) · [Install with Neural Hub](https://themarco.github.io/NeuralCreativeSuite/#downloads)
+**[Windows and Linux with Neural Hub](https://themarco.github.io/NeuralCreativeSuite/#downloads)** · Open **Apps** in Hub and start NeuralChroma 1.8.0. [Setup, updates and help](NEURAL-HUB.md#windows-and-linux-with-neural-creative-suite)
+
+[Download for Apple silicon](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.2/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) · [Install with Neural Hub](https://themarco.github.io/NeuralCreativeSuite/#downloads)
 
 The Mac version includes [Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
 
@@ -10,7 +12,7 @@ The [shared guide system](guides/README.md) adds 18 offline guides. Click **Ask*
 
 The standalone 1.7.3 downloads below keep their current setup. Existing generation accounts stay in their editor. Keep a backup of your project when opening it in this version.
 
-[Release notes, Mac setup and rollback](NEURAL-HUB.md)
+[Release notes, installation and rollback](NEURAL-HUB.md)
 
 **The AI-first, agent-native, zero-GTK modern desktop fork of GNU GIMP 3.2.8.**
 

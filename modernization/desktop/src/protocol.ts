@@ -687,6 +687,7 @@ export interface SafeModeStatus {
   reason: string | null;
   consecutiveUncleanStartups: number;
   channel: string;
+  managedByHub?: boolean;
   assistSuppressed: boolean;
 }
 

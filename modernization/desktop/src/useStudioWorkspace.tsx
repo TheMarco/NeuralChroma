@@ -442,8 +442,8 @@ export function useStudioWorkspace() {
   const appVersion = workday ? workdayVersion : releaseVersion;
   const {
     updateDialogOpen, setUpdateDialogOpen, updateChecking, updateResult, updateError,
-    install: updateInstall, handleCheckForUpdates, cancelPending, installOnQuit,
-  } = useSoftwareUpdates(prefs, !workday && prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false, checkForUpdates);
+    install: updateInstall, handleCheckForUpdates: checkStandaloneUpdates, cancelPending, installOnQuit,
+  } = useSoftwareUpdates(prefs, !workday && !safeMode?.managedByHub && prefsLoaded && safeMode?.active === false && prefs.autoCheckUpdates !== false, checkForUpdates);
   const activeLocale = useMemo(
     () => resolveLocale(prefs.locale ?? "system"),
     [prefs.locale]
@@ -479,6 +479,16 @@ export function useStudioWorkspace() {
   const [recoverable, setRecoverable] = useState<RecoveryEntry[]>([]);
   const [lastCheckpointNote, setLastCheckpointNote] = useState<string | null>(null);
   const [banner, setBanner] = useState<ActionBanner | null>(null);
+  const handleCheckForUpdates = useCallback(async (openDialog: boolean) => {
+    if (!safeMode || safeMode.managedByHub) {
+      if (openDialog) setBanner({
+        severity: "info",
+        message: safeMode ? "In Neural Hub, open Apps and choose Check for Updates." : "Still checking this installation. Try again in a moment.",
+      });
+      return;
+    }
+    await checkStandaloneUpdates(openDialog);
+  }, [safeMode, checkStandaloneUpdates]);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const restartSessionRef = useRef<string | undefined>(undefined);
   const restartCancelOnlyRef = useRef(false);

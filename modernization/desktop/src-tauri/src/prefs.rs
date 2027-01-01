@@ -165,6 +165,8 @@ pub struct SafeModeStatus {
     pub reason: Option<String>,
     pub consecutive_unclean_startups: u32,
     pub channel: String,
+    #[serde(default)]
+    pub managed_by_hub: bool,
     pub assist_suppressed: bool,
 }
 
@@ -175,6 +177,7 @@ impl Default for SafeModeStatus {
             reason: None,
             consecutive_unclean_startups: 0,
             channel: "stable".to_string(),
+            managed_by_hub: cfg!(neural_hub),
             assist_suppressed: false,
         }
     }
@@ -266,6 +269,7 @@ pub fn evaluate_startup_safe_mode(
         reason,
         consecutive_unclean_startups: guard.consecutive_unclean,
         channel: channel.to_string(),
+        managed_by_hub: cfg!(neural_hub),
         assist_suppressed: active,
     }
 }

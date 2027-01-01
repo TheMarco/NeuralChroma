@@ -77,7 +77,7 @@
    - [OCR De-Rasterize Text & 1-Click Explode Flat Image into Layers](#ocr-derasterize-and-explode-layers)
    - [Smart Portrait & Face Landmarks Studio + Cross-Platform Matrix](#portrait-retouch-and-cross-platform-matrix)
 11. **[External AI & MCP Studio + Inline Generative Fill](#external-mcp-and-inline-ai)** — *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
-   - [Set up Neural Hub on Mac](#neural-hub)
+   - [Set up Neural Hub](#neural-hub)
    - [AI & MCP Studio: Curated Marketplace, Context-Aware Tools, Chains, Cost & Non-Destructive AI](#connecting-any-mcp-server)
    - [Inline Generative Fill (⌘/), Live AI Sketch & Local ComfyUI Repair](#inline-generative-fill-and-live-sketch) (`⌘/`)
 12. **[Agent-Native Mode, Local MCP Server, Vision-LLM Copilot & Voice](#agent-native-copilot-and-voice)** — *Let Claude, Codex, or Cursor drive NeuralChroma over HTTP MCP, Set-of-Mark computer-use mode, Vision-LLM Art Director, Macro Skills, Voice & C2PA*
@@ -1087,11 +1087,13 @@ Every local AI feature in NeuralChroma is engineered with clean cross-platform g
 *Connect Scenario, Hedra, Magnific, Higgsfield, Replicate, fal.ai, or ANY MCP server — and generate inline inside selections*
 
 <a id="neural-hub"></a>
-### Set up Neural Hub on Mac
+### Set up Neural Hub
 
 **Menu:** `NeuralChroma → Manage Hub Connections…`
 
 **Open the shared provider list or bring a color into the current project.**
+
+On Windows and Linux, extract the suite kit, run Install Neural Hub, open Apps and launch NeuralChroma. Open Adobe Assets Hub → Swatches → Manage Hub Connections… to check access. Get updates through Hub. The color dock steps below apply to Mac.
 
 The NeuralChroma 1.8.0 installer for Mac includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.
 

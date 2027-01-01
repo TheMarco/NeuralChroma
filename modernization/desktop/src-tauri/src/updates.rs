@@ -42,6 +42,9 @@ struct Target {
 }
 
 fn target(app: &AppHandle, version: &str) -> Option<Target> {
+    if cfg!(neural_hub) {
+        return None;
+    }
     let state = app.state::<AppState>();
     if cfg!(feature = "workday")
         || cfg!(debug_assertions)

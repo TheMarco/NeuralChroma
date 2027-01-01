@@ -448,6 +448,9 @@ pub(crate) fn select_platform_download_asset(
 
 #[tauri::command]
 async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    if cfg!(neural_hub) {
+        return Err("In Neural Hub, open Apps and choose Check for Updates.".into());
+    }
     if cfg!(feature = "workday") {
         return Err("Workday is updated manually and does not check public releases.".into());
     }
@@ -2066,6 +2069,7 @@ fn reset_safe_mode(app: AppHandle, state: State<'_, AppState>) -> SafeModeStatus
         reason: None,
         consecutive_unclean_startups: 0,
         channel,
+        managed_by_hub: cfg!(neural_hub),
         assist_suppressed: false,
     };
     if let Ok(mut guard) = state.safe_mode.lock() {
