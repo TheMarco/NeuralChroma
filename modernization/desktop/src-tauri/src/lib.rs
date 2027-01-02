@@ -9304,10 +9304,18 @@ mod neural_hub;
 async fn hub_palette(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
     neural_hub::check(&window)?;
     if cfg!(feature = "workday") { return Err("A managed Hub profile is required.".into()); }
-    let delivery = neural_hub::compose("paletteRoles.v1", false).await?;
+    let delivery = neural_hub::compose("paletteRoles.v1,image.png.v1", false).await?;
     let output = &delivery["output"];
+    if output["kind"] == "image.png.v1" {
+        let path = delivery["path"].as_str().ok_or("Missing Hub image")?;
+        if std::path::Path::new(path).extension().and_then(|s|s.to_str()) != Some("png") {
+            return Err("Unsupported Hub image.".into());
+        }
+        return Ok(serde_json::json!({"kind":"image.png.v1","path":path,
+            "width":output["width"],"height":output["height"]}));
+    }
     if output["kind"] != "paletteRoles.v1" { return Err("This result is not a palette.".into()) }
-    Ok(output["roles"].clone())
+    Ok(serde_json::json!({"kind":"paletteRoles.v1","roles":output["roles"]}))
 }
 
 #[tauri::command]

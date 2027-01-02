@@ -1,5 +1,8 @@
 # NeuralChroma Mac
 
+**Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
+
+
 ## Neural Creative Suite · 1.8.0
 
 The Mac version includes [Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.

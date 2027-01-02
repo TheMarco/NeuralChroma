@@ -656,6 +656,7 @@ export function StudioDialogHost({ workspace, commands }: { workspace: StudioWor
       )}
 
       <AdobeEcosystemDialog
+        onOpenHubImage={(path) => openAnyPath(path, { fromClipboard: true })}
         open={adobeAssetsOpen}
         activeLayer={activeLayer}
         busy={busyCmd}

@@ -43,6 +43,7 @@ interface AdobeEcosystemDialogProps {
   activeLayer: LayerNode | null;
   busy: boolean;
   onClose: () => void;
+  onOpenHubImage: (path: string) => Promise<boolean>;
   onAddSwatchesToPicker: (hexes: string[], label: string) => void;
   onApplyXmpInDevelop: (preset: ImportedXmpPreset) => void;
   onAddBrushes: (tips: AbrBrushTip[], path: string) => Promise<void>;
@@ -59,6 +60,7 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
   activeLayer,
   busy,
   onClose,
+  onOpenHubImage,
   onAddSwatchesToPicker,
   onApplyXmpInDevelop,
   onAddBrushes,
@@ -75,10 +77,29 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
   const [working, setWorking] = useState(false);
 
   const [hubRoles, setHubRoles] = useState<[string, string][]>([]);
+  const [hubImage, setHubImage] = useState<{path:string; width:number; height:number} | null>(null);
+  async function openHubImage() {
+    if (!hubImage || working || busy) return;
+    setWorking(true);
+    try {
+      if (await onOpenHubImage(hubImage.path)) {
+        setHubImage(null);
+        onClose();
+      } else setStatus({tone: "err", text: "Couldn’t open this image. It’s still available for review."});
+    } catch (err) { setStatus({tone:"err",text:String(err)}); }
+    finally { setWorking(false); }
+  }
   async function createPalette() {
     setWorking(true);
     try {
-      const roles = Object.entries(await invoke<Record<string, string>>("hub_palette"));
+      const result = await invoke<{kind:string; path?:string; width?:number; height?:number; roles?:Record<string,string>}>("hub_palette");
+      if (result.kind === "image.png.v1" && result.path && result.width && result.height) {
+        setHubImage({path:result.path,width:result.width,height:result.height});
+        setStatus({tone:"info",text:"Review your Hub image below. Opening it creates a new document."});
+        if (!ref.current?.open) onAnnounce("Image ready. Return to Swatches to open it.");
+        return;
+      }
+      const roles = Object.entries(result.roles ?? {});
       if (!roles.length || roles.length > 128 || !roles.every(([k, v]) =>
         /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(k) && /^#[0-9a-f]{6}$/i.test(v)))
         throw new Error("Invalid palette returned by Neural Hub.");
@@ -331,8 +352,13 @@ export const AdobeEcosystemDialog: React.FC<AdobeEcosystemDialogProps> = ({
 
         <div style={{ minHeight: 300, maxHeight: 420, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
           {tab === "swatches" && <div className="enhance-card">
-            <button type="button" className="btn btn-xs" disabled={working || busy}
-              onClick={() => void createPalette()}>Create palette in Neural Hub…</button>
+            <button type="button" className="btn btn-xs" disabled={working || busy || !!hubImage}
+              onClick={() => void createPalette()}>Create in Neural Hub…</button>
+            {hubImage && <div>
+              {hubImage.width} × {hubImage.height} PNG
+              <button className="btn btn-xs" disabled={working || busy} onClick={() => void openHubImage()}>Open as new document</button>
+              <button className="btn btn-xs" disabled={working} onClick={() => {setHubImage(null);setStatus(null);}}>Discard</button>
+            </div>}
             <button type="button" className="btn btn-xs" disabled={working || busy}
               onClick={() => void invoke("hub_connections").catch(error => setStatus({tone:"err", text:String(error)}))}>
               Manage Hub Connections…

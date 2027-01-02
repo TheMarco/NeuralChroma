@@ -211,7 +211,8 @@ export const MANUAL_CHAPTERS_PART_2: ManualChapter[] = [
         paragraphs: [
           "On Windows and Linux, extract the suite kit, run Install Neural Hub, open Apps and launch NeuralChroma. Open Adobe Assets Hub → Swatches → Manage Hub Connections… to check access. Get updates through Hub. The color dock steps below apply to Mac.",
           "The NeuralChroma 1.8.0 installer for Mac includes Neural Hub. If setup cannot verify an existing compatible copy, it installs one before NeuralChroma. Canceling setup cancels both. The published 1.7.3 build uses its existing installer.",
-          "To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. Neural Hub keeps sign-ins only while Hub is open. Existing accounts and generation workflows stay in the editor.",
+          "To set up a service, open Manage Hub Connections from the app menu. Choose Connect beside a provider, or Add MCP Server for a custom address or local program. Review network access. Hub can remember supported remote sign-ins and reconnect when it opens online. Existing accounts and generation workflows stay in the editor.",
+          "Use Create in Neural Hub… from the Mac color dock or Adobe Assets Hub → Swatches on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve Run once. Each run may cost credits. If no file arrives, check the provider’s history before trying again.",
           "A color card opens separately from your image. You can also send a reviewed card to OVP Studio from Hub Activity. Opening the provider list grants no agent permission."
         ],
         steps: [
