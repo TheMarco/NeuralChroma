@@ -33,9 +33,11 @@ struct HubPalette: View {
         .sheet(isPresented: Binding(get: { card != nil }, set: { if !$0 { card = nil } })) {
             if let card, let preview = NSImage(contentsOf: card) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Review color card").font(.headline)
+                    Text("Review image from Neural Hub").font(.headline)
                     Image(nsImage: preview).resizable().scaledToFit().frame(width: 256, height: 256)
-                    Text("512 × 512 pixels · sRGB").foregroundStyle(.secondary)
+                    if let rep = preview.representations.first {
+                        Text("\(rep.pixelsWide) × \(rep.pixelsHigh) pixels").foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button("Cancel") { self.card = nil }.keyboardShortcut(.cancelAction)
                         Spacer()
@@ -83,8 +85,9 @@ struct HubPalette: View {
             let result = try await NeuralHub.create(["paletteRoles.v1", "image.png.v1"])
             if let file = result.file {
                 guard file.pathExtension == "png", let image = NSImage(contentsOf: file),
-                      image.representations.first?.pixelsWide == 512,
-                      image.representations.first?.pixelsHigh == 512 else {
+                      let rep = image.representations.first,
+                      (1...8192).contains(rep.pixelsWide), (1...8192).contains(rep.pixelsHigh),
+                      rep.pixelsWide * rep.pixelsHigh <= 33_554_432 else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 card = file

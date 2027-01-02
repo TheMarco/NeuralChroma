@@ -1,13 +1,16 @@
 # NeuralChroma Mac 1.8.0 · Neural Creative Suite
 
-The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-hub) adds a shared Neural Hub menu and an offline guide. The [published 1.7.3 installers](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.3) keep their independent setup. [Download the Mac installer](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.1/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) or open **Neural Hub → Apps** to install NeuralChroma Mac.
+**Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
+
+
+The [Hub integration](https://github.com/TheMarco/NeuralChroma/tree/codex/neural-hub) adds a shared Neural Hub menu and an offline guide. The [published 1.7.3 installers](https://github.com/TheMarco/NeuralChroma/releases/tag/v1.7.3) keep their independent setup. [Download the Mac installer](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.5/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) or open **Neural Hub → Apps** to install NeuralChroma Mac.
 
 [Neural Creative Suite](https://themarco.github.io/NeuralCreativeSuite/) · [All five manuals](https://themarco.github.io/NeuralCreativeSuite/#guides)
 
 ## Set up on Mac
 
 1. Back up your project and quit earlier versions. Use an Apple silicon Mac with macOS 15 or later. Apple has notarized the signed Mac installers.
-2. Open **Install NeuralChroma Mac**. Choose **Install Both** if Neural Hub is missing. Setup verifies and reuses a compatible Hub. Canceling the required step cancels the editor installation. The apps go in **Home → Applications → Neural Creative Suite**.
+2. Open **Install NeuralChroma Mac**. Choose **Install Both** if Neural Hub is missing. Setup verifies and reuses a compatible Hub. Canceling the required step cancels the editor installation. Setup offers **Applications → Neural Creative Suite** for all users or **Home → Applications → Neural Creative Suite** for your account.
 3. In the application menu next to the Apple logo, choose **Manage Hub Connections…**. Pick **Connect…** beside any listed provider or **Add MCP Server** for your own endpoint. Hub starts offline and asks before going online. **Help → Neural Hub Help** opens the connection guide.
 4. Choose **Help → NeuralChroma Help** for the editor manual. In the complete Mac kit, **All guides** opens any of the five manuals offline.
 
