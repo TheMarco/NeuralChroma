@@ -61,7 +61,7 @@ enum EditorGuide {
   "locale": "en",
   "version": "1.8.0",
   "schema": 1,
-  "revision": "008d267032018ed44441",
+  "revision": "d20749debd69b1f3ed00",
   "requirements": {
     "image": {
       "target": "open",
@@ -1540,6 +1540,25 @@ enum EditorGuide {
       "keywords": [],
       "passages": [
         "Press ⌘K and type the name of a command. You can also open the ellipsis at the bottom of the toolbox to see the tools. Hover over a tool to learn its shortcut. The controls above the image change with the active tool."
+      ]
+    },
+    {
+      "id": "manual.mac-start-the-local-mcp-server",
+      "title": "Start the local MCP server",
+      "keywords": [
+        "connect agent",
+        "agent hub",
+        "local mcp server",
+        "pair codex",
+        "claude code",
+        "mcp settings"
+      ],
+      "passages": [
+        "In NeuralChroma Mac 1.8.0 build 1.8.4 or later, open or create an image. Choose Agent → Connect Agent… in the Mac menu bar. You can also press ⌘K and search for Connect Agent.",
+        "Set up the client once. Choose Copy Codex CLI or Copy Claude Code, paste the command into Terminal and press Return. For another client that supports stdio, choose Copy JSON and merge the neuralchroma entry into its MCP settings. Restart the client. There is no server URL to enter.",
+        "Click Start Local MCP Server. Ask your agent “What layers are in this image?” Return to the bar above the canvas within 45 seconds. Choose View Only to share layer names and a preview, Allow Editing to permit changes too, or Deny. Only approve requests you started. Your client may send image data to its AI service.",
+        "Try “Add a blue circle near the top left.” Use ⌘Z to undo. You choose when to save. Stop Server, switching tabs or closing the image ends access. Start again to change permissions. After moving the app, update the command in your client.",
+        "If the Agent menu is missing, check the build number in About and update NeuralChroma from Neural Hub → Apps. Create in Neural Hub sends a request to a provider. Connect Agent lets a client use this image."
       ]
     },
     {

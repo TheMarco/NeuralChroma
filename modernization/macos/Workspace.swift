@@ -39,6 +39,10 @@ struct Workspace: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if app.agent.running {
+                AgentStatus(agent: app.agent)
+                Divider()
+            }
             if let message = app.notice {
                 HStack {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -80,6 +84,9 @@ struct Workspace: View {
             for tab in app.tabs { tab.checkpointIfNeeded { app.notice = $0 } }
         }
         .dropDestination(for: URL.self) { urls, _ in app.open(urls); return true }
+        .sheet(isPresented: Binding(get: { app.agent.presented }, set: { app.agent.presented = $0 }), onDismiss: { app.openNext() }) {
+            AgentPanel(app: app)
+        }
         .sheet(item: $app.panel, onDismiss: { app.openNext() }) { panel in
             StudioSheet(app: app, panel: panel)
         }
@@ -122,6 +129,9 @@ struct Workspace: View {
                     app.help.open()
                 }.guideTarget("help")
                 #endif
+                StudioButton("link", "Connect Agent", label: wide, selected: app.agent.running,
+                             help: "Connect Agent · Local MCP Server") { app.agent.presented = true }
+                    .accessibilityLabel("Connect Agent")
                 StudioButton("magnifyingglass", "Commands", label: wide, help: "Find Commands (⌘K)") { app.panel = .commands }
                     .guideTarget("commands")
                 if let tab = app.active {
@@ -255,7 +265,7 @@ struct Welcome: View {
                     }
                 }
                 Button("Open Cross-Platform Editor…") { app.openClassic() }.buttonStyle(.link)
-                    .help("AI Studio, Agent Hub, Photoshop interchange and other advanced tools")
+                    .help("AI Studio, Photoshop interchange and other advanced tools")
             }.frame(width: 275, alignment: .leading)
             if let sample = Studio.sample, let url = Bundle.main.url(forResource: "Solstice", withExtension: "png"),
                let image = NSImage(contentsOf: url) {

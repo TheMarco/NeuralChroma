@@ -90,6 +90,7 @@ final class Tab: Identifiable {
     var savedDate: Date?
     var navigation = CanvasNavigation()
     var comparison = false
+    private(set) var previewRevision: Int?
     var split = 0.5
 
     var layer: Layer? { state?.flattened.first { $0.id == selected } }
@@ -165,6 +166,7 @@ final class Tab: Identifiable {
                 if layer?.hasMask != true { mask = false }
             }
             if let frame = result.image {
+                previewRevision = result.state?.revision
                 image = frame
                 history = result.history
                 thumbnails = result.thumbnails
@@ -184,7 +186,10 @@ enum Panel: Identifiable {
 final class Studio {
     var tabs: [Tab] = []
     var drafts = Recovery.drafts()
-    var active: Tab?
+    let agent = LocalAgent()
+    var active: Tab? {
+        didSet { if oldValue?.id != active?.id { agent.stop() } }
+    }
     var busy = false
     var notice: String?
     var panel: Panel?
@@ -246,7 +251,7 @@ final class Studio {
         #if canImport(NeuralHub)
         if help.presented { return false }
         #endif
-        return !busy && panel == nil
+        return !busy && panel == nil && !agent.presented
     }
     var editing: Bool { ready && active != nil }
     var layer: Layer? { active?.layer }

@@ -1,11 +1,13 @@
 # NeuralChroma — The AI-Age Image Studio
 
-**Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
+**NeuralChroma Mac 1.8.0 build 1.8.4 · Suite 0.2.6** · Open an image and choose **Agent → Connect Agent…**. Copy the client setup, choose **Start Local MCP Server**, then ask your agent what layers it sees. Approve the request above the canvas. [Mac setup and permissions](https://themarco.github.io/NeuralCreativeSuite/guides/image/manual/#reference-mac-start-the-local-mcp-server)
+
+**Provider tools since Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
 
 
 ## Neural Creative Suite · 1.8.0
 
-[Download for Apple silicon](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.5/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) · [Install with Neural Hub](https://themarco.github.io/NeuralCreativeSuite/#downloads)
+[Download for Apple silicon](https://github.com/TheMarco/NeuralCreativeSuite/releases/download/v0.2.6/Install-NeuralChroma-Mac-1.8.0-macOS-arm64.zip) · [Install with Neural Hub](https://themarco.github.io/NeuralCreativeSuite/#downloads)
 
 The Mac version includes [Neural Hub](https://github.com/TheMarco/NeuralCreativeSuite). Choose **NeuralChroma → Manage Hub Connections…** to see providers or add an MCP server. In the color dock, choose **Create in Neural Hub…** to review a swatch or open a color card in a new tab. Installation requires a compatible Hub. The installer includes one and reuses a verified copy already on your Mac.
 

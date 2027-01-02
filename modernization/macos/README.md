@@ -1,6 +1,8 @@
 # NeuralChroma Mac
 
-**Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
+**NeuralChroma Mac 1.8.0 build 1.8.4 · Suite 0.2.6** · Open an image and choose **Agent → Connect Agent…**. Copy the client setup, choose **Start Local MCP Server**, then ask your agent what layers it sees. Approve the request above the canvas. [Mac setup and permissions](https://themarco.github.io/NeuralCreativeSuite/guides/image/manual/#reference-mac-start-the-local-mcp-server)
+
+**Provider tools since Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
 
 
 ## Neural Creative Suite · 1.8.0
@@ -79,3 +81,11 @@ Turn on **Zoom with mouse wheel** in Settings or in the Hand and Zoom controls t
 The native build covers core image editing, including layers and groups, masks, selections, painting, editable text, shapes, live effects and image transforms. The cross-platform edition still handles layered PSD/PSB interchange, AI Studio, Agent Hub, advanced color and print workflows, automation, video, and the full filter and tool libraries.
 
 Choose **File → Save a Copy in Cross-Platform Editor…** to send a separate XCF to an installed copy of NeuralChroma. Changes in that copy are independent. Reopen it in NeuralChroma Mac to continue. For files that require a different importer, start with **File → Open Cross-Platform Editor…**.
+
+## Local MCP for the native editor
+
+The client runs the installed app executable with `--mcp-stdio`. The setup panel copies the path for this installation. Discovery works before a document opens. A tool call requires a running server and approval per client on the current tab. View access includes a scaled PNG and the first 256 layers. A client may forward these to its AI service. Switching or closing the tab revokes access. An edit already accepted by the worker can finish after Stop.
+
+Call `neuralchroma_get_scene_graph` or `neuralchroma_get_preview`. Include the returned `version` in each edit. Use `tools/list` for the schemas. With editing access, the agent can create, duplicate, move, rename, hide or show layers, set opacity, add exposure, text and shapes, crop, rotate and flip. If a reply is lost, inspect the document before deciding whether to retry. Save and undo in the editor. File access, clipboard and paid provider actions are outside this interface.
+
+Run `bash modernization/packaging/check_mac_agent.sh "/Applications/Neural Creative Suite/NeuralChroma Mac.app/Contents"` from the repository root to exercise the bridge with a temporary document and the installed worker.

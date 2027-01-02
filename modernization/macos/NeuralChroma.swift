@@ -5,17 +5,26 @@ import NeuralHub
 #endif
 import Darwin
 
+#if !CHROMA_AGENT_TEST
 @main
+#endif
+enum ChromaEntry {
+    @MainActor static func main() {
+        // Broken pipes must never terminate the editor or its stdio bridge.
+        signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.dropFirst().first == "--mcp-stdio" {
+            do { try MCPWire.serveStdio() } catch { exit(1) }
+            return
+        }
+        NeuralChroma.main()
+    }
+}
+
 struct NeuralChroma: App {
     @NSApplicationDelegateAdaptor(StudioDelegate.self) private var delegate
     @AppStorage("studio.appearance") private var appearance = "Dark"
 
     @AppStorage("studio.zoomWheel") private var zoomWheel = false
-
-    init() {
-        // An unexpected worker exit must surface as a failed write, not kill the UI.
-        signal(SIGPIPE, SIG_IGN)
-    }
 
     private var scheme: ColorScheme? {
         appearance == "System" ? nil : (appearance == "Light" ? .light : .dark)
@@ -165,6 +174,12 @@ struct StudioCommands: Commands {
             Button("Select All") { route(#selector(NSText.selectAll(_:))) { app.edit("select.all") } }.keyboardShortcut("a")
             Divider()
             Button("Find Commands…") { app.panel = .commands }.keyboardShortcut("k").disabled(!app.ready)
+        }
+        CommandMenu("Agent") {
+            Button("Connect Agent…") { app.agent.presented = true }.disabled(!app.ready)
+            if app.agent.running {
+                Button("Stop Local MCP Server") { app.agent.stop() }
+            }
         }
         CommandMenu("Image") {
             Group {

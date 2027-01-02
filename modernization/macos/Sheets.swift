@@ -190,7 +190,8 @@ extension Studio {
         var actions: [Action] = [
             Action("New Image…") { self.panel = .create },
             Action("Open…") { self.chooseFiles() },
-            Action("Open Cross-Platform Editor — AI Studio, Agent Hub, PSD") { self.openClassic() }
+            Action("Connect Agent — Local MCP Server…") { self.agent.presented = true },
+            Action("Open Cross-Platform Editor — AI Studio, PSD") { self.openClassic() }
         ]
         if let tab = active {
             actions += [

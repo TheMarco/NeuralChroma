@@ -1,5 +1,10 @@
 {
   "mac": {
+    "manual.mac-start-the-local-mcp-server": [
+      "how do I start the neuralchroma local mcp server",
+      "connect agent",
+      "how do I connect Claude Code"
+    ],
     "manual.mac-magic-wand-and-tolerance": [
       "magic wand"
     ],
