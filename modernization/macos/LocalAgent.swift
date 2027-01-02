@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
 import Foundation
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 @MainActor @Observable
 final class LocalAgent {
@@ -141,6 +144,11 @@ final class LocalAgent {
               NSApp?.mainWindow?.attachedSheet == nil, NSEvent.pressedMouseButtons == 0 else {
             throw StudioError("The editor is busy. Finish the current action and try again.")
         }
+        #if canImport(NeuralHub)
+        if call.isHub {
+            return try await invokeHub(call, from: client, permission: permission, studio: studio)
+        }
+        #endif
         guard let version = call.version else {
             if call.action == "get_preview" {
                 guard let image = tab.image, tab.previewRevision == doc.revision else {
@@ -183,4 +191,42 @@ final class LocalAgent {
         if clients[client.id] != nil { lastAction = call.action.replacingOccurrences(of: "_", with: " ").capitalized }
         return try CanvasMCP.describe(tab.id, updated)
     }
+    #if canImport(NeuralHub)
+    private func invokeHub(_ call: CanvasMCP.Call, from client: Connection,
+                           permission: Permission, studio: Studio) async throws -> Arguments {
+        guard permission == .edit else {
+            throw StudioError("View only. Ask the user to stop and restart sharing for edit access.")
+        }
+        guard let paired = document, studio.active?.id == paired, studio.active?.state != nil else {
+            throw StudioError("Access denied. Stop and restart sharing to pair again.")
+        }
+        let result: Arguments
+        do {
+            result = try await NeuralHub.agentCall(name: call.action, arguments: call.args, context: "neuralchroma-tab-\(paired.uuidString)")
+        } catch {
+            return CanvasMCP.hubFailure()
+        }
+        // Recheck the document and permission after the async bridge before
+        // staging anything or reporting state.
+        guard clients[client.id] != nil, client.permission == .edit,
+              document == paired, studio.active?.id == paired, studio.active?.state != nil else {
+            throw StudioError("Access denied. Stop and restart sharing to pair again.")
+        }
+        if call.action == "hub_import_result" { return importResult(result) }
+        guard JSONSerialization.isValidJSONObject(result) else { return CanvasMCP.hubFailure() }
+        return CanvasMCP.jsonText(result)
+    }
+
+    // Return only the receipt. File paths stay in the native editor.
+    private func importResult(_ result: Arguments) -> Arguments {
+        guard let id = result["id"] as? String, !id.isEmpty,
+              let output = result["output"] as? Arguments, output["kind"] as? String == "image.png.v1",
+              let path = result["path"] as? String, !path.isEmpty,
+              let file = try? HubPNGIntake.validatedCard(URL(fileURLWithPath: path)) else {
+            return CanvasMCP.hubFailure()
+        }
+        HubImportReview.shared.stage(file)
+        return CanvasMCP.jsonText(["status": "awaiting_review", "id": id])
+    }
+    #endif
 }

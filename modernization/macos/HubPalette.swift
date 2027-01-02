@@ -3,12 +3,40 @@
 import SwiftUI
 import NeuralHub
 
+// Shared PNG intake: the same validation gates Hub cards and agent-imported
+// result files before they enter the editor.
+enum HubPNGIntake {
+    static func validatedCard(_ file: URL) throws -> URL {
+        guard file.isFileURL, file.pathExtension.lowercased() == "png",
+              let image = NSImage(contentsOf: file),
+              let rep = image.representations.first,
+              (1...8192).contains(rep.pixelsWide), (1...8192).contains(rep.pixelsHigh),
+              rep.pixelsWide * rep.pixelsHigh <= 33_554_432 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return file
+    }
+}
+
+// Each validated image opens as a new document only after review.
+// A second finished job must not replace a pending preview.
+@MainActor final class HubImportReview: ObservableObject {
+    static let shared = HubImportReview()
+    @Published private var pending: [URL] = []
+    var pendingFile: URL? { pending.first }
+    func stage(_ file: URL) {
+        if !pending.contains(file) { pending.append(file) }
+    }
+    func finish(_ file: URL) { pending.removeAll { $0 == file } }
+}
+
 struct HubPalette: View {
     @Bindable var app: Studio
     @State private var loading = false
     @State private var reviewing = false
     @State private var card: URL?
     @State private var roles: [String: String] = [:]
+    @ObservedObject private var review = HubImportReview.shared
 
     private struct Palette: Decodable {
         let kind: String
@@ -25,6 +53,10 @@ struct HubPalette: View {
                     .lineLimit(1).minimumScaleFactor(0.8)
             }.disabled(loading).controlSize(.small)
             HubConnectionsButton(compact: true).buttonStyle(.plain)
+            if review.pendingFile != nil {
+                Button { card = review.pendingFile } label: { Image(systemName: "tray.and.arrow.down") }
+                    .buttonStyle(.plain).help("Review Hub result")
+            }
             if !roles.isEmpty {
                 Button { reviewing = true } label: { Image(systemName: "square.grid.3x3.fill") }
                     .buttonStyle(.plain).help("Review Hub palette")
@@ -39,10 +71,11 @@ struct HubPalette: View {
                         Text("\(rep.pixelsWide) × \(rep.pixelsHigh) pixels").foregroundStyle(.secondary)
                     }
                     HStack {
-                        Button("Cancel") { self.card = nil }.keyboardShortcut(.cancelAction)
+                        Button("Cancel") { review.finish(card); self.card = nil }.keyboardShortcut(.cancelAction)
                         Spacer()
                         Button("Open in New Tab") {
                             self.card = nil
+                            review.finish(card)
                             app.open([card])
                         }.keyboardShortcut(.defaultAction)
                     }
@@ -84,13 +117,7 @@ struct HubPalette: View {
         do {
             let result = try await NeuralHub.create(["paletteRoles.v1", "image.png.v1"])
             if let file = result.file {
-                guard file.pathExtension == "png", let image = NSImage(contentsOf: file),
-                      let rep = image.representations.first,
-                      (1...8192).contains(rep.pixelsWide), (1...8192).contains(rep.pixelsHigh),
-                      rep.pixelsWide * rep.pixelsHigh <= 33_554_432 else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                card = file
+                card = try HubPNGIntake.validatedCard(file)
                 return
             }
             let palette = try JSONDecoder().decode(Palette.self, from: result.output)

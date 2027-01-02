@@ -32,7 +32,21 @@ private final class Client {
         return body["result"] as? Arguments ?? body
     }
     func call(_ name: String, _ args: Arguments = [:], error: String? = nil) async throws -> Arguments {
-        let result = try await request("tools/call", ["name": "neuralchroma_" + name, "arguments": args])
+        let params: Arguments = ["name": name.hasPrefix("hub_") ? name : "neuralchroma_" + name, "arguments": args]
+        var result = try await request("tools/call", params)
+        #if HUB_AGENT_TEST
+        // LocalAgent checks whether the editor can take a call (including
+        // system-wide pressed mouse buttons) before invoking any action.
+        // Only wait for this explicit pre-dispatch refusal. A lost reply,
+        // rejected proposal or provider error must never trigger a retry.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while result["isError"] as? Bool == true,
+              (result["content"] as? [Arguments])?.first?["text"] as? String == "The editor is busy. Finish the current action and try again.",
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+            result = try await request("tools/call", params)
+        }
+        #endif
         let parts = result["content"] as? [Arguments] ?? []
         let text = parts.first?["text"] as? String ?? ""
         if let error {
@@ -79,7 +93,7 @@ private final class Client {
         let hello = try await client.request("initialize", ["protocolVersion": "2025-06-18"])
         precondition(hello["protocolVersion"] as? String == "2025-06-18")
         let result = try await client.request("tools/list")
-        precondition((result["tools"] as? [Arguments])?.count == 14)
+        precondition((result["tools"] as? [Arguments])?.count == CanvasMCP.allNames.count)
         let unknown = try await client.request("tools/call", ["name": "neuralchroma_save"])
         precondition(unknown["error"] != nil)
         _ = try await client.call("get_scene_graph", error: "Start Local MCP Server")
@@ -99,6 +113,32 @@ private final class Client {
         let view = try await client.call("get_preview")
         let original = view["version"] as! String
         _ = try await client.call("create_layer", ["version": original, "name": "blocked"], error: "View only")
+        #if HUB_AGENT_TEST
+        guard let root = ProcessInfo.processInfo.environment["NEURAL_HUB_DEV_ROOT"] else {
+            throw StudioError("The Hub smoke test needs a disposable profile.")
+        }
+        _ = try await client.call("hub_list_providers", error: "View only")
+        try share(.edit)
+        let received = try await AgentFixture.receive(kind: "image.png.v1") { name, args in
+            try await client.call(name, args)
+        }
+        precondition(received["status"] as? String == "awaiting_review" && received["path"] == nil)
+        guard let ready = HubImportReview.shared.pendingFile else { throw StudioError("Missing preview") }
+        app.agent.stop()
+        HubImportReview.shared.finish(ready)
+        app.open([ready])
+        try await idle()
+        precondition(app.tabs.count == 2)
+        try share(.edit)
+        let loaded = try await client.call("get_scene_graph")
+        _ = try await client.call("create_layer", ["version": loaded["version"]!, "name": "New layer"])
+        precondition(app.doc!.flattened.contains { $0.name == "New layer" })
+        let dest = URL(fileURLWithPath: root).appendingPathComponent("edited.png")
+        app.perform(refresh: false) { try $0.call("document.exportImage", ["destPath": dest.path, "format": "png"]) }
+        try await idle()
+        _ = try HubPNGIntake.validatedCard(dest)
+        print("Verified Chroma MCP PNG review, layer edit and decoded export")
+        #else
         try share(.edit)
         var scene = try await client.call("get_scene_graph")
         precondition(scene["version"] as? String == original)
@@ -153,6 +193,7 @@ private final class Client {
         precondition(app.agent.allowed == 0 && app.doc!.width == 140)
         app.active = nil
         precondition(!app.agent.running && app.agent.allowed == 0)
-        print("PASS: 14 tools, consent, stop/restart, stale and invalid edits, preview, undo/redo, client exit and tab change")
+        print("PASS: consent, stop/restart, stale and invalid edits, preview, undo/redo, client exit and tab change")
+        #endif
     }
 }

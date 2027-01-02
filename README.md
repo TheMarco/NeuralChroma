@@ -1,6 +1,8 @@
 # NeuralChroma — The AI-Age Image Studio
 
-**NeuralChroma Mac 1.8.0 build 1.8.4 · Suite 0.2.6** · Open an image and choose **Agent → Connect Agent…**. Copy the client setup, choose **Start Local MCP Server**, then ask your agent what layers it sees. Approve the request above the canvas. [Mac setup and permissions](https://themarco.github.io/NeuralCreativeSuite/guides/image/manual/#reference-mac-start-the-local-mcp-server)
+**NeuralChroma Mac 1.8.0 build 1.8.5 · Suite 0.2.7** · Open an image and choose **Agent → Connect Agent…**. Copy the client setup, choose **Start Local MCP Server**, then ask your agent what layers it sees. Approve the request above the canvas. [Mac setup and permissions](https://themarco.github.io/NeuralCreativeSuite/guides/image/manual/#reference-mac-start-the-local-mcp-server)
+
+**Mac suite 0.2.7** · Connect an agent to the editor and look for `hub_list_providers`. Use `hub_list_tools` and `hub_get_tool_schema` to inspect available workflows. Recognized lookups on trusted servers run automatically. Check the tool’s approval reason and review possible charges or changes in Hub. The agent can propose a plan with `hub_prepare_plan`, check `hub_list_jobs` and withdraw an item with `hub_cancel_job`. Review the PNG and open it in a new tab. Enable sharing again to work in that tab.
 
 **Provider tools since Neural Creative Suite 0.2.5** · Use **Create in Neural Hub…** from the Mac color dock or **Adobe Assets Hub → Swatches** on Windows and Linux. Review the image and open it as a new document. Your original stays open. Choose the provider account and review the inputs before you approve **Run once**. Each run may cost credits. If no file arrives, check the provider’s history before trying again.
 

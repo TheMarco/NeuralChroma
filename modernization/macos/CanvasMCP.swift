@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
 import ImageIO
+#if canImport(NeuralHub)
+import NeuralHub
+#endif
 
 // Only typed, reversible canvas operations. There is deliberately no worker
 // passthrough, filesystem, clipboard, history rewind or provider credential tool.
@@ -44,6 +47,29 @@ enum CanvasMCP {
         tool("flip", "Flip the image.", ["direction": options(["horizontal", "vertical"])])
     ]
     static let names = Set(tools.compactMap { $0["name"] as? String })
+    // Shared Neural Hub tools. Advertised and routed only when the Hub SDK is
+    // present; without it this set is empty so the Mac MCP keeps its 14 tools.
+    #if canImport(NeuralHub)
+    static let hubNames: Set<String> = ["hub_list_providers", "hub_list_tools", "hub_get_tool_schema",
+                                        "hub_execute_tool", "hub_job_status", "hub_import_result",
+                                        "hub_prepare_plan", "hub_list_jobs", "hub_cancel_job"]
+    static var advertisedHubTools: [Arguments] {
+        NeuralHub.agentTools.filter { ($0["name"] as? String).map(hubNames.contains) ?? false }
+    }
+    static var advertisedTools: [Arguments] { tools + advertisedHubTools }
+    #else
+    static let hubNames: Set<String> = []
+    static var advertisedTools: [Arguments] { tools }
+    #endif
+    static var allNames: Set<String> { names.union(hubNames) }
+
+    static func hubFailure() -> Arguments {
+        ["isError": true, "content": [["type": "text", "text": "Neural Hub is unavailable right now. Try again later."]]]
+    }
+
+    static func jsonText(_ values: Arguments) -> Arguments {
+        (try? content(values)) ?? hubFailure()
+    }
 
     static func failure(_ text: String) -> Arguments {
         ["isError": true, "content": [["type": "text", "text": text]]]
@@ -60,8 +86,19 @@ enum CanvasMCP {
         let action: String
         let args: Arguments
         let version: String?
+        let isHub: Bool
         init(_ params: Arguments) throws {
             let invalid = StudioError("Check the tool name and arguments against tools/list.")
+            // Hub tools keep their names and arguments unchanged. The Hub SDK
+            // owns their validation, so no canvas schema or version applies.
+            if let key = params["name"] as? String, hubNames.contains(key) {
+                guard params["arguments"] == nil || params["arguments"] is Arguments else { throw invalid }
+                action = key
+                args = params["arguments"] as? Arguments ?? [:]
+                version = nil
+                isHub = true
+                return
+            }
             guard let key = params["name"] as? String,
                   let entry = tools.first(where: { $0["name"] as? String == key }),
                   let schema = entry["inputSchema"] as? Arguments,
@@ -96,6 +133,7 @@ enum CanvasMCP {
             action = String(key.dropFirst(prefix.count))
             version = args.removeValue(forKey: "version") as? String
             self.args = args
+            isHub = false
         }
 
         func validate(_ doc: Snapshot) throws {

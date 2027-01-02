@@ -219,14 +219,18 @@ enum MCPWire {
                 let version = params["protocolVersion"] as? String ?? ""
                 result = ["protocolVersion": supported.contains(version) ? version : supported[0],
                           "capabilities": ["tools": ["listChanged": false]],
-                          "serverInfo": ["name": "neuralchroma-mac", "version": "1.8.4"],
+                          "serverInfo": ["name": "neuralchroma-mac", "version": "1.8.5"],
                           "instructions": "Inspect the shared canvas first. Use the returned version for each edit. Reinspect after changes. Never retry a lost edit blindly."]
                 initialized = true
             case "ping": result = [:]
             case _ where !initialized: try error(-32600, "Initialize first"); continue
+            #if canImport(NeuralHub)
+            case "tools/list": result = ["tools": CanvasMCP.advertisedTools]
+            #else
             case "tools/list": result = ["tools": CanvasMCP.tools]
+            #endif
             case "tools/call":
-                guard let name = params["name"] as? String, CanvasMCP.names.contains(name),
+                guard let name = params["name"] as? String, CanvasMCP.allNames.contains(name),
                       params["arguments"] == nil || params["arguments"] is Arguments
                 else { try error(-32602, "Unknown tool or invalid arguments"); continue }
                 do {
